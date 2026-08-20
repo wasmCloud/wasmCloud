@@ -87,8 +87,27 @@ impl LentReplies {
     /// Answer every reply still lent, for a store that faulted with `err`.
     /// Called before the store drops, while its tasks still hold their
     /// [`LentReply`]s.
-    pub(crate) fn fault(&self, err: &wasmtime::Error) {
+    ///
+    /// A guest leaving through `wasi:cli/exit` faults the store with an
+    /// [`I32Exit`] that belongs to the one call that exited. That call can be
+    /// named only when it was the store's sole call in flight (`sole_in_flight`
+    /// is true and at most one reply is lent); otherwise every reply hears the
+    /// exit as text, so no other call reads it as its own.
+    ///
+    /// [`I32Exit`]: wasmtime_wasi::I32Exit
+    pub(crate) fn fault(&self, err: &wasmtime::Error, sole_in_flight: bool) {
         let lent = std::mem::take(&mut self.lock().lent);
+        let shared_exit;
+        let err = if (!sole_in_flight || lent.len() > 1)
+            && err
+                .chain()
+                .any(|e| e.downcast_ref::<wasmtime_wasi::I32Exit>().is_some())
+        {
+            shared_exit = wasmtime::format_err!("{err:#}");
+            &shared_exit
+        } else {
+            err
+        };
         for pending in lent.into_values() {
             pending.fault(err);
         }
@@ -153,7 +172,7 @@ mod tests {
             Err(oneshot::error::TryRecvError::Closed)
         );
 
-        replies.fault(&wasmtime::format_err!("trap"));
+        replies.fault(&wasmtime::format_err!("trap"), false);
         assert_eq!(answered.try_recv(), Ok("returned"));
         assert_eq!(held.try_recv().as_deref(), Ok("faulted: trap"));
         assert_eq!(other.try_recv(), Ok(7));
@@ -165,10 +184,44 @@ mod tests {
         let (reply, mut received) = oneshot::channel();
         let lent = replies.lend(reply, |_| "faulted");
 
-        replies.fault(&wasmtime::format_err!("trap"));
+        replies.fault(&wasmtime::format_err!("trap"), true);
         lent.send("returned");
 
         assert_eq!(received.try_recv(), Ok("faulted"));
         assert!(replies.lock().lent.is_empty());
+    }
+
+    #[test]
+    fn an_exit_is_typed_only_for_the_sole_call_in_flight() {
+        let is_exit = |err: &wasmtime::Error| {
+            err.chain()
+                .any(|e| e.downcast_ref::<wasmtime_wasi::I32Exit>().is_some())
+        };
+        let exit = wasmtime::Error::from(wasmtime_wasi::I32Exit(0));
+
+        let replies = Arc::new(LentReplies::default());
+        let (sole_tx, mut sole) = oneshot::channel();
+        let _sole = replies.lend(sole_tx, is_exit);
+        replies.fault(&exit, true);
+        assert_eq!(sole.try_recv(), Ok(true), "the sole call exited");
+
+        let replies = Arc::new(LentReplies::default());
+        let (shared_tx, mut shared) = oneshot::channel();
+        let _shared = replies.lend(shared_tx, is_exit);
+        replies.fault(&exit, false);
+        assert_eq!(
+            shared.try_recv(),
+            Ok(false),
+            "another non-lent call shared the store, so which call exited is unknown"
+        );
+
+        let replies = Arc::new(LentReplies::default());
+        let (a_tx, mut a) = oneshot::channel();
+        let (b_tx, mut b) = oneshot::channel();
+        let _a = replies.lend(a_tx, is_exit);
+        let _b = replies.lend(b_tx, is_exit);
+        replies.fault(&exit, true);
+        assert_eq!(a.try_recv(), Ok(false), "which call exited is unknown");
+        assert_eq!(b.try_recv(), Ok(false), "which call exited is unknown");
     }
 }

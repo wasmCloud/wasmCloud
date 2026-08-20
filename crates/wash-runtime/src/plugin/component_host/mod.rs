@@ -430,7 +430,8 @@ impl ComponentHostPlugin {
         // hold by construction here too, not just at the caller.
         let native_plugins = native_only(&native_plugins);
         let (component, base_linker) = engine.prepare_host_component(wasm).await?;
-        let (exports, (lifecycle, secret_source)) = introspect_capability_exports(id, &component)?;
+        let (exports, (lifecycle, secret_source), exports_cli_run) =
+            introspect_capability_exports(id, &component)?;
         let workload_imports = classify_workload_imports(
             id,
             &component,
@@ -439,16 +440,17 @@ impl ComponentHostPlugin {
             engine.stream_payloads(),
         )?;
         // A plugin has to participate somehow: serve a capability a workload
-        // imports, call an interface a workload exports, or serve the host
-        // secrets. A plugin doing only the second is a legitimate shape — a
-        // trigger that dispatches from its own `wasi:cli/run` and exports no
-        // capability at all.
+        // imports, call an interface a workload exports, serve the host
+        // secrets, or run work of its own off a co-driven `wasi:cli/run` — a
+        // trigger exporting no capability at all.
         anyhow::ensure!(
             exports.iter().any(|e| !e.funcs.is_empty())
                 || !workload_imports.is_empty()
-                || secret_source.is_some(),
-            "host component plugin '{id}' exports no capability functions to serve and imports \
-             no interface for a workload to export"
+                || secret_source.is_some()
+                || exports_cli_run,
+            "host component plugin '{id}' exports no capability functions to serve, imports no \
+             interface for a workload to export, serves no secrets, and has no wasi:cli/run of \
+             its own to drive"
         );
 
         let state = Arc::new(ComponentHostPluginState {
@@ -1155,9 +1157,12 @@ impl HostPlugin for ComponentHostPlugin {
 /// `wasi:filesystem`, `wasi:clocks`, `wasi:random`, `wasi:cli`,
 /// `wasi:sockets`), plus `wasi:http` (linked whenever the component uses it).
 /// An import in one of these packages is never a candidate for native-builtin
-/// resolution below — it's already satisfied.
+/// resolution below — it's already satisfied. `wasi:cli/run` is the one
+/// exception within them: a component exports it, the host never serves it.
 fn is_base_wasi(wit: &WitInterface) -> bool {
-    wit.namespace == "wasi" && crate::wit::WASI_BASE_PACKAGES.contains(&wit.package.as_str())
+    wit.namespace == "wasi"
+        && crate::wit::WASI_BASE_PACKAGES.contains(&wit.package.as_str())
+        && !wit.is_cli_run()
 }
 
 /// Resolve a plugin's remaining unsatisfied imports against the host's native
@@ -1272,16 +1277,26 @@ async fn link_native_imports(
 type HostInvokedExports = (Option<LifecycleFuncs>, Option<Arc<str>>);
 
 /// Partition a plugin component's exports: the reserved `wasmcloud:host`
-/// lifecycle and secret-source interfaces are host-invoked contracts, while
-/// everything else is a capability workloads may import.
+/// lifecycle and secret-source interfaces are host-invoked contracts and
+/// `wasi:cli/run` is the plugin's own run loop, while everything else is a
+/// capability workloads may import. The flag reports whether that run loop is
+/// present.
 fn introspect_capability_exports(
     id: &str,
     component: &Component,
-) -> anyhow::Result<(Vec<ExportedInterface>, HostInvokedExports)> {
+) -> anyhow::Result<(Vec<ExportedInterface>, HostInvokedExports, bool)> {
     let mut lifecycle = None;
     let mut secret_source = None;
     let mut exports = Vec::new();
+    let mut exports_cli_run = false;
     for export in introspect_exports(component)? {
+        if export.wit.is_cli_run() {
+            // The plugin's own run loop, not a capability it serves. Advertised
+            // as one it would take the routing that belongs to the workload's
+            // own `run` component.
+            exports_cli_run = true;
+            continue;
+        }
         if is_reserved(&export.wit) {
             // Matched by interface name, not the exact `export.name` string —
             // `wasmcloud:host` is versioned as one package, so a patch bump
@@ -1303,7 +1318,7 @@ fn introspect_capability_exports(
             exports.push(export);
         }
     }
-    Ok((exports, (lifecycle, secret_source)))
+    Ok((exports, (lifecycle, secret_source), exports_cli_run))
 }
 
 /// Whether an import is already accounted for by something other than a
@@ -1414,8 +1429,9 @@ fn classify_workload_imports(
                  not take the plugin down for it — so the signature has to be able to say so. \
                  Return a `result` whose error arm the host can build: \
                  `wasmcloud:host/types.{{call-error}}` for the structured form (recommended), a \
-                 plain `string`, or the interface's own error type so long as one of its cases \
-                 carries nothing, a `string`, or an `option<string>`.",
+                 plain `string`, the interface's own error type so long as one of its cases \
+                 carries nothing, a `string`, or an `option<string>`, or a payload-less error arm \
+                 (`result<T>` or `result`).",
                 imported.name,
                 func.name
             );

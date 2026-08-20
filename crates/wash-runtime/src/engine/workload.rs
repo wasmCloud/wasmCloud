@@ -1989,6 +1989,7 @@ impl ResolvedWorkload {
                         );
                         continue;
                     }
+                    let (interface, label) = resolve_import(import_name, import_item.implements);
                     let mut all_components = self.components.write().await;
                     let (
                         plugin_component,
@@ -1997,8 +1998,6 @@ impl ResolvedWorkload {
                         nested_linked_component_ids,
                         plugin_engine,
                     ) = {
-                        let (interface, label) =
-                            resolve_import(import_name, import_item.implements);
                         // A labelled import resolves ONLY through its label. It
                         // must not fall back to the unlabelled single-exporter
                         // route: a label that names no component here is one the
@@ -2174,6 +2173,7 @@ impl ResolvedWorkload {
                                     func_idx,
                                     param_tys: Arc::default(),
                                     target,
+                                    is_cli_run: WitInterface::from(interface).is_cli_run(),
                                 };
 
                                 linked_components.insert(inv.plugin_component_id.clone());
@@ -2925,6 +2925,7 @@ impl ResolvedWorkload {
                     plugin_component_id: Arc::clone(&component_id),
                     func_idx,
                     param_tys: Arc::default(),
+                    is_cli_run: WitInterface::from(interface).is_cli_run(),
                     target: LinkedTarget::Ephemeral(Arc::new(EphemeralLinkedCall {
                         pre: pre.clone(),
                         invocation: self.invocation.clone(),
@@ -3014,6 +3015,7 @@ impl ResolvedWorkload {
                     plugin_component_id: Arc::clone(&service_id),
                     func_idx,
                     param_tys: Arc::default(),
+                    is_cli_run: false,
                     target: LinkedTarget::Service(Arc::new(ServiceExportCall {
                         calls: Arc::clone(claim.calls()),
                         param_tys: func.param_tys.into(),
@@ -4250,7 +4252,7 @@ impl UnresolvedWorkload {
 
         // Check if all required interfaces were matched
         for (component_id, unmatched) in unmatched_interfaces.iter() {
-            if !unmatched.is_empty() {
+            if unmatched.iter().any(|entry| !asks_for_a_run_caller(entry)) {
                 tracing::error!(
                     component_id = component_id.as_ref(),
                     interfaces = ?unmatched,
@@ -4852,9 +4854,14 @@ fn synthesize_workload_secrets_interfaces(
 /// `entry` itself. Judged by the versions and labels `world` actually uses,
 /// since an entry may pin a different compatible version or none, and the host
 /// only defines the plain instance.
+///
+/// An entry naming only `wasi:cli/run` is never the host's: a component
+/// exports `run`, so declaring it asks for whichever plugin calls into that
+/// export (see [`asks_for_a_run_caller`]).
 fn served_by_host(entry: &WitInterface, world: &WitWorld) -> bool {
     entry.name.is_none()
         && entry.is_host_builtin()
+        && !asks_for_a_run_caller(entry)
         && world
             .imports
             .iter()
@@ -4865,6 +4872,15 @@ fn served_by_host(entry: &WitInterface, world: &WitWorld) -> bool {
                         || entry.interfaces.iter().any(|i| used.interfaces.contains(i)))
             })
             .all(|used| used.name.is_none() && used.is_host_builtin())
+}
+
+/// Whether `entry` is an unnamed `wasi:cli/run` entry alone, which binds a
+/// plugin that runs the component exporting it. With no such plugin loaded the
+/// entry is left unmatched and the workload still deploys: nothing calls that
+/// `run`, as before plugins could. A labeled entry names a specific binding, so
+/// it still fails if unmatched.
+fn asks_for_a_run_caller(entry: &WitInterface) -> bool {
+    entry.name.is_none() && entry.interfaces.len() == 1 && entry.is_cli_run()
 }
 
 /// Unbind every plugin already bound for `workload_id`, newest first.
@@ -5130,6 +5146,19 @@ mod tests {
             &bound
         ));
         assert!(should_link_component_import("test:other/api@1.0.0", &bound));
+    }
+
+    #[test]
+    fn asks_for_a_run_caller_matches_only_unnamed_single_run_entry() {
+        let plain = WitInterface::from("wasi:cli/run@0.3.2");
+        assert!(asks_for_a_run_caller(&plain));
+
+        let mut labeled = plain;
+        labeled.name = Some("cron".to_string());
+        assert!(!asks_for_a_run_caller(&labeled));
+
+        let combined = WitInterface::from("wasi:cli/run,exit@0.3.2");
+        assert!(!asks_for_a_run_caller(&combined));
     }
     use crate::plugin::HostPlugin;
     use crate::wit::{WitInterface, WitWorld};

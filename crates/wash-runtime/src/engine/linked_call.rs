@@ -607,6 +607,10 @@ pub(crate) struct LinkedExportInvocation {
     pub(crate) func_idx: ComponentExportIndex,
     pub(crate) param_tys: Arc<std::sync::OnceLock<Arc<[Type]>>>,
     pub(crate) target: LinkedTarget,
+    /// Whether the resolved interface is `wasi:cli/run`. Recorded at link time
+    /// from the resolved interface rather than `import_name`, because an
+    /// `(implements ..)` import carries its label in `import_name`.
+    pub(crate) is_cli_run: bool,
 }
 
 /// Where a linked call runs, decided when the import was wired.
@@ -634,17 +638,87 @@ pub(crate) async fn invoke_linked_async_export(
     inv: &LinkedExportInvocation,
 ) -> wasmtime::Result<()> {
     match &inv.target {
+        // The callee runs in a store of its own, so an exit ends that store
+        // alone and is the callee's to report, never the caller's.
         LinkedTarget::Ephemeral(call) => {
-            invoke_ephemeral_linked_export(accessor, params, results, inv, call).await
+            invoke_ephemeral_linked_export(accessor, params, results, inv, call)
+                .await
+                .or_else(|e| contain_cli_run_exit(results, inv, e))
+                .map_err(confine_callee_exit)
         }
         #[cfg(feature = "host-component-plugins")]
         LinkedTarget::Service(service_call) => {
             invoke_service_export(accessor, params, results, inv, service_call).await
         }
+        // The callee shares the caller's store, so its exit is the store's.
         LinkedTarget::SharedStore => {
             invoke_shared_store_linked_export(accessor, params, results, inv).await
         }
     }
+}
+
+/// Turn a callee's `wasi:cli/exit` that [`contain_cli_run_exit`] did not
+/// answer into plain text.
+///
+/// The callee ran in a store of its own, so its exit status belongs to that
+/// store. Left typed, an [`I32Exit`] reaching the caller's store would be read
+/// as the caller exiting.
+///
+/// [`I32Exit`]: wasmtime_wasi::I32Exit
+fn confine_callee_exit(err: wasmtime::Error) -> wasmtime::Error {
+    match err
+        .chain()
+        .find_map(|e| e.downcast_ref::<wasmtime_wasi::I32Exit>())
+    {
+        Some(exit) => wasmtime::format_err!("linked callee exited with status {}: {err:#}", exit.0),
+        None => err,
+    }
+}
+
+/// Answer a `wasi:cli/run` call whose callee left through `wasi:cli/exit`
+/// instead of returning.
+///
+/// `exit` is delivered as an error carrying [`I32Exit`], and an error out of a
+/// linked call faults the caller's store, so a callee exiting on purpose, even
+/// with success, would take down the service or plugin that ran it. `run`'s
+/// own `result` already says success or failure, so the status becomes the
+/// answer. The number itself has nowhere to go in a bare `result`, so it is
+/// logged.
+///
+/// Only for a callee in a store of its own, which the exit ends: a callee
+/// sharing the caller's store leaves that store unusable, so there the exit
+/// stays the store's. Only `wasi:cli/run`, too: another interface's result has
+/// an error arm the host cannot generally build.
+///
+/// [`I32Exit`]: wasmtime_wasi::I32Exit
+fn contain_cli_run_exit(
+    results: &mut [Val],
+    inv: &LinkedExportInvocation,
+    err: wasmtime::Error,
+) -> wasmtime::Result<()> {
+    if !inv.is_cli_run {
+        return Err(err);
+    }
+    // The exit is raised deep inside the guest call, so it arrives as the cause
+    // of a trap rather than as the error itself.
+    let Some(status) = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<wasmtime_wasi::I32Exit>())
+        .map(|e| e.0)
+    else {
+        return Err(err);
+    };
+    let [slot] = results else {
+        return Err(err);
+    };
+    debug!(
+        status,
+        interface = %inv.import_name,
+        component = %inv.plugin_component_id,
+        "linked wasi:cli/run exited"
+    );
+    *slot = Val::Result(if status == 0 { Ok(None) } else { Err(None) });
+    Ok(())
 }
 
 /// Dispatch an ephemeral linked call to either the plain-value copy path or the
@@ -1039,7 +1113,18 @@ async fn invoke_ephemeral_plain(
             })
             .await
             .inspect_err(|e| crate::engine::trap_remediation::note_guest_fault(store.data(), e))
-            .map_err(|e| wasmtime::format_err!("{e:#}"))
+            // Keep only `I32Exit` typed so `contain_cli_run_exit` can answer
+            // `wasi:cli/run` with the status; flatten every other store fault
+            // so a callee's typed trap is not misattributed to the caller.
+            .map_err(|e| {
+                match e
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<wasmtime_wasi::I32Exit>())
+                {
+                    Some(exit) => wasmtime_wasi::I32Exit(exit.0).into(),
+                    None => wasmtime::format_err!("{e:#}"),
+                }
+            })
             .and_then(|inner| inner)
     }));
     let vals = call
