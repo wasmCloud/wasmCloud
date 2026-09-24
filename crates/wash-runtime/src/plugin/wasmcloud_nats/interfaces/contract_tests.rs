@@ -151,7 +151,7 @@ async fn acquire(
         loop {
             match plugin
                 .connections
-                .acquire(workload_id, binding, config, vec![], true)
+                .acquire(workload_id, binding, config, vec![], true, None)
                 .await
             {
                 Ok(conn) => break conn,

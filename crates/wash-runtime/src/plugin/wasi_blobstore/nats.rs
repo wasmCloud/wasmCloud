@@ -181,6 +181,7 @@ impl NatsBlobstore {
             tokio::sync::watch::channel(0).0,
             tokio::sync::broadcast::channel(1).0,
             self.ignore_discovered_servers || policy.is_some(),
+            None,
         )
         .await;
         let jetstream = nats_keys::guard_connection(values, jetstream)?;
