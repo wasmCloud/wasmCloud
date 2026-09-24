@@ -282,6 +282,8 @@ impl ComponentHostPluginState {
 struct PluginStoreContext {
     allowed_hosts: Arc<[crate::host::allowed_hosts::AllowedHost]>,
     allowed_ip_name_lookups: Arc<[crate::host::allowed_ip_name::AllowedIpName]>,
+    /// The TLS trust the plugin's grant declared, for its `wasi:tls` imports.
+    tls_policy: Option<Arc<crate::plugin::PluginTlsPolicy>>,
     /// The host lifetime and optional outgoing HTTP handler for this store.
     host_ref: Option<crate::host::HostRef>,
     network: crate::host::ports::NetworkHandle,
@@ -306,6 +308,7 @@ pub struct ComponentHostPlugin {
     id: &'static str,
     runtime: PluginRuntime,
     egress_policy: crate::plugin::PluginEgressPolicy,
+    tls_policy: Option<Arc<crate::plugin::PluginTlsPolicy>>,
     world: WitWorld,
     exports: Arc<Vec<ExportedInterface>>,
     /// Every exported function, flattened, for the TriggerService to resolve up front.
@@ -346,6 +349,9 @@ impl ComponentHostPlugin {
     /// `allowed_host_loopback_ports` gate this plugin's own egress the same way
     /// a workload's `LocalResources` do. `host_ref` tracks host teardown and
     /// supplies its optional outgoing HTTP handler.
+    /// `tls_policy` is the trust the `tls` blocks on those hosts declared,
+    /// served through the plugin's `wasi:tls` import. A plugin that does not
+    /// import that client cannot apply the trust and fails to build.
     /// `socket_policy` supplies the host-wide gate and address policy. If it is
     /// omitted, the default keeps host loopback closed; a non-empty loopback
     /// grant then warns and remains denied.
@@ -375,6 +381,7 @@ impl ComponentHostPlugin {
         #[builder(default)] volumes: Arc<[crate::types::Volume]>,
         #[builder(default)] volume_mounts: Arc<[crate::types::VolumeMount]>,
         socket_policy: Option<Arc<crate::sockets::policy::SocketPolicy>>,
+        tls_policy: Option<Arc<crate::plugin::PluginTlsPolicy>>,
     ) -> anyhow::Result<Self> {
         crate::host::declared_port::validate_plugin_ports(&ports, &format!("host plugin '{id}'"))?;
         let ResolvedPluginVolumes {
@@ -430,6 +437,28 @@ impl ComponentHostPlugin {
         // hold by construction here too, not just at the caller.
         let native_plugins = native_only(&native_plugins);
         let (component, base_linker) = engine.prepare_host_component(wasm).await?;
+        let tls_client = introspect_imports(&component)?.iter().any(|import| {
+            let wit = &import.wit;
+            wit.is_host_builtin()
+                && wit.package == "tls"
+                && wit.name.is_none()
+                && wit.interfaces.contains("client")
+        });
+        anyhow::ensure!(
+            tls_policy.is_none() || tls_client,
+            "host component plugin '{id}' declares `tls` on its allowedHosts entries, but imports \
+             no `wasi:tls/client`, so nothing would apply that \
+             trust. Drop `tls` from its `host.plugins` entry, or build the plugin against one of \
+             those interfaces"
+        );
+        if tls_policy.is_none() && tls_client {
+            warn!(
+                plugin_id = id,
+                "host component plugin imports client TLS, but no allowedHosts entry declares \
+                 `tls`, so every handshake it starts is refused; add `tls: {{}}` to an entry \
+                 to trust the public roots for that host"
+            );
+        }
         let (exports, (lifecycle, secret_source)) = introspect_capability_exports(id, &component)?;
         let workload_imports = classify_workload_imports(
             id,
@@ -522,6 +551,7 @@ impl ComponentHostPlugin {
                 store: PluginStoreContext {
                     allowed_hosts,
                     allowed_ip_name_lookups,
+                    tls_policy: tls_policy.clone(),
                     host_ref,
                     network: crate::host::ports::NetworkHandle::new(),
                     socket_policy,
@@ -530,6 +560,7 @@ impl ComponentHostPlugin {
                 },
             },
             egress_policy,
+            tls_policy,
             world,
             exports: Arc::new(exports),
             capability_funcs,
@@ -799,6 +830,7 @@ pub async fn load_component_plugin(
         .ports(Arc::clone(&spec.ports))
         .volumes(Arc::clone(&spec.volumes))
         .volume_mounts(Arc::clone(&spec.volume_mounts))
+        .maybe_tls_policy(spec.tls_policy.clone())
         .maybe_host_ref(host_ref)
         .socket_policy(socket_policy)
         .build()
@@ -837,6 +869,21 @@ impl HostPlugin for ComponentHostPlugin {
         anyhow::ensure!(
             self.egress_policy.same_declaration(&policy),
             "component plugin '{}' was built with an egress policy different from its host.plugins declaration",
+            self.id
+        );
+        Ok(())
+    }
+
+    fn configure_tls_policy(
+        &self,
+        policy: Arc<crate::plugin::PluginTlsPolicy>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.tls_policy
+                .as_deref()
+                .is_some_and(|built| built.same_declaration(&policy)),
+            "component plugin '{}' was built with TLS trust different from its host.plugins \
+             declaration",
             self.id
         );
         Ok(())
@@ -2263,10 +2310,9 @@ fn build_plugin_store(
     if let Some(host) = &store_context.host_ref {
         ctx_builder = ctx_builder.with_host(host);
     }
-    #[cfg(feature = "wasi-tls")]
-    if let Some(provider) = &engine.tls_provider {
-        ctx_builder = ctx_builder.with_tls_provider(provider.clone());
-    }
+    ctx_builder = ctx_builder.with_tls_provider(crate::engine::ctx::SharedTlsProvider::new(
+        crate::plugin::tls::provider::PluginTlsProvider::new(store_context.tls_policy.clone()),
+    ));
     let mut ctx = ctx_builder.build();
     // The handles pinned at load, handed over the way a workload's store gets
     // its volume mounts.
@@ -2607,6 +2653,7 @@ mod tests {
         let store_context = PluginStoreContext {
             allowed_hosts: Arc::from([]),
             allowed_ip_name_lookups: Arc::from([]),
+            tls_policy: None,
             host_ref: None,
             network: crate::host::ports::NetworkHandle::new(),
             socket_policy: Arc::default(),
@@ -2643,6 +2690,7 @@ mod tests {
         let store_context = PluginStoreContext {
             allowed_hosts,
             allowed_ip_name_lookups: allowed_names,
+            tls_policy: None,
             host_ref: None,
             network: crate::host::ports::NetworkHandle::new(),
             socket_policy: policy,
@@ -3843,6 +3891,7 @@ mod tests {
         let mut store_context = PluginStoreContext {
             allowed_hosts: Arc::from([]),
             allowed_ip_name_lookups: Arc::from([]),
+            tls_policy: None,
             host_ref: None,
             network: crate::host::ports::NetworkHandle::new(),
             socket_policy: Arc::new(crate::sockets::policy::SocketPolicy::default()),

@@ -108,15 +108,15 @@ async fn test_p3_tls_tcp_round_trip() -> Result<()> {
     Ok(())
 }
 
-/// A host component plugin must resolve TLS imports as builtins and inherit
-/// the engine's trust provider in its own supervised store.
+/// A host component plugin uses the standard wasi:tls implementation with
+/// trust selected from its own grant.
 #[cfg(all(
     feature = "host-component-plugins",
     feature = "oci",
     feature = "wasi-config"
 ))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_component_plugin_tls_uses_engine_trust_provider() -> Result<()> {
+async fn test_component_plugin_tls_uses_granted_trust() -> Result<()> {
     use wash_runtime::plugin::{
         HostPlugin, component_host::ComponentHostPlugin, wasi_config::DynamicConfig,
     };
@@ -128,9 +128,35 @@ async fn test_component_plugin_tls_uses_engine_trust_provider() -> Result<()> {
         ping_rx,
     } = start_tls_echo_server().await?;
     let engine = engine_with_p3_and_tls(&cert_der)?;
+    use base64::Engine as _;
+    use std::collections::BTreeMap;
+    use wash_runtime::plugin::{
+        PluginAllowedHost, PluginTlsPolicy, TlsCatalog, TlsGrant, TlsRoots, TrustBundle,
+    };
+
+    let material = tempfile::tempdir()?;
+    let ca = material.path().join("ca.pem");
+    std::fs::write(
+        &ca,
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64::prelude::BASE64_STANDARD.encode(&cert_der),
+        ),
+    )?;
+    let bundle = TrustBundle::new(ca).with_roots(TlsRoots::Replace);
+    let catalog = TlsCatalog::load(&BTreeMap::from([("echo".into(), bundle)]), &BTreeMap::new())?;
+    let policy = PluginTlsPolicy::from_grants(
+        &[PluginAllowedHost {
+            host: "localhost".parse()?,
+            tls: Some(TlsGrant::default().with_trust("echo")),
+        }],
+        &catalog,
+    )?
+    .context("TLS grant must declare a policy")?;
     let config: Arc<dyn HostPlugin> = Arc::new(DynamicConfig::default());
     let plugin = ComponentHostPlugin::builder()
         .id("tls-echo-plugin")
+        .tls_policy(Arc::new(policy))
         .wasm(include_bytes!("wasm/tls_echo_plugin_p3.wasm"))
         .engine(engine)
         .native_plugins(HashMap::from([(config.id(), config)]))
