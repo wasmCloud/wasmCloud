@@ -100,16 +100,21 @@ func (r *WorkloadRouteReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		httpPort int32
 	}
 	endpoints := make(map[string]endpointInfo) // key = podIP
+	seenHosts := make(map[string]bool)
 
 	for i := range workloadList.Items {
 		workload := &workloadList.Items[i]
-		if !workload.Status.IsAvailable() {
+		if !workload.DeletionTimestamp.IsZero() || !workload.Status.IsAvailable() {
 			continue
 		}
 		if workload.Status.HostID == "" {
 			continue
 		}
 
+		if seenHosts[workload.Status.HostID] {
+			continue
+		}
+		seenHosts[workload.Status.HostID] = true
 		// Look up the Host CRD by HostID.
 		host, err := r.findHostByID(ctx, workload.Status.HostID)
 		if err != nil {
@@ -149,10 +154,6 @@ func (r *WorkloadRouteReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	sliceName := endpointSliceName(serviceName)
-
-	if len(endpoints) == 0 {
-		return ctrl.Result{}, r.deleteEndpointSlice(ctx, namespace, sliceName)
-	}
 
 	// Set the port to the first HTTPPort, since all Hosts within the same HostGroup have the same HTTPPort.
 	// Doing a range, since endpoints is a map object and can't use index.
@@ -211,95 +212,175 @@ func (r *WorkloadRouteReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 	sortEndpoints(desiredSlice.Endpoints)
 
-	existing := &discoveryv1.EndpointSlice{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: sliceName}, existing)
-	if errors.IsNotFound(err) {
-		// GC removes a deleting Service's slice; a new one would be deleted and rebuilt in a loop.
-		if !svc.DeletionTimestamp.IsZero() {
-			return ctrl.Result{}, nil
-		}
-		if err := r.Create(ctx, desiredSlice); err != nil {
-			return ctrl.Result{}, fmt.Errorf("creating EndpointSlice: %w", err)
-		}
-		log.Info("created EndpointSlice", "endpointSlice", sliceName, "endpoints", len(endpoints))
-		return ctrl.Result{}, nil
-	}
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
-	sortEndpoints(existing.Endpoints)
-
-	updated, err := r.updateEndpointSlice(ctx, existing, desiredSlice, svc)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if updated {
-		log.Info("updated EndpointSlice", "endpointSlice", sliceName, "endpoints", len(endpoints))
-	}
-
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, r.syncSlices(ctx, desiredSlice, !svc.DeletionTimestamp.IsZero())
 }
 
-// deleteEndpointSlice deletes the named slice if this controller manages it.
-func (r *WorkloadRouteReconciler) deleteEndpointSlice(ctx context.Context, namespace, name string) error {
-	existing := &discoveryv1.EndpointSlice{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, existing); err != nil {
-		return client.IgnoreNotFound(err)
+// Preserve existing membership so deleting one endpoint changes only its slice.
+// Fill available capacity before allocating another bounded slice.
+// A Service being deleted gets no new slice: GC would delete it and the
+// slice watch would rebuild it in a loop. Its existing slices stay current.
+func (r *WorkloadRouteReconciler) syncSlices(
+	ctx context.Context, desired *discoveryv1.EndpointSlice, serviceDeleting bool,
+) error {
+	list := &discoveryv1.EndpointSliceList{}
+	if err := r.List(ctx, list, client.InNamespace(desired.Namespace), client.MatchingLabels(desired.Labels)); err != nil {
+		return err
 	}
-	if existing.Labels[routeManagerLabel] != routeManagedValue || !existing.DeletionTimestamp.IsZero() {
-		return nil
+	// Read the legacy deterministic name too, so damaged labels can be repaired.
+	legacy := &discoveryv1.EndpointSlice{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(desired), legacy); err == nil {
+		found := false
+		for i := range list.Items {
+			if list.Items[i].Name == legacy.Name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			adopt, err := legacySliceAdoptable(legacy, desired)
+			if err != nil {
+				return err
+			}
+			if adopt {
+				list.Items = append(list.Items, *legacy)
+			}
+		}
+	} else if !errors.IsNotFound(err) {
+		return err
 	}
-	if err := r.Delete(ctx, existing, client.Preconditions{UID: &existing.UID}); err != nil {
-		if errors.IsNotFound(err) {
+	sort.Slice(list.Items, func(i, j int) bool { return list.Items[i].Name < list.Items[j].Name })
+	remaining := make(map[string]discoveryv1.Endpoint, len(desired.Endpoints))
+	for _, ep := range desired.Endpoints {
+		remaining[ep.Addresses[0]] = ep
+	}
+	slices := make([]*discoveryv1.EndpointSlice, 0, len(list.Items))
+	occupied := make(map[string]bool)
+	for i := range list.Items {
+		current := &list.Items[i]
+		occupied[current.Name] = true
+		// Adopting a deleting slice would not stop its deletion; its delete
+		// event requeues this Service, and the next pass rebuilds it.
+		if !current.DeletionTimestamp.IsZero() {
+			ctrl.LoggerFrom(ctx).V(1).Info("waiting for EndpointSlice deletion to finish", "endpointSlice", current.Name)
 			return nil
 		}
-		return fmt.Errorf("deleting empty EndpointSlice: %w", err)
-	}
-	ctrl.LoggerFrom(ctx).Info("deleted EndpointSlice (no ready endpoints)", "endpointSlice", name)
-	return nil
-}
-
-// updateEndpointSlice writes desired into existing when they differ and reports
-// whether it wrote. A deleting slice is left alone; only managed slices are adopted.
-func (r *WorkloadRouteReconciler) updateEndpointSlice(ctx context.Context, existing, desired *discoveryv1.EndpointSlice, svc *corev1.Service) (bool, error) {
-	// The slice watch drops events of unlabelled slices, so only an error's backoff requeues them.
-	managed := existing.Labels[routeManagerLabel] == routeManagedValue
-	if !managed && !metav1.IsControlledBy(existing, svc) {
-		return false, fmt.Errorf("EndpointSlice %s exists and is not managed by this controller", existing.Name)
-	}
-	// Adopting a deleting slice would not stop its deletion; its delete event requeues this Service.
-	if !existing.DeletionTimestamp.IsZero() {
-		if !managed {
-			return false, fmt.Errorf("EndpointSlice %s is being deleted without the %s label", existing.Name, routeManagerLabel)
+		// A slice still owned by a replaced Service is adopted below, so GC
+		// does not remove it once the old Service is gone.
+		next := desired.DeepCopy()
+		next.Name = current.Name
+		next.ResourceVersion = current.ResourceVersion
+		next.Endpoints = nil
+		for _, ep := range current.Endpoints {
+			if len(ep.Addresses) != 1 || len(next.Endpoints) >= 100 {
+				continue
+			}
+			if wanted, ok := remaining[ep.Addresses[0]]; ok {
+				next.Endpoints = append(next.Endpoints, wanted)
+				delete(remaining, ep.Addresses[0])
+			}
 		}
-		ctrl.LoggerFrom(ctx).V(1).Info("waiting for EndpointSlice deletion to finish", "endpointSlice", existing.Name)
-		return false, nil
+		slices = append(slices, next)
 	}
-	if endpointSliceCurrent(existing, desired, svc) {
-		return false, nil
+	addresses := make([]string, 0, len(remaining))
+	for address := range remaining {
+		addresses = append(addresses, address)
 	}
-	if !metav1.IsControlledBy(existing, svc) {
-		existing.OwnerReferences = desired.OwnerReferences
+	sort.Strings(addresses)
+	slot := 0
+	for _, address := range addresses {
+		for slot < len(slices) && len(slices[slot].Endpoints) >= 100 {
+			slot++
+		}
+		if slot == len(slices) {
+			next := desired.DeepCopy()
+			next.Endpoints = nil
+			for suffix := 0; ; suffix++ {
+				next.Name = desired.Name
+				if suffix > 0 {
+					next.Name = endpointSliceName(fmt.Sprintf("%s-%d", desired.Name, suffix))
+				}
+				if !occupied[next.Name] {
+					break
+				}
+			}
+			occupied[next.Name] = true
+			slices = append(slices, next)
+		}
+		slices[slot].Endpoints = append(slices[slot].Endpoints, remaining[address])
 	}
-	existing.Labels = desired.Labels
-	existing.AddressType = desired.AddressType
-	existing.Ports = desired.Ports
-	existing.Endpoints = desired.Endpoints
-	if err := r.Update(ctx, existing); err != nil {
-		return false, fmt.Errorf("updating EndpointSlice: %w", err)
-	}
-	return true, nil
+	return r.applySlices(ctx, list, slices, serviceDeleting)
 }
 
-// endpointSliceCurrent reports whether existing matches desired and is owned by
-// svc, not by a deleted Service of the same name that GC would follow.
-func endpointSliceCurrent(existing, desired *discoveryv1.EndpointSlice, svc *corev1.Service) bool {
-	return metav1.IsControlledBy(existing, svc) &&
-		reflect.DeepEqual(existing.Labels, desired.Labels) &&
-		existing.AddressType == desired.AddressType &&
-		reflect.DeepEqual(existing.Ports, desired.Ports) &&
-		reflect.DeepEqual(existing.Endpoints, desired.Endpoints)
+// legacySliceAdoptable decides what to do with a slice at the deterministic
+// name that the label List missed. One with the route-manager label, or that
+// this Service controls, is adopted and its labels repaired. Any other is left
+// alone and reported when this pass would need its name. An unlabelled
+// deleting one is reported too: the slice watch drops its delete event, so
+// only the error's backoff requeues the Service.
+func legacySliceAdoptable(legacy, desired *discoveryv1.EndpointSlice) (bool, error) {
+	if legacy.Labels[routeManagerLabel] == routeManagedValue {
+		return true, nil
+	}
+	if !legacy.DeletionTimestamp.IsZero() {
+		if len(desired.Endpoints) == 0 {
+			return false, nil
+		}
+		return false, fmt.Errorf("EndpointSlice %s is being deleted without the %s label", legacy.Name, routeManagerLabel)
+	}
+	owner := metav1.GetControllerOfNoCopy(legacy)
+	if owner != nil && len(desired.OwnerReferences) > 0 && owner.UID == desired.OwnerReferences[0].UID {
+		return true, nil
+	}
+	if len(desired.Endpoints) == 0 {
+		return false, nil
+	}
+	return false, fmt.Errorf("EndpointSlice %s exists and is not managed by this controller", legacy.Name)
+}
+
+func (r *WorkloadRouteReconciler) applySlices(
+	ctx context.Context, list *discoveryv1.EndpointSliceList, slices []*discoveryv1.EndpointSlice,
+	serviceDeleting bool,
+) error {
+	existing := make(map[string]*discoveryv1.EndpointSlice, len(list.Items))
+	for i := range list.Items {
+		existing[list.Items[i].Name] = &list.Items[i]
+	}
+	for _, next := range slices {
+		current := existing[next.Name]
+		if len(next.Endpoints) == 0 {
+			if current != nil {
+				if err := deleteObservedObject(ctx, r.Client, current); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		sort.Slice(next.Endpoints, func(i, j int) bool { return next.Endpoints[i].Addresses[0] < next.Endpoints[j].Addresses[0] })
+		if current == nil {
+			if serviceDeleting {
+				continue
+			}
+			if err := r.Create(ctx, next); err != nil {
+				return err
+			}
+			continue
+		}
+		sort.Slice(current.Endpoints, func(i, j int) bool {
+			if len(current.Endpoints[i].Addresses) == 0 || len(current.Endpoints[j].Addresses) == 0 {
+				return len(current.Endpoints[i].Addresses) < len(current.Endpoints[j].Addresses)
+			}
+			return current.Endpoints[i].Addresses[0] < current.Endpoints[j].Addresses[0]
+		})
+		if reflect.DeepEqual(current.Labels, next.Labels) && reflect.DeepEqual(current.OwnerReferences, next.OwnerReferences) && reflect.DeepEqual(current.Endpoints, next.Endpoints) && reflect.DeepEqual(current.Ports, next.Ports) && current.AddressType == next.AddressType {
+			continue
+		}
+		current.Labels, current.OwnerReferences = next.Labels, next.OwnerReferences
+		current.Endpoints, current.Ports, current.AddressType = next.Endpoints, next.Ports, next.AddressType
+		if err := r.Update(ctx, current); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // findPodByHostname locates the HostPodLabel-bearing Pod whose OS hostname
@@ -407,10 +488,10 @@ func (r *WorkloadRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	return ctrl.NewControllerManagedBy(mgr).
-		Watches(&runtimev1alpha1.Workload{}, handler.EnqueueRequestsFromMapFunc(workloadToServiceRequest)).
-		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.serviceToRequest),
+		Watches(&runtimev1alpha1.Workload{}, coalesce(handler.EnqueueRequestsFromMapFunc(workloadToServiceRequest))).
+		Watches(&corev1.Service{}, coalesce(handler.EnqueueRequestsFromMapFunc(r.serviceToRequest)),
 			builder.WithPredicates(routedServiceChanged)).
-		Watches(&discoveryv1.EndpointSlice{}, handler.EnqueueRequestsFromMapFunc(endpointSliceToRequest),
+		Watches(&discoveryv1.EndpointSlice{}, coalesce(handler.EnqueueRequestsFromMapFunc(endpointSliceToRequest)),
 			builder.WithPredicates(managedSliceDeleted)).
 		Named("workload-route").
 		Complete(r)
