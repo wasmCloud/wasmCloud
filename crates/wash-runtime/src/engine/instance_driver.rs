@@ -55,7 +55,7 @@ use crate::engine::dispatch::{GuestJob, GuestTask, Placement};
 use crate::engine::instance_pool::ComponentInstance;
 use crate::engine::lent_reply::{LentReplies, LentReply};
 use crate::host::http::ServiceHttpJob;
-use crate::host::trigger_service::HttpTask;
+use crate::host::trigger_service::{HttpTask, delivery_faulted, request_faulted};
 
 /// A plain-value call from another component in the workload, routed to this
 /// one's instance, and where its answer goes.
@@ -118,7 +118,7 @@ impl InstanceJob {
     fn fail(self, err: &wasmtime::Error) {
         match self {
             InstanceJob::Http(job) => {
-                let _ = job.resp_tx.send(Err(anyhow::anyhow!("{FAULTED}: {err:#}")));
+                let _ = job.resp_tx.send(Err(request_faulted(FAULTED, err)));
             }
             InstanceJob::Linked(job) => {
                 let _ = job
@@ -126,7 +126,7 @@ impl InstanceJob {
                     .send(Err(wasmtime::format_err!("{FAULTED}: {err:#}")));
             }
             InstanceJob::Messaging(job) => {
-                let _ = job.result_tx.send(Err(format!("{FAULTED}: {err:#}")));
+                let _ = job.result_tx.send(Err(delivery_faulted(FAULTED, err)));
             }
             InstanceJob::Guest(job) => job.refuse(anyhow::anyhow!("{FAULTED}: {err:#}")),
         }
@@ -519,7 +519,8 @@ impl InstanceDriver {
                                 accessor.spawn(HttpTask {
                                     service,
                                     req,
-                                    resp_tx,
+                                    resp_tx: replies
+                                        .lend(resp_tx, |err| Err(request_faulted(FAULTED, err))),
                                     abandoned,
                                     pool_slot: Some(slot),
                                 })
@@ -545,7 +546,8 @@ impl InstanceDriver {
                                 accessor.spawn(crate::host::trigger_service::MessagingTask {
                                     handler,
                                     msg,
-                                    result_tx,
+                                    result_tx: replies
+                                        .lend(result_tx, |err| Err(delivery_faulted(FAULTED, err))),
                                     abandoned,
                                     attributes,
                                     pool_slot: Some(slot),
