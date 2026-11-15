@@ -62,6 +62,7 @@ mod capability;
 mod http;
 mod messaging;
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
 
 #[cfg(feature = "host-component-plugins")]
@@ -71,7 +72,7 @@ pub use capability::{
 };
 pub use messaging::{BrokerMessage, MessagingJob};
 // The pooled path binds and drives the same handler the service ingress does.
-pub(crate) use messaging::{AsyncMessaging, MessagingTask};
+pub(crate) use messaging::{AsyncMessaging, MessagingTask, deliver_message, delivery_faulted};
 
 #[cfg(feature = "host-component-plugins")]
 pub(crate) use capability::decode_bind_reply;
@@ -81,7 +82,7 @@ use capability::{
     admit_and_spawn_call, admit_and_spawn_secret_source, drain_plugin_resources,
     flush_pending_resource_drops,
 };
-pub(crate) use http::HttpTask;
+pub(crate) use http::{HttpTask, request_faulted};
 
 /// A host-invoked handler export the TriggerService serves, carrying the receiver end
 /// of its delivery channel. The paired sender is handed to the host-side ingress
@@ -131,6 +132,7 @@ impl Ingress {
                 Ok(PreparedIngress::Http {
                     service: Arc::new(service),
                     rx,
+                    replies: Arc::default(),
                 })
             }
             Ingress::Messaging(rx) => {
@@ -141,6 +143,7 @@ impl Ingress {
                 Ok(PreparedIngress::Messaging {
                     handler: Arc::new(handler),
                     rx,
+                    replies: Arc::default(),
                 })
             }
             // Nothing to bind up front: a dispatched call brings its own
@@ -210,10 +213,16 @@ enum PreparedIngress {
     Http {
         service: Arc<Service>,
         rx: tokio::sync::mpsc::Receiver<ServiceHttpJob>,
+        /// Replies of the requests in flight, answered with the fault if the
+        /// instance traps.
+        replies: Arc<LentReplies>,
     },
     Messaging {
         handler: Arc<messaging::AsyncMessaging>,
         rx: tokio::sync::mpsc::Receiver<MessagingJob>,
+        /// Replies of the deliveries in flight, answered with the fault if the
+        /// instance traps.
+        replies: Arc<LentReplies>,
     },
     Guest {
         instance: Instance,
@@ -259,24 +268,23 @@ const SERVICE_FAULTED: &str = "the workload's service faulted";
 impl PreparedIngress {
     /// Answer the calls this ingress has in flight or queued on a store that
     /// faulted. The channel closes first, so a call made on hearing the fault
-    /// is refused rather than queued on an incarnation that is gone. HTTP and
-    /// messaging calls in flight already answer a dropped reply.
+    /// is refused rather than queued on an incarnation that is gone.
     fn fault(&mut self, err: &wasmtime::Error) {
         match self {
-            PreparedIngress::Http { rx, .. } => {
+            PreparedIngress::Http { rx, replies, .. } => {
                 rx.close();
+                replies.fault(err);
                 while let Ok(job) = rx.try_recv() {
-                    let _ = job
-                        .resp_tx
-                        .send(Err(anyhow::anyhow!("{SERVICE_FAULTED}: {err:#}")));
+                    let _ = job.resp_tx.send(Err(request_faulted(SERVICE_FAULTED, err)));
                 }
             }
-            PreparedIngress::Messaging { rx, .. } => {
+            PreparedIngress::Messaging { rx, replies, .. } => {
                 rx.close();
+                replies.fault(err);
                 while let Ok(job) = rx.try_recv() {
                     let _ = job
                         .result_tx
-                        .send(Err(format!("{SERVICE_FAULTED}: {err:#}")));
+                        .send(Err(delivery_faulted(SERVICE_FAULTED, err)));
                 }
             }
             PreparedIngress::Guest { rx, replies, .. } => {
@@ -316,7 +324,11 @@ impl PreparedIngress {
     /// [`FlushDrops`]: ServeOutcome::FlushDrops
     async fn serve(&mut self, accessor: &Accessor<SharedCtx>) -> ServeOutcome {
         match self {
-            PreparedIngress::Http { service, rx } => {
+            PreparedIngress::Http {
+                service,
+                rx,
+                replies,
+            } => {
                 while let Some(ServiceHttpJob {
                     req,
                     resp_tx,
@@ -326,7 +338,8 @@ impl PreparedIngress {
                     if let Err(e) = accessor.spawn(HttpTask {
                         service: Arc::clone(service),
                         req,
-                        resp_tx,
+                        resp_tx: replies
+                            .lend(resp_tx, |err| Err(request_faulted(SERVICE_FAULTED, err))),
                         abandoned,
                         pool_slot: None,
                     }) {
@@ -335,7 +348,11 @@ impl PreparedIngress {
                 }
                 ServeOutcome::Shutdown
             }
-            PreparedIngress::Messaging { handler, rx } => {
+            PreparedIngress::Messaging {
+                handler,
+                rx,
+                replies,
+            } => {
                 while let Some(MessagingJob {
                     msg,
                     result_tx,
@@ -346,7 +363,8 @@ impl PreparedIngress {
                     if let Err(e) = accessor.spawn(MessagingTask {
                         handler: Arc::clone(handler),
                         msg,
-                        result_tx,
+                        result_tx: replies
+                            .lend(result_tx, |err| Err(delivery_faulted(SERVICE_FAULTED, err))),
                         abandoned,
                         attributes,
                         pool_slot: None,
@@ -505,6 +523,7 @@ impl PreparedIngress {
                                 *secret_source,
                                 registry,
                                 in_flight,
+                                replies,
                                 call,
                             );
                         }
@@ -588,7 +607,7 @@ impl TriggerService {
             if let Err(e) =
                 run_trigger_driver(&mut store, &pre, ingresses, CliRunError::Logged).await
             {
-                tracing::error!(err = %e, "trigger service driver faulted");
+                tracing::error!(err = ?e, "trigger service driver faulted");
             }
         });
 

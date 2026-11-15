@@ -256,6 +256,7 @@ pub(super) fn admit_and_spawn_secret_source(
     resolve: Option<SecretSourceResolve>,
     registry: &Arc<JobRegistry>,
     in_flight: &Arc<AtomicUsize>,
+    replies: &Arc<LentReplies>,
     call: SecretSourceCall,
 ) {
     let Some(resolve) = resolve else {
@@ -273,9 +274,16 @@ pub(super) fn admit_and_spawn_secret_source(
     };
     let job = registry.admit(CallerIdentity::Host);
     let job_guard = JobGuard::new(Arc::clone(registry), job);
+    let SecretSourceCall {
+        request,
+        reply,
+        abandoned,
+    } = call;
     if let Err(e) = accessor.spawn(SecretSourceTask {
         resolve,
-        call,
+        request,
+        reply: replies.lend(reply, |_| Err(plugin_faulted())),
+        abandoned,
         _in_flight: guard,
         job_guard,
     }) {
@@ -287,7 +295,9 @@ pub(super) fn admit_and_spawn_secret_source(
 /// [`CapabilityTask`] does a capability call.
 struct SecretSourceTask {
     resolve: SecretSourceResolve,
-    call: SecretSourceCall,
+    request: SecretSourceRequest,
+    reply: LentReply<wasmtime::Result<SecretSourceReply>>,
+    abandoned: Arc<crate::engine::abandon::AbandonFlag>,
     _in_flight: InFlightGuard,
     job_guard: JobGuard,
 }
@@ -296,12 +306,9 @@ impl AccessorTask<SharedCtx> for SecretSourceTask {
     async fn run(self, accessor: &Accessor<SharedCtx>) -> wasmtime::Result<()> {
         let SecretSourceTask {
             resolve,
-            call:
-                SecretSourceCall {
-                    request,
-                    reply,
-                    abandoned,
-                },
+            request,
+            reply,
+            abandoned,
             _in_flight,
             mut job_guard,
         } = self;
@@ -314,7 +321,7 @@ impl AccessorTask<SharedCtx> for SecretSourceTask {
         let call = match started {
             Ok(call) => call,
             Err(e) => {
-                let _ = reply.send(Err(e));
+                reply.send(Err(e));
                 return Ok(());
             }
         };
@@ -326,7 +333,7 @@ impl AccessorTask<SharedCtx> for SecretSourceTask {
             resolve.finish_call_concurrent(accessor, call),
         )
         .await;
-        let _ = reply.send(match result {
+        reply.send(match result {
             Ok((answer,)) => Ok(answer.map(|pairs| {
                 pairs
                     .into_iter()

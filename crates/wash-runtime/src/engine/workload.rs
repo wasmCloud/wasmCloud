@@ -1566,11 +1566,11 @@ impl ResolvedWorkload {
                         break;
                     }
                     Err(e) if restarts == 0 => {
-                        error!(err = %e, "trigger service faulted; max restarts reached");
+                        error!(err = ?e, "trigger service faulted; max restarts reached");
                         break;
                     }
                     Err(e) => {
-                        warn!(err = %e, retries = restarts, "trigger service faulted; restarting");
+                        warn!(err = ?e, retries = restarts, "trigger service faulted; restarting");
                         restarts = restarts.saturating_sub(1);
                         // The faulted store cannot re-enter any component
                         // instance; the next incarnation needs a fresh one.

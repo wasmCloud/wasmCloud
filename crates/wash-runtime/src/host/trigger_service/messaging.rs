@@ -30,6 +30,7 @@ use wasmtime::component::{Accessor, AccessorTask, Instance, StreamReader};
 
 use crate::engine::abandon::AbandonFlag;
 use crate::engine::ctx::SharedCtx;
+use crate::engine::lent_reply::LentReply;
 
 mod bindings {
     crate::wasmtime::component::bindgen!({
@@ -136,22 +137,22 @@ pub(super) fn bind_handler(
 ///
 /// A handler `err` is an ordinary application outcome, reported on `result_tx`
 /// only. A guest *trap*, however, leaves the instance unenterable for every
-/// later message, so after reporting it the task returns the error — faulting
-/// `run_concurrent` so the driver exits. A service's supervisor then restarts
-/// and re-registers a fresh instance; a pooled instance's handle is reaped by
-/// the next `offer`, and the delivery after it starts a new one.
+/// later message: it faults the store, so `run_concurrent` returns an error
+/// and the driver exits. A service's supervisor then restarts and re-registers
+/// a fresh instance; a pooled instance's handle is reaped by the next `offer`,
+/// and the delivery after it starts a new one. The task never runs again, so
+/// the driver answers the delivery with the fault through its lent reply.
 pub(crate) struct MessagingTask {
     pub(crate) handler: std::sync::Arc<AsyncMessaging>,
     pub(crate) msg: BrokerMessage,
-    pub(crate) result_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+    pub(crate) result_tx: LentReply<Result<(), String>>,
     pub(crate) abandoned: Arc<AbandonFlag>,
     /// What this call is measured under; see
     /// [`crate::observability::WorkloadIdentity`].
     pub(crate) attributes: std::sync::Arc<[opentelemetry::KeyValue]>,
     /// This delivery's tether to a pooled instance: holds its in-flight slot
-    /// and can retire the instance. `None` for the two shapes with no instance
-    /// to retire — a service, whose singleton is not the pool's, and a cold
-    /// store serving one delivery and being dropped.
+    /// and can retire the instance. `None` for a service, whose singleton is
+    /// not the pool's to retire.
     pub(crate) pool_slot: Option<crate::engine::instance_driver::PoolSlot>,
 }
 
@@ -165,85 +166,114 @@ impl AccessorTask<SharedCtx> for MessagingTask {
             attributes,
             pool_slot,
         } = self;
+        let (reply, outcome) = deliver_message(
+            accessor,
+            &handler,
+            msg,
+            abandoned,
+            attributes,
+            pool_slot.as_ref(),
+        )
+        .await;
+        result_tx.send(reply);
+        outcome
+    }
+}
 
-        // The epoch deadline measures this call's own execution, so re-arm it
-        // here. `watch_until_abandoned` below owns the registration.
-        let (calls, executed) = accessor.with(|mut access| {
-            crate::engine::abandon::rearm_for_call(&mut access);
-            (
-                Arc::clone(&access.get().abandoned),
-                Arc::clone(&access.get().executed),
-            )
-        });
-        // Both delivery shapes — a pooled instance and a long-lived service —
-        // land here, so one sample covers both.
-        let _sample =
-            crate::engine::instance_driver::InvocationSample::start(&executed, attributes);
+/// What a delivery hears when the store serving it faults, in flight or still
+/// queued. The answer carries the cause: a delivery's outcome stays on the
+/// host, which only logs it.
+pub(crate) fn delivery_faulted(store: &str, err: &wasmtime::Error) -> String {
+    format!("{store}: {err:#}")
+}
 
-        let deliver = async {
-            // The `@0.3.0` body is a native `stream<u8>`; mint one carrying the
-            // delivered bytes for the guest to drain.
-            let body = accessor.with(|mut a| StreamReader::new(&mut a, msg.body))?;
-            let wit_msg = WitBrokerMessage {
-                subject: msg.subject,
-                body,
-                reply_to: msg.reply_to,
-            };
-            handler
-                .wasmcloud_messaging0_3_0_handler()
-                .call_handle_message(accessor, wit_msg)
-                .await
+/// Run one delivery, and return its disposition for the caller with what the
+/// delivery does to the store: an `Err` faults it. The caller sends the
+/// disposition, so a [`MessagingTask`] can lend its reply while a store
+/// serving one delivery owns its own.
+///
+/// `pool_slot` is `None` where there is no instance to retire: a service, and
+/// a cold store serving one delivery and being dropped.
+pub(crate) async fn deliver_message(
+    accessor: &Accessor<SharedCtx>,
+    handler: &AsyncMessaging,
+    msg: BrokerMessage,
+    abandoned: Arc<AbandonFlag>,
+    attributes: Arc<[opentelemetry::KeyValue]>,
+    pool_slot: Option<&crate::engine::instance_driver::PoolSlot>,
+) -> (Result<(), String>, wasmtime::Result<()>) {
+    // The epoch deadline measures this call's own execution, so re-arm it
+    // here. `watch_until_abandoned` below owns the registration.
+    let (calls, executed) = accessor.with(|mut access| {
+        crate::engine::abandon::rearm_for_call(&mut access);
+        (
+            Arc::clone(&access.get().abandoned),
+            Arc::clone(&access.get().executed),
+        )
+    });
+    // Both delivery shapes — a pooled instance and a long-lived service —
+    // land here, so one sample covers both.
+    let _sample = crate::engine::instance_driver::InvocationSample::start(&executed, attributes);
+
+    let deliver = async {
+        // The `@0.3.0` body is a native `stream<u8>`; mint one carrying the
+        // delivered bytes for the guest to drain.
+        let body = accessor.with(|mut a| StreamReader::new(&mut a, msg.body))?;
+        let wit_msg = WitBrokerMessage {
+            subject: msg.subject,
+            body,
+            reply_to: msg.reply_to,
         };
+        handler
+            .wasmcloud_messaging0_3_0_handler()
+            .call_handle_message(accessor, wit_msg)
+            .await
+    };
 
-        // `watch_until_abandoned` bounds only how long an overrunning delivery
-        // stays visible to the epoch callback, whose trap would take every
-        // other delivery sharing this instance. The deadline the *caller* waits
-        // out is enforced by its `DispatchedCall`, outside this store.
-        let watched = crate::engine::abandon::watch_until_abandoned(&calls, abandoned, deliver);
+    // `watch_until_abandoned` bounds only how long an overrunning delivery
+    // stays visible to the epoch callback, whose trap would take every
+    // other delivery sharing this instance. The deadline the *caller* waits
+    // out is enforced by its `DispatchedCall`, outside this store.
+    let watched = crate::engine::abandon::watch_until_abandoned(&calls, abandoned, deliver);
 
-        // On a *pooled* instance the delivery is additionally bounded here, for
-        // the guest work the host cannot cancel: once the dispatcher has given
-        // up, retirement is what ends it — stop admitting, drain, and let the
-        // store's teardown take the stalled work with it.
-        //
-        // Without a slot there is nothing to retire, so the arm is left
-        // unbounded. For a cold store the dispatcher dropping this future is
-        // already the remedy. For a service it is load-bearing: a wedged guest
-        // is ended by the epoch callback trapping the store, which faults
-        // `run_concurrent` and restarts the service, and reporting a timeout
-        // first would return `Ok` and keep the wedged delivery on the instance
-        // every other subject shares.
-        //
-        // TODO: both arms want per-task cancellation
-        // (bytecodealliance/wasmtime#11833).
-        let outcome = match pool_slot {
-            None => watched.await,
-            Some(slot) => {
-                match tokio::time::timeout(crate::timeouts::messaging_deliver(), watched).await {
-                    Ok(outcome) => outcome,
-                    Err(_) => {
-                        let _ = result_tx.send(Err("handle-message timed out".to_string()));
-                        slot.retire_instance();
-                        tracing::error!(
-                            "messaging delivery timed out; retiring its pooled instance to \
+    // On a *pooled* instance the delivery is additionally bounded here, for
+    // the guest work the host cannot cancel: once the dispatcher has given
+    // up, retirement is what ends it — stop admitting, drain, and let the
+    // store's teardown take the stalled work with it.
+    //
+    // Without a slot there is nothing to retire, so the arm is left
+    // unbounded. For a cold store the dispatcher dropping this future is
+    // already the remedy. For a service it is load-bearing: a wedged guest
+    // is ended by the epoch callback trapping the store, which faults
+    // `run_concurrent` and restarts the service, and reporting a timeout
+    // first would return `Ok` and keep the wedged delivery on the instance
+    // every other subject shares.
+    //
+    // TODO: both arms want per-task cancellation
+    // (bytecodealliance/wasmtime#11833).
+    let outcome = match pool_slot {
+        None => watched.await,
+        Some(slot) => {
+            match tokio::time::timeout(crate::timeouts::messaging_deliver(), watched).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    slot.retire_instance();
+                    tracing::error!(
+                        "messaging delivery timed out; retiring its pooled instance to \
                              end the stalled work"
-                        );
-                        return Ok(());
-                    }
+                    );
+                    return (Err("handle-message timed out".to_string()), Ok(()));
                 }
             }
-        };
-
-        match outcome {
-            Ok(result) => {
-                let _ = result_tx.send(result.map_err(render_handle_error));
-                Ok(())
-            }
-            Err(e) => {
-                let _ = result_tx.send(Err(format!("handle-message trapped: {e:#}")));
-                Err(e.context("messaging handler trapped; discarding its instance"))
-            }
         }
+    };
+
+    match outcome {
+        Ok(result) => (result.map_err(render_handle_error), Ok(())),
+        Err(e) => (
+            Err(format!("handle-message trapped: {e:#}")),
+            Err(e.context("messaging handler trapped; discarding its instance")),
+        ),
     }
 }
 
