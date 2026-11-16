@@ -578,6 +578,7 @@ impl HostLink {
 struct CtxHttpHooks {
     host: HostLink,
     workload_id: Arc<str>,
+    component_id: Arc<str>,
     allowed_hosts: Arc<[AllowedHost]>,
     socket_addr_check: crate::sockets::SocketAddrCheck,
     http_egress_gate: Option<crate::host::egress_policy::EgressAddressGate>,
@@ -700,9 +701,16 @@ impl WasiHttpHooks for CtxHttpHooks {
             allowed_hosts = &granted_hosts;
         }
         match self.host.handler() {
-            Ok(handler) => {
-                handler.outgoing_request(&self.workload_id, request, options, fut, allowed_hosts)
-            }
+            Ok(handler) => handler.outgoing_request_from(
+                crate::host::egress_credential::EgressCaller {
+                    workload_id: &self.workload_id,
+                    component_id: Some(&*self.component_id).filter(|id| !id.is_empty()),
+                },
+                request,
+                options,
+                fut,
+                allowed_hosts,
+            ),
             Err(message) => {
                 // The hook cannot trap, so the guest gets a handleable error
                 // and the host gets told once. A guest left calling out to a
@@ -846,6 +854,7 @@ impl CtxBuilder {
         let http_hooks = CtxHttpHooks {
             host: HostLink(self.http_handler),
             workload_id: self.workload_id.clone(),
+            component_id: self.component_id.clone(),
             allowed_hosts: self.allowed_hosts,
             socket_addr_check: sockets.socket_addr_check.clone(),
             http_egress_gate: sockets.http_egress_gate.clone(),

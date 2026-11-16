@@ -68,6 +68,7 @@ bench-jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
 anyhow = { workspace = true }
+base64 = { version = "0.22", default-features = false, features = ["std"] }
 arc-swap = { workspace = true }
 x509-parser = { workspace = true }
 async-nats = { workspace = true, features = ["server_2_10", "server_2_11", "server_2_12"] }
