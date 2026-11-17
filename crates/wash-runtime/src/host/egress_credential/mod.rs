@@ -371,7 +371,7 @@ impl SecretDestination {
         self.port
     }
 
-    fn matches(&self, uri: &hyper::Uri) -> bool {
+    pub(crate) fn matches(&self, uri: &hyper::Uri) -> bool {
         uri.authority()
             .and_then(|authority| https_host_port(authority.as_str()))
             .is_some_and(|(host, port)| host.eq_ignore_ascii_case(&self.host) && port == self.port)
