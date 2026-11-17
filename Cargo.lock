@@ -4772,6 +4772,7 @@ dependencies = [
  "time",
  "x509-parser",
  "yasna",
+ "zeroize",
 ]
 
 [[package]]
@@ -6699,6 +6700,7 @@ dependencies = [
  "io-lifetimes 2.0.4",
  "jiff",
  "libc",
+ "memchr",
  "mimalloc",
  "moka",
  "names",
