@@ -3096,9 +3096,9 @@ fn prepare_local_request(request: &mut hyper::Request<WasiBody>) {
     request
         .extensions_mut()
         .insert(ResponseBodyCompletion::Stream);
-    // The calling workload is not a verified peer, so it cannot name the
-    // workload, as on an unverified network connection.
+    // Co-located callers cannot assert gateway or SPIFFE peer identity.
     request.headers_mut().remove(WORKLOAD_ID_HEADER);
+    crate::host::ingress_identity::strip(request.headers_mut());
     // Mirror the wire: a network send would carry the request authority as its
     // `Host` header, and handlers routinely read it.
     if !request.headers().contains_key(hyper::header::HOST)
