@@ -192,7 +192,7 @@ impl CredentialRevocation {
 pub struct EgressCaller<'a> {
     workload_id: &'a str,
     namespace: &'a str,
-    name: &'a str,
+    owner: Option<&'a crate::types::WorkloadOwner>,
     component_id: Option<&'a str>,
 }
 
@@ -200,13 +200,13 @@ impl<'a> EgressCaller<'a> {
     pub fn new(
         workload_id: &'a str,
         namespace: &'a str,
-        name: &'a str,
+        owner: Option<&'a crate::types::WorkloadOwner>,
         component_id: Option<&'a str>,
     ) -> Self {
         Self {
             workload_id,
             namespace,
-            name,
+            owner,
             component_id,
         }
     }
@@ -225,17 +225,13 @@ impl<'a> EgressCaller<'a> {
         self.namespace
     }
 
-    /// The workload's name across replicas for auditing: its deployment,
-    /// daemonset or replicaset annotation, else
-    /// its `app.kubernetes.io/name` annotation, else its own name. Empty when
-    /// unknown.
-    ///
-    /// Both names come from the start request, so they are only as
-    /// trustworthy as its sender: any workload started in a namespace can
-    /// carry another's application-name annotation and claim its name. Use
-    /// [`Self::workload_id`] to authorize secret grants.
-    pub fn name(&self) -> &'a str {
-        self.name
+    /// The controller the workload belongs to, as its control plane verified
+    /// it: what grants name the workload by, with `namespace`. `None` when the
+    /// host was not told one; such a caller matches no grant that names a
+    /// workload. Annotations and the workload's own name never stand in for
+    /// it, since any workload in the namespace can choose those.
+    pub fn owner(&self) -> Option<&'a crate::types::WorkloadOwner> {
+        self.owner
     }
 
     /// `None` when no single component can be attested: the request reached

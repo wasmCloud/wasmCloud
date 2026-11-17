@@ -607,13 +607,10 @@ impl Ctx {
         self.http_hooks.host.handler()
     }
 
-    /// The namespace and name this store's egress is attributed to.
+    /// The namespace this store's egress is attributed to.
     #[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
-    pub(crate) fn egress_names(&self) -> (Arc<str>, Arc<str>) {
-        (
-            Arc::clone(&self.http_hooks.workload_namespace),
-            Arc::clone(&self.http_hooks.workload_name),
-        )
+    pub(crate) fn egress_namespace(&self) -> Arc<str> {
+        Arc::clone(&self.http_hooks.workload_namespace)
     }
 }
 
@@ -701,7 +698,7 @@ struct CtxHttpHooks {
     workload_id: Arc<str>,
     component_id: Arc<str>,
     workload_namespace: Arc<str>,
-    workload_name: Arc<str>,
+    workload_owner: Option<crate::types::WorkloadOwner>,
     /// Refreshed each time the store hands out its HTTP view: whether
     /// `component_id` is certainly the caller (see
     /// [`SharedCtx::caller_is_attested`]).
@@ -854,8 +851,8 @@ impl WasiHttpHooks for CtxHttpHooks {
             Ok(handler) => handler.outgoing_request_from(
                 crate::host::egress_credential::EgressCaller::new(
                     &self.workload_id,
-                    &self.workload_namespace,
-                    &self.workload_name,
+                    self.workload_owner.as_ref()space,
+                    self.workload_owner.as_ref(),
                     Some(&*self.component_id).filter(|id| self.caller_attested && !id.is_empty()),
                 ),
                 request,
@@ -893,7 +890,7 @@ pub struct CtxBuilder {
     workload_id: Arc<str>,
     component_id: Arc<str>,
     workload_namespace: Arc<str>,
-    workload_name: Arc<str>,
+    workload_owner: Option<crate::types::WorkloadOwner>,
     ctx: Option<WasiCtx>,
     sockets: Option<crate::sockets::WasiSocketsCtx>,
     plugins: HashMap<&'static str, Arc<dyn HostPlugin + Send + Sync>>,
@@ -916,7 +913,7 @@ impl CtxBuilder {
             component_id: component_id.into(),
             workload_id: workload_id.into(),
             workload_namespace: Arc::from(""),
-            workload_name: Arc::from(""),
+            workload_owner: None,
             ctx: None,
             sockets: None,
             http_handler: None,
@@ -1003,10 +1000,15 @@ impl CtxBuilder {
         self
     }
 
-    /// The namespace and name of the workload, reported with its egress.
-    pub fn with_workload_names(mut self, namespace: Arc<str>, name: Arc<str>) -> Self {
+    /// The workload's namespace and owner, which its egress is attributed to
+    /// and its grants are matched by.
+    pub fn with_workload_owner(
+        mut self,
+        namespace: Arc<str>,
+        owner: Option<crate::types::WorkloadOwner>,
+    ) -> Self {
         self.workload_namespace = namespace;
-        self.workload_name = name;
+        self.workload_owner = owner;
         self
     }
 
@@ -1031,7 +1033,7 @@ impl CtxBuilder {
             workload_id: self.workload_id.clone(),
             component_id: self.component_id.clone(),
             workload_namespace: self.workload_namespace,
-            workload_name: self.workload_name,
+            workload_owner: self.workload_owner,
             caller_attested: true,
             allowed_hosts: self.allowed_hosts,
             run_released: self.run_released,

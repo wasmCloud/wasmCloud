@@ -3467,7 +3467,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
         fut: RequestIoFuture,
         allowed_hosts: &[AllowedHost],
     ) -> SendFuture {
-        let caller = EgressCaller::new(workload_id, "", "", None);
+        let caller = EgressCaller::new(workload_id, "", None, None);
         // Without an attested caller there is no one to decide secrets for.
         if carries_placeholder(&request) {
             warn!(
@@ -6162,7 +6162,9 @@ mod tests {
         request: hyper::Request<WasiBody>,
         allowed_hosts: &[AllowedHost],
     ) -> SendResult {
-        let caller = EgressCaller::new("wl", "default", "billing-agent", Some("billing"));
+        let billing_owner =
+            crate::types::WorkloadOwner::new("WorkloadDeployment", "billing-agent", "uid").unwrap();
+        let caller = EgressCaller::new("wl", "default", Some(&billing_owner), Some("billing"));
         Box::into_pin(server.outgoing_request_from(caller, request, None, no_io(), allowed_hosts))
             .await
     }
@@ -6748,7 +6750,10 @@ mod tests {
 
         tracing::subscriber::with_default(subscriber, || {
             tracing::callsite::rebuild_interest_cache();
-            let caller = EgressCaller::new("wl", "default", "billing-agent", Some("billing"));
+            let billing_owner =
+                crate::types::WorkloadOwner::new("WorkloadDeployment", "billing-agent", "uid")
+                    .unwrap();
+            let caller = EgressCaller::new("wl", "default", Some(&billing_owner), Some("billing"));
             drop(server.outgoing_request_from(
                 caller,
                 build_request(&uri),
