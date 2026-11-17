@@ -36,6 +36,8 @@ pub(crate) struct Substituted {
     sent: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
     /// Values a re-signed request carried, which a response body may echo.
     signed: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
+    /// Set when the response body is not the server's echo of the request.
+    keep_body: bool,
 }
 
 impl std::fmt::Debug for Substituted {
@@ -73,6 +75,16 @@ impl Substituted {
     /// What [`Self::note_signed`] recorded, and what each is replaced with.
     pub(crate) fn signed(&self) -> &[(Zeroizing<Vec<u8>>, Vec<u8>)] {
         &self.signed
+    }
+
+    /// Leave the response body as the server sent it.
+    pub(crate) fn keep_body(&mut self) {
+        self.keep_body = true;
+    }
+
+    /// Whether the response body is scrubbed of [`Self::signed`].
+    pub(crate) fn scrubs_body(&self) -> bool {
+        !self.signed.is_empty() && !self.keep_body
     }
 
     fn note(&mut self, secret: &EgressSecret, sent: &[u8], placeholder: &[u8]) {

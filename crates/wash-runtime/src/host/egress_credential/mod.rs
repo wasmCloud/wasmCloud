@@ -251,10 +251,18 @@ impl std::error::Error for CredentialError {}
 pub trait EgressCredentialSource: Send + Sync + 'static {
     fn current(&self) -> Result<SecretBytes, CredentialError>;
 
-    /// Whether this source is gone for good, so anything derived from it
-    /// should be dropped too. Default: never.
+    /// A token cancelled once this source is gone for good, so anything
+    /// derived from it should be dropped too. `None`, the default, is never.
+    ///
+    /// A source that wraps another must forward this, or what is derived
+    /// from the inner one outlives its revocation.
+    fn revocation(&self) -> Option<tokio_util::sync::CancellationToken> {
+        None
+    }
+
+    /// Whether [`Self::revocation`] has been cancelled.
     fn is_revoked(&self) -> bool {
-        false
+        self.revocation().is_some_and(|token| token.is_cancelled())
     }
 }
 
