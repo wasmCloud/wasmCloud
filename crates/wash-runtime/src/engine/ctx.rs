@@ -639,6 +639,8 @@ struct CtxHttpHooks {
     allowed_hosts: Arc<[AllowedHost]>,
     socket_addr_check: crate::sockets::SocketAddrCheck,
     http_egress_gate: Option<crate::host::egress_policy::EgressAddressGate>,
+    /// Every request is refused: the guest's egress goes through the broker.
+    http_denied: bool,
     /// Set once this store has reported that its egress cannot be served, so a
     /// guest that keeps calling out does not repeat the warning per call.
     warned_unserved: bool,
@@ -654,6 +656,9 @@ impl WasiHttpHooks for CtxHttpHooks {
         options: Option<wasmtime_wasi_http::RequestOptions>,
         fut: crate::host::http::RequestIoFuture,
     ) -> crate::host::http::SendFuture {
+        if self.http_denied {
+            return crate::host::http::deny_request(request);
+        }
         // This grant belongs to wasi:http only. Raw socket loopback stays on
         // the virtual network and the host sentinel still needs its port grant.
         if let Some(host) = request.uri().host()
@@ -818,6 +823,7 @@ pub struct CtxBuilder {
     store_plugins: Option<Arc<StorePlugins>>,
     http_handler: Option<crate::host::HostRef>,
     allowed_hosts: Arc<[AllowedHost]>,
+    http_denied: bool,
     /// TLS provider override for `wasi:tls` client connections.
     #[cfg(feature = "wasi-tls")]
     tls_provider: Option<SharedTlsProvider>,
@@ -838,6 +844,7 @@ impl CtxBuilder {
             plugins: HashMap::new(),
             store_plugins: None,
             allowed_hosts: Default::default(),
+            http_denied: false,
             #[cfg(feature = "wasi-tls")]
             tls_provider: None,
         }
@@ -907,6 +914,13 @@ impl CtxBuilder {
         self
     }
 
+    /// Refuse every `wasi:http` request this store's guest sends itself,
+    /// whatever the router would allow.
+    pub(crate) fn denying_http(mut self) -> Self {
+        self.http_denied = true;
+        self
+    }
+
     /// The namespace and name of the workload, reported with its egress.
     pub fn with_workload_names(mut self, namespace: Arc<str>, name: Arc<str>) -> Self {
         self.workload_namespace = namespace;
@@ -940,6 +954,7 @@ impl CtxBuilder {
             allowed_hosts: self.allowed_hosts,
             socket_addr_check: sockets.socket_addr_check.clone(),
             http_egress_gate: sockets.http_egress_gate.clone(),
+            http_denied: self.http_denied,
             warned_unserved: false,
             warned_host_loopback: false,
         };
