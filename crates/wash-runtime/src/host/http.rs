@@ -30,8 +30,9 @@ use crate::engine::abandon::{AbandonFlag, AbandonOnDrop, DispatchedCall};
 use crate::host::allowed_hosts::AllowedHost;
 use crate::host::egress_credential::{
     CarriesSecret, CredentialError, EgressCaller, EgressSecret, Refused, SecretUse, Substituted,
-    carries_placeholder, substitute,
+    carries_placeholder,
 };
+use crate::host::egress_sigv4::{SigV4Secret, substitute_and_sign};
 use crate::host::trigger_service::{BrokerMessage, MessagingJob};
 use crate::observability::rate_limit::RateLimitedWarn;
 use crate::{
@@ -484,6 +485,13 @@ pub trait Router: Send + Sync + 'static {
         _workload_id: &str,
         _component_id: Option<&str>,
     ) -> anyhow::Result<Arc<[EgressSecret]>> {
+        Ok(Arc::from([]))
+    }
+
+    /// The placeholder AWS access key IDs a caller's requests are re-signed
+    /// for, asked alongside [`Self::egress_secrets`] with the same rules. The
+    /// host re-signs before it substitutes. Default: none.
+    fn egress_signers(&self, _caller: EgressCaller<'_>) -> anyhow::Result<Arc<[SigV4Secret]>> {
         Ok(Arc::from([]))
     }
 
@@ -1298,6 +1306,14 @@ pub trait OutgoingHandler: Send + Sync + 'static {
         false
     }
 
+    /// Whether `workload_id`'s request to `uri` must go out over the network
+    /// even when a co-located workload could serve it, because this handler
+    /// would connect to it with TLS specific to that destination (an mTLS
+    /// identity a local dispatch cannot present). Default: `false`.
+    fn network_only(&self, _workload_id: &str, _uri: &hyper::Uri) -> bool {
+        false
+    }
+
     /// Called when a workload binds, before it serves anything, with the
     /// guest calls it may run at once (`pool_size` × `max_concurrency` for a
     /// component keeping instances warm, one otherwise).
@@ -1328,6 +1344,20 @@ pub trait OutgoingHandler: Send + Sync + 'static {
     ///
     /// [`EgressAddressGate::filter`]: crate::host::egress_policy::EgressAddressGate::filter
     fn install_egress_gate(&self, _gate: crate::host::egress_policy::EgressAddressGate) {}
+
+    /// Called once, when the host is built with
+    /// [`HostBuilder::with_workload_credentials`]. A handler that makes its
+    /// own TLS connections presents each workload's X.509-SVID to its granted
+    /// mTLS destinations by resolving through
+    /// [`WorkloadCredentials::tls_resolver`]. The default ignores it.
+    ///
+    /// [`HostBuilder::with_workload_credentials`]: crate::host::HostBuilder::with_workload_credentials
+    /// [`WorkloadCredentials::tls_resolver`]: crate::host::workload_identity::WorkloadCredentials::tls_resolver
+    fn install_workload_credentials(
+        &self,
+        _credentials: crate::host::workload_identity::WorkloadCredentials,
+    ) {
+    }
 }
 
 /// Default [`OutgoingHandler`] — sends requests through per-workload
@@ -1349,6 +1379,8 @@ pub struct DefaultOutgoingHandler {
     /// Shared with every client cache this handler builds, so a gate
     /// installed before or after one is built reaches it either way.
     egress: Arc<OnceLock<crate::host::egress_policy::EgressAddressGate>>,
+    /// Shared the same way as `egress`.
+    identity: Arc<OnceLock<crate::host::workload_identity::WorkloadCredentials>>,
 }
 
 impl Default for DefaultOutgoingHandler {
@@ -1362,6 +1394,7 @@ impl Default for DefaultOutgoingHandler {
             clients: OnceLock::new(),
             quotas: crate::host::quota::QuotaRegistry::new(Default::default(), None),
             egress: Arc::default(),
+            identity: Arc::default(),
         }
     }
 }
@@ -1385,18 +1418,21 @@ impl DefaultOutgoingHandler {
     ) -> Self {
         let quotas = crate::host::quota::QuotaRegistry::new(Default::default(), None);
         let egress = Arc::default();
+        let identity = Arc::default();
         let cell = OnceLock::new();
         let _ = cell.set(
             crate::host::http_client::WorkloadClients::with_tls_config_resolver(
                 tls,
                 Arc::clone(&quotas),
             )
-            .with_egress_gate_cell(Arc::clone(&egress)),
+            .with_egress_gate_cell(Arc::clone(&egress))
+            .with_identity_cell(Arc::clone(&identity)),
         );
         Self {
             clients: cell,
             quotas,
             egress,
+            identity,
         }
     }
 
@@ -1435,13 +1471,15 @@ impl DefaultOutgoingHandler {
                     clients.tls_config_resolver(),
                     Arc::clone(&quotas),
                 )
-                .with_egress_gate_cell(Arc::clone(&self.egress)),
+                .with_egress_gate_cell(Arc::clone(&self.egress))
+                .with_identity_cell(Arc::clone(&self.identity)),
             );
         }
         Self {
             clients: cell,
             quotas,
             egress: self.egress,
+            identity: self.identity,
         }
     }
 
@@ -1452,6 +1490,7 @@ impl DefaultOutgoingHandler {
                 Arc::clone(&self.quotas),
             )
             .with_egress_gate_cell(Arc::clone(&self.egress))
+            .with_identity_cell(Arc::clone(&self.identity))
         })
     }
 }
@@ -1493,6 +1532,19 @@ impl OutgoingHandler for DefaultOutgoingHandler {
         true
     }
 
+    fn network_only(&self, workload_id: &str, uri: &hyper::Uri) -> bool {
+        if uri.scheme() != Some(&http::uri::Scheme::HTTPS) {
+            return false;
+        }
+        let Some(host) = uri.host() else {
+            return false;
+        };
+        self.clients()
+            .resolver()
+            .config_for_destination(workload_id, host, uri.port_u16().unwrap_or(443))
+            .is_some()
+    }
+
     fn on_workload_bind(&self, workload_id: &str, call_concurrency: usize) {
         self.clients()
             .set_call_concurrency(workload_id, call_concurrency);
@@ -1510,6 +1562,13 @@ impl OutgoingHandler for DefaultOutgoingHandler {
         // Into the shared cell, which every client cache this handler builds
         // reads, so no cache needs visiting.
         let _ = self.egress.set(gate);
+    }
+
+    fn install_workload_credentials(
+        &self,
+        credentials: crate::host::workload_identity::WorkloadCredentials,
+    ) {
+        let _ = self.identity.set(credentials);
     }
 }
 
@@ -1655,6 +1714,13 @@ pub trait HostHandler: Send + Sync + 'static {
     /// policy applies to raw sockets, for every connection this handler makes
     /// on a workload's behalf. See [`OutgoingHandler::install_egress_gate`].
     fn install_egress_gate(&self, _gate: crate::host::egress_policy::EgressAddressGate) {}
+    /// Called once, when the host is built with workload credentials. See
+    /// [`OutgoingHandler::install_workload_credentials`].
+    fn install_workload_credentials(
+        &self,
+        _credentials: crate::host::workload_identity::WorkloadCredentials,
+    ) {
+    }
     /// Start the HTTP server
     async fn start(&self) -> anyhow::Result<()>;
     /// Stop the HTTP server
@@ -2515,7 +2581,7 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
         workload_id: &str,
         uri: &hyper::Uri,
     ) -> Option<(String, LocalTarget)> {
-        if !self.local_routing {
+        if !self.local_routing || self.outgoing_handler.network_only(workload_id, uri) {
             return None;
         }
         let mut matched = false;
@@ -2973,6 +3039,14 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
         self.outgoing_handler.install_egress_gate(gate);
     }
 
+    fn install_workload_credentials(
+        &self,
+        credentials: crate::host::workload_identity::WorkloadCredentials,
+    ) {
+        self.outgoing_handler
+            .install_workload_credentials(credentials);
+    }
+
     async fn start(&self) -> anyhow::Result<()> {
         let addr = self.addr;
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
@@ -3321,13 +3395,22 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                 let decided = if self.outgoing_handler.accepts_secrets() {
                     self.router
                         .egress_secrets(caller.workload_id(), caller.component_id())
+                        .and_then(|secrets| Ok((secrets, self.router.egress_signers(caller)?)))
                         .map_err(|_| CredentialError::Undecided)
                 } else {
                     Err(CredentialError::Unsupported)
                 };
+                // Signed last, so the signature covers the values that go out.
                 let result = decided
                     .map_err(Refused::from)
-                    .and_then(|secrets| substitute(&mut request, &secrets))
+                    .and_then(|(secrets, signers)| {
+                        substitute_and_sign(
+                            &mut request,
+                            &secrets,
+                            &signers,
+                            std::time::SystemTime::now(),
+                        )
+                    })
                     .and_then(|done| {
                         if !done.used.is_empty() && is_grpc_request(&request) {
                             secret_grpc = self
