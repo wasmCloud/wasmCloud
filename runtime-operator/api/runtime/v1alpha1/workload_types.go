@@ -7,6 +7,7 @@ import (
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 const (
@@ -479,14 +480,29 @@ type WorkloadStatus struct {
 	Environment string `json:"environment,omitempty"`
 	// +kubebuilder:validation:Optional
 	WorkloadID string `json:"workloadId,omitempty"`
-	// StableName is the replica name derived from the annotations sent to the
-	// host. The name is scoped to the Workload's namespace. Placement records
-	// it before sending the first start request. Already-running Workloads
-	// created before this field existed can have an empty StableName.
-	// If a later attempt would use a different name, placement reports
-	// StableNameChanged. Recreate the Workload to use the new name.
+	// Owner is what grants name this Workload by, with its namespace: the
+	// WorkloadDeployment, WorkloadDaemonSet or WorkloadReplicaSet that
+	// controls it, or the Workload itself when nothing does. The operator
+	// verifies it when it first places the Workload and sends it to the host.
+	// It is fixed once placed: a later placement with another owner is
+	// refused with reason OwnerChanged, and the remedy is to recreate the
+	// Workload. Workloads placed before this field existed do not have it,
+	// and hold no grant, until they are placed again.
 	// +kubebuilder:validation:Optional
-	StableName string `json:"stableName,omitempty"`
+	Owner *WorkloadOwner `json:"owner,omitempty"`
+}
+
+// WorkloadOwner names an object in the Workload's namespace by kind, name and
+// UID. Kinds keep names apart, so a Workload and a WorkloadDeployment of the
+// same name are different owners, and the UID tells an object from one
+// recreated under its name.
+type WorkloadOwner struct {
+	// +kubebuilder:validation:Required
+	Kind string `json:"kind"`
+	// +kubebuilder:validation:Required
+	Name string `json:"name"`
+	// +kubebuilder:validation:Required
+	UID types.UID `json:"uid"`
 }
 
 // +kubebuilder:object:root=true
