@@ -49,6 +49,21 @@ impl std::fmt::Debug for Substituted {
 }
 
 impl Substituted {
+    /// For a credential written in directly rather than by placeholder, so
+    /// [`Self::revert`] swaps each spelling of one of `presented` for
+    /// `redacted`, or drops the header.
+    pub(crate) fn presented(presented: &[&[u8]], redacted: &[u8]) -> Self {
+        let mut done = Self::default();
+        for value in presented.iter().filter(|v| !v.is_empty()) {
+            done.values.push(Zeroizing::new(value.to_vec()));
+            done.sent
+                .push((Zeroizing::new(value.to_vec()), redacted.to_vec()));
+        }
+        done.sent
+            .sort_by_key(|(sent, _)| std::cmp::Reverse(sent.len()));
+        done
+    }
+
     fn note_value(&mut self, secret: &EgressSecret, value: &[u8]) {
         self.note(secret, value, secret.placeholder.as_bytes());
     }
