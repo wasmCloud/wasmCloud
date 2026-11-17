@@ -76,7 +76,7 @@ func TestPlacementCarriesComponentInstanceLimits(t *testing.T) {
 
 	// Placement ends by skipping the rest of the reconciliation, having sent
 	// the start request this test reads back.
-	if err := r.reconcilePlacement(context.Background(), workload); !errors.Is(err, condition.ErrSkipReconciliation()) {
+	if err := place(context.Background(), r, workload); !errors.Is(err, condition.ErrSkipReconciliation()) {
 		t.Fatalf("reconcilePlacement: %v", err)
 	}
 
@@ -162,7 +162,7 @@ func TestPlacementCarriesIdentityRef(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			bus := &mockBus{reply: &wasmbus.Message{Data: reply}}
 			r := &WorkloadReconciler{Client: newWorkloadClient(t, tt.host), Bus: bus, OperatorNamespace: testNamespace}
-			err := r.reconcilePlacement(context.Background(), identityWorkload(tt.ref))
+			err := place(context.Background(), r, identityWorkload(tt.ref))
 			if tt.refused {
 				if err == nil || errors.Is(err, condition.ErrSkipReconciliation()) {
 					t.Fatalf("reconcilePlacement: %v, want a refusal", err)
@@ -577,7 +577,7 @@ func TestPlacementSkipsHostBeingDeleted(t *testing.T) {
 			workload.Spec.HostID = testHeartbeatHostID
 		}
 
-		if err := r.reconcilePlacement(context.Background(), workload); err == nil {
+		if err := place(context.Background(), r, workload); err == nil {
 			t.Fatalf("pinned=%v: placement succeeded on a host being deleted", pinned)
 		}
 		if bus.gotSubject != "" {
@@ -607,7 +607,7 @@ func TestPlacementSkipsHostThatIsGone(t *testing.T) {
 			workload.Spec.HostID = testHeartbeatHostID
 		}
 
-		_ = r.reconcilePlacement(context.Background(), workload)
+		_ = place(context.Background(), r, workload)
 		if sent := bus.gotSubject != ""; sent != pinned {
 			t.Errorf("pinned=%v: start sent = %v", pinned, sent)
 		}
