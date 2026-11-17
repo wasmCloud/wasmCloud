@@ -34,6 +34,8 @@ pub(crate) struct Substituted {
     /// Each spelling of a secret that went out, and the placeholder spelling
     /// it replaced, longest first.
     sent: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
+    /// Values a re-signed request carried, which a response body may echo.
+    signed: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
 }
 
 impl std::fmt::Debug for Substituted {
@@ -47,6 +49,30 @@ impl std::fmt::Debug for Substituted {
 impl Substituted {
     fn note_value(&mut self, secret: &EgressSecret, value: &[u8]) {
         self.note(secret, value, secret.placeholder.as_bytes());
+    }
+
+    /// Record `sent`, a value the host signed in for `placeholder`, so it is
+    /// reverted in response headers and scrubbed from the response body.
+    pub(crate) fn note_signed(&mut self, placeholder: &Arc<str>, sent: &[u8]) {
+        if !self.used.contains(placeholder) {
+            self.used.push(Arc::clone(placeholder));
+        }
+        if sent.is_empty() || self.signed.iter().any(|(s, _)| **s == *sent) {
+            return;
+        }
+        let pair = (
+            Zeroizing::new(sent.to_vec()),
+            placeholder.as_bytes().to_vec(),
+        );
+        self.sent.push((pair.0.clone(), pair.1.clone()));
+        self.sent
+            .sort_by_key(|(sent, _)| std::cmp::Reverse(sent.len()));
+        self.signed.push(pair);
+    }
+
+    /// What [`Self::note_signed`] recorded, and what each is replaced with.
+    pub(crate) fn signed(&self) -> &[(Zeroizing<Vec<u8>>, Vec<u8>)] {
+        &self.signed
     }
 
     fn note(&mut self, secret: &EgressSecret, sent: &[u8], placeholder: &[u8]) {

@@ -250,6 +250,12 @@ impl std::error::Error for CredentialError {}
 /// [`CredentialError::Unavailable`] once what it holds has expired.
 pub trait EgressCredentialSource: Send + Sync + 'static {
     fn current(&self) -> Result<SecretBytes, CredentialError>;
+
+    /// Whether this source is gone for good, so anything derived from it
+    /// should be dropped too. Default: never.
+    fn is_revoked(&self) -> bool {
+        false
+    }
 }
 
 /// A value served only until its lease runs out or it is revoked.
