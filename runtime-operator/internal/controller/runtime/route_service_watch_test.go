@@ -380,8 +380,9 @@ func TestWorkloadRouteBuildsNoSliceForDeletingService(t *testing.T) {
 	}
 }
 
-// Only the deletion of a slice this controller manages enqueues its Service.
-func TestManagedSliceDeletedFilter(t *testing.T) {
+// Only a slice this controller manages enqueues its Service, so the deletion
+// of one requeues the Service and another controller's slices are ignored.
+func TestManagedSliceServiceRequestFilter(t *testing.T) {
 	managed := &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{
 		Namespace: testNamespace,
 		Name:      endpointSliceName(testServiceName),
@@ -392,24 +393,12 @@ func TestManagedSliceDeletedFilter(t *testing.T) {
 		discoveryv1.LabelServiceName: testServiceName,
 		discoveryv1.LabelManagedBy:   "endpointslice-controller.k8s.io",
 	}
-	for _, tc := range []struct {
-		name string
-		got  bool
-		want bool
-	}{
-		{"managed slice deleted", managedSliceDeleted.Delete(event.DeleteEvent{Object: managed}), true},
-		{"other slice deleted", managedSliceDeleted.Delete(event.DeleteEvent{Object: other}), false},
-		{"managed slice created", managedSliceDeleted.Create(event.CreateEvent{Object: managed}), false},
-		{"managed slice updated", managedSliceDeleted.Update(event.UpdateEvent{ObjectOld: managed, ObjectNew: managed}), false},
-		{"managed slice generic", managedSliceDeleted.Generic(event.GenericEvent{Object: managed}), false},
-	} {
-		if tc.got != tc.want {
-			t.Errorf("%s: passes = %v, want %v", tc.name, tc.got, tc.want)
-		}
-	}
 	want := []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: testNamespace, Name: testServiceName}}}
-	if got := endpointSliceToRequest(t.Context(), managed); !reflect.DeepEqual(got, want) {
-		t.Fatalf("slice requests = %v, want %v", got, want)
+	if got := managedSliceServiceRequest(t.Context(), managed); !reflect.DeepEqual(got, want) {
+		t.Fatalf("managed slice requests = %v, want %v", got, want)
+	}
+	if got := managedSliceServiceRequest(t.Context(), other); len(got) != 0 {
+		t.Fatalf("other controller's slice requests = %v, want none", got)
 	}
 }
 
