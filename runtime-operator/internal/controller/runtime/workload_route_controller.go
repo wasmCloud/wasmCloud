@@ -230,9 +230,25 @@ func (r *WorkloadRouteReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 func (r *WorkloadRouteReconciler) syncSlices(
 	ctx context.Context, desired *discoveryv1.EndpointSlice, serviceDeleting bool,
 ) error {
-	list := &discoveryv1.EndpointSliceList{}
-	if err := r.List(ctx, list, client.InNamespace(desired.Namespace), client.MatchingLabels(desired.Labels)); err != nil {
+	// List by service name only and keep slices that carry the route-manager
+	// label or that this Service controls, so a slice whose label was removed
+	// is adopted and repaired rather than left advertising stale endpoints.
+	all := &discoveryv1.EndpointSliceList{}
+	if err := r.List(ctx, all, client.InNamespace(desired.Namespace),
+		client.MatchingLabels{discoveryv1.LabelServiceName: desired.Labels[discoveryv1.LabelServiceName]}); err != nil {
 		return err
+	}
+	list := &discoveryv1.EndpointSliceList{Items: make([]discoveryv1.EndpointSlice, 0, len(all.Items))}
+	for i := range all.Items {
+		item := &all.Items[i]
+		owner := metav1.GetControllerOfNoCopy(item)
+		// A slice another controller manages, such as the built-in one for
+		// a Service with a selector, is never adopted.
+		_, managedElsewhere := item.Labels[discoveryv1.LabelManagedBy]
+		ours := owner != nil && len(desired.OwnerReferences) > 0 && owner.UID == desired.OwnerReferences[0].UID && !managedElsewhere
+		if item.Labels[routeManagerLabel] == routeManagedValue || ours {
+			list.Items = append(list.Items, *item)
+		}
 	}
 	// Read the legacy deterministic name too, so damaged labels can be repaired.
 	legacy := &discoveryv1.EndpointSlice{}
@@ -269,6 +285,11 @@ func (r *WorkloadRouteReconciler) syncSlices(
 		// Adopting a deleting slice would not stop its deletion; its delete
 		// event requeues this Service, and the next pass rebuilds it.
 		if !current.DeletionTimestamp.IsZero() {
+			// The slice watch drops an unlabelled slice's delete event, so
+			// only an error's backoff requeues this Service for it.
+			if current.Labels[routeManagerLabel] != routeManagedValue {
+				return fmt.Errorf("EndpointSlice %s is being deleted without the %s label", current.Name, routeManagerLabel)
+			}
 			ctrl.LoggerFrom(ctx).V(1).Info("waiting for EndpointSlice deletion to finish", "endpointSlice", current.Name)
 			return nil
 		}
