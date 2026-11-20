@@ -238,16 +238,16 @@ func (r *WorkloadRouteReconciler) syncSlices(
 		client.MatchingLabels{discoveryv1.LabelServiceName: desired.Labels[discoveryv1.LabelServiceName]}); err != nil {
 		return err
 	}
+	// A slice another controller manages, such as the built-in one for a
+	// Service with a selector, is never adopted.
+	var ownerUID types.UID
+	if len(desired.OwnerReferences) > 0 {
+		ownerUID = desired.OwnerReferences[0].UID
+	}
 	list := &discoveryv1.EndpointSliceList{Items: make([]discoveryv1.EndpointSlice, 0, len(all.Items))}
 	for i := range all.Items {
-		item := &all.Items[i]
-		owner := metav1.GetControllerOfNoCopy(item)
-		// A slice another controller manages, such as the built-in one for
-		// a Service with a selector, is never adopted.
-		_, managedElsewhere := item.Labels[discoveryv1.LabelManagedBy]
-		ours := owner != nil && len(desired.OwnerReferences) > 0 && owner.UID == desired.OwnerReferences[0].UID && !managedElsewhere
-		if item.Labels[routeManagerLabel] == routeManagedValue || ours {
-			list.Items = append(list.Items, *item)
+		if managesSlice(&all.Items[i], ownerUID) {
+			list.Items = append(list.Items, all.Items[i])
 		}
 	}
 	// Read the legacy deterministic name too, so damaged labels can be repaired.
@@ -285,8 +285,9 @@ func (r *WorkloadRouteReconciler) syncSlices(
 		// Adopting a deleting slice would not stop its deletion; its delete
 		// event requeues this Service, and the next pass rebuilds it.
 		if !current.DeletionTimestamp.IsZero() {
-			// The slice watch drops an unlabelled slice's delete event, so
-			// only an error's backoff requeues this Service for it.
+			// Without the label, its delete event maps back to this Service
+			// only through an owner reference, so an error's backoff makes
+			// sure the Service is retried.
 			if current.Labels[routeManagerLabel] != routeManagedValue {
 				return fmt.Errorf("EndpointSlice %s is being deleted without the %s label", current.Name, routeManagerLabel)
 			}
@@ -335,8 +336,8 @@ func (r *WorkloadRouteReconciler) syncSlices(
 // name that the label List missed. One with the route-manager label, or that
 // this Service controls, is adopted and its labels repaired. Any other is left
 // alone and reported when this pass would need its name. An unlabelled
-// deleting one is reported too: the slice watch drops its delete event, so
-// only the error's backoff requeues the Service.
+// deleting one is reported too: the slice watch maps its delete event to
+// nothing, so only the error's backoff requeues the Service.
 func legacySliceAdoptable(legacy, desired *discoveryv1.EndpointSlice) (bool, error) {
 	if legacy.Labels[routeManagerLabel] == routeManagedValue {
 		return true, nil
@@ -370,6 +371,40 @@ func freeSliceName(base string, occupied map[string]bool) string {
 			return name
 		}
 	}
+}
+
+// managesSlice reports whether this controller manages slice for the Service
+// with ownerUID: it carries the route-manager label, or that Service controls
+// it and no other controller claims it.
+func managesSlice(slice client.Object, ownerUID types.UID) bool {
+	labels := slice.GetLabels()
+	if labels[routeManagerLabel] == routeManagedValue {
+		return true
+	}
+	if _, managedElsewhere := labels[discoveryv1.LabelManagedBy]; managedElsewhere {
+		return false
+	}
+	owner := metav1.GetControllerOfNoCopy(slice)
+	return owner != nil && owner.UID == ownerUID
+}
+
+// managedSliceServiceRequest maps an EndpointSlice this controller manages to
+// its Service. Slices another controller manages map to nothing.
+func managedSliceServiceRequest(_ context.Context, obj client.Object) []reconcile.Request {
+	labels := obj.GetLabels()
+	name := labels[discoveryv1.LabelServiceName]
+	if owner := metav1.GetControllerOfNoCopy(obj); owner != nil && owner.Kind == "Service" && owner.APIVersion == "v1" {
+		if !managesSlice(obj, owner.UID) {
+			return nil
+		}
+		name = owner.Name
+	} else if labels[routeManagerLabel] != routeManagedValue {
+		return nil
+	}
+	if name == "" {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: name}}}
 }
 
 // errSliceNotYetCached means a slice this controller created is not in its
@@ -557,8 +592,11 @@ func (r *WorkloadRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&runtimev1alpha1.Workload{}, coalesce(handler.EnqueueRequestsFromMapFunc(workloadToServiceRequest))).
 		Watches(&corev1.Service{}, coalesce(handler.EnqueueRequestsFromMapFunc(r.serviceToRequest)),
 			builder.WithPredicates(routedServiceChanged)).
-		Watches(&discoveryv1.EndpointSlice{}, coalesce(handler.EnqueueRequestsFromMapFunc(endpointSliceToRequest)),
-			builder.WithPredicates(managedSliceDeleted)).
+		// A slice reaching the cache, or changing outside this controller,
+		// gets a pass: one planned against a cache that had not yet seen a
+		// slice it created can publish an endpoint twice, and the next pass
+		// removes the duplicate. Its deletion requeues the Service too.
+		Watches(&discoveryv1.EndpointSlice{}, coalesce(handler.EnqueueRequestsFromMapFunc(managedSliceServiceRequest))).
 		Named("workload-route").
 		Complete(r)
 }
@@ -582,26 +620,6 @@ func (r *WorkloadRouteReconciler) serviceToRequest(ctx context.Context, obj clie
 		return nil
 	}
 	return request
-}
-
-// managedSliceDeleted passes only the deletion of a slice this controller
-// manages, so its Service is reconciled again when the slice goes away.
-var managedSliceDeleted = predicate.Funcs{
-	CreateFunc: func(event.CreateEvent) bool { return false },
-	UpdateFunc: func(event.UpdateEvent) bool { return false },
-	DeleteFunc: func(e event.DeleteEvent) bool {
-		return e.Object.GetLabels()[routeManagerLabel] == routeManagedValue
-	},
-	GenericFunc: func(event.GenericEvent) bool { return false },
-}
-
-// endpointSliceToRequest maps a managed slice to its Service.
-func endpointSliceToRequest(_ context.Context, obj client.Object) []reconcile.Request {
-	name := obj.GetLabels()[discoveryv1.LabelServiceName]
-	if name == "" {
-		return nil
-	}
-	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: name}}}
 }
 
 // routedServiceChanged drops Service updates that keep the same object alive,
