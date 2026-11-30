@@ -5,9 +5,9 @@ An HTTP component that calls an API with a bearer token it never holds.
 `wash dev` gives the component a placeholder in `API_TOKEN`. When the component
 sends that placeholder as a bearer token to the one destination and route the
 secret is bound to, the host writes the real token in its place on the way out.
-Sent anywhere else, the request is refused before it leaves. So a compromised or
-careless component can leak only the placeholder, and a placeholder is
-worthless outside this host.
+Sent anywhere else, the request is refused before it leaves. The placeholder alone cannot authenticate directly to the Acme API.
+The allowed API is trusted with the token. If it returns the token in a response
+body, the component can read it. The host scrubs response headers and trailers.
 
 ```
 component ──Bearer wash_ph_…──▶ host ──Bearer acme_live_…──▶ Acme API
