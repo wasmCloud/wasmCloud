@@ -5,4 +5,4 @@
 "wasi:http" = { path = "../p3-wit-deps/wasi-http-0.3.2" }
 "wasi:random" = { path = "../p3-wit-deps/wasi-random-0.3.2" }
 "wasi:sockets" = { path = "../p3-wit-deps/wasi-sockets-0.3.2" }
-"wasmcloud:secrets" = { path = "../../../../../wit/secrets/wit" }
+"wasmcloud:secrets" = { path = "../../../wit/deps/wasmcloud-secrets-2.1.0" }

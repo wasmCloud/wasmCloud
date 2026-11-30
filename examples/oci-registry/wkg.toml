@@ -1,5 +1,3 @@
-# `wasmcloud:secrets` is defined in-repo; resolve it from that source (rather
-# than a registry) so the example tracks the exact interface the host provides.
-# Every other dependency still resolves from the registries pinned in `wkg.lock`.
+# Use the same 2.1.0 resource types as the runtime's secrets plugin.
 [overrides]
-"wasmcloud:secrets" = { path = "../../wit/secrets/wit" }
+"wasmcloud:secrets" = { path = "../../crates/wash-runtime/wit/deps/wasmcloud-secrets-2.1.0" }
