@@ -219,10 +219,12 @@ criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
 # gungraun requires a gungraun-runner of exactly the version resolved in
 # Cargo.lock. The bench host's provision.yml installs it, and
 # scripts/bench/run-bench.sh installs a matching one when the lock moves.
-gungraun = { version = "0.20.0", features = ["act"] }
+gungraun = "0.20.0"
 
-# The scale_density bench pins itself to its CPU limit and reads CPU time.
 [target.'cfg(unix)'.dev-dependencies]
+# Valgrind client requests are unsupported on Windows.
+gungraun = { version = "0.20.0", features = ["act"] }
+# The scale_density bench pins itself to its CPU limit and reads CPU time.
 rustix = { workspace = true, features = ["thread", "time"] }
 
 # Integration tests that build a host through `tests/common`'s standard
