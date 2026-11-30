@@ -419,11 +419,15 @@ spec:
             {{- /* Defaulted here rather than in values.yaml, which a
                    user's own hostGroups list replaces wholesale. An explicit
                    empty string reads the certificate once. */}}
-            {{- with (dig "reloadInterval" "30s" .http.tls) }}
-            {{- if regexMatch "^[0.]+[a-z]*$" (toString .) }}
+            {{- $interval := dig "reloadInterval" "30s" .http.tls }}
+            {{- if not (kindIs "string" $interval) }}
+            {{- fail "http.tls.reloadInterval must be a duration string such as 30s, or an empty string" }}
+            {{- end }}
+            {{- with $interval }}
+            {{- if not (regexMatch "[1-9]" .) }}
             {{- fail "http.tls.reloadInterval must be greater than zero; leave it empty to read the certificate once" }}
             {{- end }}
-            - "--tls-reload-interval={{ . }}"
+            - {{ printf "--tls-reload-interval=%s" . | quote }}
             {{- end }}
             {{- end }}
             {{- /* Same-host local routing: outgoing requests to a hostname
