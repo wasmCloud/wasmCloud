@@ -77,9 +77,10 @@ Wed–Thu as a buffer for any same-week follow-up patch.
    matching OCI release exists), then creates the GitHub Release with the promoted binaries,
    then dispatches Homebrew and runs winget update inline. All sequenced after canary
    validation.
-7. The tag push triggers the remaining tag-listening workflow: `charts.yml`'s release job
-   repackages the chart at `vX.Y.Z` (charts are templated and deterministic, so rebuild is
-   acceptable here).
+7. The tag push triggers the remaining tag-listening workflows: `wash-runtime.yml` publishes the
+   `wash-runtime` and `wash` crates to crates.io (idempotent on re-run: an already-published version is skipped), and
+   `charts.yml`'s release job repackages the chart at `vX.Y.Z` (charts are templated and
+   deterministic, so rebuild is acceptable here).
 
 ### Private fuzzing
 
@@ -181,7 +182,8 @@ matrix binary build and is what `release-tag.yml` looks for to identify a releas
      create vX.Y.Z artifacts/*/* --target <MERGE_SHA> --generate-notes`).
    - Dispatch the Homebrew tap update and run winget-releaser as documented in
      `release-tag.yml`.
-5. `charts.yml` repackages and pushes the chart on the `vX.Y.Z` tag push.
+5. On the `vX.Y.Z` tag push, `wash-runtime.yml` publishes the `wash-runtime` and `wash` crates
+   (each skipped if already published) and `charts.yml` repackages and pushes the chart.
 
 Do not bypass canary validation in step 3 — promoting a digest that hasn't passed canary defeats the
 "tested what we're publishing" guarantee.
@@ -192,15 +194,23 @@ OCI image tags use bare semver (`X.Y.Z`); the git tag, GitHub Release, and Go mo
 
 | Component | What gets published on `vX.Y.Z` |
 |-----------|---------------------------------|
-| `wash` (CLI) | Cross-platform binaries with SLSA provenance, GitHub Release, `ghcr.io/wasmcloud/wash:X.Y.Z` (plus `:X.Y.Z-all-features`), Homebrew tap update, winget |
+| `wash` (CLI) | Cross-platform binaries with SLSA provenance, GitHub Release, `ghcr.io/wasmcloud/wash:X.Y.Z` (plus `:X.Y.Z-all-features`), Homebrew tap update, winget, [crates.io](https://crates.io/crates/wash) `X.Y.Z` (`cargo install wash`) |
 | `runtime-gateway` | `ghcr.io/wasmcloud/runtime-gateway:X.Y.Z` |
 | `runtime-operator` | `ghcr.io/wasmcloud/runtime-operator:X.Y.Z`, Go module tag `runtime-operator/vX.Y.Z` |
 | Helm chart | `ghcr.io/wasmcloud/charts/runtime-operator:X.Y.Z` |
+| `wash-runtime` (library crate) | [crates.io](https://crates.io/crates/wash-runtime) `X.Y.Z` |
 
-All four ship from a single `vX.Y.Z` tag and are co-versioned. `wash-runtime` is co-versioned
-with the workspace (it ships inside the `wash` binary and the runtime-gateway / runtime-operator
-images) but is not currently published as a standalone crate on crates.io — see
-`crates/wash-runtime/Cargo.toml` for the reason.
+All five ship from a single `vX.Y.Z` tag and are co-versioned.
+
+### crates.io trusted publishing
+
+`wash-runtime.yml` publishes `wash-runtime` and then `wash` with crates.io trusted publishing: the job exchanges its GitHub OIDC
+token for a short-lived crates.io token through `rust-lang/crates-io-auth-action`, so no registry
+token is stored in the repo. Each crate has a trusted publisher on crates.io configured for
+repository `wasmCloud/wasmCloud`, workflow `wash-runtime.yml`, environment `release`. The `release` GitHub
+environment only allows `v*` tags. `wash` pins `wash-runtime` to the exact release version in
+the root `Cargo.toml`; the train bumps that pin together with the workspace version. Renaming the workflow file or the environment breaks publishing
+until the crates.io configuration is updated to match.
 
 ## Canary builds
 
@@ -234,6 +244,11 @@ The release flow is designed so that **the bytes users pull are the bytes that p
 - **Helm chart.** Repackaged from source at the tag (`charts.yml`'s `release` job). Charts are
   deterministic templates; rebuild risk is low. (If we want bit-identical charts we'd add an
   ORAS-based retag step here, but it's not strictly necessary for safety.)
+- **wash-runtime and wash crates.** Published from source at the tag (`wash-runtime.yml`), gated on the tag
+  version matching the workspace version. The train bumps that version and canary CI validates it
+  before the tag is pushed, and `release-train.yml` runs `cargo publish --dry-run` on the bump, so
+  the published crates match what was tested. `cargo install wash` builds from source, so its
+  binary is not the attested release binary.
 
 ### Image attestations
 
@@ -389,7 +404,8 @@ build-once-promote, same immutable tag. The only differences are:
   don't surface it as the project's "latest" release).
 - `homebrew` and `winget` updates are skipped (those distros are for stable users).
 - Everything else publishes: OCI images at `vX.Y.Z-rc.N` (with SLSA attestation), the Helm
-  chart at `vX.Y.Z-rc.N`, and the Go module tag `runtime-operator/vX.Y.Z-rc.N`.
+  chart at `vX.Y.Z-rc.N`, the Go module tag `runtime-operator/vX.Y.Z-rc.N`, and the
+  `wash-runtime` and `wash` crates at `X.Y.Z-rc.N` on crates.io.
 
 ### Cutting an RC
 
@@ -444,5 +460,6 @@ respond by either:
 - [ ] GitHub Release is visible with correct binaries attached
 - [ ] Both release tags pass the signature and identity checks in [Verifying release tags](#verifying-release-tags)
 - [ ] Docker images are available on GHCR
+- [ ] `wash-runtime` and `wash` crates are visible on crates.io ([wash-runtime](https://crates.io/crates/wash-runtime), [wash](https://crates.io/crates/wash))
 - [ ] Homebrew tap updated (check [homebrew-wasmcloud](https://github.com/wasmCloud/homebrew-wasmcloud))
 - [ ] Announce the release in [Slack](https://slack.wasmcloud.com) `#announcements`
