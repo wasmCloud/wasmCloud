@@ -316,6 +316,8 @@ type ReconcilerContext struct {
 	ForceRequeue      bool
 	OptimisticLock    bool
 	ReconcileInterval time.Duration
+	// generation stamps the condition being reconciled. See StampGeneration.
+	generation int64
 }
 
 const ctxKeyReconcilerContext = ctxKey("reconciler-context")
@@ -344,6 +346,12 @@ func RequireOptimisticLock(ctx context.Context) {
 // ForceRequeue forces an immediate requeue, regardless if status has changed.
 func ForceRequeue(ctx context.Context) {
 	GetReconcilerContext(ctx).ForceRequeue = true
+}
+
+// StampGeneration stamps the condition being reconciled with the generation it
+// holds for, in place of TrackGeneration's stamp. ErrNoop keeps the old stamp.
+func StampGeneration(ctx context.Context, generation int64) {
+	GetReconcilerContext(ctx).generation = generation
 }
 
 // Reconcile reconciles the object with the given request.
@@ -403,12 +411,17 @@ func (r *ConditionedReconciler[T]) reconcileConditions(ctx context.Context, obj 
 	conditions := obj.ConditionedStatus()
 	for _, condEntry := range r.conditions {
 		currentCondition := conditions.GetCondition(condEntry.condition)
+		reconcilerCtx.generation = 0
 
 		stamp := func(c Condition) Condition {
-			if !r.trackGeneration {
+			switch {
+			case reconcilerCtx.generation != 0:
+				c.ObservedGeneration = reconcilerCtx.generation
+			case r.trackGeneration:
+				c.ObservedGeneration = obj.GetGeneration()
+			default:
 				return c
 			}
-			c.ObservedGeneration = obj.GetGeneration()
 			// A restamp is not a transition.
 			if restampOnly(currentCondition, c) {
 				c.LastTransitionTime = currentCondition.LastTransitionTime
@@ -440,7 +453,7 @@ func (r *ConditionedReconciler[T]) reconcileConditions(ctx context.Context, obj 
 		// A condition that only took the new generation still needs writing,
 		// but it has not changed state, so the pass goes on and every condition
 		// takes the new generation in one reconcile rather than one each.
-		if next := conditions.GetCondition(condEntry.condition); r.trackGeneration && restampOnly(currentCondition, next) {
+		if next := conditions.GetCondition(condEntry.condition); restampOnly(currentCondition, next) {
 			reconcilerCtx.ForceUpdate = true
 			continue
 		}
