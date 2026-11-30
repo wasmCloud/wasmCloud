@@ -201,8 +201,23 @@ pub struct HostCommand {
     pub tls_key_path: Option<PathBuf>,
 
     /// Path to CA certificate file for mutual TLS on the HTTP server
-    #[arg(long = "tls-ca-path")]
+    #[arg(long = "tls-ca-path", requires = "tls_cert_path")]
     pub tls_ca_path: Option<PathBuf>,
+
+    /// Re-read the HTTP server's certificate, key and CA on this interval,
+    /// such as `30s` or `5m`.
+    ///
+    /// New connections use the files once they change, and existing
+    /// connections keep the configuration they started with. A file set that
+    /// fails to load is logged and the current configuration is kept. Without
+    /// it, the files are read once at startup.
+    #[arg(
+        long = "tls-reload-interval",
+        env = "WASH_TLS_RELOAD_INTERVAL",
+        requires = "tls_cert_path",
+        value_parser = parse_tls_reload_interval
+    )]
+    pub tls_reload_interval: Option<Duration>,
 
     /// Extra CA certificate bundle files (PEM) trusted for outbound HTTPS
     /// requests made by components (`wasi:http` outgoing handler), layered on
@@ -1723,6 +1738,9 @@ impl CliCommand for HostCommand {
                 if let Some(ca) = self.tls_ca_path.as_deref() {
                     tls = tls.with_ca(ca);
                 }
+                if let Some(interval) = self.tls_reload_interval {
+                    tls = tls.with_reload_interval(interval);
+                }
                 ingress_builder = ingress_builder.tls(tls);
             }
             let ingress = ingress_builder.build().await?;
@@ -2352,6 +2370,32 @@ mod nats_tests {
         }
     }
 
+    /// A CA or reload interval without a serving certificate would leave the
+    /// ingress on plain HTTP, silently ignoring what was asked for.
+    #[test]
+    fn ingress_tls_options_require_a_certificate() {
+        for lone in ["--tls-ca-path=ca.crt", "--tls-reload-interval=30s"] {
+            let argv = ["wash-host", lone];
+            assert!(TestCli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+        let zero = [
+            "wash-host",
+            "--tls-cert-path=tls.crt",
+            "--tls-key-path=tls.key",
+            "--tls-reload-interval=0s",
+        ];
+        assert!(TestCli::try_parse_from(zero).is_err());
+        let host = parse(&[
+            "--tls-cert-path=tls.crt",
+            "--tls-key-path=tls.key",
+            "--tls-reload-interval=30s",
+        ]);
+        assert_eq!(
+            host.tls_reload_interval,
+            Some(std::time::Duration::from_secs(30))
+        );
+    }
+
     /// Only a credentials file carries a JWT to repeat.
     #[test]
     fn host_nats_jwt_as_token_requires_credentials() {
@@ -2863,6 +2907,14 @@ mod tests {
 
 /// `--ip-name-lookup-grant-lifetime` from a flag or environment value, reading a
 /// blank one as unset.
+fn parse_tls_reload_interval(raw: &str) -> Result<Duration, String> {
+    match wash_runtime::duration::parse_duration(raw) {
+        Ok(interval) if interval.is_zero() => Err("must be greater than zero".to_string()),
+        Ok(interval) => Ok(interval),
+        Err(err) => Err(format!("{err:#}")),
+    }
+}
+
 fn parse_ip_name_lookup_grant_lifetime(raw: &str) -> Result<Option<Duration>, String> {
     if raw.trim().is_empty() {
         return Ok(None);

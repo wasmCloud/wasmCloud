@@ -1228,6 +1228,15 @@ runtime:
           # When enabled, a certificate is generated (if global.certificates.generate is true)
           # and the host serves HTTPS instead of HTTP.
           enabled: false
+          # -- Re-read the serving certificate on this interval, such as `30s`
+          # or `5m`, so a rotated Secret is served without restarting the host.
+          # Empty reads it once. Zero is invalid. Defaults to `30s` when the
+          # key is absent, including in host groups that omit it.
+          #
+          # New connections pick up the change and existing ones keep their
+          # certificate. A failed reload keeps the current certificate. The
+          # directory mount lets kubelet publish Secret updates.
+          reloadInterval: "30s"
           certificate:
             # -- Name of the Kubernetes Secret holding the TLS server certificate for this host group. Ignored if global.certificates.generate is true.
             secretName: ""

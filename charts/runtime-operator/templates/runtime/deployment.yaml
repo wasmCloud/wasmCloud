@@ -416,6 +416,15 @@ spec:
             {{- if and ($top.Values.global.tls.enabled) (.http.tls) (.http.tls.enabled) }}
             - "--tls-cert-path=/tls-cert/tls.crt"
             - "--tls-key-path=/tls-cert/tls.key"
+            {{- /* Defaulted here rather than in values.yaml, which a
+                   user's own hostGroups list replaces wholesale. An explicit
+                   empty string reads the certificate once. */}}
+            {{- with (dig "reloadInterval" "30s" .http.tls) }}
+            {{- if regexMatch "^[0.]+[a-z]*$" (toString .) }}
+            {{- fail "http.tls.reloadInterval must be greater than zero; leave it empty to read the certificate once" }}
+            {{- end }}
+            - "--tls-reload-interval={{ . }}"
+            {{- end }}
             {{- end }}
             {{- /* Same-host local routing: outgoing requests to a hostname
                    this host's ingress serves are answered in-memory by the

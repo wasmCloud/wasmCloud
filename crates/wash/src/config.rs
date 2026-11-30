@@ -1367,6 +1367,11 @@ pub struct DevConfig {
     pub tls_key_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_ca_path: Option<PathBuf>,
+    /// Re-read `tls_cert_path`, `tls_key_path` and `tls_ca_path` on this
+    /// interval, such as `30s` or `5m`, so a rotated certificate is served
+    /// without restarting. Unset reads them once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_reload_interval: Option<String>,
 
     /// Extra CA certificate bundle files (PEM) trusted for *outbound* HTTPS
     /// requests made by the component (`wasi:http` outgoing handler), layered
@@ -1622,6 +1627,23 @@ impl DevConfig {
                 errors.push("dev.tls_key_path is set but dev.tls_cert_path is missing".to_string())
             }
             _ => {}
+        }
+
+        if let Some(interval) = &self.tls_reload_interval {
+            if self.tls_cert_path.is_none() {
+                errors.push(
+                    "dev.tls_reload_interval is set but dev.tls_cert_path is missing".to_string(),
+                );
+            }
+            match wash_runtime::duration::parse_duration(interval) {
+                Ok(d) if d.is_zero() => {
+                    errors.push("dev.tls_reload_interval must be greater than zero".to_string())
+                }
+                Ok(_) => {}
+                Err(_) => errors.push(format!(
+                    "dev.tls_reload_interval '{interval}' is not a valid duration (e.g. `30s`)"
+                )),
+            }
         }
 
         if let Some(url) = &self.data_nats_url {
@@ -2403,6 +2425,27 @@ workload:
         };
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("tls_cert_path"));
+    }
+
+    #[test]
+    fn dev_tls_reload_interval_is_validated() {
+        let tls = |interval: &str| DevConfig {
+            tls_cert_path: Some("cert.pem".into()),
+            tls_key_path: Some("key.pem".into()),
+            tls_reload_interval: Some(interval.to_string()),
+            ..Default::default()
+        };
+        assert!(tls("30s").validate().is_ok());
+        for bad in ["0", "soon"] {
+            let err = tls(bad).validate().unwrap_err().to_string();
+            assert!(err.contains("dev.tls_reload_interval"), "{err}");
+        }
+        let cfg = DevConfig {
+            tls_reload_interval: Some("30s".to_string()),
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("dev.tls_reload_interval"), "{err}");
     }
 
     #[test]
