@@ -1018,6 +1018,13 @@ pub trait ClientTlsConfigResolver: Send + Sync + 'static {
     /// its expiry and revocation.
     fn destination_tls(&self, workload_id: &str, host: &str, port: u16) -> Option<DestinationTls>;
 
+    /// Whether every per-destination override uses trust roots approved for
+    /// host credentials. A resolver with workload-selected roots must leave
+    /// this false, even when its default configuration matches the host's.
+    fn host_trusts_destination_overrides(&self) -> bool {
+        false
+    }
+
     /// The configuration part of [`Self::destination_tls`].
     fn config_for_destination(
         &self,
@@ -1059,6 +1066,10 @@ impl ClientTlsConfigResolver for Arc<rustls::ClientConfig> {
 
     fn host_config(&self) -> Arc<rustls::ClientConfig> {
         Arc::clone(self)
+    }
+
+    fn host_trusts_destination_overrides(&self) -> bool {
+        true
     }
 
     fn destination_tls(&self, _: &str, _: &str, _: u16) -> Option<DestinationTls> {
@@ -1120,8 +1131,10 @@ impl WorkloadClient {
         workload_tls: Arc<rustls::ClientConfig>,
         host_tls: Arc<rustls::ClientConfig>,
         mut bounds: ClientBounds,
+        host_trusts_overrides: bool,
+        identity: Option<&crate::host::workload_identity::WorkloadCredentials>,
     ) -> Self {
-        if Arc::ptr_eq(&workload_tls, &host_tls) {
+        if host_trusts_overrides && Arc::ptr_eq(&workload_tls, &host_tls) {
             let regular = PooledClient::bounded(workload_tls, bounds);
             return Self {
                 secret: regular.clone(),
@@ -1134,8 +1147,13 @@ impl WorkloadClient {
         // socket would deny capacity to the other client even if it had
         // no active request. Retain HTTP/2 pools only during active RPCs.
         bounds.idle_per_authority = 0;
+        let regular = PooledClient::bounded(workload_tls, bounds.clone());
+        if !host_trusts_overrides {
+            bounds.policy.destination_tls = identity
+                .map(|credentials| credentials.tls_resolver(Arc::new(Arc::clone(&host_tls))));
+        }
         Self {
-            regular: PooledClient::bounded(workload_tls, bounds.clone()),
+            regular,
             secret: PooledClient::bounded(host_tls, bounds),
         }
     }
@@ -1356,6 +1374,8 @@ impl WorkloadClients {
                         destination_tls: Some(self.resolver()),
                     },
                 },
+                self.tls.host_trusts_destination_overrides(),
+                self.identity.get(),
             ))
         })
     }
@@ -2292,6 +2312,10 @@ pub(crate) mod tests {
 
         fn host_config(&self) -> Arc<rustls::ClientConfig> {
             Arc::clone(&self.host)
+        }
+
+        fn host_trusts_destination_overrides(&self) -> bool {
+            true
         }
 
         fn destination_tls(&self, _: &str, _: &str, _: u16) -> Option<DestinationTls> {
@@ -3771,13 +3795,13 @@ pub(crate) mod tests {
         }
         impl ClientTlsConfigResolver for PerWorkload {
             fn config_for(&self, _workload_id: &str) -> Arc<rustls::ClientConfig> {
-                Arc::clone(&self.workload)
+                Arc::clone(&self.host)
             }
             fn host_config(&self) -> Arc<rustls::ClientConfig> {
                 Arc::clone(&self.host)
             }
             fn destination_tls(&self, _: &str, _: &str, _: u16) -> Option<DestinationTls> {
-                None
+                Some(DestinationTls::new(Arc::clone(&self.workload)))
             }
         }
 
