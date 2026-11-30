@@ -546,6 +546,7 @@ async fn an_expired_x509_svid_is_never_presented() {
 
     // The renewal waits on the gate, so the SVID lapses.
     tokio::time::sleep(Duration::from_millis(1700)).await;
+    assert!(credentials.spiffe_id("w1").is_none());
     assert!(!closes(&resolver), "only the refusing config is left");
     assert!(send().await.is_err(), "neither reused nor reissued");
 }
