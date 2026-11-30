@@ -616,15 +616,15 @@ impl Substituted {
     /// Swap every secret in `headers` back for its placeholder.
     ///
     /// A value that still holds a secret in some other spelling after the
-    /// swap (see [`try_each_spelling`]), or that no longer parses as a header,
-    /// is dropped. Other encodings, such as JSON's `\/` or base64 of anything
-    /// but the Basic credential the host sent, are not recognised, and bodies
-    /// are never scanned.
+    /// swap (including a differently encoded Basic credential), or that no
+    /// longer parses as a header, is dropped. Other encodings, such as JSON
+    /// escaping or arbitrary base64, and response bodies are outside this check.
     pub(crate) fn revert(&self, headers: &mut HeaderMap) {
         if self.sent.is_empty() {
             return;
         }
         let mut dropped = Vec::new();
+        let contains_secret = |bytes: &[u8]| self.values.iter().any(|v| contains(bytes, v));
         for (name, value) in headers.iter_mut() {
             let mut text = Zeroizing::new(value.as_bytes().to_vec());
             let mut changed = false;
@@ -634,7 +634,10 @@ impl Substituted {
                     changed = true;
                 }
             }
-            if any_spelling(&text, |t| self.values.iter().any(|v| contains(t, v))) {
+            if any_spelling(&text, |spelling| {
+                contains_secret(spelling)
+                    || decode_basic(spelling).is_some_and(|decoded| contains_secret(&decoded))
+            }) {
                 dropped.push(name.clone());
             } else if changed {
                 match HeaderValue::from_bytes(&text) {
@@ -1046,8 +1049,11 @@ fn basic_credentials(name: &HeaderName, value: &HeaderValue) -> Option<Zeroizing
     if name != header::AUTHORIZATION && name != header::PROXY_AUTHORIZATION {
         return None;
     }
-    let bytes = value.as_bytes();
-    let (scheme, encoded) = bytes.split_at_checked(6)?;
+    decode_basic(value.as_bytes())
+}
+
+fn decode_basic(value: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let (scheme, encoded) = value.split_at_checked(6)?;
     if !scheme.eq_ignore_ascii_case(b"basic ") {
         return None;
     }
@@ -1516,6 +1522,31 @@ pub(crate) mod tests {
         headers.insert("x-echo-auth", req.headers()[header::AUTHORIZATION].clone());
         done.revert(&mut headers);
         assert_eq!(headers["x-echo-auth"], format!("Basic {basic}").as_str());
+    }
+
+    #[test]
+    fn redaction_drops_a_basic_echo_with_a_different_encoding() {
+        use base64::engine::general_purpose::STANDARD_NO_PAD;
+
+        let template = STANDARD.encode(format!("svc:{PLACEHOLDER}"));
+        let mut req = request(
+            "https://api.example.com/",
+            &[("authorization", format!("Basic {template}"))],
+        );
+        let password = b"example-password-for-test";
+        let secret = secret_in(SecretForm::BasicPassword, Some(password));
+        let done = substitute(&mut req, &[secret]).unwrap();
+
+        let mut headers = HeaderMap::new();
+        let encoded = STANDARD_NO_PAD.encode([b"svc:", password.as_slice()].concat());
+        let value = HeaderValue::from_str(&format!("Basic {encoded}")).unwrap();
+        assert_ne!(value, req.headers()[header::AUTHORIZATION]);
+        headers.insert("x-echo-auth", value);
+        headers.insert("x-other", HeaderValue::from_static("Basic YTpi"));
+        done.revert(&mut headers);
+
+        assert!(!headers.contains_key("x-echo-auth"));
+        assert_eq!(headers["x-other"], "Basic YTpi");
     }
 
     #[test]
