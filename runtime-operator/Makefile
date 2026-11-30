@@ -103,11 +103,10 @@ run: manifests generate fmt vet ## Run a controller from your host.
 
 .PHONY: devlog
 devlog:
-	go tool air 2>&1 | jq -R -r ". as \$$line | try fromjson catch \$$line"
+	go run ./cmd -json-log 2>&1 | jq -R -r ". as \$$line | try fromjson catch \$$line"
 
 .PHONY: runtime-operator
-runtime-operator:
-	go tool air -c .air.toml
+runtime-operator: run
 
 # If you wish to build the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
