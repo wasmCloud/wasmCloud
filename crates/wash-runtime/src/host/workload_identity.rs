@@ -672,6 +672,12 @@ impl ClientTlsConfigResolver for IdentityTls {
         self.inner.host_config()
     }
 
+    fn host_trusts_destination_overrides(&self) -> bool {
+        // The identity grant uses host trust. Other destinations fall through
+        // to the wrapped resolver and retain its trust policy.
+        self.inner.host_trusts_destination_overrides()
+    }
+
     fn destination_tls(&self, workload_id: &str, host: &str, port: u16) -> Option<DestinationTls> {
         let Some(entry) = self.credentials.entry(workload_id) else {
             return self.inner.destination_tls(workload_id, host, port);
