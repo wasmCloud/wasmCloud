@@ -107,6 +107,9 @@ func (h *HTTPGateway) rewrite(req *httputil.ProxyRequest) {
 	originalURL.Scheme = lookupRes.Scheme
 	// make sure we keep public url information intact. important for query string hashing.
 	req.Out.URL = originalURL
+	// Only the gateway names a workload. A client's own X-Workload-Id must not
+	// reach a backend, including a fallback that resolves no workload.
+	req.Out.Header.Del("X-Workload-Id")
 	if lookupRes.WorkloadID != "" {
 		req.Out.Header.Set("X-Workload-Id", lookupRes.WorkloadID)
 	}

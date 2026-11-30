@@ -196,6 +196,32 @@ func TestRewriteKeepsEveryForwardedForLine(t *testing.T) {
 	}
 }
 
+func TestRewriteDropsClientSuppliedWorkloadID(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		workloadID string
+	}{
+		{name: "resolved workload", workloadID: "resolved"},
+		{name: "fallback", workloadID: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := &HTTPGateway{Resolver: fakeResolver{result: LookupResult{Hostname: "backend:8080", Scheme: "http", WorkloadID: tc.workloadID}}}
+
+			pr := newProxyRequest("203.0.113.7:54321", http.Header{"X-Workload-Id": {"chosen-by-client"}})
+			gw.rewrite(pr)
+
+			got := pr.Out.Header.Values("X-Workload-Id")
+			if tc.workloadID == "" {
+				if len(got) != 0 {
+					t.Errorf("X-Workload-Id = %q, want none on a fallback", got)
+				}
+			} else if len(got) != 1 || got[0] != tc.workloadID {
+				t.Errorf("X-Workload-Id = %q, want only %q", got, tc.workloadID)
+			}
+		})
+	}
+}
+
 func waitForListener(t *testing.T, addr string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
