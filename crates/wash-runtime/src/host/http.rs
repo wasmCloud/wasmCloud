@@ -464,9 +464,9 @@ pub trait Router: Send + Sync + 'static {
     ///
     /// The request's extensions carry the [`IngressPeer`] it arrived from.
     /// Headers are whatever the caller sent, so a router that routes on a
-    /// header set by a gateway should honor it only from a peer it trusts,
-    /// such as one presenting a client certificate verified against
-    /// [`TlsConfig::with_ca`].
+    /// header set by a gateway should honor it only from an authorized gateway.
+    /// If [`TlsConfig::with_ca`] trusts a CA shared by other clients, check
+    /// the gateway's identity in the verified certificate.
     ///
     /// On failure, the returned [`RouteError`] determines the HTTP status
     /// code surfaced to the client (see [`RouteError::status`]).
