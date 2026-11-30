@@ -1,6 +1,6 @@
 # wash-runtime
 
-[![Apache 2.0 License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](../../LICENSE)
+[![Apache 2.0 License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://github.com/wasmCloud/wasmCloud/blob/main/LICENSE)
 
 **wash-runtime** is an opinionated Wasmtime wrapper that provides a runtime and workload API for executing WebAssembly components. It offers a simplified interface for embedding Wasm component execution in Rust applications with built-in support for WASI interfaces.
 
@@ -415,7 +415,7 @@ raw process RSS by declared initial bytes: repeated CoW mappings can count the
 same shared image repeatedly in RSS. Attribute private initial pages separately
 from `H` and `B`, or use the conservative `p = 1` bound.
 
-The [container pressure test](../../scripts/bench/README.md#95-guest-memory-pressure-test)
+The [container pressure test](https://github.com/wasmCloud/wasmCloud/blob/main/scripts/bench/README.md#95-guest-memory-pressure-test)
 compares these shapes and records the actual limits, counters, cgroup memory,
 and verified OOM outcomes. Reducing `I` reduces admitted density; it does not
 reclaim memory from stores already running.
@@ -430,16 +430,16 @@ The integration tests and benchmarks load precompiled wasm components from
 cargo xtask build-fixtures
 ```
 
-Re-run it after editing a fixture under [`tests/fixtures/`](./tests/fixtures/)
+Re-run it after editing a fixture under [`tests/fixtures/`](https://github.com/wasmCloud/wasmCloud/tree/main/crates/wash-runtime/tests/fixtures/)
 (see that directory's README for details).
 
-The opt-in [guest-memory pressure test](../../scripts/bench/README.md#95-guest-memory-pressure-test)
+The opt-in [guest-memory pressure test](https://github.com/wasmCloud/wasmCloud/blob/main/scripts/bench/README.md#95-guest-memory-pressure-test)
 runs in disposable Docker containers. It is separate from `cargo test` because
 some cases deliberately exhaust their container's memory.
 
 ## License
 
-This project is licensed under the Apache License 2.0 - see the [LICENSE](../../LICENSE) file for details.
+This project is licensed under the Apache License 2.0 - see the [LICENSE](https://github.com/wasmCloud/wasmCloud/blob/main/LICENSE) file for details.
 
 ### Process memory failures and recovery
 
