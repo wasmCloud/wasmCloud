@@ -571,11 +571,11 @@ mod tests {
 
     /// Each secret-source export of the fixture `wasm`, by whether it is
     /// `owned-secret-source`.
-    fn exports(wasm: &str) -> Vec<(bool, ExportedInterface)> {
+    async fn exports(wasm: &str) -> Vec<(bool, ExportedInterface)> {
         let path = format!("{}/tests/wasm/{wasm}", env!("CARGO_MANIFEST_DIR"));
         let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("fixture {path}: {e}"));
         let engine = Engine::builder().build().unwrap();
-        let (component, _) = engine.prepare_host_component(&bytes).unwrap();
+        let (component, _) = engine.prepare_host_component(&bytes).await.unwrap();
         super::super::introspect_exports(&component)
             .unwrap()
             .into_iter()
@@ -592,11 +592,11 @@ mod tests {
 
     /// Each export passes the check for its own shape and fails the other's,
     /// including `secret-source@0.1.6` as released.
-    #[test]
-    fn an_export_matches_only_its_own_shape() {
-        let named = exports("secret_source_plugin.wasm");
+    #[tokio::test]
+    async fn an_export_matches_only_its_own_shape() {
+        let named = exports("secret_source_plugin.wasm").await;
         assert!(matches!(named.as_slice(), [(false, e)] if e.name.ends_with("@0.1.6")));
-        let both = exports("owned_secret_source_plugin.wasm");
+        let both = exports("owned_secret_source_plugin.wasm").await;
         assert_eq!(both.len(), 2);
         for (owned, export) in named.iter().chain(&both) {
             check_secret_source_export("test", export, *owned)

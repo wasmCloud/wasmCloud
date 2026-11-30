@@ -68,6 +68,7 @@ async fn rebinds_its_port_after_a_trap(service: &'static [u8], host: &str) -> Re
         .workload_start(WorkloadStartRequest {
             workload_id: uuid::Uuid::new_v4().to_string(),
             workload: Workload {
+                owner: None,
                 namespace: "test".to_string(),
                 name: host.to_string(),
                 annotations: HashMap::new(),

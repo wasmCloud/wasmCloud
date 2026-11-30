@@ -56,6 +56,7 @@ fn engine(cache: Arc<dyn Cache>) -> Engine {
 
 fn workload() -> Workload {
     Workload {
+        owner: None,
         name: "cached".into(),
         namespace: "test".into(),
         annotations: Default::default(),
