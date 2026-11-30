@@ -355,6 +355,10 @@ name = "integration_http_allowed_hosts"
 required-features = ["wasi-config", "wasi-logging"]
 
 [[test]]
+name = "integration_http_egress_credential"
+required-features = ["wasi-config", "wasi-logging"]
+
+[[test]]
 name = "integration_http_egress_pooling"
 required-features = ["wasi-config", "wasi-logging"]
 
