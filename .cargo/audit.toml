@@ -1,3 +1,8 @@
 [advisories]
 # Every ignore needs a not_affected statement in vex/wasmcloud.openvex.json.
-ignore = []
+ignore = [
+    # curve25519-dalek 4.1.3 AVX-512 backend bug; that backend is compiled only
+    # on nightly and wasmCloud builds on stable. Blocked on an nkeys release
+    # that uses ed25519-dalek 3.x. See vex/wasmcloud.openvex.json.
+    "RUSTSEC-2026-0620",
+]
