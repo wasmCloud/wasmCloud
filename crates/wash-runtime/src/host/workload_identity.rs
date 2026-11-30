@@ -366,6 +366,7 @@ impl EgressCredentialSource for JwtSvidSource {
 /// The configuration presenting one issued X.509-SVID, and its `notAfter`.
 struct Presenting {
     spiffe_id: String,
+    key: Arc<rustls::sign::CertifiedKey>,
     config: Arc<rustls::ClientConfig>,
     not_after: SystemTime,
 }
@@ -479,8 +480,7 @@ struct Entry {
     identity: Option<(Option<String>, String)>,
     grant: Mutex<IdentityGrant>,
     loaded_digests: Mutex<Vec<String>>,
-    svid: Arc<RotatingClientIdentity>,
-    /// Built from `svid` each time one is installed.
+    /// The identity, key and expiry of the same issuance.
     presenting: ArcSwapOption<Presenting>,
     /// Cancelled by revoke, closing every connection that presented an SVID.
     revoked: tokio_util::sync::CancellationToken,
@@ -540,7 +540,6 @@ impl Entry {
                 .scheduling_lease
                 .token
                 .zeroize();
-            self.svid.clear();
             self.presenting.store(None);
             for jwt in self.jwts.values() {
                 jwt.current.store(None);
@@ -738,7 +737,6 @@ impl WorkloadCredentials {
                 anyhow::bail!("ingress host {host} already presents workload {other}'s identity");
             }
         }
-        let svid = RotatingClientIdentity::empty();
         let lease_expiry: LeaseExpiry = Arc::new(Mutex::new(grant.scheduling_lease.expires_at));
         let jwts = grant
             .jwt_audiences
@@ -756,7 +754,6 @@ impl WorkloadCredentials {
                 identity,
                 grant: Mutex::new(grant),
                 loaded_digests: Mutex::default(),
-                svid,
                 presenting: ArcSwapOption::empty(),
                 revoked: tokio_util::sync::CancellationToken::new(),
                 jwts,
@@ -962,13 +959,15 @@ impl WorkloadCredentials {
         let Some(entry) = entries.get(workload_id).filter(|e| !e.released()) else {
             return false;
         };
-        if let Some(id) = entry.spiffe_id.load_full() {
-            return *id == served;
+        if let Some(svid) = entry.presentable() {
+            return svid.spiffe_id == served;
         }
         entry.identity.is_some()
             && entries.values().any(|other| {
                 other.identity == entry.identity
-                    && other.spiffe_id.load_full().is_some_and(|id| *id == served)
+                    && other
+                        .presentable()
+                        .is_some_and(|svid| svid.spiffe_id == served)
             })
     }
 
@@ -996,9 +995,8 @@ impl WorkloadCredentials {
             if !entry.ingress_hosts.contains(&name) {
                 return None;
             }
-            entry.presentable()?;
-            let id = entry.spiffe_id.load_full()?;
-            Some((id.to_string(), entry.svid.certified()?))
+            let svid = entry.presentable()?;
+            Some((svid.spiffe_id.clone(), Arc::clone(&svid.key)))
         })
     }
 

@@ -105,13 +105,25 @@ impl RotatingClientIdentity {
         certs: Vec<CertificateDer<'static>>,
         key: &PrivateKeyDer<'_>,
     ) -> Result<SystemTime> {
-        crate::init_crypto();
-        let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(key)
-            .context("the issued credential's key is not usable")?;
-        let loaded = Self::parts(certs, signing, &"the issued credential")?;
+        let loaded = Self::issued(certs, key)?;
         let not_after = loaded.not_after;
         self.current.store(Some(Arc::new(loaded)));
         Ok(not_after)
+    }
+
+    fn issued(certs: Vec<CertificateDer<'static>>, key: &PrivateKeyDer<'_>) -> Result<Loaded> {
+        crate::init_crypto();
+        let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(key)
+            .context("the issued credential's key is not usable")?;
+        Self::parts(certs, signing, &"the issued credential")
+    }
+
+    pub(super) fn issued_key(
+        certs: Vec<CertificateDer<'static>>,
+        key: &PrivateKeyDer<'_>,
+    ) -> Result<(Arc<CertifiedKey>, SystemTime)> {
+        let loaded = Self::issued(certs, key)?;
+        Ok((loaded.key, loaded.not_after))
     }
 
     /// The held credential, whether or not it has expired.

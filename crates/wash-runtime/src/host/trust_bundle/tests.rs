@@ -199,6 +199,37 @@ fn a_malformed_bundle_is_refused() {
 }
 
 #[test]
+fn cached_verification_identifies_the_bundle_that_checked_the_chain() {
+    let ca = authority();
+    let bundles = store(vec![bundle("peer.test", vec![x509_jwk(&ca.der)])]);
+    let chain = ca.svid(PEER);
+    let now = UnixTime::now();
+    let (id, checked) = bundles
+        .verify_x509_svid_with_bundle(&chain, SvidUsage::Client, now)
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &checked,
+        &bundles.get(id.trust_domain()).unwrap()
+    ));
+
+    bundles
+        .insert(
+            bundle("peer.test", vec![x509_jwk(&authority().der)]),
+            later(),
+        )
+        .unwrap();
+    assert!(!Arc::ptr_eq(
+        &checked,
+        &bundles.get(id.trust_domain()).unwrap()
+    ));
+    assert!(
+        bundles
+            .verify_x509_svid(&chain, SvidUsage::Client, now)
+            .is_err()
+    );
+}
+
+#[test]
 fn an_x509_svid_verifies_only_against_its_own_trust_domain() {
     let peer = authority();
     let other = authority();
