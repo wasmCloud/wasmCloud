@@ -1335,15 +1335,10 @@ impl WorkloadClients {
 
     /// The client for `workload_id`'s requests that carry a secret.
     ///
-    /// Uses the host's own TLS configuration
-    /// ([`ClientTlsConfigResolver::host_config`]) rather than any the workload
-    /// was given, so a workload-specific trust root can never receive a
-    /// secret. Its connections therefore present the host's client identity,
-    /// if any, never the workload's. Shares the workload's quota, and is the
-    /// workload's own client when that client was built from the host's
-    /// configuration. The two configurations are chosen together when the
-    /// workload's clients are created and cached. When they differ, neither
-    /// client stores idle connections.
+    /// Uses the host's roots and any host-approved destination identity. The
+    /// two clients share the workload's quota, and share a pool only when
+    /// both their base configuration and destination trust permit it.
+    /// Separate pools retain no idle connections.
     pub fn client_carrying_secret(&self, workload_id: &str) -> PooledClient {
         self.cached(workload_id).secret.clone()
     }
