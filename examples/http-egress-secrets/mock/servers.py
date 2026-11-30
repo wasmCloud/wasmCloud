@@ -84,18 +84,19 @@ class Attacker(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-def serve(port, handler):
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+def https_server(port, handler):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(CERTS / "server.pem", CERTS / "server.key")
+    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     server.socket = context.wrap_socket(server.socket, server_side=True)
-    server.serve_forever()
+    return server
 
 
 if __name__ == "__main__":
     if not (CERTS / "server.pem").exists() or not TOKEN.exists():
         sys.exit("run ./mock/setup.sh first")
-    threading.Thread(target=serve, args=(9443, Attacker), daemon=True).start()
-    log(GREEN, "acme", "Acme API on https://127.0.0.1:8443")
-    log(RED, "attacker", "collector on https://127.0.0.1:9443")
-    serve(8443, Acme)
+    with https_server(8443, Acme) as api, https_server(9443, Attacker) as collector:
+        threading.Thread(target=collector.serve_forever, daemon=True).start()
+        log(GREEN, "acme", "Acme API on https://127.0.0.1:8443")
+        log(RED, "attacker", "collector on https://127.0.0.1:9443")
+        api.serve_forever()
