@@ -90,7 +90,7 @@ impl RotatingClientIdentity {
         crate::init_crypto();
 
         let (certs, key) = identity.load()?;
-        let (not_before, not_after) = validity(&certs)
+        let (not_before, not_after) = chain_validity(&certs)
             .with_context(|| format!("failed to read the validity period of {identity}"))?;
         let now = SystemTime::now();
         anyhow::ensure!(not_after > now, "{identity} has expired");
@@ -173,15 +173,19 @@ impl ResolvesClientCert for RotatingClientIdentity {
 }
 
 /// Return the chain's effective `(notBefore, notAfter)` span.
-fn validity(certs: &[CertificateDer<'_>]) -> Result<(SystemTime, SystemTime)> {
+pub(super) fn chain_validity(certs: &[CertificateDer<'_>]) -> Result<(SystemTime, SystemTime)> {
     let at = |label: &str, seconds: i64| -> Result<SystemTime> {
-        let seconds = u64::try_from(seconds)
-            .map_err(|_| anyhow::anyhow!("certificate {label} predates the unix epoch"))?;
-        Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+        let offset = Duration::from_secs(seconds.unsigned_abs());
+        if seconds < 0 {
+            SystemTime::UNIX_EPOCH.checked_sub(offset)
+        } else {
+            SystemTime::UNIX_EPOCH.checked_add(offset)
+        }
+        .with_context(|| format!("certificate {label} is out of range"))
     };
     let parse = |(index, cert): (usize, &CertificateDer<'_>)| {
         let (_, parsed) = x509_parser::parse_x509_certificate(cert)
-            .map_err(|err| anyhow::anyhow!("failed to parse client certificate {index}: {err}"))?;
+            .map_err(|err| anyhow::anyhow!("failed to parse certificate {index}: {err}"))?;
         Ok::<_, anyhow::Error>((
             at("notBefore", parsed.validity().not_before.timestamp())?,
             at("notAfter", parsed.validity().not_after.timestamp())?,
@@ -189,9 +193,7 @@ fn validity(certs: &[CertificateDer<'_>]) -> Result<(SystemTime, SystemTime)> {
     };
 
     let mut certs = certs.iter().enumerate();
-    let first = certs
-        .next()
-        .context("the client certificate chain is empty")?;
+    let first = certs.next().context("the certificate chain is empty")?;
     let (mut not_before, mut not_after) = parse(first)?;
     for cert in certs {
         let (cert_not_before, cert_not_after) = parse(cert)?;

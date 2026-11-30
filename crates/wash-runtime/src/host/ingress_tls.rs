@@ -9,7 +9,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, ensure};
 use arc_swap::ArcSwap;
@@ -58,7 +58,8 @@ impl TlsConfig {
     ///
     /// Polling supports atomically relinked Kubernetes Secret volumes. A file
     /// set that fails to load is reported and the running configuration is
-    /// kept.
+    /// kept. This includes a replacement certificate chain outside its
+    /// validity period.
     pub fn with_reload_interval(mut self, interval: Duration) -> Self {
         self.reload_interval = Some(interval);
         self
@@ -70,13 +71,15 @@ impl TlsConfig {
 /// The ingress inserts one into every incoming request's extensions before
 /// the [`Router`](crate::host::http::Router) sees it, so a router can decide
 /// whether to honor routing information the caller supplied, such as a
-/// gateway-set header:
+/// gateway-set header. When a CA issues certificates to several identities,
+/// authorize the gateway identity before accepting its headers:
 ///
 /// ```rust,ignore
 /// let trusted = req
 ///     .extensions()
 ///     .get::<IngressPeer>()
-///     .is_some_and(|peer| peer.client_certificate().is_some());
+///     .and_then(IngressPeer::client_certificate)
+///     .is_some_and(|cert| cert == trusted_gateway_cert_der);
 /// ```
 #[derive(Debug, Clone)]
 pub struct IngressPeer {
@@ -144,7 +147,8 @@ impl IngressTls {
     pub(crate) async fn load(config: TlsConfig) -> Result<Arc<Self>> {
         crate::init_crypto();
         let files = read_files(&config).await?;
-        let acceptor = acceptor(&files, &config)?;
+        let chain = parse_certs(&files.cert, &config.cert_path, "certificate")?;
+        let acceptor = acceptor(&files, &config, chain)?;
         let tls = Arc::new(Self {
             current: ArcSwap::from_pointee(Loaded { files, acceptor }),
             config,
@@ -181,7 +185,15 @@ impl IngressTls {
         if read_files(&self.config).await? != files {
             return Ok(false);
         }
-        let acceptor = acceptor(&files, &self.config)?;
+        let chain = parse_certs(&files.cert, &self.config.cert_path, "certificate")?;
+        let (not_before, not_after) = super::client_identity::chain_validity(&chain)?;
+        let now = SystemTime::now();
+        ensure!(
+            now >= not_before,
+            "replacement certificate chain is not valid yet"
+        );
+        ensure!(now < not_after, "replacement certificate chain has expired");
+        let acceptor = acceptor(&files, &self.config, chain)?;
         self.current.store(Arc::new(Loaded { files, acceptor }));
         Ok(true)
     }
@@ -251,8 +263,11 @@ async fn read(path: &Path, label: &str) -> Result<Vec<u8>> {
         .with_context(|| format!("failed to read {label} file: {}", path.display()))
 }
 
-fn acceptor(files: &TlsFiles, config: &TlsConfig) -> Result<TlsAcceptor> {
-    let cert_chain = parse_certs(&files.cert, &config.cert_path, "certificate")?;
+fn acceptor(
+    files: &TlsFiles,
+    config: &TlsConfig,
+    cert_chain: Vec<CertificateDer<'static>>,
+) -> Result<TlsAcceptor> {
     let key = PrivateKeyDer::from_pem_slice(&files.key).with_context(|| {
         format!(
             "failed to parse private key file: {}",
@@ -343,11 +358,15 @@ pub(crate) mod test_pki {
         /// Write a fresh server certificate and key over the current ones,
         /// returning the new certificate.
         pub(crate) fn issue_server_cert(&self) -> CertificateDer<'static> {
+            self.write_server_cert(CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap())
+        }
+
+        pub(super) fn write_server_cert(
+            &self,
+            params: CertificateParams,
+        ) -> CertificateDer<'static> {
             let key = KeyPair::generate().unwrap();
-            let cert = CertificateParams::new(vec!["127.0.0.1".to_string()])
-                .unwrap()
-                .signed_by(&key, &self.ca)
-                .unwrap();
+            let cert = params.signed_by(&key, &self.ca).unwrap();
             std::fs::write(&self.cert_path, cert.pem()).unwrap();
             std::fs::write(&self.key_path, key.serialize_pem()).unwrap();
             cert.der().clone()
@@ -488,6 +507,28 @@ mod tests {
             rotated.to_vec(),
             "a broken file set keeps the running one"
         );
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_serving_when_the_replacement_is_expired_or_not_yet_valid() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pki = TestPki::new(dir.path());
+        let tls = IngressTls::load(TlsConfig::new(&pki.cert_path, &pki.key_path)).await?;
+        let (_, original) = handshake(&tls, pki.client_config(None)).await?;
+
+        let now = SystemTime::now();
+        let day = Duration::from_secs(86_400);
+        for (start, end) in [(now - 2 * day, now - day), (now + day, now + 2 * day)] {
+            let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])?;
+            params.not_before = start.into();
+            params.not_after = end.into();
+            pki.write_server_cert(params);
+
+            assert!(tls.reload().await.is_err());
+            let (_, served) = handshake(&tls, pki.client_config(None)).await?;
+            assert_eq!(served, original);
+        }
+        Ok(())
     }
 
     #[tokio::test]
