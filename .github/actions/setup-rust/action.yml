@@ -34,6 +34,12 @@ inputs:
     description: "Version of standalone wasm-component-ld to install"
     required: false
     default: "0.5.26"
+  cache:
+    description: >
+      Restore and save the Rust cache. Turn it off in privileged jobs, such as
+      publishing, so they never build from artifacts another workflow cached.
+    required: false
+    default: "true"
   cache-key:
     description: "Additional Rust cache key"
     required: false
@@ -130,6 +136,7 @@ runs:
           --no-self-update
 
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      if: ${{ inputs.cache == 'true' }}
       with:
         # Only save the cache on main pushes; PR runs restore but never save.
         # Tar+zstd of `target/` over the GHA cache API runs a very long time on

@@ -5,7 +5,7 @@ description = "The Wasm Shell (wash) for developing and publishing Wasm componen
 keywords = ["webassembly", "wasm", "component", "wash", "cli"]
 readme = "README.md"
 license = "Apache-2.0"
-repository = "https://github.com/wasmcloud/wasmCloud"
+repository = "https://github.com/wasmCloud/wasmCloud"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -113,6 +113,8 @@ tikv-jemallocator = { workspace = true, optional = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
+# `cargo binstall wash` downloads the release binary. Releases are tagged
+# vX.Y.Z and attach bare `wash-<target>` binaries, including on Windows.
 [package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/{name}-v{version}/wash-{ target }{ binary-ext }"
+pkg-url = "{ repo }/releases/download/v{ version }/wash-{ target }"
 pkg-fmt = "bin"

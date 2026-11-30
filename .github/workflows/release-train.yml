@@ -298,7 +298,8 @@ jobs:
           echo "STAGE=crates-dryrun" >> "${GITHUB_ENV}"
           # Packaging both in one call verifies wash against the packaged
           # wash-runtime, which is not on crates.io yet at this version.
-          cargo publish --dry-run --allow-dirty -p wash-runtime -p wash
+          # --locked matches the real publish in wash-runtime.yml.
+          cargo publish --dry-run --allow-dirty --locked -p wash-runtime -p wash
 
       - name: Create release branch and commit
         env:

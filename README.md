@@ -83,6 +83,10 @@ winget install wasmCloud.wash
 cargo install --locked wash
 ```
 
+This builds from source.
+Versions of `wash` on crates.io below 2.0 are the previous CLI;
+`wash --version` should report 2.x.
+
 **From source:**
 
 ```bash
