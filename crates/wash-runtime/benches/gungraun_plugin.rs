@@ -41,12 +41,16 @@
 //! on the Linux bench host, not on a Mac laptop:
 //!
 //! ```text
-//! cargo install gungraun-runner --version 0.19.1
+//! cargo install gungraun-runner --version 0.20.0
 //! cargo bench -p wash-runtime --features host-component-plugins \
 //!   --bench gungraun_plugin
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[cfg(feature = "host-component-plugins")]
+#[path = "common/instructions.rs"]
+mod instructions;
 
 #[cfg(not(feature = "host-component-plugins"))]
 fn main() {
@@ -394,17 +398,19 @@ fn drop_warm(warm: Warm) {
 #[bench::future(args = (Call::Future), setup = setup_host, teardown = drop_warm)]
 #[bench::reentrant(args = (Call::Reentrant), setup = setup_host, teardown = drop_warm)]
 fn capability_call(warm: Warm) -> Warm {
-    let url = format!("http://{}{}", warm.addr, warm.call.path());
-    warm.rt.block_on(async {
-        let resp = warm
-            .client
-            .get(&url)
-            .header("HOST", warm.call.host_header())
-            .send()
-            .await
-            .unwrap();
-        assert!(resp.status().is_success(), "non-2xx: {}", resp.status());
-        let _ = black_box(resp.bytes().await.unwrap());
+    instructions::measure(|| {
+        let url = format!("http://{}{}", warm.addr, warm.call.path());
+        warm.rt.block_on(async {
+            let resp = warm
+                .client
+                .get(&url)
+                .header("HOST", warm.call.host_header())
+                .send()
+                .await
+                .unwrap();
+            assert!(resp.status().is_success(), "non-2xx: {}", resp.status());
+            let _ = black_box(resp.bytes().await.unwrap());
+        })
     });
     warm
 }
@@ -495,13 +501,15 @@ fn lifecycle_bind(lc: Lifecycle) -> Lifecycle {
             workload,
             interfaces,
         } = &lc;
-        rt.block_on(async {
-            black_box(
-                plugin
-                    .on_workload_bind(workload, WitInterfaces::new(interfaces))
-                    .await,
-            )
-            .expect("bind failed");
+        instructions::measure(|| {
+            rt.block_on(async {
+                black_box(
+                    plugin
+                        .on_workload_bind(workload, WitInterfaces::new(interfaces))
+                        .await,
+                )
+                .expect("bind failed");
+            })
         });
     }
     lc
@@ -519,13 +527,15 @@ fn lifecycle_unbind(lc: Lifecycle) -> Lifecycle {
             interfaces,
             ..
         } = &lc;
-        rt.block_on(async {
-            black_box(
-                plugin
-                    .on_workload_unbind(LIFECYCLE_WORKLOAD_ID, WitInterfaces::new(interfaces))
-                    .await,
-            )
-            .expect("unbind failed");
+        instructions::measure(|| {
+            rt.block_on(async {
+                black_box(
+                    plugin
+                        .on_workload_unbind(LIFECYCLE_WORKLOAD_ID, WitInterfaces::new(interfaces))
+                        .await,
+                )
+                .expect("unbind failed");
+            })
         });
     }
     lc
@@ -577,8 +587,10 @@ fn drop_stopped(stopped: Stopped) {
 fn plugin_start(stopped: Stopped) -> Stopped {
     {
         let Stopped { rt, plugin } = &stopped;
-        rt.block_on(async {
-            black_box(plugin.start().await).expect("plugin start failed");
+        instructions::measure(|| {
+            rt.block_on(async {
+                black_box(plugin.start().await).expect("plugin start failed");
+            })
         });
     }
     stopped
@@ -591,4 +603,4 @@ library_benchmark_group!(
 );
 
 #[cfg(feature = "host-component-plugins")]
-main!(library_benchmark_groups = plugin);
+main!(config = instructions::config(); library_benchmark_groups = plugin);

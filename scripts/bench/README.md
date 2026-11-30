@@ -791,6 +791,11 @@ against its baseline rather than read its absolute numbers, use **bench-compare*
 | `ids`               | criterion     | wall-clock (ns / IDs/s)            | runtime UUID minting (`wash_runtime::ids::now_v7`): a tight loop at 1, 2, 4 and all-cores threads, and one ID per millisecond tick, the rate most host threads mint at |
 | `gungraun_plugin`   | gungraun      | CPU instruction count (cachegrind) | host component plugin: the cross-store capability hop, and the plugin's `on-workload-bind` contribution separated from component instantiation. Both are far below what a wall-clock harness can resolve, which is why this is an instruction-count bench rather than a criterion one. Needs `--features host-component-plugins` (added by `run-bench.sh`) plus valgrind — no Apple Silicon support, so it runs on the bench host only |
 
+Instruction benchmarks use explicit process-wide instrumentation windows,
+including request work on existing Tokio worker threads and excluding setup and teardown.
+Profiles collected with the earlier function-name toggles can omit request work
+and must not be compared with the corrected instruction counts.
+
 The repository Actions policy restricts dispatch to the maintainer teams and
 release account. The single runner serializes dispatched measurements.
 

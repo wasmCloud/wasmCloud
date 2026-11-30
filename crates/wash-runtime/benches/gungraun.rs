@@ -19,13 +19,15 @@
 //! Requires the `gungraun-runner` binary on `PATH` and `valgrind`
 //! installed:
 //! ```text
-//! cargo install gungraun-runner --version 0.19.1
+//! cargo install gungraun-runner --version 0.20.0
 //! cargo bench -p wash-runtime --bench gungraun
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
+#[path = "common/instructions.rs"]
+mod instructions;
 
 use std::{collections::HashMap, hint::black_box, sync::Arc};
 
@@ -147,16 +149,18 @@ fn drop_warm(warm: Warm) {
 #[bench::p2(args = (Flavor::P2), setup = setup_warm, teardown = drop_warm)]
 #[bench::p3(args = (Flavor::P3), setup = setup_warm, teardown = drop_warm)]
 fn hot_invocation(warm: Warm) -> Warm {
-    warm.rt.block_on(async {
-        let resp = warm
-            .client
-            .get(format!("http://{}/", warm.addr))
-            .header("HOST", warm.host_header)
-            .send()
-            .await
-            .unwrap();
-        assert!(resp.status().is_success(), "non-2xx: {}", resp.status());
-        let _ = black_box(resp.bytes().await.unwrap());
+    instructions::measure(|| {
+        warm.rt.block_on(async {
+            let resp = warm
+                .client
+                .get(format!("http://{}/", warm.addr))
+                .header("HOST", warm.host_header)
+                .send()
+                .await
+                .unwrap();
+            assert!(resp.status().is_success(), "non-2xx: {}", resp.status());
+            let _ = black_box(resp.bytes().await.unwrap());
+        })
     });
     warm
 }
@@ -169,7 +173,7 @@ fn hot_invocation(warm: Warm) -> Warm {
 #[bench::p2(args = (Flavor::P2), teardown = drop_warm)]
 #[bench::p3(args = (Flavor::P3), teardown = drop_warm)]
 fn cold_invocation(flavor: Flavor) -> Warm {
-    setup_warm(flavor)
+    instructions::measure(|| setup_warm(flavor))
 }
 
 /// Warm service (plus optional routed backend) bundled with the runtime that
@@ -258,11 +262,13 @@ fn shutdown_service(warm: WarmService) {
 #[library_benchmark]
 #[bench::direct(args = (None), setup = setup_service, teardown = shutdown_service)]
 fn hot_service(warm: WarmService) -> WarmService {
-    warm.rt.block_on(async {
-        let body = service_request(&warm.client, warm.service.addr, None)
-            .await
-            .unwrap();
-        let _ = black_box(body);
+    instructions::measure(|| {
+        warm.rt.block_on(async {
+            let body = service_request(&warm.client, warm.service.addr, None)
+                .await
+                .unwrap();
+            let _ = black_box(body);
+        })
     });
     warm
 }
@@ -273,12 +279,14 @@ fn hot_service(warm: WarmService) -> WarmService {
 #[bench::p2(args = (Some(Flavor::P2)), setup = setup_service, teardown = shutdown_service)]
 #[bench::p3(args = (Some(Flavor::P3)), setup = setup_service, teardown = shutdown_service)]
 fn service_to_component(warm: WarmService) -> WarmService {
-    let backend_addr = warm.backend.as_ref().map(|b| b.addr);
-    warm.rt.block_on(async {
-        let body = service_request(&warm.client, warm.service.addr, backend_addr)
-            .await
-            .unwrap();
-        let _ = black_box(body);
+    instructions::measure(|| {
+        let backend_addr = warm.backend.as_ref().map(|backend| backend.addr);
+        warm.rt.block_on(async {
+            let body = service_request(&warm.client, warm.service.addr, backend_addr)
+                .await
+                .unwrap();
+            let _ = black_box(body);
+        })
     });
     warm
 }
@@ -289,7 +297,7 @@ fn service_to_component(warm: WarmService) -> WarmService {
 #[library_benchmark]
 #[bench::direct(args = (None), teardown = shutdown_service)]
 fn cold_service(backend: Option<Flavor>) -> WarmService {
-    start_service(backend)
+    instructions::measure(|| start_service(backend))
 }
 
 library_benchmark_group!(
@@ -302,4 +310,4 @@ library_benchmark_group!(
     benchmarks = hot_service, service_to_component, cold_service
 );
 
-main!(library_benchmark_groups = http, service);
+main!(config = instructions::config(); library_benchmark_groups = http, service);
