@@ -6210,9 +6210,13 @@ mod tests {
         .unwrap();
 
         let request = with_placeholder(build_request(&format!("https://127.0.0.1:{port}/")));
-        let (response, _) = send_from_component(&server, request, &[AllowedHost::Any])
-            .await
-            .expect("the private CA is the host's own root here");
+        let (response, _) = send_from_component(
+            &server,
+            request,
+            &[format!("https://127.0.0.1:{port}").parse().unwrap()],
+        )
+        .await
+        .expect("the private CA is the host's own root here");
         assert_eq!(response.status(), 200);
         let _ = response.into_body().collect().await;
 
@@ -6523,10 +6527,13 @@ mod tests {
         };
 
         for authorization in [true, false] {
-            let (response, _) =
-                send_from_component(&server, grpc(authorization), &[AllowedHost::Any])
-                    .await
-                    .expect("the spy's client trusts the server");
+            let (response, _) = send_from_component(
+                &server,
+                grpc(authorization),
+                &[format!("https://127.0.0.1:{port}").parse().unwrap()],
+            )
+            .await
+            .expect("the spy's client trusts the server");
             assert_eq!(response.status(), 200);
             let _ = response.into_body().collect().await;
         }
