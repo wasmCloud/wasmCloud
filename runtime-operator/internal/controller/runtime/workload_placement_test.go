@@ -532,11 +532,11 @@ func TestPlacementRecordsOwnerOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ownedFixtureWithUID(t, r, workload, "recreated-uid")
+	replacement, _ := ownedFixtureWithUID(t, r, workload, "recreated-uid")
 	if err := place(t.Context(), r, workload); !errors.Is(err, condition.ErrSkipReconciliation()) {
 		t.Fatalf("re-placing for a recreated deployment returned %v", err)
 	}
-	if got := sentOwner(t, bus).GetUid(); got != "recreated-uid" || workload.Status.Owner.UID != "recreated-uid" {
+	if got := sentOwner(t, bus).GetUid(); got != string(replacement.UID) || workload.Status.Owner.UID != replacement.UID {
 		t.Fatalf("re-placement for a recreated deployment sent uid %q, recorded %+v", got, workload.Status.Owner)
 	}
 }
@@ -607,7 +607,7 @@ func TestARecordedSetWakesItsUnplacedReplicas(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(newScaleTestScheme(t)).
 		WithIndex(&runtimev1alpha1.Workload{}, workloadReplicaSetOwnerIndex, replicaSetOwnerIndexValue(gvk)).
-		WithObjects(replica("waiting", "new", false), replica("running", "new", true), replica("previous-waiting", "previous", false), replica("other", "unrelated", false)).
+		WithObjects(replica("waiting", testReplicaSetName, false), replica("running", testReplicaSetName, true), replica("previous-waiting", "previous", false), replica("other", "unrelated", false)).
 		WithStatusSubresource(&runtimev1alpha1.Workload{}).Build()
 	r := &WorkloadReconciler{Client: c}
 
@@ -615,7 +615,7 @@ func TestARecordedSetWakesItsUnplacedReplicas(t *testing.T) {
 	before.Status.CurrentReplicaSet = &runtimev1alpha1.WorkloadReplicaSetReference{Name: "previous", UID: "previous"}
 	after := before.DeepCopy()
 	after.Status.PreviousReplicaSet = after.Status.CurrentReplicaSet
-	after.Status.CurrentReplicaSet = &runtimev1alpha1.WorkloadReplicaSetReference{Name: "new", UID: "new"}
+	after.Status.CurrentReplicaSet = &runtimev1alpha1.WorkloadReplicaSetReference{Name: testReplicaSetName, UID: testReplicaSetName}
 
 	if recordedSetsChanged.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: before.DeepCopy()}) {
 		t.Error("a status that records the same sets woke replicas")

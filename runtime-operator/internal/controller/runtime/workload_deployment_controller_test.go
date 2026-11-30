@@ -694,7 +694,7 @@ func TestSyncCompletesASetRecordedByNameOnly(t *testing.T) {
 	}{
 		{name: "own template", filled: true},
 		{name: "edited labels", edit: func(rs *runtimev1alpha1.WorkloadReplicaSet) {
-			rs.Spec.Template.Labels = map[string]string{"edited": "true"}
+			rs.Spec.Template.Labels = map[string]string{"template": "edited"}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
