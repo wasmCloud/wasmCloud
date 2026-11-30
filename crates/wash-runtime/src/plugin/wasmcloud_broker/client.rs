@@ -224,7 +224,14 @@ impl ClientBinding {
             }
         };
         let mut value = value.ok_or(DeniedReason::CredentialUnavailable)?;
-        let scrub = Substituted::presented(&[value.as_bytes(), &secret], REDACTED);
+        let scrub = Substituted::presented(
+            &[
+                value.as_bytes(),
+                &secret,
+                proof.as_ref().map_or(&[][..], HeaderValue::as_bytes),
+            ],
+            REDACTED,
+        );
         value.set_sensitive(true);
         let headers = request.headers_mut();
         headers.insert(name, value);
@@ -1125,8 +1132,12 @@ mod tests {
         let mut req = http::Request::put("https://api.example.com/v1/items/7?x=1")
             .body(())
             .unwrap();
-        binding.present(&mut req).unwrap();
+        let scrub = binding.present(&mut req).unwrap();
         assert_eq!(req.headers()[header::AUTHORIZATION], "DPoP bound-token");
+        let mut echoed = http::HeaderMap::new();
+        echoed.insert("x-echo-proof", req.headers()[DPOP].clone());
+        scrub.revert(&mut echoed);
+        assert_eq!(echoed["x-echo-proof"], "[redacted]");
         let proof = req.headers()[DPOP].to_str().unwrap().to_string();
         let claims: serde_json::Value =
             serde_json::from_slice(&B64.decode(proof.split('.').nth(1).unwrap()).unwrap()).unwrap();
