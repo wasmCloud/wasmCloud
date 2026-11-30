@@ -5735,6 +5735,7 @@ mod tests {
                     (export "wasi:cli/run@0.2.0" (instance $run)))"#,
             ))?);
             let input = crate::types::Workload {
+                owner: None,
                 name: "shared-linker".into(),
                 namespace: "test".into(),
                 annotations: Default::default(),

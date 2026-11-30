@@ -894,6 +894,7 @@ async fn a_stop_removes_scratch_its_own_handles_held_open() -> anyhow::Result<()
         .workload_start(crate::types::WorkloadStartRequest {
             workload_id: "held-open".to_string(),
             workload: crate::types::Workload {
+                owner: None,
                 namespace: "test".to_string(),
                 name: "held-open".to_string(),
                 annotations: HashMap::new(),
