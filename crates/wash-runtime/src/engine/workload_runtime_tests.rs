@@ -694,7 +694,7 @@ impl SlowRemoval {
     }
 }
 
-async fn gone(dir: &std::path::Path) -> bool {
+pub(crate) async fn gone(dir: &std::path::Path) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while dir.exists() {
         if tokio::time::Instant::now() > deadline {

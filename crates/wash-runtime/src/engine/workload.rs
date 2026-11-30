@@ -9536,4 +9536,4 @@ mod contract_tests;
 #[allow(clippy::unwrap_used)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "workload_runtime_tests.rs"]
-mod runtime_tests;
+pub(super) mod runtime_tests;

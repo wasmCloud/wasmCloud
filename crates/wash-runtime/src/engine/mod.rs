@@ -3456,6 +3456,7 @@ mod tests {
                 .count()
         };
         let before = scratch_files();
+        let existing = walkdir(root.path());
         let Ok(workload) = engine
             .initialize_workload(
                 "w",
@@ -3467,7 +3468,14 @@ mod tests {
         };
         // One workload directory holding a directory per volume.
         assert_eq!(scratch_files(), before + 3);
+        let workload_dir = walkdir(root.path())
+            .into_iter()
+            .filter(|p| !existing.contains(p))
+            .min_by_key(|p| p.components().count())
+            .expect("the workload should have a scratch directory");
         drop(workload);
+        // The drop removes the scratch on the blocking pool.
+        assert!(super::workload::runtime_tests::gone(&workload_dir).await);
         assert_eq!(scratch_files(), before);
     }
 
