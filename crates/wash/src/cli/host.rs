@@ -2905,8 +2905,6 @@ mod tests {
     }
 }
 
-/// `--ip-name-lookup-grant-lifetime` from a flag or environment value, reading a
-/// blank one as unset.
 fn parse_tls_reload_interval(raw: &str) -> Result<Duration, String> {
     match wash_runtime::duration::parse_duration(raw) {
         Ok(interval) if interval.is_zero() => Err("must be greater than zero".to_string()),
@@ -2915,6 +2913,8 @@ fn parse_tls_reload_interval(raw: &str) -> Result<Duration, String> {
     }
 }
 
+/// `--ip-name-lookup-grant-lifetime` from a flag or environment value, reading a
+/// blank one as unset.
 fn parse_ip_name_lookup_grant_lifetime(raw: &str) -> Result<Option<Duration>, String> {
     if raw.trim().is_empty() {
         return Ok(None);

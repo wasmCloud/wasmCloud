@@ -223,7 +223,11 @@ async fn dev_reports_startup_failures() -> Result<()> {
         ),
         (
             json!({ "tls_cert_path": "missing.pem", "tls_key_path": "missing.key" }),
-            "TLS certificate file",
+            "failed to read certificate file",
+        ),
+        (
+            json!({ "tls_reload_interval": "30s" }),
+            "dev.tls_reload_interval requires dev.tls_cert_path",
         ),
         (
             json!({ "http_client_ca_paths": ["missing-ca.pem"] }),
