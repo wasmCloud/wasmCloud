@@ -22,7 +22,6 @@ use std::sync::atomic::AtomicBool;
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    path::Path,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -38,7 +37,7 @@ use crate::{
 use url::Url;
 
 use crate::{engine::workload::ResolvedWorkload, observability::GuestMeter};
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use http_body_util::BodyExt;
 use hyper::client::conn::http2;
 use hyper_util::{
@@ -63,10 +62,10 @@ use wasmtime_wasi_http::{
     p2::bindings::{ProxyPre, http::types::Scheme},
 };
 
-use rustls::ServerConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::sync::{RwLock, Semaphore, mpsc};
-use tokio_rustls::TlsAcceptor;
+
+use crate::host::ingress_tls::IngressTls;
+pub use crate::host::ingress_tls::{IngressPeer, TlsConfig};
 
 /// Validates a hostname according to RFC 1123.
 fn is_valid_hostname(host: &str) -> bool {
@@ -462,6 +461,12 @@ pub trait Router: Send + Sync + 'static {
     ) -> anyhow::Result<()>;
 
     /// Pick a workload ID based on the incoming request.
+    ///
+    /// The request's extensions carry the [`IngressPeer`] it arrived from.
+    /// Headers are whatever the caller sent, so a router that routes on a
+    /// header set by a gateway should honor it only from a peer it trusts,
+    /// such as one presenting a client certificate verified against
+    /// [`TlsConfig::with_ca`].
     ///
     /// On failure, the returned [`RouteError`] determines the HTTP status
     /// code surfaced to the client (see [`RouteError::status`]).
@@ -1949,7 +1954,7 @@ pub struct Ingress<T: Router, O: OutgoingHandler = DefaultOutgoingHandler> {
     /// Workloads whose long-lived trigger service serves messaging ingress directly.
     messaging_handlers: MessagingHandlers,
     shutdown_tx: Arc<RwLock<Option<mpsc::Sender<()>>>>,
-    tls_acceptor: Option<TlsAcceptor>,
+    tls: Option<Arc<IngressTls>>,
     listener: Arc<tokio::sync::Mutex<Option<TcpListener>>>,
     /// Ceiling on the TCP connections this ingress holds at once, and the
     /// permits enforcing it. Sized from the process's descriptor budget unless
@@ -1979,32 +1984,6 @@ pub struct Ingress<T: Router, O: OutgoingHandler = DefaultOutgoingHandler> {
 impl<T: Router, O: OutgoingHandler> std::fmt::Debug for Ingress<T, O> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Ingress").field("addr", &self.addr).finish()
-    }
-}
-
-/// TLS configuration for [`IngressBuilder::tls`] / [`Ingress::new_with_tls`].
-#[derive(Debug, Clone)]
-pub struct TlsConfig {
-    cert_path: std::path::PathBuf,
-    key_path: std::path::PathBuf,
-    ca_path: Option<std::path::PathBuf>,
-}
-
-impl TlsConfig {
-    pub fn new(
-        cert_path: impl Into<std::path::PathBuf>,
-        key_path: impl Into<std::path::PathBuf>,
-    ) -> Self {
-        Self {
-            cert_path: cert_path.into(),
-            key_path: key_path.into(),
-            ca_path: None,
-        }
-    }
-
-    pub fn with_ca(mut self, ca_path: impl Into<std::path::PathBuf>) -> Self {
-        self.ca_path = Some(ca_path.into());
-        self
     }
 }
 
@@ -2135,12 +2114,8 @@ impl<T: Router, O: OutgoingHandler> IngressBuilder<T, O> {
     /// Bind to the address and build the [`Ingress`].
     pub async fn build(self) -> anyhow::Result<Ingress<T, O>> {
         crate::init_crypto();
-        let tls_acceptor = match &self.tls {
-            Some(tls) => {
-                let config =
-                    load_tls_config(&tls.cert_path, &tls.key_path, tls.ca_path.as_deref()).await?;
-                Some(TlsAcceptor::from(Arc::new(config)))
-            }
+        let tls = match self.tls {
+            Some(config) => Some(IngressTls::load(config).await?),
             None => None,
         };
 
@@ -2158,7 +2133,7 @@ impl<T: Router, O: OutgoingHandler> IngressBuilder<T, O> {
             service_handlers: Arc::default(),
             messaging_handlers: Arc::default(),
             shutdown_tx: Arc::new(RwLock::new(None)),
-            tls_acceptor,
+            tls,
             listener: Arc::new(tokio::sync::Mutex::new(Some(listener))),
             connections: ConnectionLimit::new(max_connections),
             meters: RwLock::new(Meters::new(MeterKind::Off)),
@@ -2822,7 +2797,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
         let shutdown_tx_clone = self.shutdown_tx.clone();
         let workload_handles = self.workload_handles.clone();
         let service_handlers = self.service_handlers.clone();
-        let tls_acceptor = self.tls_acceptor.clone();
+        let tls = self.tls.clone();
 
         // Store the shutdown sender
         *shutdown_tx_clone.write().await = Some(shutdown_tx);
@@ -2833,11 +2808,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
             .await
             .take()
             .context("HTTP server listener already consumed")?;
-        let protocol = if self.tls_acceptor.is_some() {
-            "HTTPS"
-        } else {
-            "HTTP"
-        };
+        let protocol = if self.tls.is_some() { "HTTPS" } else { "HTTP" };
         info!(addr = ?addr, protocol = protocol, "{protocol} server listening");
         // Start the HTTP server, any incoming requests call Host::handle and then it's routed
         // to the workload based on host header.
@@ -2852,7 +2823,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                 workload_handles,
                 service_handlers,
                 &mut shutdown_rx,
-                tls_acceptor,
+                tls,
                 guest_meter,
                 connections,
             )
@@ -3415,7 +3386,7 @@ async fn run_http_server<T: Router>(
     workload_handles: WorkloadHandles,
     service_handlers: ServiceHandlers,
     shutdown_rx: &mut mpsc::Receiver<()>,
-    tls_acceptor: Option<TlsAcceptor>,
+    tls: Option<Arc<IngressTls>>,
     guest_meter: GuestMeter,
     connections: ConnectionLimit,
 ) -> anyhow::Result<()> {
@@ -3466,7 +3437,9 @@ async fn run_http_server<T: Router>(
 
                         let handles_clone = workload_handles.clone();
                         let service_handlers_clone = service_handlers.clone();
-                        let tls_acceptor_clone = tls_acceptor.clone();
+                        // The configuration current at accept time; a reload
+                        // applies to connections accepted after it.
+                        let tls_acceptor = tls.as_ref().map(|tls| tls.acceptor());
                         let handler_clone = handler.clone();
                         let guest_meter = guest_meter.clone();
                         // What a guest is told it was reached over: this
@@ -3482,7 +3455,11 @@ async fn run_http_server<T: Router>(
                             let _slot = slot;
                             let requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
                             let first_request = Arc::clone(&requested);
-                            let service = hyper::service::service_fn(move |req| {
+                            // Built once the peer is known, which for TLS is
+                            // after the handshake. Every request carries it, so
+                            // a router can tell an authenticated caller apart.
+                            let service = move |peer: IngressPeer| hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                                req.extensions_mut().insert(peer.clone());
                                 first_request.store(true, std::sync::atomic::Ordering::Relaxed);
                                 let handles = handles_clone.clone();
                                 let service_handlers = service_handlers_clone.clone();
@@ -3518,7 +3495,7 @@ async fn run_http_server<T: Router>(
                                 .keep_alive_interval(Some(Duration::from_secs(20)));
 
                             let serve = async {
-                            if let Some(acceptor) = tls_acceptor_clone {
+                            if let Some(acceptor) = tls_acceptor {
                                 // Handle HTTPS connection. Bounded, because a
                                 // handshake nobody finishes holds a connection
                                 // slot that no request will ever release.
@@ -3532,19 +3509,26 @@ async fn run_http_server<T: Router>(
                                         Ok(())
                                     }
                                     Ok(Ok(tls_stream)) => {
+                                        let peer = IngressPeer::new(
+                                            client_addr,
+                                            tls_stream.get_ref().1.peer_certificates().and_then(|chain| chain.first()),
+                                        );
                                         builder
-                                            .serve_connection_with_upgrades(TokioIo::new(tls_stream), service)
+                                            .serve_connection_with_upgrades(TokioIo::new(tls_stream), service(peer))
                                             .await
                                     }
                                     Ok(Err(e)) => {
-                                        error!(addr = ?client_addr, err = ?e, "TLS handshake failed");
+                                        // A peer's failure, not the host's: with a
+                                        // CA configured, any client without a
+                                        // valid certificate ends up here.
+                                        debug!(addr = ?client_addr, err = ?e, "TLS handshake failed");
                                         Ok(())
                                     }
                                 }
                             } else {
                                 // Handle HTTP/h2c connection
                                 builder
-                                    .serve_connection_with_upgrades(TokioIo::new(client), service)
+                                    .serve_connection_with_upgrades(TokioIo::new(client), service(IngressPeer::new(client_addr, None)))
                                     .await
                             }
                             };
@@ -4268,73 +4252,6 @@ pub async fn handle_component_request(
     }
 }
 
-/// Load TLS configuration from certificate and key files
-/// Extracted from wash dev command for reuse in HTTP server plugin
-async fn load_tls_config(
-    cert_path: &Path,
-    key_path: &Path,
-    ca_path: Option<&Path>,
-) -> anyhow::Result<ServerConfig> {
-    // Load certificate chain
-    let cert_data = tokio::fs::read(cert_path).await.context(format!(
-        "Failed to read certificate file: {}",
-        cert_path.display()
-    ))?;
-    let cert_chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_data)
-        .collect::<Result<Vec<_>, _>>()
-        .context(format!(
-            "Failed to parse certificate file: {}",
-            cert_path.display()
-        ))?;
-
-    ensure!(
-        !cert_chain.is_empty(),
-        "No certificates found in file: {}",
-        cert_path.display()
-    );
-
-    // Load private key
-    let key_data = tokio::fs::read(key_path).await.context(format!(
-        "Failed to read private key file: {}",
-        key_path.display()
-    ))?;
-    let key = PrivateKeyDer::from_pem_slice(&key_data).context(format!(
-        "Failed to parse private key file: {}",
-        key_path.display()
-    ))?;
-
-    // Create rustls server config
-    let mut config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)
-        .context("failed to create TLS configuration")?;
-
-    // Advertise both h2 and http/1.1 via ALPN
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-
-    // If CA is provided, configure client certificate verification
-    if let Some(ca_path) = ca_path {
-        let ca_data = tokio::fs::read(ca_path)
-            .await
-            .context(format!("failed to read CA file: {}", ca_path.display()))?;
-        let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&ca_data)
-            .collect::<Result<Vec<_>, _>>()
-            .context(format!("failed to parse CA file: {}", ca_path.display()))?;
-
-        ensure!(
-            !ca_certs.is_empty(),
-            "No CA certificates found in file: {}",
-            ca_path.display()
-        );
-
-        // Note: Client certificate verification configuration would go here
-        // For now, we'll keep it simple without client cert verification
-        debug!("CA certificate loaded, but client certificate verification not yet implemented");
-    }
-
-    Ok(config)
-}
-
 /// Checks whether an outgoing request is permitted by the `allowed_hosts`
 /// policy.
 ///
@@ -4899,12 +4816,12 @@ mod tests {
             rustls::pki_types::PrivateKeyDer::try_from(certified_key.signing_key.serialize_der())
                 .unwrap();
 
-        let mut server_config = ServerConfig::builder()
+        let mut server_config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], key_der)
             .unwrap();
         server_config.alpn_protocols = vec![b"h2".to_vec()];
-        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -5517,6 +5434,138 @@ mod tests {
         ) -> Result<String, RouteError> {
             Err(RouteError::MissingHost)
         }
+    }
+
+    /// A router that records the [`IngressPeer`] of every request it routes,
+    /// then refuses it.
+    #[derive(Clone, Default)]
+    struct PeerSpyRouter {
+        seen: Arc<std::sync::Mutex<Vec<Option<IngressPeer>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Router for PeerSpyRouter {
+        async fn on_workload_resolved(
+            &self,
+            _resolved_handle: &ResolvedWorkload,
+            _component_id: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn on_workload_unbind(&self, _workload_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn allow_outgoing_request(
+            &self,
+            _workload_id: &str,
+            _request: &hyper::Request<WasiBody>,
+            _options: Option<RequestOptions>,
+            _allowed_hosts: &[AllowedHost],
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn route_incoming_request(
+            &self,
+            req: &hyper::Request<hyper::body::Incoming>,
+        ) -> Result<String, RouteError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(req.extensions().get::<IngressPeer>().cloned());
+            Err(RouteError::MissingHost)
+        }
+    }
+
+    /// Send one HTTP/1.1 `GET /` to `addr`, over TLS when `tls` is given.
+    async fn send_get(
+        addr: SocketAddr,
+        tls: Option<Arc<rustls::ClientConfig>>,
+    ) -> anyhow::Result<hyper::StatusCode> {
+        let request = || {
+            hyper::Request::get("/")
+                .header(hyper::header::HOST, "example.test")
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .unwrap()
+        };
+        let stream = TcpStream::connect(addr).await?;
+        let response = match tls {
+            Some(config) => {
+                let stream = tokio_rustls::TlsConnector::from(config)
+                    .connect(
+                        crate::host::ingress_tls::test_pki::TestPki::server_name(),
+                        stream,
+                    )
+                    .await?;
+                let (mut sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+                tokio::spawn(conn);
+                sender.send_request(request()).await?
+            }
+            None => {
+                let (mut sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+                tokio::spawn(conn);
+                sender.send_request(request()).await?
+            }
+        };
+        Ok(response.status())
+    }
+
+    /// With a CA configured, only a client holding a certificate from it gets
+    /// a request through, and the router sees that verified certificate.
+    #[tokio::test]
+    async fn a_router_sees_the_verified_client_certificate() {
+        use crate::host::ingress_tls::test_pki::TestPki;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pki = TestPki::new(dir.path());
+        let router = PeerSpyRouter::default();
+        let ingress = Ingress::builder(router.clone(), "127.0.0.1:0".parse().unwrap())
+            .tls(TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path))
+            .build()
+            .await
+            .unwrap();
+        ingress.start().await.unwrap();
+
+        send_get(ingress.addr(), Some(pki.client_config(Some(&pki))))
+            .await
+            .unwrap();
+        assert!(
+            send_get(ingress.addr(), Some(pki.client_config(None)))
+                .await
+                .is_err(),
+            "a client without a certificate must not get a request through"
+        );
+
+        let seen = router.seen.lock().unwrap().clone();
+        let [Some(peer)] = seen.as_slice() else {
+            panic!("expected exactly one routed request with a peer, got {seen:?}");
+        };
+        assert_eq!(peer.client_certificate(), Some(pki.client_cert.as_ref()));
+        assert!(peer.addr().ip().is_loopback());
+    }
+
+    /// A plain HTTP request still carries its peer, with no certificate.
+    #[tokio::test]
+    async fn a_plain_http_peer_has_no_client_certificate() {
+        let router = PeerSpyRouter::default();
+        let ingress = Ingress::builder(router.clone(), "127.0.0.1:0".parse().unwrap())
+            .build()
+            .await
+            .unwrap();
+        ingress.start().await.unwrap();
+
+        send_get(ingress.addr(), None).await.unwrap();
+
+        let seen = router.seen.lock().unwrap().clone();
+        let [Some(peer)] = seen.as_slice() else {
+            panic!("expected exactly one routed request with a peer, got {seen:?}");
+        };
+        assert_eq!(peer.client_certificate(), None);
+        assert!(peer.addr().ip().is_loopback());
     }
 
     /// Records the workloads whose egress state it was told to drop.
