@@ -4,7 +4,7 @@
   "author": "https://github.com/wasmCloud/wasmCloud/blob/main/SECURITY.md#security-team-membership",
   "role": "Document Creator",
   "timestamp": "2026-11-05T17:15:37Z",
-  "version": 5,
+  "version": 6,
   "statements": [
     {
       "vulnerability": {
@@ -299,7 +299,107 @@
       ],
       "status": "fixed",
       "status_notes": "Fixed in v2.12.2 by a dependency update; the v2.12.2 Cargo.lock has zstd-safe@7.4.0. The v2.12.1 release assets keep the earlier assessment."
+    },
+    {
+      "vulnerability": {
+        "@id": "https://rustsec.org/advisories/RUSTSEC-2026-0620.html",
+        "name": "RUSTSEC-2026-0620"
+      },
+      "products": [
+        {
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.12.3?file_name=wash-x86_64-unknown-linux-gnu",
+          "subcomponents": [
+            {
+              "@id": "pkg:cargo/curve25519-dalek@4.1.3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.12.3?file_name=wash-aarch64-unknown-linux-gnu",
+          "subcomponents": [
+            {
+              "@id": "pkg:cargo/curve25519-dalek@4.1.3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.12.3?file_name=wash-s390x-unknown-linux-gnu",
+          "subcomponents": [
+            {
+              "@id": "pkg:cargo/curve25519-dalek@4.1.3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.12.3?file_name=wash-x86_64-unknown-linux-musl",
+          "subcomponents": [
+            {
+              "@id": "pkg:cargo/curve25519-dalek@4.1.3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.12.3?file_name=wash-aarch64-unknown-linux-musl",
+          "subcomponents": [
+            {
+              "@id": "pkg:cargo/curve25519-dalek@4.1.3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.12.3?file_name=wash-x86_64-apple-darwin",
+          "subcomponents": [
+            {
+              "@id": "pkg:cargo/curve25519-dalek@4.1.3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.12.3?file_name=wash-aarch64-apple-darwin",
+          "subcomponents": [
+            {
+              "@id": "pkg:cargo/curve25519-dalek@4.1.3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.12.3?file_name=wash-x86_64-pc-windows-msvc",
+          "subcomponents": [
+            {
+              "@id": "pkg:cargo/curve25519-dalek@4.1.3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.12.3?file_name=wash-x86_64-pc-windows-msvc.zip",
+          "subcomponents": [
+            {
+              "@id": "pkg:cargo/curve25519-dalek@4.1.3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/wash@2.12.3?repository_url=ghcr.io%2Fwasmcloud%2Fwash",
+          "subcomponents": [
+            {
+              "@id": "pkg:cargo/curve25519-dalek@4.1.3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/wash@2.12.3-all-features?repository_url=ghcr.io%2Fwasmcloud%2Fwash",
+          "subcomponents": [
+            {
+              "@id": "pkg:cargo/curve25519-dalek@4.1.3"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The bug is in the AVX-512 backend only. For curve25519-dalek 4.0.0 to 4.1.3, the advisory states that backend is compiled in only when building with a nightly compiler; on stable the crate selects the AVX2 or serial backend, which are unaffected. wash release binaries and container images are built with stable Rust (rust-toolchain.toml pins 1.100.0; the Dockerfile builder is the Chainguard stable Rust image), and no release build sets curve25519_dalek_backend or an AVX-512 target feature. curve25519-dalek 4.1.3 reaches wash only through async-nats and wash-runtime via nkeys 0.4.5 -> ed25519-dalek 2.2.0. Evidence: https://rustsec.org/advisories/RUSTSEC-2026-0620.html; https://github.com/dalek-cryptography/curve25519-dalek/issues/934; https://github.com/wasmCloud/wasmCloud/blob/main/rust-toolchain.toml. Checked with cargo tree --locked -p wash --all-features --target all -i curve25519-dalek -e normal.",
+      "status_notes": "Patched in curve25519-dalek 5.1.0, which needs ed25519-dalek 3.x; nkeys 0.4.5, the latest release, requires ed25519-dalek 2.x. Remove this assessment and the scanner ignores once an nkeys release on ed25519-dalek 3.x is adopted."
     }
   ],
-  "last_updated": "2026-11-21T19:08:29Z"
+  "last_updated": "2026-11-30T15:08:43Z"
 }

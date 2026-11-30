@@ -44,3 +44,12 @@ id = "RUSTSEC-2026-0440"
 # requires astral-tokio-tar ^0.6.1, so it cannot be removed until testcontainers
 # moves to a maintained tar crate.
 reason = "Unmaintained-crate advisory, no fix; dev-dependency only (wash tests) via testcontainers. Blocked on upstream testcontainers replacing astral-tokio-tar."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0620"
+# curve25519-dalek 4.1.3, via nkeys 0.4.5 -> ed25519-dalek 2.2.0, has a
+# scalar multiplication bug in its AVX-512 backend. For 4.x that backend is
+# compiled only with a nightly compiler, and every wasmCloud release builds on
+# stable. The fix, 5.1.0, needs ed25519-dalek 3.x, which no nkeys release uses
+# yet. Mirrors .cargo/audit.toml.
+reason = "VEX not_affected: AVX-512 backend is nightly-only in curve25519-dalek 4.x and wasmCloud builds on stable. See vex/wasmcloud.openvex.json."
