@@ -421,9 +421,19 @@ pub(crate) fn resign<B>(
     }
     let host = sent_host(request.uri()).ok_or_else(|| refused(CredentialError::Destination))?;
 
-    let stamp = chrono::DateTime::<chrono::Utc>::from(now);
-    let amz_date = stamp.format("%Y%m%dT%H%M%SZ").to_string();
-    let date = stamp.format("%Y%m%d").to_string();
+    let stamp = time::OffsetDateTime::from(now);
+    let date = format!(
+        "{:04}{:02}{:02}",
+        stamp.year(),
+        u8::from(stamp.month()),
+        stamp.day()
+    );
+    let amz_date = format!(
+        "{date}T{:02}{:02}{:02}Z",
+        stamp.hour(),
+        stamp.minute(),
+        stamp.second()
+    );
     let headers = request.headers_mut();
     headers.insert(
         http::header::HOST,

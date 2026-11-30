@@ -133,9 +133,11 @@ impl StsWebIdentity {
             element(&body, name).ok_or_else(|| anyhow::anyhow!("the STS response has no {name}"))
         };
         let expiration = field("Expiration")?;
-        let expires_at: SystemTime = chrono::DateTime::parse_from_rfc3339(&expiration)?
-            .with_timezone(&chrono::Utc)
-            .into();
+        let expires_at: SystemTime = time::OffsetDateTime::parse(
+            &expiration,
+            &time::format_description::well_known::Rfc3339,
+        )?
+        .into();
         anyhow::ensure!(
             expires_at > SystemTime::now(),
             "STS returned credentials that have already expired"
@@ -396,12 +398,14 @@ mod tests {
         (sts, seen)
     }
 
-    fn credentials_xml(expires: chrono::DateTime<chrono::Utc>) -> String {
+    fn credentials_xml(expires: time::OffsetDateTime) -> String {
         format!(
             "<R><Credentials><AccessKeyId>ASIAX</AccessKeyId>\
              <SecretAccessKey>sk</SecretAccessKey><SessionToken>st</SessionToken>\
              <Expiration>{}</Expiration></Credentials></R>",
-            expires.to_rfc3339()
+            expires
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
         )
     }
 
@@ -409,7 +413,7 @@ mod tests {
     async fn exchanges_the_token_for_credentials() {
         let (sts, seen) = sts(
             200,
-            credentials_xml(chrono::Utc::now() + chrono::Duration::hours(1)),
+            credentials_xml(time::OffsetDateTime::now_utc() + time::Duration::hours(1)),
         )
         .await;
         let credentials = sts.assume(b"header.payload.sig").await.unwrap();
@@ -442,7 +446,7 @@ mod tests {
     async fn expired_or_incomplete_credentials_are_refused() {
         let (expired, _) = sts(
             200,
-            credentials_xml(chrono::Utc::now() - chrono::Duration::minutes(1)),
+            credentials_xml(time::OffsetDateTime::now_utc() - time::Duration::minutes(1)),
         )
         .await;
         let err = expired.assume(b"h.p.s").await.unwrap_err().to_string();
@@ -468,7 +472,7 @@ mod tests {
         }
         let (sts, seen) = sts(
             200,
-            credentials_xml(chrono::Utc::now() + chrono::Duration::seconds(2)),
+            credentials_xml(time::OffsetDateTime::now_utc() + time::Duration::seconds(2)),
         )
         .await;
         let leased = Arc::new(LeasedAwsCredentials::default());
@@ -510,7 +514,7 @@ mod tests {
         use crate::host::egress_sigv4::AwsCredentialSource as _;
         let (sts, _seen) = sts(
             200,
-            credentials_xml(chrono::Utc::now() + chrono::Duration::seconds(600)),
+            credentials_xml(time::OffsetDateTime::now_utc() + time::Duration::seconds(600)),
         )
         .await;
         let token = Arc::new(RevocableToken::default());
@@ -540,7 +544,7 @@ mod tests {
         let (sts, seen) = sts_after(
             Duration::from_secs(2),
             200,
-            credentials_xml(chrono::Utc::now() + chrono::Duration::seconds(600)),
+            credentials_xml(time::OffsetDateTime::now_utc() + time::Duration::seconds(600)),
         )
         .await;
         let token = Arc::new(RevocableToken::default());
