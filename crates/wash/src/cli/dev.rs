@@ -314,11 +314,22 @@ impl CliCommand for DevCommand {
             if let Some(ca) = dev_config.tls_ca_path.as_deref() {
                 tls = tls.with_ca(ca);
             }
+            if let Some(interval) = dev_config.tls_reload_interval.as_deref() {
+                let interval = wash_runtime::duration::parse_duration(interval)
+                    .context("dev.tls_reload_interval is not a valid duration (e.g. `30s`)")?;
+                tls = tls.with_reload_interval(interval);
+            }
             ingress_builder = ingress_builder.tls(tls);
 
             debug!("TLS configured - server will use HTTPS");
             "https"
         } else {
+            // A CA alone would otherwise serve plain HTTP with no client
+            // authentication at all, the opposite of what it asks for.
+            ensure!(
+                dev_config.tls_ca_path.is_none(),
+                "a TLS CA path requires a TLS certificate and key path for the HTTP server"
+            );
             debug!("No TLS configuration provided - server will use HTTP");
             "http"
         };
