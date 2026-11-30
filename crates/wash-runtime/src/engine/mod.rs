@@ -1319,10 +1319,29 @@ impl Engine {
         blocking: Blocking,
     ) -> anyhow::Result<WorkloadVolumes> {
         // Created on the first `emptyDir`, and removed when the workload is
-        // released or, for a start that fails before then, when this drops.
-        // Declared first to drop last: Windows cannot remove a directory while
-        // the volume handles below are open.
-        let mut workload_scratch: Option<Arc<scratch::ScratchDir>> = None;
+        // released or by the start that fails before then.
+        let mut workload_scratch = None;
+        let opened = self.open_volumes(volumes, blocking, &mut workload_scratch);
+        // A failed open has closed its handles, which Windows needs first.
+        // Removed here, as a dropped scratch is removed on another task.
+        if opened.is_err()
+            && let Some(scratch) = &workload_scratch
+        {
+            scratch.remove();
+        }
+        Ok(WorkloadVolumes {
+            opened: opened?,
+            scratch: workload_scratch,
+        })
+    }
+
+    /// Opens each volume, creating the workload's scratch on the first `emptyDir`.
+    fn open_volumes(
+        &self,
+        volumes: Vec<crate::types::Volume>,
+        blocking: Blocking,
+        workload_scratch: &mut Option<Arc<scratch::ScratchDir>>,
+    ) -> anyhow::Result<std::collections::HashMap<String, volumes::OpenedVolume>> {
         // Process and validate volumes - create a lookup map from volume name to validated host path
         let mut validated_volumes = std::collections::HashMap::new();
 
@@ -1339,7 +1358,7 @@ impl Engine {
                     self.host_paths.open(&path)?
                 }
                 VolumeType::EmptyDir(EmptyDirVolume {}) => {
-                    let workload_scratch = match &mut workload_scratch {
+                    let workload_scratch = match workload_scratch {
                         Some(dir) => dir,
                         None => {
                             let root = self.scratch.as_ref().map_err(|e| {
@@ -1363,10 +1382,7 @@ impl Engine {
             validated_volumes.insert(v.name.clone(), host_path);
         }
 
-        Ok(WorkloadVolumes {
-            opened: validated_volumes,
-            scratch: workload_scratch,
-        })
+        Ok(validated_volumes)
     }
 
     #[instrument(name = "initialize_service", skip_all)]
