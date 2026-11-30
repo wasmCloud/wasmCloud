@@ -3467,6 +3467,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
         let workload_id = caller.workload_id();
         let component_id = caller.component_id().unwrap_or_default();
         let span = outbound_client_span(request.method(), request.uri());
+        let brokered = request.extensions().get::<BrokeredRequest>().is_some();
         // Check even an already-connected pool entry against the host's
         // loopback enablement and current port reservations.
         if let Some(host) = request.uri().host()
@@ -3480,6 +3481,11 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                 }),
             )
         {
+            // A broker binding grants an HTTPS authority, never the host's
+            // loopback interface. Report the same address denial as the dialer.
+            if brokered {
+                return refuse_request(request, wasmtime_wasi_http::Error::DestinationIpProhibited);
+            }
             if !allowed_hosts
                 .iter()
                 .any(|entry| entry.grants_http_loopback(request.uri()))
@@ -3494,7 +3500,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                 return deny_request(request);
             }
         }
-        let inner: SendFuture = if request.extensions().get::<BrokeredRequest>().is_some() {
+        let inner: SendFuture = if brokered {
             if self.outgoing_handler.accepts_secrets() {
                 self.send_over_network(workload_id, request, options, fut)
             } else {
@@ -4835,6 +4841,13 @@ async fn drain_denied_body(mut body: WasiBody, timeout: Duration) {
 
 /// Refuse an outgoing request while briefly draining its body.
 pub(crate) fn deny_request(request: hyper::Request<WasiBody>) -> SendFuture {
+    refuse_request(request, wasmtime_wasi_http::Error::HttpRequestDenied)
+}
+
+fn refuse_request(
+    request: hyper::Request<WasiBody>,
+    reason: wasmtime_wasi_http::Error,
+) -> SendFuture {
     static DRAINS: std::sync::LazyLock<Arc<Semaphore>> =
         std::sync::LazyLock::new(|| Arc::new(Semaphore::new(MAX_DENIED_BODY_DRAINS)));
     if let Ok(permit) = Arc::clone(&DRAINS).try_acquire_owned() {
@@ -4843,7 +4856,7 @@ pub(crate) fn deny_request(request: hyper::Request<WasiBody>) -> SendFuture {
             drain_denied_body(request.into_body(), DENIED_BODY_DRAIN_TIMEOUT).await;
         });
     }
-    Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) })
+    Box::new(async move { Err(reason) })
 }
 
 /// The I/O future of an inbound `wasi:http` 0.3 request; see [`p3_request`].
