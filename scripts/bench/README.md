@@ -793,6 +793,8 @@ against its baseline rather than read its absolute numbers, use **bench-compare*
 
 Instruction benchmarks use explicit process-wide instrumentation windows,
 including request work on existing Tokio worker threads and excluding setup and teardown.
+Unix test and benchmark builds require libclang (`libclang-dev` on Debian/Ubuntu)
+for the profiling bindings.
 Profiles collected with the earlier function-name toggles can omit request work
 and must not be compared with the corrected instruction counts.
 
