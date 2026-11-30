@@ -229,6 +229,7 @@ impl EgressCredentialSource for JwtSvidSource {
 
 /// The configuration presenting one issued X.509-SVID, and its `notAfter`.
 struct Presenting {
+    spiffe_id: String,
     config: Arc<rustls::ClientConfig>,
     not_after: SystemTime,
 }
@@ -257,7 +258,6 @@ struct Entry {
     grant: Mutex<IdentityGrant>,
     loaded_digests: Mutex<Vec<String>>,
     svid: Arc<RotatingClientIdentity>,
-    spiffe_id: ArcSwapOption<String>,
     /// Built from `svid` each time one is installed.
     presenting: ArcSwapOption<Presenting>,
     /// Cancelled by revoke, closing every connection that presented an SVID.
@@ -304,7 +304,6 @@ impl Entry {
             *released = true;
             self.svid.clear();
             self.presenting.store(None);
-            self.spiffe_id.store(None);
             for jwt in self.jwts.values() {
                 jwt.current.store(None);
                 jwt.revoked.cancel();
@@ -462,7 +461,6 @@ impl WorkloadCredentials {
                 grant: Mutex::new(grant),
                 loaded_digests: Mutex::default(),
                 svid,
-                spiffe_id: ArcSwapOption::empty(),
                 presenting: ArcSwapOption::empty(),
                 revoked: tokio_util::sync::CancellationToken::new(),
                 jwts,
@@ -618,10 +616,7 @@ impl WorkloadCredentials {
 
     /// The SPIFFE ID of `workload_id`'s current X.509-SVID.
     pub fn spiffe_id(&self, workload_id: &str) -> Option<String> {
-        self.entry(workload_id)?
-            .spiffe_id
-            .load_full()
-            .map(|id| id.to_string())
+        Some(self.entry(workload_id)?.presentable()?.spiffe_id.clone())
     }
 
     /// The JWT-SVID for `audience`, as a bearer credential the host keeps
@@ -876,15 +871,15 @@ async fn issue_x509(
         let mut config = (*inner.host_tls).clone();
         config.client_auth_cert_resolver = Arc::new(FixedClientCert(certified));
         config.resumption = rustls::client::Resumption::disabled();
-        entry.presenting.store(Some(Arc::new(Presenting {
-            config: Arc::new(config),
-            not_after: expires,
-        })));
         debug!(
             workload_id = request.workload_id,
             spiffe_id, "installed X.509-SVID"
         );
-        entry.spiffe_id.store(Some(Arc::new(spiffe_id)));
+        entry.presenting.store(Some(Arc::new(Presenting {
+            spiffe_id,
+            config: Arc::new(config),
+            not_after: expires,
+        })));
         Ok(expires)
     })
 }
