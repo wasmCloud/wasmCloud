@@ -635,8 +635,7 @@ impl Substituted {
                 }
             }
             if any_spelling(&text, |spelling| {
-                contains_secret(spelling)
-                    || decode_basic(spelling).is_some_and(|decoded| contains_secret(&decoded))
+                contains_secret(spelling) || contains_basic_credential(spelling, contains_secret)
             }) {
                 dropped.push(name.clone());
             } else if changed {
@@ -1057,10 +1056,35 @@ fn decode_basic(value: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if !scheme.eq_ignore_ascii_case(b"basic ") {
         return None;
     }
-    LENIENT_BASE64
-        .decode(encoded.trim_ascii())
-        .ok()
-        .map(Zeroizing::new)
+    decode_basic_payload(encoded.trim_ascii())
+}
+
+fn decode_basic_payload(encoded: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    LENIENT_BASE64.decode(encoded).ok().map(Zeroizing::new)
+}
+
+/// Response metadata can put a Basic credential inside a larger header value.
+fn contains_basic_credential(value: &[u8], contains_secret: impl Fn(&[u8]) -> bool) -> bool {
+    value.windows(6).enumerate().any(|(offset, prefix)| {
+        let [scheme @ .., separator] = prefix else {
+            return false;
+        };
+        if !scheme.eq_ignore_ascii_case(b"basic") || !separator.is_ascii_whitespace() {
+            return false;
+        }
+        let Some(payload) = value.get(offset + prefix.len()..) else {
+            return false;
+        };
+        let payload = payload.trim_ascii_start();
+        let end = payload
+            .iter()
+            .position(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'+' | b'/' | b'='))
+            .unwrap_or(payload.len());
+        payload
+            .get(..end)
+            .and_then(decode_basic_payload)
+            .is_some_and(|decoded| contains_secret(&decoded))
+    })
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1542,10 +1566,23 @@ pub(crate) mod tests {
         let value = HeaderValue::from_str(&format!("Basic {encoded}")).unwrap();
         assert_ne!(value, req.headers()[header::AUTHORIZATION]);
         headers.insert("x-echo-auth", value);
+        headers.insert(
+            "x-echo-metadata",
+            HeaderValue::from_str(&format!(
+                "upstream=\"Basic YTpi\", credential=\"bAsIc {encoded}\""
+            ))
+            .unwrap(),
+        );
+        headers.insert(
+            "x-echo-escaped",
+            HeaderValue::from_str(&format!("credential=Basic%20{encoded}")).unwrap(),
+        );
         headers.insert("x-other", HeaderValue::from_static("Basic YTpi"));
         done.revert(&mut headers);
 
         assert!(!headers.contains_key("x-echo-auth"));
+        assert!(!headers.contains_key("x-echo-metadata"));
+        assert!(!headers.contains_key("x-echo-escaped"));
         assert_eq!(headers["x-other"], "Basic YTpi");
     }
 
