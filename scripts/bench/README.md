@@ -705,8 +705,8 @@ the global app ID with type `App` does not authorize these release events.
 The policy lives in GitHub settings, not in a workflow file,
 so a dispatch from another ref cannot edit it away.
 
-A repository admin with an authenticated `gh` CLI and `jq` applies or updates
-the policy with:
+An organization owner with repository admin access, an authenticated `gh` CLI,
+and `jq` applies or updates the policy with:
 
 ```sh
 ./scripts/bench/restrict-dispatch.sh

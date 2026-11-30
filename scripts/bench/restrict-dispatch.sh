@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Restrict bench workflow actors at the repository policy layer. Run with a
-# GitHub token that has Administration: write on wasmCloud/wasmCloud.
+# GitHub token that has repository Administration: write on wasmCloud/wasmCloud
+# and organization Administration: read to resolve the app installation.
 
 repo=wasmCloud/wasmCloud
 policy_name='Bench workflows: maintainers only'
