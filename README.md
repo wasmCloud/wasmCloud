@@ -77,6 +77,12 @@ brew install wasmcloud/wasmcloud/wash
 winget install wasmCloud.wash
 ```
 
+**crates.io:**
+
+```bash
+cargo install --locked wash
+```
+
 **From source:**
 
 ```bash

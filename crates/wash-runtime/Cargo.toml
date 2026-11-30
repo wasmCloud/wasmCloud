@@ -9,15 +9,13 @@ repository = "https://github.com/wasmCloud/wasmCloud"
 authors = ["The wasmCloud Team"]
 categories = ["wasm"]
 readme = "README.md"
-# Not published to crates.io: this is an internal runtime crate.
-publish = false
-# Allowlist preserved for the eventual re-enable of publishing. Cargo
-# always includes Cargo.toml, Cargo.lock, Cargo.toml.orig, and
-# .cargo_vcs_info.json regardless. Anything else in the crate directory
-# (notably tests/ with hundreds of MB of gitignored-but-still-cargo-
-# visible fixtures, and any future scratch directory a contributor
-# commits) stays out of the published crate unless explicitly added
-# here.
+# Published to crates.io by .github/workflows/wash-runtime.yml on each
+# vX.Y.Z tag. Allowlist what ships: Cargo always includes Cargo.toml,
+# Cargo.lock, Cargo.toml.orig, and .cargo_vcs_info.json regardless. Anything
+# else in the crate directory (notably tests/ with hundreds of MB of
+# gitignored-but-still-cargo-visible fixtures, and any future scratch
+# directory a contributor commits) stays out of the published crate unless
+# explicitly added here.
 include = [
     "src/**/*",
     "wit/**/*",

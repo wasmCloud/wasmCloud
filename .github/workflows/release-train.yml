@@ -220,6 +220,13 @@ jobs:
             echo "failed to bump workspace version in Cargo.toml" >&2
             exit 1
           fi
+          # `wash` is published against the same-release `wash-runtime`, so
+          # the workspace dependency pins the exact version too.
+          sed -i -E "s/^(wash-runtime = \{ path = \"crates\/wash-runtime\", version = \")=[^\"]+(\")/\1=${NEW}\2/" Cargo.toml
+          if ! grep -qE "^wash-runtime = \{ path = \"crates/wash-runtime\", version = \"=${NEW}\"" Cargo.toml; then
+            echo "failed to bump the wash-runtime dependency version in Cargo.toml" >&2
+            exit 1
+          fi
           # The Helm chart is release-driven: both `appVersion` and the chart
           # `version` track the workspace version and always match. This is the
           # only place the chart version changes — ct's per-PR version-bump guard
@@ -276,6 +283,22 @@ jobs:
           node .github/scripts/check-vex.mjs --release
           echo "--- diff ---"
           git --no-pager diff --stat -- Cargo.toml Cargo.lock charts/runtime-operator/Chart.yaml vex/wasmcloud.openvex.json
+
+      - name: Validate crates.io publish manifests (dry-run)
+        # wash-runtime.yml publishes wash-runtime and wash to crates.io on the
+        # v* tag push, after release-tag.yml has already promoted containers
+        # and cut the GitHub Release. A publish failure at that point leaves crates.io behind the
+        # rest of the release, so catch publish-only failures here (files
+        # missing from `include`, path-only deps without versions, build.rs
+        # failures in the `cargo package` verify build) before the PR opens.
+        # --allow-dirty because the bump above is not committed yet. --dry-run
+        # does not upload, so it works whether or not the version exists.
+        run: |
+          set -euo pipefail
+          echo "STAGE=crates-dryrun" >> "${GITHUB_ENV}"
+          # Packaging both in one call verifies wash against the packaged
+          # wash-runtime, which is not on crates.io yet at this version.
+          cargo publish --dry-run --allow-dirty -p wash-runtime -p wash
 
       - name: Create release branch and commit
         env:

@@ -145,7 +145,9 @@ wasmtime-wasi-tls = { version = "48.0.10", default-features = false }
 wasmparser = { version = "0.254.2", default-features = false }
 windows-sys = { version = "0.61", default-features = false }
 wit-component = { version = "0.263.0", default-features = false }
-wash-runtime = { path = "crates/wash-runtime", default-features = false }
+# `version` must match [workspace.package] version: `wash` is published to
+# crates.io against the same-release `wash-runtime`. release-train.yml bumps both.
+wash-runtime = { path = "crates/wash-runtime", version = "=2.12.3", default-features = false }
 wat = { version = "1.263.0", default-features = false }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
