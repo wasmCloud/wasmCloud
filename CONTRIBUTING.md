@@ -38,6 +38,8 @@ A vulnerability with no evidence of exploitation is not an escalation event and 
 - **Rust 1.100.0** for development and tests, as pinned in `rust-toolchain.toml`.
   Production code supports Rust 1.98.0, matching Wasmtime main's minimum supported Rust version.
 - **Git**
+- **libclang** for Unix test and benchmark builds (`libclang-dev` on Debian/Ubuntu),
+  needed by the Valgrind profiling bindings.
 - **WebAssembly targets**: `wasm32-wasip2` and `wasm32-wasip1` (installed via `rustup target add wasm32-wasip2 wasm32-wasip1`) are both needed to build the `wash-runtime` wasm test fixtures.
 - **wasm-component-ld** (0.5.23 or newer): needed to link the wasm test fixtures — see the [warning in the README](README.md#building-from-source) for the install and linker setup.
 
