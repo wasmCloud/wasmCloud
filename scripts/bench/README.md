@@ -706,10 +706,10 @@ The policy lives in GitHub settings, not in a workflow file,
 so a dispatch from another ref cannot edit it away.
 
 An organization owner with repository admin access, an authenticated `gh` CLI,
-and `jq` applies or updates the policy with:
+and Node.js applies or updates the policy from the repository root with:
 
 ```sh
-./scripts/bench/restrict-dispatch.sh
+node .github/scripts/bench-restrict-dispatch.mjs
 ```
 
 The script prints the stored policy. Check that `enforcement` is `active`, the
