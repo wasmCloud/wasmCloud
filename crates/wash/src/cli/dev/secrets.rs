@@ -113,7 +113,10 @@ fn read_value(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
 pub(super) fn mint(secrets: &[DevSecret], project_dir: &Path) -> anyhow::Result<Vec<Minted>> {
     let mut minted: Vec<Minted> = Vec::with_capacity(secrets.len());
     for entry in secrets {
-        ensure!(!entry.env.is_empty(), "a `dev.secrets` entry needs `env`");
+        ensure!(
+            !entry.env.is_empty() && !entry.env.contains(['=', '\0']),
+            "a `dev.secrets` entry needs a valid environment variable name"
+        );
         ensure!(
             minted.iter().all(|m| m.env != entry.env),
             "`dev.secrets` names `{}` twice",
@@ -318,6 +321,18 @@ mod tests {
                 ..entry()
             },
         ];
+        for name in ["", "A=B", "A\0B"] {
+            assert!(
+                mint(
+                    &[DevSecret {
+                        env: name.into(),
+                        ..entry()
+                    }],
+                    Path::new(".")
+                )
+                .is_err()
+            );
+        }
         for secret in refused {
             assert!(
                 mint(std::slice::from_ref(&secret), Path::new(".")).is_err(),
