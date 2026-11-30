@@ -214,11 +214,14 @@ Install the CRDs into the cluster:
 make install
 ```
 
-Run the Builder / Watcher:
+Run the operator with formatted JSON logs:
 
 ```sh
 make devlog
 ```
+
+Restart the command after changing the source.
+Use `make run` to run the operator with its default logging settings.
 
 You can apply development samples from the config/sample:
 

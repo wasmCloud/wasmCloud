@@ -29,7 +29,7 @@ go.work
 *.swo
 *~
 
-# Temporary directories for 'air'
+# Temporary directories
 tmp/**
 !tmp/.gitkeep
 
