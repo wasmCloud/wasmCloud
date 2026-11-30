@@ -297,8 +297,17 @@ impl SecretRoute {
     /// segments: `/v1/repos` allows `/v1/repos/x` but not `/v1/reposx`.
     pub fn new(method: Option<Method>, path_prefix: &str) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            path_prefix.starts_with('/') && !is_ambiguous(path_prefix),
-            "a route's path prefix starts with `/` and has no dot segments or escapes"
+            method.as_ref().is_none_or(can_carry_secret),
+            "TRACE and CONNECT cannot carry an egress secret"
+        );
+        anyhow::ensure!(
+            path_prefix.starts_with('/')
+                && !path_prefix.contains(['?', '#'])
+                && path_prefix
+                    .parse::<hyper::http::uri::PathAndQuery>()
+                    .is_ok()
+                && !is_ambiguous(path_prefix),
+            "a route needs an absolute path without a query, fragment, dot segments or escapes"
         );
         Ok(Self {
             method,
@@ -471,6 +480,9 @@ impl EgressSecret {
         let uri = request.uri();
         if uri.scheme() != Some(&Scheme::HTTPS) {
             return Err(CredentialError::NotTls);
+        }
+        if !can_carry_secret(request.method()) {
+            return Err(CredentialError::Route);
         }
         if !self.destinations.iter().any(|d| d.matches(uri)) {
             return Err(CredentialError::Destination);
@@ -948,6 +960,13 @@ fn is_ambiguous(path: &str) -> bool {
         || path
             .split('/')
             .any(|segment| segment == "." || segment == "..")
+}
+
+/// TRACE reflects request headers in the body. CONNECT opens a tunnel beyond
+/// the authorized HTTP route.
+fn can_carry_secret(method: &Method) -> bool {
+    !method.as_str().eq_ignore_ascii_case("TRACE")
+        && !method.as_str().eq_ignore_ascii_case("CONNECT")
 }
 
 fn is_under(path: &str, prefix: &str) -> bool {
@@ -1634,11 +1653,21 @@ pub(crate) mod tests {
                 "{method} {path}"
             );
         }
-        assert!(SecretRoute::new(None, "v1").is_err());
+        for path in ["v1", "/v1?token=x", "/v1#anchor", "/v1\n"] {
+            assert!(SecretRoute::new(None, path).is_err(), "{path:?}");
+        }
         assert!(SecretRoute::new(None, "/v1/../x").is_err());
         assert!(api_secret(None).for_routes([]).is_err());
 
         let anywhere = secret.any_route();
+        for method in [Method::TRACE, Method::CONNECT] {
+            assert!(SecretRoute::new(Some(method.clone()), "/").is_err());
+            let mut req = request_with(method, "https://api.example.com/", &[bearer()]);
+            assert_eq!(
+                run(&mut req, std::slice::from_ref(&anywhere)),
+                Err(CredentialError::Route)
+            );
+        }
         let mut req = request_with(
             Method::DELETE,
             "https://api.example.com/v1/repos/x",
