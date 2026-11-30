@@ -44,11 +44,10 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use http_body_util::combinators::UnsyncBoxBody;
@@ -771,9 +770,8 @@ pub(crate) fn https_connector(
 
 /// A pooled outbound HTTP client with configurable TLS trust roots.
 ///
-/// Holds two pools — HTTP/1.1 for ordinary egress and HTTP/2 for the gRPC
-/// fast path — drawing on one shared quota, so a workload's total
-/// footprint is bounded across both protocols.
+/// Holds HTTP/1.1 and HTTP/2 transports drawing on one shared quota, so a
+/// workload's total connection footprint is bounded across both protocols.
 ///
 /// Cloning is cheap and shares the underlying connection pools.
 #[derive(Clone)]
@@ -783,14 +781,6 @@ pub struct PooledClient {
 
 struct PooledClientInner {
     tls: Arc<rustls::ClientConfig>,
-    bounds: ClientBounds,
-    pools: ArcSwapOption<TransportPools>,
-    /// The other TLS configuration for this workload, when it has two.
-    peer: OnceLock<Weak<Self>>,
-    last_permit_warning: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
-}
-
-struct TransportPools {
     client: PoolClient,
     grpc: PoolClient,
 }
@@ -820,55 +810,31 @@ impl PooledClient {
     /// Charge both the workload's HTTP quota and the host-wide quota for
     /// each new connection's lifetime.
     fn bounded(tls: Arc<rustls::ClientConfig>, bounds: ClientBounds) -> Self {
-        Self {
-            inner: Arc::new(PooledClientInner {
-                tls,
-                bounds,
-                pools: ArcSwapOption::empty(),
-                peer: OnceLock::new(),
-                last_permit_warning: Arc::default(),
-            }),
-        }
-    }
-
-    fn pools(&self) -> Arc<TransportPools> {
-        if let Some(pools) = self.inner.pools.load_full() {
-            return pools;
-        }
-        let pools = Arc::new(self.build_pools());
-        let previous = self
-            .inner
-            .pools
-            .compare_and_swap(&None::<Arc<TransportPools>>, Some(Arc::clone(&pools)));
-        previous.as_ref().cloned().unwrap_or(pools)
-    }
-
-    fn build_pools(&self) -> TransportPools {
         let ClientBounds {
             workload,
             quota,
             permit_wait,
             idle_per_authority,
             gate,
-        } = &self.inner.bounds;
+        } = bounds;
         crate::init_crypto();
         // Both protocols use the current identity on every new connection.
-        let tls_config = without_resumption(&self.inner.tls);
+        let tls_config = without_resumption(&tls);
+        let last_permit_warning = Arc::new(std::sync::Mutex::new(None));
         let connector = |alpn: Alpn| BoundedConnector {
             tls: with_alpn(&tls_config, alpn),
-            gate: Arc::clone(gate),
+            gate: Arc::clone(&gate),
             workload: workload.clone(),
             quota: quota.clone(),
-            permit_wait: *permit_wait,
-            last_permit_warning: self.inner.last_permit_warning.clone(),
-            owner: Arc::downgrade(&self.inner),
+            permit_wait,
+            last_permit_warning: Arc::clone(&last_permit_warning),
         };
         let pool = || {
             let mut builder = hyper_util::client::legacy::Client::builder(TokioExecutor::new());
             builder
                 .pool_timer(TokioTimer::new())
                 .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-                .pool_max_idle_per_host(*idle_per_authority);
+                .pool_max_idle_per_host(idle_per_authority);
             builder
         };
         // Ordinary egress is HTTP/1.1 only, and deliberately so: an HTTP/1.1
@@ -882,7 +848,9 @@ impl PooledClient {
         // break that, whatever the protocol.
         let client = pool().build(connector(Alpn::Http1));
         let grpc = pool().http2_only(true).build(connector(Alpn::H2));
-        TransportPools { client, grpc }
+        Self {
+            inner: Arc::new(PooledClientInner { tls, client, grpc }),
+        }
     }
 
     /// The TLS configuration this client verifies servers against.
@@ -913,7 +881,7 @@ impl PooledClient {
             client_body(body)
         };
         let request = hyper::Request::from_parts(parts, body);
-        self.send(&self.pools().client, request, upload_rx, options)
+        self.send(&self.inner.client, request, upload_rx, options)
             .await
     }
 
@@ -926,7 +894,7 @@ impl PooledClient {
         let (parts, body) = request.into_parts();
         let (body, upload_rx) = UploadProbe::new(body);
         let request = hyper::Request::from_parts(parts, client_body(body));
-        self.send(&self.pools().grpc, request, upload_rx, options)
+        self.send(&self.inner.grpc, request, upload_rx, options)
             .await
     }
 
@@ -1061,14 +1029,31 @@ pub struct WorkloadClients {
 
 struct WorkloadClient {
     regular: PooledClient,
-    secret: OnceLock<PooledClient>,
+    secret: PooledClient,
 }
 
 impl WorkloadClient {
-    fn new(regular: PooledClient) -> Self {
+    fn new(
+        workload_tls: Arc<rustls::ClientConfig>,
+        host_tls: Arc<rustls::ClientConfig>,
+        mut bounds: ClientBounds,
+    ) -> Self {
+        if Arc::ptr_eq(&workload_tls, &host_tls) {
+            let regular = PooledClient::bounded(workload_tls, bounds);
+            return Self {
+                secret: regular.clone(),
+                regular,
+            };
+        }
+
+        // Connections authenticated under different TLS configurations
+        // cannot be shared. With one quota for both clients, a retained idle
+        // socket would deny capacity to the other client even if it had
+        // no active request. Disable pooling for these transports.
+        bounds.idle_per_authority = 0;
         Self {
-            regular,
-            secret: OnceLock::new(),
+            regular: PooledClient::bounded(workload_tls, bounds.clone()),
+            secret: PooledClient::bounded(host_tls, bounds),
         }
     }
 }
@@ -1217,25 +1202,11 @@ impl WorkloadClients {
     /// secret. Its connections therefore present the host's client identity,
     /// if any, never the workload's. Shares the workload's quota, and is the
     /// workload's own client when that client was built from the host's
-    /// configuration. Decided once per workload and cached, like
-    /// [`Self::client`].
+    /// configuration. The two configurations are chosen together when the
+    /// workload's clients are created and cached. When they differ, neither
+    /// client stores idle connections.
     pub fn client_carrying_secret(&self, workload_id: &str) -> PooledClient {
-        let cached = self.cached(workload_id);
-        cached
-            .secret
-            .get_or_init(|| {
-                let host = self.tls.host_config();
-                let regular = &cached.regular.inner;
-                // The cached client may predate the resolver's current answer.
-                if Arc::ptr_eq(&host, &regular.tls) {
-                    return cached.regular.clone();
-                }
-                let secret = PooledClient::bounded(host, regular.bounds.clone());
-                regular.peer.get_or_init(|| Arc::downgrade(&secret.inner));
-                secret.inner.peer.get_or_init(|| Arc::downgrade(regular));
-                secret
-            })
-            .clone()
+        self.cached(workload_id).secret.clone()
     }
 
     fn cached(&self, workload_id: &str) -> Arc<WorkloadClient> {
@@ -1248,8 +1219,9 @@ impl WorkloadClients {
                 .get(workload_id)
                 .copied()
                 .unwrap_or(1);
-            Arc::new(WorkloadClient::new(PooledClient::bounded(
+            Arc::new(WorkloadClient::new(
                 self.tls.config_for(workload_id),
+                self.tls.host_config(),
                 ClientBounds {
                     workload: Some(Arc::from(workload_id)),
                     quota,
@@ -1260,7 +1232,7 @@ impl WorkloadClients {
                     ),
                     gate: Arc::clone(&self.egress),
                 },
-            )))
+            ))
         })
     }
 
@@ -1349,10 +1321,8 @@ struct ClientBounds {
 /// [`EgressAddressGate`] and on a per-workload and a host-wide semaphore (see
 /// [`crate::host::quota`]). Reusing an idle pooled connection bypasses the
 /// connector entirely, so it needs no permit and no second address check: the
-/// address was checked when the connection was made. Hyper races this
-/// connector against checkout from the same pool. If a new connection must
-/// wait for quota, the pool for the other TLS configuration can also cede its
-/// idle sockets.
+/// address was checked when the connection was made. When pooling is enabled,
+/// Hyper races this connector against checkout from the same pool.
 #[derive(Clone)]
 struct BoundedConnector {
     /// Offers the pool's ALPN; see [`with_alpn`].
@@ -1368,7 +1338,6 @@ struct BoundedConnector {
     /// When this workload last logged permit exhaustion; see
     /// [`warn_permits_exhausted`].
     last_permit_warning: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
-    owner: Weak<PooledClientInner>,
 }
 
 impl tower_service::Service<hyper::Uri> for BoundedConnector {
@@ -1411,7 +1380,6 @@ impl tower_service::Service<hyper::Uri> for BoundedConnector {
         let quota = self.quota.clone();
         let permit_wait = self.permit_wait;
         let last_permit_warning = self.last_permit_warning.clone();
-        let owner = self.owner.clone();
         Box::pin(async move {
             // hyper-util connects to an address literal without resolving it,
             // so the resolver never sees one. Judged before a permit is taken,
@@ -1424,28 +1392,16 @@ impl tower_service::Service<hyper::Uri> for BoundedConnector {
                     gate.filter([addr])?;
                 }
             }
-            let acquire = quota.acquire_outbound_http(permit_wait);
-            tokio::pin!(acquire);
-            let slot = tokio::select! {
-                biased;
-                slot = &mut acquire => slot,
-                () = std::future::ready(()) => {
-                    // The other TLS pool can pin slots we cannot reuse.
-                    // Detach its pool handles so idle connections close and
-                    // in-flight requests can finish on the old handles.
-                    if let Some(peer) = owner.upgrade().and_then(|owner| owner.peer.get()?.upgrade()) {
-                        peer.pools.store(None);
-                    }
-                    acquire.await
-                }
-            }
-            .ok_or_else(|| {
-                warn_permits_exhausted(&last_permit_warning, workload.as_deref(), &quota);
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "outbound connection limit reached (per-workload or host-wide)",
-                )
-            })?;
+            let slot = quota
+                .acquire_outbound_http(permit_wait)
+                .await
+                .ok_or_else(|| {
+                    warn_permits_exhausted(&last_permit_warning, workload.as_deref(), &quota);
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "outbound connection limit reached (per-workload or host-wide)",
+                    )
+                })?;
             let stream = tower_service::Service::call(&mut inner, uri).await?;
             Ok(PermittedStream {
                 inner: stream,
@@ -1950,9 +1906,13 @@ pub(crate) mod tests {
 
         // Rebinding the ID must survive the old task's cleanup.
         let new_tls = Arc::new((*default_client_tls_config()).clone());
+        let regular = PooledClient::new(Arc::clone(&new_tls));
         clients.clients.insert(
             "workload".into(),
-            Arc::new(WorkloadClient::new(PooledClient::new(Arc::clone(&new_tls)))),
+            Arc::new(WorkloadClient {
+                secret: regular.clone(),
+                regular,
+            }),
         );
         queued.abort();
         release.send(()).unwrap();
@@ -3537,61 +3497,111 @@ pub(crate) mod tests {
             .err()
             .expect("a secret must not trust the workload's CA");
         assert!(matches!(err, HttpError::TlsProtocolError), "{err:?}");
-
-        let shared = WorkloadClients::new(default_client_tls_config());
-        assert!(
-            Arc::ptr_eq(
-                &shared.client_carrying_secret("wl").tls_config(),
-                &shared.client("wl").tls_config()
-            ),
-            "one configuration for both means one client"
-        );
     }
 
-    #[tokio::test]
-    async fn waiting_for_quota_detaches_only_the_other_tls_pool() {
+    #[test]
+    fn workload_clients_share_transports_only_with_the_same_tls_configuration() {
+        let resolver = per_workload_resolver();
         let clients =
-            WorkloadClients::with_tls_config_resolver(per_workload_resolver(), test_quotas(1, 1));
+            WorkloadClients::with_tls_config_resolver(resolver.clone(), test_quotas(1, 1));
         let regular = clients.client("a");
         let secret = clients.client_carrying_secret("a");
-        let quota = clients.quotas().for_guest("a");
-        let _in_use = quota.try_acquire_outbound_http().unwrap();
-
-        for (waiting, peer) in [(&secret, &regular), (&regular, &secret)] {
-            let waiting_pools = waiting.pools();
-            let peer_pools = peer.pools();
-            let send = waiting.send_request(request("https://127.0.0.1:443/"), test_options());
-            tokio::pin!(send);
-            assert!(futures::poll!(&mut send).is_pending());
-
-            assert!(Arc::ptr_eq(&waiting_pools, &waiting.pools()));
-            assert!(peer.inner.pools.load().is_none());
-            assert!(!Arc::ptr_eq(&peer_pools, &peer.pools()));
-            assert_eq!(quota.outbound_http_available(), 0);
-        }
+        assert!(Arc::ptr_eq(&regular.tls_config(), &resolver.a));
+        assert!(Arc::ptr_eq(&secret.tls_config(), &resolver.host));
+        assert!(!Arc::ptr_eq(&regular.inner, &secret.inner));
+        assert!(Arc::ptr_eq(
+            &clients.client("shared").inner,
+            &clients.client_carrying_secret("shared").inner,
+        ));
     }
 
     #[tokio::test]
-    async fn separate_tls_pools_can_take_turns_using_one_connection_slot() {
-        let (addr, connections) = spawn_counting_server().await;
-        let uri = format!("http://{addr}/");
+    async fn separate_tls_clients_can_take_turns_using_one_connection_slot() {
+        let (http_addr, http_connections) = spawn_counting_server().await;
+        let (grpc_addr, grpc_connections) = spawn_counting_h2c_server().await;
+        let http_uri = format!("http://{http_addr}/");
+        let grpc_uri = format!("http://{grpc_addr}/svc.Test/Call");
         let resolver = per_workload_resolver();
         let clients = WorkloadClients::with_tls_config_resolver(resolver, test_quotas(1, 1));
         let regular = clients.client("a");
         let secret = clients.client_carrying_secret("a");
-        assert!(!Arc::ptr_eq(&regular.tls_config(), &secret.tls_config()));
-        let quota = clients.quotas().for_guest("a");
 
         for client in [&regular, &secret, &regular, &secret] {
-            let (response, _) = client
-                .send_request(request(&uri), test_options())
+            let (http, _) = client
+                .send_request(request(&http_uri), test_options())
                 .await
                 .unwrap();
-            assert_eq!(response.status(), 200);
-            response.into_body().collect().await.unwrap();
-            assert_eq!(quota.outbound_http_available(), 0);
+            assert_eq!(http.status(), 200);
+            assert_eq!(http.into_body().collect().await.unwrap().to_bytes(), "ok");
+
+            let (grpc, _) = client
+                .send_grpc_request(grpc_request(&grpc_uri), test_options())
+                .await
+                .unwrap();
+            assert_eq!(grpc.status(), 200);
+            assert_eq!(grpc.into_body().collect().await.unwrap().to_bytes(), "ok");
         }
-        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 4);
+        use std::sync::atomic::Ordering;
+        assert_eq!(http_connections.load(Ordering::SeqCst), 4);
+        assert_eq!(grpc_connections.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn an_active_request_does_not_pin_an_idle_connection_for_the_other_tls_client() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let (fast, _) = spawn_counting_server().await;
+        let fast_uri = format!("http://{fast}/");
+        let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_uri = format!("http://{}/", slow.local_addr().unwrap());
+        let (started, request_arrived) = oneshot::channel();
+        let (resume, release_response) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = slow.accept().await.unwrap();
+            assert!(stream.read(&mut [0; 4096]).await.unwrap() > 0);
+            started.send(()).unwrap();
+            release_response.await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+
+        let clients =
+            WorkloadClients::with_tls_config_resolver(per_workload_resolver(), test_quotas(2, 2));
+        let regular = clients.client("a");
+        let (response, _) = regular
+            .send_request(request(&fast_uri), test_options())
+            .await
+            .unwrap();
+        response.into_body().collect().await.unwrap();
+
+        let active = tokio::spawn(async move {
+            let (response, _) = regular
+                .send_request(request(&slow_uri), test_options())
+                .await
+                .unwrap();
+            response.into_body().collect().await.unwrap().to_bytes()
+        });
+        timeout(Duration::from_secs(5), request_arrived)
+            .await
+            .unwrap()
+            .unwrap();
+        let (response, _) = clients
+            .client_carrying_secret("a")
+            .send_request(request(&fast_uri), test_options())
+            .await
+            .expect("the completed ordinary request must relinquish its connection slot");
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "ok"
+        );
+        assert!(!active.is_finished());
+        resume.send(()).unwrap();
+        assert_eq!(active.await.unwrap(), "ok");
+        server.await.unwrap();
     }
 
     fn egress_gate(
