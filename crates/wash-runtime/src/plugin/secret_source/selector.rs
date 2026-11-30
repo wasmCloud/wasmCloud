@@ -111,7 +111,7 @@ impl WorkloadSelector {
     }
 
     pub(super) fn admits(&self, workload: &RequestingWorkload) -> bool {
-        if self.namespace != workload.namespace {
+        if self.namespace != workload.namespace || self.check().is_err() {
             return false;
         }
         match (&self.kind, &self.name) {
@@ -219,6 +219,19 @@ mod tests {
         assert!(!selector.admits(&requesting("other", Some(deployment("uid-1")))));
         assert!(!WorkloadSelector::owner("billing", &deployment("u")).is_by_name());
         assert!(!WorkloadSelector::namespace("billing").is_by_name());
+    }
+
+    #[test]
+    fn an_incomplete_native_selector_grants_nothing() {
+        let workload = requesting("api", Some(deployment("u")));
+        for name in [None, Some("api".to_string())] {
+            let selector = WorkloadSelector {
+                name,
+                uid: Some("u".into()),
+                ..WorkloadSelector::namespace("billing")
+            };
+            assert!(!selector.admits(&workload));
+        }
     }
 
     #[test]
