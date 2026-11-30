@@ -53,6 +53,27 @@ CA changes require readable, valid serving files; an unreadable key or invalid r
 Restore valid serving files or stop the host in that case.
 An unchanged serving certificate that has expired does not block CA changes.
 
+### Egress and workload identity for Rust embedders
+
+When implementing `ClientTlsConfigResolver`, return `None` from
+`destination_tls` if the resolver has no per-destination credentials.
+A wrapper must forward the complete `DestinationTls` value from the inner
+resolver so that credential expiry and revocation also close the connection.
+
+When constructing the generated `Workload` message directly, use
+`identity: None` for a workload without an identity grant.
+Implement the generated `WorkloadService::workload_identity_renew` RPC
+when serving workload identities.
+Servers without issuer support can return an unimplemented RPC status.
+Use `SocketPolicy::default()` to inherit the host's socket defaults when
+constructing a policy. Set `no_virtual_connect` to deny virtual connections
+for components whose network access is brokered.
+
+`DevRouter` can hold user-provided credential sources, so it no longer
+implements `UnwindSafe` or `RefUnwindSafe`.
+An embedder using `catch_unwind` can construct and drop the router inside
+the closure to avoid reusing a credential source after a panic.
+
 ### Host heartbeat start time
 
 `HostHeartbeat::started_at` uses `std::time::SystemTime`.
