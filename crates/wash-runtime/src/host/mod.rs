@@ -76,6 +76,7 @@ pub mod client_identity;
 pub mod http;
 pub mod http_client;
 pub mod http_p3;
+mod ingress_tls;
 #[cfg(feature = "host-component-plugins")]
 pub(crate) mod job_registry;
 pub mod trigger_service;
