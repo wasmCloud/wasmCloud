@@ -1,6 +1,6 @@
 ---
 name: wasmcloud-automation
-description: Conventions for wasmCloud CI and developer automation, covering where scripts live, the JavaScript script structure, xtask and Makefile recipes, and workflow YAML style. Use when creating or changing files under .github/workflows/, .github/actions/, or .github/scripts/, .mjs scripts, xtask subcommands, or Makefile targets; not needed just to run existing checks.
+description: Conventions for wasmCloud CI and developer automation, covering where scripts live, the JavaScript script structure, xtask and Makefile recipes, workflow YAML style, and linting workflows and actions with zizmor (not actionlint). Use when creating, changing, or linting files under .github/workflows/, .github/actions/, .github/scripts/, or fuzz/private/, .mjs scripts, xtask subcommands, or Makefile targets; not needed just to run existing Rust or Go tests.
 ---
 
 # CI and developer automation
@@ -66,3 +66,24 @@ Workflows:
     - main
     - release/*
   ```
+
+- Lint workflow and action changes with zizmor, the only workflow linter CI runs
+  ([`lint-workflows.yml`](../../../.github/workflows/lint-workflows.yml)).
+  Run it from the repository root on the same inputs as CI,
+  which include the private fuzz workflow outside `.github/workflows/`:
+
+  ```sh
+  GH_TOKEN="$(gh auth token)" zizmor . fuzz/private/fuzz.yml
+  ```
+
+  The token enables the online audits CI runs, such as checking that a pinned SHA matches its version comment.
+  Use `--offline` only when no token is available, and say that the online audits were skipped.
+  CI uploads findings to Code Scanning, where they appear as alerts on the PR rather than as a failed job,
+  so run zizmor locally before pushing.
+- Fix findings in the files you changed rather than suppressing them.
+  When a suppression is needed, give its reason.
+  Put suppressions for `uses:` lines in [`.github/zizmor.yml`](../../../.github/zizmor.yml),
+  because an inline comment there breaks Dependabot's version comment.
+  Elsewhere, prefer a line-scoped inline `# zizmor: ignore[<audit>]` comment over a whole-file entry in `.github/zizmor.yml`.
+- Do not run actionlint, and do not add it to CI.
+  zizmor is enough for workflow and action changes.
