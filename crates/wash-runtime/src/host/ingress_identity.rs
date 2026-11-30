@@ -176,15 +176,13 @@ fn x509_peer(connection: &IngressConnection, workload_id: &str) -> Option<Spiffe
         return Some(v.id.clone());
     }
     *verified = None;
-    match bundles.verify_x509_svid(chain, SvidUsage::Client, UnixTime::now()) {
-        Ok(id) => {
-            if let Some(bundle) = bundles.get(id.trust_domain()) {
-                *verified = Some(Verified {
-                    id: id.clone(),
-                    bundle,
-                    at: Instant::now(),
-                });
-            }
+    match bundles.verify_x509_svid_with_bundle(chain, SvidUsage::Client, UnixTime::now()) {
+        Ok((id, bundle)) => {
+            *verified = Some(Verified {
+                id: id.clone(),
+                bundle,
+                at: Instant::now(),
+            });
             Some(id)
         }
         Err(err) => {

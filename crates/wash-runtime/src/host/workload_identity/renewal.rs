@@ -117,11 +117,7 @@ async fn issue_x509(
     let spiffe_id = leaf_spiffe_id(&svid.chain)?;
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.as_slice()));
     entry.store(|| {
-        let expires = entry.svid.install(svid.chain, &key)?;
-        let certified = entry
-            .svid
-            .certified()
-            .ok_or_else(|| anyhow::anyhow!("the installed X.509-SVID was not held"))?;
+        let (certified, expires) = RotatingClientIdentity::issued_key(svid.chain, &key)?;
         let mut config = (*inner.host_tls).clone();
         config.client_auth_cert_resolver = Arc::new(FixedClientCert::new(
             &certified,
@@ -135,6 +131,7 @@ async fn issue_x509(
         );
         entry.presenting.store(Some(Arc::new(Presenting {
             spiffe_id,
+            key: certified,
             config: Arc::new(config),
             not_after: expires,
         })));

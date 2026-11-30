@@ -626,6 +626,18 @@ impl TrustBundles {
         usage: SvidUsage,
         now: UnixTime,
     ) -> anyhow::Result<SpiffeId> {
+        self.verify_x509_svid_with_bundle(chain, usage, now)
+            .map(|(id, _)| id)
+    }
+
+    /// Return the exact bundle that authenticated the chain so a cached
+    /// verification can be invalidated on rotation.
+    pub(super) fn verify_x509_svid_with_bundle(
+        &self,
+        chain: &[CertificateDer<'_>],
+        usage: SvidUsage,
+        now: UnixTime,
+    ) -> anyhow::Result<(SpiffeId, Arc<TrustBundle>)> {
         let (leaf, intermediates) = chain
             .split_first()
             .ok_or_else(|| anyhow::anyhow!("the peer presented no certificate"))?;
@@ -654,7 +666,7 @@ impl TrustBundles {
                 id.trust_domain()
             )
         })?;
-        Ok(id)
+        Ok((id, Arc::clone(&held.bundle)))
     }
 
     /// Verify a compact JWT-SVID for `audience` against the current bundle of
