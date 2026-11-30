@@ -61,6 +61,7 @@ fn profiles_existing_workers_and_excludes_setup_and_teardown() {
             "--tool=callgrind",
             "--separate-threads=yes",
             "--cache-sim=no",
+            "--compress-strings=no",
         ])
         .args(instructions::CALLGRIND_ARGS.map(|argument| format!("--{argument}")))
         .arg(format!(
