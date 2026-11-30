@@ -83,7 +83,7 @@ impl OutgoingHandler for Echo {
             .push((request.uri().to_string(), authorization.clone()));
         let challenged = self
             .challenges
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
         Box::new(async move {
             let body = request
