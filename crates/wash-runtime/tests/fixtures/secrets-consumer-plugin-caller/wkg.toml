@@ -11,4 +11,4 @@
 # transitive dependency falls through to the published registry, which
 # lags the in-repo source — see wasmcloud:secrets' own `wkg.toml` override
 # in secrets-consumer-plugin for why.
-"wasmcloud:secrets" = { path = "../../../../../wit/secrets/wit" }
+"wasmcloud:secrets" = { path = "../../../wit/deps/wasmcloud-secrets-2.1.0" }
