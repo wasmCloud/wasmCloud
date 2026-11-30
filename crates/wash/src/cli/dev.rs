@@ -93,6 +93,7 @@ impl CliCommand for DevCommand {
         .context("failed to load config for development")?;
 
         let dev_config = config.dev();
+        let ingress_tls = dev_config.ingress_tls()?;
 
         // Shared by every image source a dev session can name: the dev
         // component's sidecars, its service, and the host component plugins.
@@ -288,48 +289,11 @@ impl CliCommand for DevCommand {
         let mut ingress_builder =
             wash_runtime::host::http::Ingress::builder(http_handler, http_addr.parse()?)
                 .outgoing_handler(outgoing_handler);
-        let protocol = if let (Some(cert_path), Some(key_path)) =
-            (&dev_config.tls_cert_path, &dev_config.tls_key_path)
-        {
-            ensure!(
-                cert_path.exists(),
-                "TLS certificate file does not exist: {}",
-                cert_path.display()
-            );
-            ensure!(
-                key_path.exists(),
-                "TLS private key file does not exist: {}",
-                key_path.display()
-            );
-
-            if let Some(ca_path) = &dev_config.tls_ca_path {
-                ensure!(
-                    ca_path.exists(),
-                    "CA certificate file does not exist: {}",
-                    ca_path.display()
-                );
-            }
-
-            let mut tls = wash_runtime::host::http::TlsConfig::new(cert_path, key_path);
-            if let Some(ca) = dev_config.tls_ca_path.as_deref() {
-                tls = tls.with_ca(ca);
-            }
-            if let Some(interval) = dev_config.tls_reload_interval.as_deref() {
-                let interval = wash_runtime::duration::parse_duration(interval)
-                    .context("dev.tls_reload_interval is not a valid duration (e.g. `30s`)")?;
-                tls = tls.with_reload_interval(interval);
-            }
+        let protocol = if let Some(tls) = ingress_tls {
             ingress_builder = ingress_builder.tls(tls);
-
             debug!("TLS configured - server will use HTTPS");
             "https"
         } else {
-            // A CA alone would otherwise serve plain HTTP with no client
-            // authentication at all, the opposite of what it asks for.
-            ensure!(
-                dev_config.tls_ca_path.is_none(),
-                "a TLS CA path requires a TLS certificate and key path for the HTTP server"
-            );
             debug!("No TLS configuration provided - server will use HTTP");
             "http"
         };

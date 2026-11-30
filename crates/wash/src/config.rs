@@ -19,6 +19,7 @@ use wash_runtime::component_source::ComponentSource;
 use wash_runtime::host::allowed_hosts::AllowedHost;
 use wash_runtime::host::allowed_ip_name::AllowedIpName;
 use wash_runtime::host::allowed_loopback::AllowedLoopbackPort;
+use wash_runtime::host::http::TlsConfig;
 use wash_runtime::oci::OciPullPolicy;
 use wash_runtime::wit::WitInterface;
 
@@ -1608,6 +1609,41 @@ impl DevConfig {
         .map(Some)
     }
 
+    /// Resolve the ingress configuration used by both validation and startup.
+    pub(crate) fn ingress_tls(&self) -> Result<Option<TlsConfig>> {
+        let (cert, key) = match (&self.tls_cert_path, &self.tls_key_path) {
+            (Some(cert), Some(key)) => (cert, key),
+            (Some(_), None) => bail!("dev.tls_cert_path is set but dev.tls_key_path is missing"),
+            (None, Some(_)) => bail!("dev.tls_key_path is set but dev.tls_cert_path is missing"),
+            (None, None) => {
+                anyhow::ensure!(
+                    self.tls_ca_path.is_none(),
+                    "dev.tls_ca_path requires dev.tls_cert_path and dev.tls_key_path"
+                );
+                anyhow::ensure!(
+                    self.tls_reload_interval.is_none(),
+                    "dev.tls_reload_interval requires dev.tls_cert_path and dev.tls_key_path"
+                );
+                return Ok(None);
+            }
+        };
+        let mut tls = TlsConfig::new(cert, key);
+        if let Some(ca) = &self.tls_ca_path {
+            tls = tls.with_ca(ca);
+        }
+        if let Some(raw) = &self.tls_reload_interval {
+            let interval = wash_runtime::duration::parse_duration(raw).with_context(|| {
+                format!("dev.tls_reload_interval '{raw}' is not a valid duration (e.g. `30s`)")
+            })?;
+            anyhow::ensure!(
+                !interval.is_zero(),
+                "dev.tls_reload_interval must be greater than zero"
+            );
+            tls = tls.with_reload_interval(interval);
+        }
+        Ok(Some(tls))
+    }
+
     pub fn validate(&self) -> Result<()> {
         let mut errors: Vec<String> = Vec::new();
 
@@ -1619,31 +1655,8 @@ impl DevConfig {
             ));
         }
 
-        match (self.tls_cert_path.is_some(), self.tls_key_path.is_some()) {
-            (true, false) => {
-                errors.push("dev.tls_cert_path is set but dev.tls_key_path is missing".to_string())
-            }
-            (false, true) => {
-                errors.push("dev.tls_key_path is set but dev.tls_cert_path is missing".to_string())
-            }
-            _ => {}
-        }
-
-        if let Some(interval) = &self.tls_reload_interval {
-            if self.tls_cert_path.is_none() {
-                errors.push(
-                    "dev.tls_reload_interval is set but dev.tls_cert_path is missing".to_string(),
-                );
-            }
-            match wash_runtime::duration::parse_duration(interval) {
-                Ok(d) if d.is_zero() => {
-                    errors.push("dev.tls_reload_interval must be greater than zero".to_string())
-                }
-                Ok(_) => {}
-                Err(_) => errors.push(format!(
-                    "dev.tls_reload_interval '{interval}' is not a valid duration (e.g. `30s`)"
-                )),
-            }
+        if let Err(err) = self.ingress_tls() {
+            errors.push(err.to_string());
         }
 
         if let Some(url) = &self.data_nats_url {
@@ -2446,6 +2459,16 @@ workload:
         };
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("dev.tls_reload_interval"), "{err}");
+    }
+
+    #[test]
+    fn dev_tls_ca_requires_a_serving_certificate() {
+        let cfg = DevConfig {
+            tls_ca_path: Some("ca.pem".into()),
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("dev.tls_ca_path"), "{err}");
     }
 
     #[test]
