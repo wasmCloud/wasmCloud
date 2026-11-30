@@ -698,7 +698,15 @@ impl PreparedVolumes {
             return;
         }
         // A join error is the release panicking: the start already failed.
-        let _ = tokio::task::spawn_blocking(move || drop(volumes)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            let WorkloadVolumes { opened, scratch } = volumes;
+            drop(opened);
+            // Removed here, as a dropped scratch is removed on another task.
+            if let Some(scratch) = scratch {
+                scratch.remove();
+            }
+        })
+        .await;
     }
 }
 
@@ -1080,9 +1088,23 @@ impl Engine {
             // On this thread, releasing the volumes of a refused start blocks
             // nothing a runtime worker serves.
             let prepared_volumes = prepared_volumes.into_inner();
+            let scratch = prepared_volumes.scratch.clone();
             // The blocking executor can queue this after the host's own check.
-            admission.check(&engine)?;
-            engine.initialize_prepared_workload(id, workload, Blocking::Allowed, prepared_volumes)
+            let started = admission.check(&engine).and_then(|()| {
+                engine.initialize_prepared_workload(
+                    id,
+                    workload,
+                    Blocking::Allowed,
+                    prepared_volumes,
+                )
+            });
+            // Removed here, as a dropped scratch is removed on another task.
+            if started.is_err()
+                && let Some(scratch) = scratch
+            {
+                scratch.remove();
+            }
+            started
         })
         .await
         .context("workload initialization task failed")?

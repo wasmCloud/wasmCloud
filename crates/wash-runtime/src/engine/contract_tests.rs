@@ -199,6 +199,37 @@ async fn a_start_that_fails_after_scratch_was_created_removes_it() {
     assert!(left_behind.is_empty(), "{left_behind:?}");
 }
 
+#[tokio::test]
+async fn a_start_whose_service_is_refused_after_compiling_removes_its_scratch() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::builder()
+        .with_pooling_allocator(false)
+        .with_scratch_root(dir.path())
+        .without_max_process_memory()
+        .build()
+        .unwrap();
+    let no_run = wat::parse_str("(component)").unwrap();
+    let mut input = workload();
+    input.volumes.push(empty_dir("scratch"));
+    input.service = Some(service(&no_run));
+    let Err(err) = engine.initialize_workload("refused-service", input).await else {
+        panic!("a service without a run export should be refused");
+    };
+    assert!(
+        format!("{err:#}").contains("Service must export"),
+        "{err:#}"
+    );
+    let left_behind: Vec<PathBuf> = walkdir(dir.path())
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("workload-"))
+        })
+        .collect();
+    assert!(left_behind.is_empty(), "{left_behind:?}");
+}
+
 fn mounts_for(volume: &str) -> LocalResources {
     LocalResources {
         volume_mounts: vec![
