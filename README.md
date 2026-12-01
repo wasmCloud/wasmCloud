@@ -209,14 +209,15 @@ The minimum interval is `1s`; omitting it reads the files once at startup.
 
 A failed reload logs a warning and keeps the running configuration.
 **To revoke a client CA, replace the bundle with one that excludes that CA.**
-Deleting the CA file, or replacing it with one that holds no certificates, rejects every client until a bundle with certificates loads.
+Deleting the CA file, or replacing it with one that holds no certificates, rejects every client once two reloads in a row see it, until a bundle with certificates loads.
 A malformed CA file is logged as an error and leaves the previous CA trusted until a valid replacement loads or the host stops.
 Reloading affects new connections; close existing connections or restart the host to end their negotiated trust.
 At startup, a missing or empty CA file stops the host.
 
 The host removes the `X-Workload-Id` header from requests whose peer did not present a client certificate the listener verified.
-With a client CA configured, a verified caller such as the runtime gateway keeps it, so the gateway can name the workload.
-Without one, any caller could set it, so it never reaches routers or workloads.
+Requests between co-located workloads (local routing) always lose it.
+With a client CA configured, a caller holding a verified certificate keeps it.
+The runtime gateway connects to hosts over plain HTTP, so workloads behind it do not receive the header today.
 
 ### Shell completion
 

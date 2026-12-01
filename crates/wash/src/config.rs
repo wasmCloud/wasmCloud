@@ -1370,8 +1370,9 @@ pub struct DevConfig {
     pub tls_ca_path: Option<PathBuf>,
     /// Re-read `tls_cert_path`, `tls_key_path` and `tls_ca_path` on this
     /// interval (minimum `1s`), such as `30s` or `5m`, so a rotated certificate
-    /// is served without restarting. Unset reads them once. CA revocation
-    /// requires a valid replacement bundle; invalid files retain prior trust.
+    /// is served without restarting. Unset reads them once. A deleted or
+    /// empty CA file rejects every client; a malformed one keeps the
+    /// previous CA trusted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_reload_interval: Option<String>,
 

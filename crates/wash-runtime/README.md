@@ -40,7 +40,8 @@ The runtime gateway currently connects to workload hosts over plain HTTP.
 
 A custom `Router` can read the verified leaf certificate from the request’s `IngressPeer` extension
 to authorize a gateway before using headers such as `X-Workload-Id`.
-The host removes `X-Workload-Id` from requests without a verified client certificate,
+The host removes `X-Workload-Id` from requests without a verified client certificate
+and from local-routing requests between workloads,
 so it reaches a router only from a peer the listener authenticated.
 `TlsConfig::with_reload_interval` returns an error for intervals below `TlsConfig::MIN_RELOAD_INTERVAL` (1s).
 Set `--tls-reload-interval=30s` (or `dev.tls_reload_interval` for `wash dev`) to pick up rotated files.

@@ -703,8 +703,12 @@ TLS reload intervals mirror the host's duration parser, Jiff's "friendly"
 format (wash_runtime::duration::parse_duration): units from weeks down to
 nanoseconds, largest first and each at most once, by short or long name
 (`30s`, `5 minutes`, `1 hour, 30 minutes`), with a fraction only on the last
-unit of hours or smaller, or a trailing HH:MM:SS. Weeks and days are capped
-at Jiff's limits, and the total must be at least 1s. Go's duration parser is
+unit of hours or smaller, or a trailing HH:MM:SS. The total must be at least
+1s and at most 631107417600s (about 20,000 years, Jiff's limit for days),
+and each number must fit the 64-bit integer Jiff parses it into: unsigned,
+or signed once weeks or days appear. Near those limits Jiff's own bounds are
+irregular, so the chart may refuse a value the host would take, but not the
+reverse. Go's duration parser is
 not used: it accepts repeated or out-of-order units and has no days or weeks.
 */}}
 {{- define "runtime-operator.tlsReloadInterval" -}}
@@ -743,6 +747,14 @@ not used: it accepts repeated or out-of-order units and has no days or weeks.
 {{- end }}
 {{- $secondsPerUnit := dict "w" 604800.0 "d" 86400.0 "h" 3600.0 "m" 60.0 "s" 1.0 "ms" 0.001 "us" 0.000001 "ns" 0.000000001 }}
 {{- $limits := dict "w" 1043497.0 "d" 7304484.0 }}
+{{- /* Compared as digit strings: floats cannot tell these limits apart
+       from the next integer. */}}
+{{- $intMax := ternary "9223372036854775807" "18446744073709551615" (regexMatch "[0-9]\\s*(w|d)" $interval) }}
+{{- range $digits := regexFindAll "[0-9]+" $interval -1 }}
+{{- if or (gt (len $digits) (len $intMax)) (and (eq (len $digits) (len $intMax)) (gt $digits $intMax)) }}
+{{- fail $error }}
+{{- end }}
+{{- end }}
 {{- $seconds := 0.0 }}
 {{- range regexFindAll "[0-9]+(?:[.,][0-9]+)?\\s*[a-zµ]+" $interval -1 }}
 {{- $value := regexFind "^[0-9]+(?:[.,][0-9]+)?" . }}
@@ -761,7 +773,7 @@ not used: it accepts repeated or out-of-order units and has no days or weeks.
 {{- $parts := splitList ":" (replace "," "." .) }}
 {{- $seconds = addf $seconds (mulf (float64 (index $parts 0)) 3600.0) (mulf (float64 (index $parts 1)) 60.0) (float64 (index $parts 2)) }}
 {{- end }}
-{{- if lt $seconds 1.0 }}
+{{- if or (lt $seconds 1.0) (gt $seconds 631107417600.0) }}
 {{- fail $error }}
 {{- end }}
 {{- $interval }}

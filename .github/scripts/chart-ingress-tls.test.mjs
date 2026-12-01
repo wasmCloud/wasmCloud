@@ -45,6 +45,7 @@ it('defaults TLS reload for custom host groups and honors explicit overrides', (
     [{ reloadInterval: '00:00:01' }, ['00:00:01']],
     [{ reloadInterval: '1043497w' }, ['1043497w']],
     [{ reloadInterval: '7304484d' }, ['7304484d']],
+    [{ reloadInterval: '18446744073709551615ns' }, ['18446744073709551615ns']],
   ]) {
     const { args, env } = render({ enabled: true, ...options }).containers[0];
     assert.ok(!args.some((arg) => arg.startsWith('--tls-reload-interval')));
@@ -67,6 +68,9 @@ it('refuses TLS reload intervals below one second and invalid durations at rende
     '1μs', '1h,30m', '1 .5s', '1s ago', '1H', '1h,', '1mo', '1y', '+', '00:00:00.5',
     // Above the host's limits for weeks and days.
     '1043498w', '7304485d', '2000000w',
+    // Numbers that overflow the host's 64-bit parse, or a total past its range.
+    '99999999999999999999h', '18446744073709551616ns', '1d 9223372036854775808ns',
+    '00018446744073709551615ns', '5124095576030431h',
   ]) {
     assert.throws(() => render({ enabled: true, reloadInterval }), /http\.tls\.reloadInterval must/, String(reloadInterval));
   }
@@ -97,4 +101,8 @@ it('requires fsGroup to read the owner-only TLS key as a non-root host', () => {
     render({ enabled: true }, runtime);
   }
   render({ enabled: false }, { podSecurityContext: { fsGroup: null } });
+  assert.throws(
+    () => render({ enabled: true }, { podSecurityContext: null }),
+    /runtime\.podSecurityContext\.fsGroup/,
+  );
 });

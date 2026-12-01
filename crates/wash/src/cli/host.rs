@@ -210,9 +210,10 @@ pub struct HostCommand {
     /// New connections use the files once they change, and existing
     /// connections keep the configuration they started with. A file set that
     /// fails to load is logged and the current configuration is kept. Without
-    /// it, the files are read once at startup. To revoke a CA, provide a valid
-    /// replacement bundle excluding it: empty, deleted or malformed CA files
-    /// keep the previous CA trusted. Close existing connections to revoke
+    /// it, the files are read once at startup. To revoke a CA, provide a
+    /// replacement bundle excluding it. A deleted or empty CA file rejects
+    /// every client until a bundle with certificates loads; a malformed one
+    /// keeps the previous CA trusted. Close existing connections to revoke
     /// their negotiated trust.
     #[arg(
         long = "tls-reload-interval",
