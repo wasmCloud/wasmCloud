@@ -7292,6 +7292,11 @@ mod tests {
                     .unwrap()
             };
             let tls = ingress.tls.as_ref().unwrap();
+            let other_dir = tempfile::tempdir()?;
+            let other = TestPki::new(other_dir.path());
+            let ca = std::fs::read_to_string(&pki.ca_path)?;
+            let other_ca = std::fs::read_to_string(&other.ca_path)?;
+            let rollover = format!("{ca}{other_ca}");
             if http2 {
                 let (mut sender, conn) = hyper::client::conn::http2::handshake(
                     TokioExecutor::new(),
@@ -7299,6 +7304,14 @@ mod tests {
                 )
                 .await?;
                 let connection = tokio::spawn(conn);
+                sender
+                    .send_request(request())
+                    .await?
+                    .into_body()
+                    .collect()
+                    .await?;
+                std::fs::write(&pki.ca_path, &rollover)?;
+                assert!(tls.reload().await?);
                 sender
                     .send_request(request())
                     .await?
@@ -7320,6 +7333,14 @@ mod tests {
                 let (mut sender, conn) =
                     hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
                 let connection = tokio::spawn(conn);
+                sender
+                    .send_request(request())
+                    .await?
+                    .into_body()
+                    .collect()
+                    .await?;
+                std::fs::write(&pki.ca_path, &rollover)?;
+                assert!(tls.reload().await?);
                 sender
                     .send_request(request())
                     .await?

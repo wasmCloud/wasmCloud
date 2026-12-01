@@ -73,7 +73,8 @@ pub(super) async fn renew(
             }
         };
         // Lease updates wake an expired lease above, but must not bypass the
-        // issuance interval for a credential already being renewed.
+        // issuance interval for a credential already being renewed. They do
+        // not interrupt error backoff either, which can last MAX_BACKOFF.
         tokio::time::sleep(wait).await;
     }
 }

@@ -58,11 +58,13 @@ so it reaches a router only from a peer the listener authenticated.
 Set `--tls-reload-interval=30s` (or `dev.tls_reload_interval` for `wash dev`) to pick up rotated files.
 Publish the certificate, key and CA together using an atomic update, such as a Kubernetes Secret volume.
 New connections use the replacement configuration.
-CA changes close established connections, including HTTP/1.1 keep-alive connections and HTTP/2 streams.
+Removing a trust anchor immediately closes established connections, including in-flight HTTP/1.1 requests and HTTP/2 streams.
+Adding trust anchors, reordering a bundle, or refreshing the same anchors preserves existing connections.
 Deleting or emptying the client CA bundle rejects every client after two consecutive reloads observe it.
 A malformed CA bundle keeps the previous CA trusted.
-CA changes apply independently of serving certificate and key reloads.
+Client CA and serving certificate/key reloads are independent; each keeps its last valid configuration on failure.
 An unreadable key or invalid replacement certificate chain does not block revocation.
+A malformed or unreadable CA bundle does not block serving certificate rotation.
 
 ### Egress and workload identity for Rust embedders
 
@@ -78,11 +80,20 @@ when serving workload identities.
 Servers without issuer support can return an unimplemented RPC status.
 Before cloning a `WorkloadCredentials` store, configure its X.509 trust domain and CA bundle with `with_x509_trust`.
 X.509 issuance fails closed without this configuration.
+The bundle used to validate issued SVIDs is fixed after setup: changing it requires a new store and host restart.
+It is separate from `trust_bundles()`, which refreshes peer-verification trust.
+Preload overlapping old and new CAs before a SPIFFE CA rollover; a new issuer CA absent from the configured bundle will fail renewal until restart.
 Issued certificates must chain to that bundle, name the configured trust domain,
 declare `CA=false`, and carry critical digital signature key usage without CA signing permissions.
 When extended key usage is present, it must allow both client and server authentication.
-Scheduling leases are refused if they expire more than one hour after the host's current time.
+Scheduling leases are refused if they expire more than one hour plus 60 seconds of clock skew after the host's current time.
+The skew allowance only affects validation and does not extend a lease's expiry.
 Grants may request at most 16 JWT audiences, and successful issuance is renewed no sooner than 30 seconds later.
+Issuers should grant lifetimes comfortably above 30 seconds; shorter-lived credentials can expire before renewal.
+Lease updates wake a loop waiting for an expired lease, but do not interrupt issuance error backoff, which can delay retry by up to five minutes.
+
+Secret-buffer zeroization is best-effort hardening.
+It does not erase copies discarded during allocation growth, security tokens retained in HTTP request headers, or original serialized protobuf buffers.
 
 Use `SocketPolicy::default()` to inherit the host's socket defaults when
 constructing a policy. Set `no_virtual_connect` to deny virtual connections
