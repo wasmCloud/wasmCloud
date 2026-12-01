@@ -2230,7 +2230,7 @@ pub struct Ingress<T: Router, O: OutgoingHandler = DefaultOutgoingHandler> {
     messaging_handlers: MessagingHandlers,
     shutdown_tx: Arc<RwLock<Option<mpsc::Sender<()>>>>,
     tls: Option<Arc<IngressTls>>,
-    /// Lets HTTPS ingress serve workload SVIDs; see [`crate::host::ingress_identity`].
+    /// Serves workload SVIDs on HTTPS ingress and checks their required egress destinations.
     identity: crate::host::ingress_identity::IdentitySlot,
     listener: Arc<tokio::sync::Mutex<Option<TcpListener>>>,
     /// Ceiling on the TCP connections this ingress holds at once, and the
@@ -2245,10 +2245,6 @@ pub struct Ingress<T: Router, O: OutgoingHandler = DefaultOutgoingHandler> {
     /// The host's address check, for the gRPC path that connects without the
     /// outgoing handler; installed by [`HostHandler::install_egress_gate`].
     egress_gate: OnceLock<crate::host::egress_policy::EgressAddressGate>,
-    /// The host's workload identities, to refuse a granted mTLS destination
-    /// on any path that cannot present the SVID; installed by
-    /// [`HostHandler::install_workload_credentials`].
-    identity: OnceLock<crate::host::workload_identity::WorkloadCredentials>,
     /// Same-host local routing: when enabled, outgoing requests whose
     /// authority matches a hostname this ingress serves are dispatched
     /// in-memory to the co-located workload instead of egressing to the
@@ -2421,7 +2417,6 @@ impl<T: Router, O: OutgoingHandler> IngressBuilder<T, O> {
             meters: RwLock::new(Meters::new(MeterKind::Off)),
             grpc_tls: OnceLock::new(),
             egress_gate: OnceLock::new(),
-            identity: OnceLock::new(),
             local_routing: self.local_routing,
             // Always a registry: see `take_local_slot` for why an unbounded
             // local-dispatch path is not an option.
@@ -6894,6 +6889,7 @@ mod tests {
                         b"lease".to_vec(),
                         std::time::SystemTime::now() + Duration::from_secs(60),
                     ),
+                    ingress_hosts: Vec::new(),
                     mtls_destinations: vec![MtlsDestination::new("api.example.com", 443).unwrap()],
                     jwt_audiences: Vec::new(),
                 },
