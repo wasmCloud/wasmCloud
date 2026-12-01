@@ -203,3 +203,115 @@ func TestReplacementSurvivesLostDeploymentStatus(t *testing.T) {
 		t.Fatalf("deployment accepted a changed UID: %v", err)
 	}
 }
+
+func TestReplacementReceiptRetriesStatusConflict(t *testing.T) {
+	c := ownerTestClient(t)
+	ctx := t.Context()
+	d := &runtimev1alpha1.WorkloadDeployment{ObjectMeta: metav1.ObjectMeta{Name: testDeploymentName, Namespace: testTenant}}
+	_, workload, _ := placementFixture(t)
+	d.Spec.Template.Spec = workload.Spec
+	if err := c.Create(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	d.Status.SetConditions(condition.ReadyCondition(runtimev1alpha1.WorkloadDeploymentConditionArtifact))
+	r := &WorkloadDeploymentReconciler{Client: c, APIReader: c, Scheme: c.Scheme()}
+	if err := r.reconcileDeploy(ctx, d); !errors.Is(err, condition.ErrSkipReconciliation()) {
+		t.Fatalf("initial deploy = %v", err)
+	}
+	if err := c.Status().Update(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	original := *d.Status.CurrentReplicaSet
+	var set runtimev1alpha1.WorkloadReplicaSet
+	if err := c.Get(ctx, client.ObjectKey{Namespace: d.Namespace, Name: original.Name}, &set); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(ctx, &set); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate the ReplicaSet controller writing status before the receipt
+	// patch lands, advancing ResourceVersion on the same object.
+	raced := false
+	racing := interceptor.NewClient(c, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, inner client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if !raced {
+				raced = true
+				var current runtimev1alpha1.WorkloadReplicaSet
+				if err := inner.Get(ctx, client.ObjectKeyFromObject(obj), &current); err != nil {
+					return err
+				}
+				base := current.DeepCopy()
+				current.Status.SetConditions(condition.ReadyCondition(condition.TypeReady))
+				if err := inner.Status().Patch(ctx, &current, client.MergeFrom(base)); err != nil {
+					return err
+				}
+			}
+			return inner.Status().Patch(ctx, obj, patch, opts...)
+		},
+	})
+	r.Client = racing
+	if err := r.reconcileDeploy(ctx, d); !errors.Is(err, condition.ErrSkipReconciliation()) {
+		t.Fatalf("deploy after concurrent status update = %v", err)
+	}
+	successor := *d.Status.CurrentReplicaSet
+	if successor.UID == original.UID || successor.Name == original.Name {
+		t.Fatalf("unexpected successor %+v for %+v", successor, original)
+	}
+	var certified runtimev1alpha1.WorkloadReplicaSet
+	if err := c.Get(ctx, client.ObjectKey{Namespace: d.Namespace, Name: successor.Name}, &certified); err != nil {
+		t.Fatal(err)
+	}
+	if certified.Status.ReplacesReplicaSetUID != original.UID {
+		t.Fatalf("receipt = %q, want %q", certified.Status.ReplacesReplicaSetUID, original.UID)
+	}
+	if err := c.Status().Update(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+
+	// If a same-name object replaces the created candidate before the receipt
+	// patch lands, the conflict retry must not certify the replacement UID.
+	if err := c.Delete(ctx, &certified); err != nil {
+		t.Fatal(err)
+	}
+	replaced := false
+	replacing := interceptor.NewClient(c, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, inner client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if !replaced {
+				replaced = true
+				var current runtimev1alpha1.WorkloadReplicaSet
+				if err := inner.Get(ctx, client.ObjectKeyFromObject(obj), &current); err != nil {
+					return err
+				}
+				if err := inner.Delete(ctx, &current); err != nil {
+					return err
+				}
+				impostor := &runtimev1alpha1.WorkloadReplicaSet{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            current.Name,
+						Namespace:       current.Namespace,
+						OwnerReferences: current.OwnerReferences,
+					},
+					Spec: current.Spec,
+				}
+				if err := inner.Create(ctx, impostor); err != nil {
+					return err
+				}
+			}
+			return inner.Status().Patch(ctx, obj, patch, opts...)
+		},
+	})
+	r.Client = replacing
+	err := r.reconcileDeploy(ctx, d)
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("deploy after same-name replacement = %v, want conflict", err)
+	}
+	var impostor runtimev1alpha1.WorkloadReplicaSet
+	nextName := rolloutChildName(d.Name, string(d.UID)+"/replace/"+string(successor.UID))
+	if err := c.Get(ctx, client.ObjectKey{Namespace: d.Namespace, Name: nextName}, &impostor); err != nil {
+		t.Fatal(err)
+	}
+	if impostor.Status.ReplacesReplicaSetUID != "" {
+		t.Fatalf("impostor received receipt %q", impostor.Status.ReplacesReplicaSetUID)
+	}
+}

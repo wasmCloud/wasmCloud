@@ -675,3 +675,80 @@ func TestARecordedSetWakesItsUnplacedReplicas(t *testing.T) {
 		t.Fatalf("woke %v, want %v", got, want)
 	}
 }
+
+// Replica grouping annotations come from the live API reader like owner
+// verification, so cache lag on a newly created ReplicaSet does not drop them.
+func TestPlacementUsesAPIReaderForReplicaAnnotations(t *testing.T) {
+	r, workload, bus := placementFixture(t)
+	deployment, set := ownedFixture(t, r, workload)
+	if err := r.Create(t.Context(), workload); err != nil {
+		t.Fatal(err)
+	}
+	live := fake.NewClientBuilder().WithScheme(r.Scheme()).
+		WithObjects(workload.DeepCopy(), set.DeepCopy(), deployment.DeepCopy()).Build()
+	r.APIReader = live
+	// Remove the ReplicaSet from the cached client to simulate informer lag.
+	if err := r.Delete(t.Context(), set); err != nil {
+		t.Fatal(err)
+	}
+	recordOwner(t, r, workload)
+	if err := live.Update(t.Context(), workload); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcilePlacement(t.Context(), workload); !errors.Is(err, condition.ErrSkipReconciliation()) {
+		t.Fatalf("placement = %v", err)
+	}
+	if len(bus.requests) != 1 {
+		t.Fatalf("sent %d start requests, want 1", len(bus.requests))
+	}
+	var req runtimev2.WorkloadStartRequest
+	if err := protojson.Unmarshal(bus.requests[0].Data, &req); err != nil {
+		t.Fatal(err)
+	}
+	got := req.GetWorkload().GetAnnotations()
+	if got[workloadDeploymentNameAnnotation] != testStableBilling || got[workloadReplicaSetNameAnnotation] != testOwnedReplicaSet {
+		t.Fatalf("annotations = %v, want deployment %q and replicaset %q", got, testStableBilling, testOwnedReplicaSet)
+	}
+}
+
+// A DaemonSet host that disappears or starts deleting between the cached host
+// lookup and the live owner check holds placement as Unknown without warning.
+func TestPlacementDaemonSetHostDisappearing(t *testing.T) {
+	for _, deleting := range []bool{false, true} {
+		name := "host deleted"
+		if deleting {
+			name = "host deleting"
+		}
+		t.Run(name, func(t *testing.T) {
+			r, workload, bus := placementFixture(t)
+			recorder := events.NewFakeRecorder(4)
+			r.Recorder = recorder
+			ds := daemonSetFixture(t, r, workload)
+			if err := r.Create(t.Context(), workload); err != nil {
+				t.Fatal(err)
+			}
+			objs := []client.Object{workload.DeepCopy(), ds.DeepCopy()}
+			if deleting {
+				var host runtimev1alpha1.Host
+				if err := r.Get(t.Context(), client.ObjectKey{Namespace: testNamespace, Name: testHeartbeatHostID}, &host); err != nil {
+					t.Fatal(err)
+				}
+				now := metav1.Now()
+				host.DeletionTimestamp = &now
+				host.Finalizers = []string{"test/finalizer"}
+				objs = append(objs, &host)
+			}
+			r.APIReader = fake.NewClientBuilder().WithScheme(r.Scheme()).WithObjects(objs...).Build()
+			err := place(t.Context(), r, workload)
+			if !condition.IsStatusUnknown(err) || !strings.Contains(err.Error(), "is gone or being deleted") {
+				t.Fatalf("placement returned %v, want status-unknown host gone", err)
+			}
+			if len(bus.requests) != 0 || workload.Status.Owner != nil {
+				t.Fatalf("started or recorded owner on disappearing host: %d requests, owner %v", len(bus.requests), workload.Status.Owner)
+			}
+			if recorded := drainEvents(recorder); len(recorded) != 0 {
+				t.Fatalf("events = %q, want none", recorded)
+			}
+		})
+	}
+}

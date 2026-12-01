@@ -339,11 +339,11 @@ func (r *WorkloadReconciler) startSpec(ctx context.Context, workload *runtimev1a
 	if !supportsIdentity(host, &workload.Spec) {
 		return nil, condition.ErrStatusUnknown(fmt.Errorf("host %s does not report workload identity support, so it is not sent a workload with an identityRef", workload.Status.HostID))
 	}
-	spec.Annotations, err = r.replicaAnnotations(ctx, workload)
+	spec.Owner, err = r.placementOwnerForHost(ctx, workload, host)
 	if err != nil {
 		return nil, err
 	}
-	spec.Owner, err = r.placementOwnerForHost(ctx, workload, host)
+	spec.Annotations, err = r.replicaAnnotations(ctx, workload)
 	if err != nil {
 		return nil, err
 	}
@@ -1073,17 +1073,21 @@ func (r *WorkloadReconciler) replicaAnnotations(ctx context.Context, workload *r
 	if !inThisAPI(owner) {
 		return annotations, nil
 	}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
 	key := client.ObjectKey{Namespace: workload.Namespace, Name: owner.Name}
 	switch owner.Kind {
 	case workloadDaemonSetKind:
 		var daemonSet runtimev1alpha1.WorkloadDaemonSet
-		if found, err := getOwner(ctx, r.Client, key, owner, &daemonSet); !found {
+		if found, err := getOwner(ctx, reader, key, owner, &daemonSet); !found {
 			return annotations, err
 		}
 		annotations[workloadDaemonSetNameAnnotation] = daemonSet.Name
 	case workloadReplicaSetKind:
 		var replicaSet runtimev1alpha1.WorkloadReplicaSet
-		if found, err := getOwner(ctx, r.Client, key, owner, &replicaSet); !found {
+		if found, err := getOwner(ctx, reader, key, owner, &replicaSet); !found {
 			return annotations, err
 		}
 		annotations[workloadReplicaSetNameAnnotation] = replicaSet.Name
@@ -1152,7 +1156,13 @@ func (r *WorkloadReconciler) workloadOwner(ctx context.Context, workload *runtim
 		if host != nil {
 			current := &runtimev1alpha1.Host{}
 			if err := reader.Get(ctx, client.ObjectKeyFromObject(host), current); err != nil {
+				if apierrors.IsNotFound(err) {
+					return nil, condition.ErrStatusUnknown(fmt.Errorf("host %s is gone or being deleted", workload.Status.HostID))
+				}
 				return nil, err
+			}
+			if !current.DeletionTimestamp.IsZero() {
+				return nil, condition.ErrStatusUnknown(fmt.Errorf("host %s is gone or being deleted", workload.Status.HostID))
 			}
 			host = current
 		}
