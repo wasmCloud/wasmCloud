@@ -464,6 +464,35 @@ struct Held {
     valid_until: SystemTime,
     /// Cancelled when the trust domain is removed, not when it is refreshed.
     dropped: CancellationToken,
+    tls_changed: CancellationToken,
+}
+
+impl Held {
+    fn new(bundle: TrustBundle, valid_until: SystemTime, old: Option<&Arc<Self>>) -> Arc<Self> {
+        let dropped = old.map(|held| held.dropped.clone()).unwrap_or_default();
+        let tls_changed = old
+            .filter(|held| {
+                held.valid_until > SystemTime::now()
+                    && held.valid_until <= valid_until
+                    && held.bundle.x509_authorities == bundle.x509_authorities
+            })
+            .map(|held| held.tls_changed.clone())
+            .unwrap_or_else(|| dropped.child_token());
+        Arc::new(Self {
+            bundle: Arc::new(bundle),
+            valid_until,
+            dropped,
+            tls_changed,
+        })
+    }
+
+    fn retire(&self, next: Option<&Arc<Self>>) {
+        match next {
+            None => self.dropped.cancel(),
+            Some(next) if self.tls_changed != next.tls_changed => self.tls_changed.cancel(),
+            Some(_) => {}
+        }
+    }
 }
 
 /// The trust bundles this host verifies peers against, one per trust domain.
@@ -490,7 +519,8 @@ impl TrustBundles {
 
     /// Replace every bundle at once, each good until `valid_until`. A trust
     /// domain left out is removed, and connections verified against it are
-    /// told to close; one still present keeps its connections.
+    /// told to close. Connections also close when a domain's TLS roots change
+    /// or its validity is shortened.
     pub fn replace(
         &self,
         bundles: impl IntoIterator<Item = TrustBundle>,
@@ -510,15 +540,7 @@ impl TrustBundles {
                 bundle.trust_domain
             );
             let domain = bundle.trust_domain.as_str().to_string();
-            let dropped = old
-                .get(&domain)
-                .map(|held| held.dropped.clone())
-                .unwrap_or_default();
-            let held = Arc::new(Held {
-                bundle: Arc::new(bundle),
-                valid_until,
-                dropped,
-            });
+            let held = Held::new(bundle, valid_until, old.get(&domain));
             anyhow::ensure!(
                 next.insert(domain.clone(), held).is_none(),
                 "two trust bundles for {domain}"
@@ -527,9 +549,7 @@ impl TrustBundles {
         let next = Arc::new(next);
         self.held.store(Arc::clone(&next));
         for (domain, held) in old.iter() {
-            if !next.contains_key(domain) {
-                held.dropped.cancel();
-            }
+            held.retire(next.get(domain));
         }
         Ok(())
     }
@@ -548,19 +568,12 @@ impl TrustBundles {
         let _write = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = (**self.held.load()).clone();
         let domain = bundle.trust_domain.as_str().to_string();
-        let dropped = next
-            .get(&domain)
-            .map(|held| held.dropped.clone())
-            .unwrap_or_default();
-        next.insert(
-            domain,
-            Arc::new(Held {
-                bundle: Arc::new(bundle),
-                valid_until,
-                dropped,
-            }),
-        );
+        let held = Held::new(bundle, valid_until, next.get(&domain));
+        let old = next.insert(domain, Arc::clone(&held));
         self.held.store(Arc::new(next));
+        if let Some(old) = old {
+            old.retire(Some(&held));
+        }
         Ok(())
     }
 
@@ -616,6 +629,15 @@ impl TrustBundles {
     pub fn dropped(&self, trust_domain: &str) -> Option<WaitForCancellationFutureOwned> {
         self.current(trust_domain)
             .map(|held| held.dropped.clone().cancelled_owned())
+    }
+
+    /// The lifetime and invalidation signal for connections using this domain's TLS roots.
+    pub(super) fn tls_lease(
+        &self,
+        domain: &str,
+    ) -> Option<(SystemTime, WaitForCancellationFutureOwned)> {
+        let held = self.current(domain)?;
+        Some((held.valid_until, held.tls_changed.clone().cancelled_owned()))
     }
 
     /// The SPIFFE ID of a chain whose leaf is an X.509-SVID issued in its own
