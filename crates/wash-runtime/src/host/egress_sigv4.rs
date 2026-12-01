@@ -27,7 +27,8 @@ use zeroize::Zeroizing;
 use crate::host::egress_credential::{
     CarriesSecret, CredentialError, CredentialRevocation, MAX_LEASE, MIN_RANDOM, MIN_SECRET_LEN,
     PLACEHOLDER_MARKER, Refused, SecretDestination, SecretRoute, SecretString, can_carry_secret,
-    encoded_placeholder, has_method_override_param, has_placeholder, is_override, routes_allow,
+    encoded_placeholder, has_method_override_param, has_placeholder, implicitly_allows_method,
+    is_override, routes_allow,
 };
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -60,8 +61,9 @@ const ACCESS_CHANGE_HEADERS: [&str; 9] = [
 ];
 
 /// Query subresources that read or change a bucket's or object's access,
-/// protection or configuration rather than its data. Refused on the same terms.
-const ACCESS_SUBRESOURCES: [&str; 22] = [
+/// protection or configuration rather than its data, or that act on keys named
+/// in the body where route prefixes cannot see them. Refused on the same terms.
+const ACCESS_SUBRESOURCES: [&str; 27] = [
     "acl",
     "policy",
     "policyStatus",
@@ -84,6 +86,13 @@ const ACCESS_SUBRESOURCES: [&str; 22] = [
     "metrics",
     "intelligent-tiering",
     "accelerate",
+    "requestPayment",
+    "metadataTable",
+    "metadataConfiguration",
+    // DeleteObjects names its keys in the XML body, past any route prefix.
+    "delete",
+    // A SELECT restore writes its output to a location named in the body.
+    "restore",
 ];
 
 fn is_access_change_header(name: &str) -> bool {
@@ -94,13 +103,17 @@ fn is_access_change_header(name: &str) -> bool {
 
 /// Whether `request` asks S3 to change access, by header or by query.
 fn changes_access<B>(request: &hyper::Request<B>) -> bool {
+    // Split on `;` as well as `&`, as the method-override check does, since
+    // some S3-compatible servers accept either separator.
     let by_query = request.uri().query().is_some_and(|query| {
-        url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| {
-            let name = name.to_ascii_lowercase();
-            is_access_change_header(&name)
-                || ACCESS_SUBRESOURCES
-                    .iter()
-                    .any(|subresource| subresource.eq_ignore_ascii_case(&name))
+        query.split(['&', ';']).any(|piece| {
+            url::form_urlencoded::parse(piece.as_bytes()).any(|(name, _)| {
+                let name = name.to_ascii_lowercase();
+                is_access_change_header(&name)
+                    || ACCESS_SUBRESOURCES
+                        .iter()
+                        .any(|subresource| subresource.eq_ignore_ascii_case(&name))
+            })
         })
     });
     by_query
@@ -528,6 +541,7 @@ pub(crate) fn resign<B>(
     }
 
     if !can_carry_secret(request.method())
+        || (secret.routes.is_empty() && !implicitly_allows_method(request.method()))
         || !routes_allow(&secret.routes, request.method(), request.uri().path())
         || (!secret.cross_object && changes_access(request))
     {

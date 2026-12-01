@@ -626,6 +626,12 @@ fn access_changes_in_the_query_are_refused_unless_granted() {
         "x-amz-acl=public-read",
         "X-Amz-Copy-Source=%2Fother-bucket%2Fsecret.csv",
         "%61cl",
+        "requestPayment",
+        "delete",
+        "restore",
+        "metadataTable",
+        "metadataConfiguration",
+        "uploads;acl",
     ] {
         let uri = format!("{URI}?{query}");
         let mut req = request(&uri, PLACEHOLDER, Some(EMPTY_SHA256));
@@ -709,4 +715,23 @@ fn canonical_query_buffers_are_zeroized_without_changing_encoding() {
         .unwrap();
     let canonical = canonical_request(&request, &["host".into()], EMPTY_SHA256).unwrap();
     assert!(canonical.contains("\na=1&a=2&token=private%2Ftoken%20value\n"));
+}
+
+/// A grant with no routes signs only the methods any route allows by
+/// default, as a placeholder secret does: no extension or lowercase verbs.
+#[test]
+fn a_grant_without_routes_signs_only_standard_methods() {
+    for method in ["PROPFIND", "put", "MKCOL"] {
+        let mut req = request(URI, PLACEHOLDER, Some(EMPTY_SHA256));
+        *req.method_mut() = http::Method::from_bytes(method.as_bytes()).unwrap();
+        assert_eq!(
+            resign(&mut req, &[secret(credentials(None))], at())
+                .unwrap_err()
+                .error,
+            CredentialError::Route,
+            "{method}"
+        );
+    }
+    let mut req = request(URI, PLACEHOLDER, Some(EMPTY_SHA256));
+    assert!(resign(&mut req, &[secret(credentials(None))], at()).is_ok());
 }
