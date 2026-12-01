@@ -464,14 +464,21 @@ pub trait Router: Send + Sync + 'static {
         allowed_hosts: &[AllowedHost],
     ) -> anyhow::Result<()>;
 
-    /// The secrets a caller may send by placeholder.
+    /// The secrets a workload instance may send by placeholder, optionally
+    /// scoped to its attested component. Bind grants to `workload_id` through
+    /// the trusted control plane. Namespace and application-name metadata
+    /// are available for auditing through [`SecretUse`], not authorization.
     ///
     /// Asked only after [`Self::allow_outgoing_request`] accepted the request.
     /// The host does the substituting and refuses a placeholder sent anywhere
     /// its secret is not for. An error refuses the request. A request that had
     /// a placeholder substituted always egresses over the network, never to a
     /// co-located workload. Default: none.
-    fn egress_secrets(&self, _caller: EgressCaller<'_>) -> anyhow::Result<Arc<[EgressSecret]>> {
+    fn egress_secrets(
+        &self,
+        _workload_id: &str,
+        _component_id: Option<&str>,
+    ) -> anyhow::Result<Arc<[EgressSecret]>> {
         Ok(Arc::from([]))
     }
 
@@ -3261,7 +3268,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
             } else {
                 let decided = if self.outgoing_handler.accepts_secrets() {
                     self.router
-                        .egress_secrets(caller)
+                        .egress_secrets(caller.workload_id(), caller.component_id())
                         .map_err(|_| CredentialError::Undecided)
                 } else {
                     Err(CredentialError::Unsupported)
@@ -5674,7 +5681,7 @@ mod tests {
 
     #[derive(Default)]
     struct CredentialRouter {
-        secrets: Vec<EgressSecret>,
+        secrets: HashMap<String, Arc<[EgressSecret]>>,
         decision_fails: bool,
         seen_component: Mutex<Option<Option<String>>>,
         local_lookups: std::sync::atomic::AtomicUsize,
@@ -5684,7 +5691,7 @@ mod tests {
     impl CredentialRouter {
         fn with(secret: EgressSecret) -> Self {
             Self {
-                secrets: vec![secret],
+                secrets: HashMap::from([("wl".to_string(), Arc::from([secret]))]),
                 ..Default::default()
             }
         }
@@ -5718,13 +5725,17 @@ mod tests {
             check_allowed_hosts(request, allowed_hosts)
         }
 
-        fn egress_secrets(&self, caller: EgressCaller<'_>) -> anyhow::Result<Arc<[EgressSecret]>> {
-            *self.seen_component.lock().unwrap() = Some(caller.component_id().map(str::to_string));
+        fn egress_secrets(
+            &self,
+            workload_id: &str,
+            component_id: Option<&str>,
+        ) -> anyhow::Result<Arc<[EgressSecret]>> {
+            *self.seen_component.lock().unwrap() = Some(component_id.map(str::to_string));
             anyhow::ensure!(
                 !self.decision_fails,
                 "private credential provider diagnostic"
             );
-            Ok(self.secrets.iter().cloned().collect())
+            Ok(self.secrets.get(workload_id).cloned().unwrap_or_default())
         }
 
         fn on_secret_use(&self, event: &SecretUse<'_>) {
@@ -5947,7 +5958,7 @@ mod tests {
             .unwrap(),
         ];
         let router = CredentialRouter {
-            secrets,
+            secrets: HashMap::from([("wl".to_string(), secrets.into())]),
             ..Default::default()
         };
         let server = Ingress::builder(router, "127.0.0.1:0".parse().unwrap())
@@ -6167,16 +6178,19 @@ mod tests {
             ))) as _
         };
         let router = CredentialRouter {
-            secrets: vec![
-                EgressSecret::new(PLACEHOLDER, fixed(), SecretForm::Bearer)
-                    .unwrap()
-                    .for_destinations([destination.clone()])
-                    .unwrap(),
-                EgressSecret::new(query_placeholder, fixed(), SecretForm::Query("key".into()))
-                    .unwrap()
-                    .for_destinations([destination])
-                    .unwrap(),
-            ],
+            secrets: HashMap::from([(
+                "wl".to_string(),
+                Arc::from([
+                    EgressSecret::new(PLACEHOLDER, fixed(), SecretForm::Bearer)
+                        .unwrap()
+                        .for_destinations([destination.clone()])
+                        .unwrap(),
+                    EgressSecret::new(query_placeholder, fixed(), SecretForm::Query("key".into()))
+                        .unwrap()
+                        .for_destinations([destination])
+                        .unwrap(),
+                ]),
+            )]),
             ..Default::default()
         };
         let server = Ingress::builder(router, "127.0.0.1:0".parse().unwrap())
@@ -6378,6 +6392,43 @@ mod tests {
             .find(|kv| kv.key.as_str() == URL_FULL)
             .map(|kv| kv.value.to_string());
         assert_eq!(url.as_deref(), Some(uri.as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_claimed_name_cannot_access_another_workloads_secret() {
+        let (server, spy) = credential_ingress(CredentialRouter::with(api_secret(Some(
+            b"host-secret-0123456789",
+        ))))
+        .await;
+
+        for workload_id in ["wl", "impostor"] {
+            let caller =
+                EgressCaller::new(workload_id, "default", "billing-agent", Some("billing"));
+            let result = Box::into_pin(server.outgoing_request_from(
+                caller,
+                with_placeholder(build_request("https://api.example.com/")),
+                None,
+                no_io(),
+                &[AllowedHost::Any],
+            ))
+            .await;
+            if workload_id == "impostor" {
+                assert!(matches!(
+                    result,
+                    Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+                ));
+            }
+        }
+
+        let sent = spy.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "only the authorized workload's request left");
+        assert_eq!(
+            sent[0][hyper::header::AUTHORIZATION],
+            "Bearer host-secret-0123456789"
+        );
+        let audited = server.router.audited.lock().unwrap();
+        assert!(audited[0].2.is_ok());
+        assert_eq!(audited[1].2, Err(CredentialError::Unknown));
     }
 
     #[tokio::test]

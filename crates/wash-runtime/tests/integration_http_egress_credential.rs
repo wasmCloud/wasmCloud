@@ -15,8 +15,7 @@ use wash_runtime::{
         HostApi, HostBuilder,
         allowed_hosts::AllowedHost,
         egress_credential::{
-            CredentialError, EgressCaller, EgressCredentialSource, EgressSecret, SecretBytes,
-            SecretForm,
+            CredentialError, EgressCredentialSource, EgressSecret, SecretBytes, SecretForm,
         },
         http::{
             DynamicRouter, Ingress, IngressRoute, OutgoingHandler, RequestIoFuture, RouteError,
@@ -24,7 +23,7 @@ use wash_runtime::{
         },
     },
     plugin::{wasi_config::DynamicConfig, wasi_logging::TracingLogger},
-    types::{Component, LocalResources, Workload, WorkloadStartRequest},
+    types::{Component, LocalResources, Workload, WorkloadStartRequest, WorkloadStopRequest},
     wit::WitInterface,
 };
 
@@ -85,9 +84,10 @@ impl EgressCredentialSource for Fixed {
 
 const PLACEHOLDER: &str = "wash_ph_9fKq2Lm7Xv4Rt8Zb3Nd6Wc1Y";
 
-/// Gives every component its `api.example.com` token by placeholder.
+/// Gives the authorized workload its `api.example.com` token by placeholder.
 struct CredentialingRouter {
     inner: DynamicRouter,
+    workload_id: String,
     callers: Arc<Mutex<Vec<Option<String>>>>,
 }
 
@@ -128,15 +128,18 @@ impl Router for CredentialingRouter {
             .allow_outgoing_request(workload_id, request, options, allowed_hosts)
     }
 
-    fn egress_secrets(&self, caller: EgressCaller<'_>) -> anyhow::Result<Arc<[EgressSecret]>> {
+    fn egress_secrets(
+        &self,
+        workload_id: &str,
+        component_id: Option<&str>,
+    ) -> anyhow::Result<Arc<[EgressSecret]>> {
         self.callers
             .lock()
             .unwrap()
-            .push(caller.component_id().map(str::to_string));
-        anyhow::ensure!(
-            (caller.namespace(), caller.name()) == ("test", "http-egress-credential"),
-            "egress names its workload: {caller:?}"
-        );
+            .push(component_id.map(str::to_string));
+        if workload_id != self.workload_id {
+            return Ok(Arc::from([]));
+        }
         let secret = EgressSecret::new(PLACEHOLDER, Arc::new(Fixed), SecretForm::Bearer)?
             .for_destinations(["https://api.example.com".parse()?])?;
         Ok(Arc::from([secret]))
@@ -233,8 +236,11 @@ async fn get_with(
 async fn a_guest_placeholder_leaves_as_the_host_secret() -> Result<()> {
     let outgoing = RecordingOutgoing::default();
     let callers = Arc::<Mutex<Vec<Option<String>>>>::default();
+    let authorized = workload();
+    let workload_id = authorized.workload_id.clone();
     let router = CredentialingRouter {
         inner: DynamicRouter::default(),
+        workload_id: workload_id.clone(),
         callers: Arc::clone(&callers),
     };
     let ingress = Ingress::builder(router, "127.0.0.1:0".parse()?)
@@ -250,7 +256,7 @@ async fn a_guest_placeholder_leaves_as_the_host_secret() -> Result<()> {
         .build()?
         .start()
         .await?;
-    host.workload_start(workload()).await?;
+    host.workload_start(authorized).await?;
 
     let (status, body) = get(addr, "/token").await?;
     assert_eq!(status, 200, "{body}");
@@ -277,5 +283,20 @@ async fn a_guest_placeholder_leaves_as_the_host_secret() -> Result<()> {
             .all(|c| c.as_deref().is_some_and(|id| !id.is_empty())),
         "{callers:?}"
     );
+    host.workload_stop(WorkloadStopRequest { workload_id })
+        .await?;
+    let mut impostor = workload();
+    impostor.workload.name = "impostor".to_string();
+    impostor.workload.annotations.insert(
+        "app.kubernetes.io/name".to_string(),
+        "http-egress-credential".to_string(),
+    );
+    host.workload_start(impostor).await?;
+    let (status, body) = get(addr, "/token").await?;
+    assert_eq!(
+        status, 403,
+        "a claimed application name grants no secret: {body}"
+    );
+    assert_eq!(outgoing.sent.lock().unwrap().len(), 1);
     Ok(())
 }

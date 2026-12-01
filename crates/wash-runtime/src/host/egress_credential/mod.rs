@@ -159,25 +159,29 @@ impl<'a> EgressCaller<'a> {
         }
     }
 
+    /// The workload instance ID used to authorize secret grants. The host's
+    /// control plane must bind grants to this ID when it starts the workload;
+    /// callers of the start API must be trusted to choose workload IDs.
     pub fn workload_id(&self) -> &'a str {
         self.workload_id
     }
 
-    /// The workload's namespace, for matching it to grants. Empty when the
-    /// host was not told it, as for a host component plugin.
+    /// The workload's namespace for auditing. Empty when the host was not
+    /// told it, as for a host component plugin. This is start-request metadata,
+    /// not an authorization identity.
     pub fn namespace(&self) -> &'a str {
         self.namespace
     }
 
-    /// The workload's name across replicas, so grants can target the
-    /// deployment: its deployment, daemonset or replicaset annotation, else
+    /// The workload's name across replicas for auditing: its deployment,
+    /// daemonset or replicaset annotation, else
     /// its `app.kubernetes.io/name` annotation, else its own name. Empty when
     /// unknown.
     ///
     /// Both names come from the start request, so they are only as
     /// trustworthy as its sender: any workload started in a namespace can
-    /// carry another's application-name annotation and claim its name. Bind
-    /// authority to something the sender cannot choose where that matters.
+    /// carry another's application-name annotation and claim its name. Use
+    /// [`Self::workload_id`] to authorize secret grants.
     pub fn name(&self) -> &'a str {
         self.name
     }
