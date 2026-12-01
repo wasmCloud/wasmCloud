@@ -27,7 +27,8 @@ use zeroize::Zeroizing;
 use crate::host::egress_credential::{
     CarriesSecret, CredentialError, CredentialRevocation, MAX_LEASE, MIN_RANDOM, MIN_SECRET_LEN,
     PLACEHOLDER_MARKER, Refused, SecretDestination, SecretRoute, SecretString, can_carry_secret,
-    encoded_placeholder, has_method_override_param, has_placeholder, is_override, routes_allow,
+    encoded_placeholder, has_method_override_param, has_placeholder, implicitly_allows_method,
+    is_override, routes_allow,
 };
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -528,6 +529,7 @@ pub(crate) fn resign<B>(
     }
 
     if !can_carry_secret(request.method())
+        || !implicitly_allows_method(request.method())
         || !routes_allow(&secret.routes, request.method(), request.uri().path())
         || (!secret.cross_object && changes_access(request))
     {
