@@ -851,7 +851,7 @@ impl WasiHttpHooks for CtxHttpHooks {
             Ok(handler) => handler.outgoing_request_from(
                 crate::host::egress_credential::EgressCaller::new(
                     &self.workload_id,
-                    self.workload_owner.as_ref()space,
+                    &self.workload_namespace,
                     self.workload_owner.as_ref(),
                     Some(&*self.component_id).filter(|id| self.caller_attested && !id.is_empty()),
                 ),
