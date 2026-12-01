@@ -113,7 +113,7 @@ fn linked_signature_routing_checks_nested_streams_and_store_bound_handles() {
             ("(stream u8)", false, true),
             ("(future)", false, true),
             ("(future string)", false, true),
-            ("error-context", false, false),
+            ("error-context", true, true),
             ("(own $resource)", false, false),
         ] {
             for position in POSITIONS {
@@ -157,10 +157,10 @@ fn linked_signature_routing_checks_nested_streams_and_store_bound_handles() {
 }
 
 #[test]
-fn bare_streams_pin_the_store_but_bare_futures_bridge() {
+fn bare_streams_and_futures_bridge() {
     let payloads = StreamPayloads::default();
     for (payload, bridge) in [
-        ("(stream)", false),
+        ("(stream)", true),
         ("(future)", true),
         ("(stream $bytes)", false),
         ("(future (own $resource))", false),
@@ -301,6 +301,7 @@ fn engine_builder() -> crate::engine::EngineBuilder {
 
 fn template(engine: &crate::engine::Engine, id: &str) -> ComponentCtxTemplate {
     ComponentCtxTemplate {
+        shared_store_components: Default::default(),
         component_id: id.into(),
         workload_id: "contract-workload".into(),
         workload_namespace: "default".into(),
@@ -624,7 +625,7 @@ async fn ephemeral_store_recipe_names_missing_components() -> anyhow::Result<()>
     let store = new_ephemeral_store(&call).await?;
     assert_eq!(store.data().active_ctx.component_id.as_ref(), "ghost");
     assert!(store.data().contexts.contains_key("missing"));
-    assert!(store.data().exporter_instances.contains_key("missing"));
+    assert!(store.data().exporter_instances.is_empty());
     Ok(())
 }
 

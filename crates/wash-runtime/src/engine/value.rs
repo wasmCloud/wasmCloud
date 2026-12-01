@@ -8,6 +8,25 @@ use wasmtime::{AsContextMut, StoreContextMut};
 
 use crate::engine::ctx::SharedCtx;
 
+pub(crate) fn carries_resource(ty: &Type) -> bool {
+    match ty {
+        Type::Own(_) | Type::Borrow(_) => true,
+        Type::List(list) => carries_resource(&list.ty()),
+        Type::FixedLengthList(list) => carries_resource(&list.ty()),
+        Type::Record(record) => record.fields().any(|field| carries_resource(&field.ty)),
+        Type::Tuple(tuple) => tuple.types().any(|ty| carries_resource(&ty)),
+        Type::Variant(variant) => variant
+            .cases()
+            .any(|case| case.ty.is_some_and(|ty| carries_resource(&ty))),
+        Type::Option(option) => carries_resource(&option.ty()),
+        Type::Result(result) => {
+            result.ok().is_some_and(|ty| carries_resource(&ty))
+                || result.err().is_some_and(|ty| carries_resource(&ty))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn carries_cross_store_handle(ty: &Type) -> bool {
     match ty {
         Type::Bool
@@ -23,6 +42,7 @@ pub(crate) fn carries_cross_store_handle(ty: &Type) -> bool {
         | Type::Float64
         | Type::Char
         | Type::String
+        | Type::ErrorContext
         | Type::Enum(_)
         | Type::Flags(_) => false,
         Type::List(list) => carries_cross_store_handle(&list.ty()),
@@ -45,9 +65,7 @@ pub(crate) fn carries_cross_store_handle(ty: &Type) -> bool {
                     .as_ref()
                     .is_some_and(carries_cross_store_handle)
         }
-        Type::Own(_) | Type::Borrow(_) | Type::Future(_) | Type::Stream(_) | Type::ErrorContext => {
-            true
-        }
+        Type::Own(_) | Type::Borrow(_) | Type::Future(_) | Type::Stream(_) => true,
     }
 }
 

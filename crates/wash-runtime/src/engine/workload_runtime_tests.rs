@@ -156,9 +156,9 @@ async fn stores_install_transitive_contexts_and_execute_the_linked_export() -> a
         let context = &store.data().contexts[id.as_str()];
         assert_eq!(context.workload_id.as_ref(), "contracts");
         assert_eq!(context.store_id, store.data().active_ctx.store_id);
-        assert!(store.data().exporter_instances.contains_key(id.as_str()));
+        assert!(!store.data().exporter_instances.contains_key(id.as_str()));
     }
-    assert_eq!(store.data().exporter_instances.len(), 2);
+    assert!(store.data().exporter_instances.is_empty());
     let pre = resolved.instantiate_pre(&ids[0]).await?;
     assert_eq!(call_export(&pre, &mut store, ROOT).await?, 42);
     assert_eq!(store.data().active_ctx.component_id.as_ref(), ids[0]);

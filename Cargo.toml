@@ -184,3 +184,7 @@ ignored = [
     "tonic",
     "tonic-prost",
 ]
+
+[patch.crates-io]
+# Host-owned error contexts permit cross-store async calls on Wasmtime 51.
+wasmtime = { git = "https://github.com/ricochet/wasmtime", rev = "cb0e711ac8014faf98b9e0a9e0af8a60c360a5c1" }

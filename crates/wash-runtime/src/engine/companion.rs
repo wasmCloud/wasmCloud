@@ -57,109 +57,156 @@ pub(crate) enum CompanionGroupHandle {
     Weak(Weak<CompanionGroup>),
 }
 
-/// Lazily started companion stores scoped to one root caller store.
+/// Companion directory. Only active calls and exported handles own endpoints.
 pub(crate) struct CompanionGroup {
-    companions: tokio::sync::Mutex<HashMap<Arc<str>, CompanionHandle>>,
+    companions: tokio::sync::Mutex<HashMap<Arc<str>, Weak<CompanionEndpoint>>>,
+    starts: tokio::sync::Mutex<HashMap<Arc<str>, Weak<tokio::sync::Mutex<()>>>>,
 }
 
-struct CompanionHandle {
+struct CompanionEndpoint {
     tx: mpsc::UnboundedSender<CompanionCommand>,
-    _task: AbortOnDropHandle<()>,
+    task: AbortOnDropHandle<()>,
+}
+
+impl Drop for CompanionGroup {
+    fn drop(&mut self) {
+        for endpoint in self.companions.get_mut().values().filter_map(Weak::upgrade) {
+            endpoint.task.abort();
+        }
+    }
 }
 
 impl CompanionGroup {
     pub(crate) fn new() -> Self {
         Self {
             companions: tokio::sync::Mutex::new(HashMap::new()),
+            starts: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
     async fn get_or_start(
         self: &Arc<Self>,
         call: &EphemeralLinkedCall,
-    ) -> wasmtime::Result<mpsc::UnboundedSender<CompanionCommand>> {
-        let mut companions = self.companions.lock().await;
-        if let Some(existing) = companions.get(&call.active_component_id)
-            && !existing.tx.is_closed()
-        {
-            return Ok(existing.tx.clone());
+    ) -> wasmtime::Result<Arc<CompanionEndpoint>> {
+        if let Some(endpoint) = self.existing(&call.active_component_id).await {
+            return Ok(endpoint);
         }
-
+        // Serialize starts of one callee without holding the directory lock:
+        // its initializer can call another companion in this group.
+        let startup = {
+            let mut starts = self.starts.lock().await;
+            starts.retain(|_, lock| lock.strong_count() != 0);
+            if let Some(startup) = starts
+                .get(&call.active_component_id)
+                .and_then(Weak::upgrade)
+            {
+                startup
+            } else {
+                let startup = Arc::new(tokio::sync::Mutex::new(()));
+                starts.insert(call.active_component_id.clone(), Arc::downgrade(&startup));
+                startup
+            }
+        };
+        let _startup = startup.lock().await;
+        if let Some(endpoint) = self.existing(&call.active_component_id).await {
+            return Ok(endpoint);
+        }
         let mut store = new_ephemeral_store(call)
             .await
-            .map_err(|e| wasmtime::format_err!("companion store creation failed: {e:#}"))?;
+            .map_err(|error| wasmtime::format_err!("companion store creation failed: {error:#}"))?;
         store.data_mut().companion_group = Some(CompanionGroupHandle::Weak(Arc::downgrade(self)));
-
-        let instance =
-            call.pre.instantiate_async(&mut store).await.map_err(|e| {
-                crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
+        let instance = call
+            .pre
+            .instantiate_async(&mut store)
+            .await
+            .map_err(|error| {
+                crate::engine::pool_usage::explain_instantiate_failure(store.data(), error)
             })?;
+        let endpoint = CompanionEndpoint::start(store, instance, call.active_component_id.clone());
+        let mut companions = self.companions.lock().await;
+        companions.retain(|_, endpoint| endpoint.strong_count() != 0);
+        companions.insert(call.active_component_id.clone(), Arc::downgrade(&endpoint));
+        Ok(endpoint)
+    }
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<CompanionCommand>();
-        let callee_id = call.active_component_id.clone();
-        let owner_tx = tx.clone();
+    async fn existing(&self, id: &str) -> Option<Arc<CompanionEndpoint>> {
+        self.companions
+            .lock()
+            .await
+            .get(id)
+            .and_then(Weak::upgrade)
+            .filter(|endpoint| !endpoint.tx.is_closed())
+    }
+}
 
-        let task = AbortOnDropHandle::new(tokio::spawn(async move {
-            let owned_resources: Arc<Mutex<HashMap<u64, ResourceAny>>> =
-                Arc::new(Mutex::new(HashMap::new()));
-            let next_resource_id = Arc::new(AtomicU64::new(1));
-
-            let _ = store
-                .run_concurrent(async move |accessor| {
-                    while let Some(cmd) = rx.recv().await {
-                        match cmd {
-                            CompanionCommand::Call(call_cmd) => {
-                                let owned_resources = Arc::clone(&owned_resources);
-                                let next_resource_id = Arc::clone(&next_resource_id);
-                                let callee_id = callee_id.clone();
-                                let owner_tx = owner_tx.clone();
-                                let _ = accessor.spawn(async move |accessor| {
-                                    run_companion_call(
-                                        accessor,
-                                        instance,
-                                        &callee_id,
-                                        &owner_tx,
-                                        &owned_resources,
-                                        &next_resource_id,
-                                        call_cmd,
-                                    )
-                                    .await;
-                                    Ok(())
-                                });
-                            }
-                            CompanionCommand::DropResource { resource_id } => {
-                                let removed = owned_resources
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&resource_id);
-                                if let Some(any) = removed {
+impl CompanionEndpoint {
+    fn start(
+        mut store: wasmtime::Store<SharedCtx>,
+        instance: wasmtime::component::Instance,
+        callee_id: Arc<str>,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|owner: &Weak<Self>| {
+            let owner = owner.clone();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let task = AbortOnDropHandle::new(tokio::spawn(async move {
+                let owned_resources = Arc::new(Mutex::new(HashMap::new()));
+                let next_resource_id = Arc::new(AtomicU64::new(1));
+                let _ = store
+                    .run_concurrent(async move |accessor| {
+                        while let Some(command) = rx.recv().await {
+                            match command {
+                                CompanionCommand::Call(command) => {
+                                    let resources = Arc::clone(&owned_resources);
+                                    let sequence = Arc::clone(&next_resource_id);
+                                    let callee_id = callee_id.clone();
+                                    let owner = owner.clone();
                                     let _ = accessor.spawn(async move |accessor| {
-                                        let _ = any.resource_drop_concurrent(accessor).await;
+                                        run_companion_call(
+                                            accessor, instance, &callee_id, &owner, &resources,
+                                            &sequence, command,
+                                        )
+                                        .await;
                                         Ok(())
                                     });
                                 }
+                                CompanionCommand::DropResource { resource_id, owner } => {
+                                    let removed = owned_resources
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner())
+                                        .remove(&resource_id);
+                                    if let Some(resource) = removed {
+                                        let _ = accessor.spawn(async move |accessor| {
+                                            let _owner = owner;
+                                            resource.resource_drop_concurrent(accessor).await
+                                        });
+                                    }
+                                }
                             }
                         }
-                    }
-                    Ok::<(), wasmtime::Error>(())
-                })
-                .await;
-        }));
+                        Ok::<(), wasmtime::Error>(())
+                    })
+                    .await;
+            }));
+            Self { tx, task }
+        })
+    }
 
-        companions.insert(
-            call.active_component_id.clone(),
-            CompanionHandle {
-                tx: tx.clone(),
-                _task: task,
-            },
-        );
-        Ok(tx)
+    /// A result producer keeps its store alive until consumption or cancellation.
+    fn retain_until(self: &Arc<Self>, done: crate::engine::store::stream_pump::Done) {
+        let owner = Arc::clone(self);
+        tokio::spawn(async move {
+            let _owner = owner;
+            let _ = done.await;
+        });
     }
 }
 
 enum CompanionCommand {
     Call(CompanionCallCommand),
-    DropResource { resource_id: u64 },
+    DropResource {
+        resource_id: u64,
+        owner: Arc<CompanionEndpoint>,
+    },
 }
 
 struct CompanionCallCommand {
@@ -203,7 +250,7 @@ impl Drop for CompanionResource {
 struct CompanionResourceEntry {
     owner_component_id: Arc<str>,
     resource_id: u64,
-    owner_tx: mpsc::UnboundedSender<CompanionCommand>,
+    owner: Arc<CompanionEndpoint>,
     state: Mutex<ResourceLifecycle>,
 }
 
@@ -214,15 +261,11 @@ struct ResourceLifecycle {
 }
 
 impl CompanionResourceEntry {
-    fn new(
-        owner_component_id: Arc<str>,
-        resource_id: u64,
-        owner_tx: mpsc::UnboundedSender<CompanionCommand>,
-    ) -> Self {
+    fn new(owner_component_id: Arc<str>, resource_id: u64, owner: Arc<CompanionEndpoint>) -> Self {
         Self {
             owner_component_id,
             resource_id,
-            owner_tx,
+            owner,
             state: Mutex::new(ResourceLifecycle {
                 active_borrows: 0,
                 owner_dropped: false,
@@ -255,8 +298,9 @@ impl CompanionResourceEntry {
             }
         };
         if send_drop {
-            let _ = self.owner_tx.send(CompanionCommand::DropResource {
+            let _ = self.owner.tx.send(CompanionCommand::DropResource {
                 resource_id: self.resource_id,
+                owner: Arc::clone(&self.owner),
             });
         }
     }
@@ -279,8 +323,9 @@ impl Drop for BorrowGuard {
             }
         };
         if send_drop {
-            let _ = self.0.owner_tx.send(CompanionCommand::DropResource {
+            let _ = self.0.owner.tx.send(CompanionCommand::DropResource {
                 resource_id: self.0.resource_id,
+                owner: Arc::clone(&self.0.owner),
             });
         }
     }
@@ -373,24 +418,26 @@ async fn send_companion_call(
         callee = %inv.plugin_component_id,
         "invoking companion export"
     );
-    let tx = group.get_or_start(&target.call).await?;
+    let endpoint = group.get_or_start(&target.call).await?;
     let (reply, reply_rx) = oneshot::channel();
-    tx.send(CompanionCommand::Call(CompanionCallCommand {
-        func_idx: inv.func_idx,
-        import_name: inv.import_name.clone(),
-        export_name: inv.export_name.clone(),
-        args,
-        result_tys: Arc::clone(&target.result_tys),
-        reply,
-    }))
-    .map_err(|_| {
-        wasmtime::format_err!(
-            "companion store for '{}' stopped before accepting {}.{}",
-            inv.plugin_component_id,
-            inv.import_name,
-            inv.export_name
-        )
-    })?;
+    endpoint
+        .tx
+        .send(CompanionCommand::Call(CompanionCallCommand {
+            func_idx: inv.func_idx,
+            import_name: inv.import_name.clone(),
+            export_name: inv.export_name.clone(),
+            args,
+            result_tys: Arc::clone(&target.result_tys),
+            reply,
+        }))
+        .map_err(|_| {
+            wasmtime::format_err!(
+                "companion store for '{}' stopped before accepting {}.{}",
+                inv.plugin_component_id,
+                inv.import_name,
+                inv.export_name
+            )
+        })?;
     let call_timeout = crate::timeouts::shared_store_call();
     let out = timeout(call_timeout, reply_rx)
         .await
@@ -422,7 +469,7 @@ async fn run_companion_call(
     accessor: &Accessor<SharedCtx>,
     instance: wasmtime::component::Instance,
     callee_id: &Arc<str>,
-    owner_tx: &mpsc::UnboundedSender<CompanionCommand>,
+    owner: &Weak<CompanionEndpoint>,
     owned_resources: &Arc<Mutex<HashMap<u64, ResourceAny>>>,
     next_resource_id: &Arc<AtomicU64>,
     cmd: CompanionCallCommand,
@@ -490,7 +537,7 @@ async fn run_companion_call(
         extract_callee_results(
             &mut access.as_context_mut(),
             callee_id,
-            owner_tx,
+            owner,
             owned_resources,
             next_resource_id,
             results_buf,
@@ -517,6 +564,14 @@ fn cleanup_temp_entries(
 }
 
 #[cfg(test)]
+fn test_endpoint(tx: mpsc::UnboundedSender<CompanionCommand>) -> Arc<CompanionEndpoint> {
+    Arc::new(CompanionEndpoint {
+        tx,
+        task: AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
+    })
+}
+
+#[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
@@ -534,11 +589,12 @@ mod tests {
             let _held = held;
             std::future::pending::<()>().await;
         }));
+        let endpoint = Arc::new(CompanionEndpoint { tx, task });
         group
             .companions
             .lock()
             .await
-            .insert(Arc::from("callee"), CompanionHandle { tx, _task: task });
+            .insert(Arc::from("callee"), Arc::downgrade(&endpoint));
         drop(group);
         drop(root);
         timeout(std::time::Duration::from_secs(5), async {
@@ -550,10 +606,39 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn owner_drop_waits_for_active_borrows() {
+    #[tokio::test]
+    async fn result_pump_leases_end_on_completion_or_cancellation() {
+        for complete in [false, true] {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let endpoint = test_endpoint(tx);
+            let weak = Arc::downgrade(&endpoint);
+            let (finished, done) = futures::channel::oneshot::channel();
+            endpoint.retain_until(done);
+            drop(endpoint);
+            assert!(weak.upgrade().is_some());
+            if complete {
+                finished.send(()).unwrap();
+            } else {
+                drop(finished);
+            }
+            timeout(std::time::Duration::from_secs(5), async {
+                while weak.upgrade().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_drop_waits_for_active_borrows() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let entry = Arc::new(CompanionResourceEntry::new(Arc::from("producer"), 7, tx));
+        let entry = Arc::new(CompanionResourceEntry::new(
+            Arc::from("producer"),
+            7,
+            test_endpoint(tx),
+        ));
 
         let b1 = entry.acquire_borrow().unwrap();
         let b2 = entry.acquire_borrow().unwrap();
@@ -572,7 +657,7 @@ mod tests {
 
         drop(b2);
         match rx.try_recv().unwrap() {
-            CompanionCommand::DropResource { resource_id } => assert_eq!(resource_id, 7),
+            CompanionCommand::DropResource { resource_id, .. } => assert_eq!(resource_id, 7),
             CompanionCommand::Call(_) => panic!("expected DropResource"),
         }
         assert!(
@@ -581,42 +666,57 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dropped_in_transit_owned_guard_releases_resource() {
+    #[tokio::test]
+    async fn dropped_in_transit_owned_guard_releases_resource() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let entry = Arc::new(CompanionResourceEntry::new(Arc::from("producer"), 11, tx));
+        let entry = Arc::new(CompanionResourceEntry::new(
+            Arc::from("producer"),
+            11,
+            test_endpoint(tx),
+        ));
         let guard = OwnedEntryGuard::new(entry);
         drop(guard);
         match rx.try_recv().unwrap() {
-            CompanionCommand::DropResource { resource_id } => assert_eq!(resource_id, 11),
+            CompanionCommand::DropResource { resource_id, .. } => assert_eq!(resource_id, 11),
             CompanionCommand::Call(_) => panic!("expected DropResource"),
         }
     }
 
-    #[test]
-    fn dropping_proxy_releases_resource() {
+    #[tokio::test]
+    async fn dropping_proxy_releases_resource() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let proxy = CompanionResource {
-            entry: Arc::new(CompanionResourceEntry::new(Arc::from("producer"), 17, tx)),
+            entry: Arc::new(CompanionResourceEntry::new(
+                Arc::from("producer"),
+                17,
+                test_endpoint(tx),
+            )),
             owned: true,
         };
         drop(proxy);
         assert!(matches!(
             rx.try_recv().unwrap(),
-            CompanionCommand::DropResource { resource_id: 17 }
+            CompanionCommand::DropResource {
+                resource_id: 17,
+                ..
+            }
         ));
     }
 
-    #[test]
-    fn disarmed_owned_guard_does_not_drop_on_transfer() {
+    #[tokio::test]
+    async fn disarmed_owned_guard_does_not_drop_on_transfer() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let entry = Arc::new(CompanionResourceEntry::new(Arc::from("producer"), 13, tx));
+        let entry = Arc::new(CompanionResourceEntry::new(
+            Arc::from("producer"),
+            13,
+            test_endpoint(tx),
+        ));
         let guard = OwnedEntryGuard::new(entry);
         let entry = guard.disarm().unwrap();
         assert!(rx.try_recv().is_err());
         entry.release_owner();
         match rx.try_recv().unwrap() {
-            CompanionCommand::DropResource { resource_id } => assert_eq!(resource_id, 13),
+            CompanionCommand::DropResource { resource_id, .. } => assert_eq!(resource_id, 13),
             CompanionCommand::Call(_) => panic!("expected DropResource"),
         }
     }

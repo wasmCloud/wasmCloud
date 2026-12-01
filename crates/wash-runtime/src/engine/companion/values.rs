@@ -396,7 +396,7 @@ pub(super) fn inject_param_into_callee(
 pub(super) fn extract_callee_results(
     store: &mut StoreContextMut<'_, SharedCtx>,
     callee_id: &Arc<str>,
-    owner_tx: &mpsc::UnboundedSender<CompanionCommand>,
+    owner: &Weak<CompanionEndpoint>,
     owned_resources: &Arc<Mutex<HashMap<u64, ResourceAny>>>,
     next_resource_id: &Arc<AtomicU64>,
     vals: Vec<Val>,
@@ -415,7 +415,7 @@ pub(super) fn extract_callee_results(
             extract_callee_result(
                 store,
                 callee_id,
-                owner_tx,
+                owner,
                 owned_resources,
                 next_resource_id,
                 val,
@@ -428,7 +428,7 @@ pub(super) fn extract_callee_results(
 fn extract_callee_result(
     store: &mut StoreContextMut<'_, SharedCtx>,
     callee_id: &Arc<str>,
-    owner_tx: &mpsc::UnboundedSender<CompanionCommand>,
+    owner: &Weak<CompanionEndpoint>,
     owned_resources: &Arc<Mutex<HashMap<u64, ResourceAny>>>,
     next_resource_id: &Arc<AtomicU64>,
     val: Val,
@@ -438,14 +438,16 @@ fn extract_callee_result(
         return Ok(CompanionVal::Plain(val));
     }
     if matches!(ty, Type::Stream(_) | Type::Future(_)) {
-        // Both stores remain driven by their owning event loops, so the pump
-        // does not need an additional task to retain either store until drain.
-        let relocated = crate::engine::store::relocate::extract(
-            store.as_context_mut(),
-            &val,
-            ty,
-            &mut Vec::new(),
-        )?;
+        // An outstanding result pump leases the producer store until drain.
+        let mut dones = Vec::new();
+        let relocated =
+            crate::engine::store::relocate::extract(store.as_context_mut(), &val, ty, &mut dones)?;
+        let endpoint = owner
+            .upgrade()
+            .context("companion endpoint retired during stream transfer")?;
+        for done in dones {
+            endpoint.retain_until(done);
+        }
         return Ok(CompanionVal::Relocated(relocated));
     }
     match (ty, val) {
@@ -471,7 +473,9 @@ fn extract_callee_result(
                 let entry = Arc::new(CompanionResourceEntry::new(
                     callee_id.clone(),
                     resource_id,
-                    owner_tx.clone(),
+                    owner
+                        .upgrade()
+                        .context("companion endpoint retired during resource transfer")?,
                 ));
                 Ok(CompanionVal::OwnResource(OwnedEntryGuard::new(entry)))
             }
@@ -484,7 +488,7 @@ fn extract_callee_result(
                     extract_callee_result(
                         store,
                         callee_id,
-                        owner_tx,
+                        owner,
                         owned_resources,
                         next_resource_id,
                         v,
@@ -502,7 +506,7 @@ fn extract_callee_result(
                     extract_callee_result(
                         store,
                         callee_id,
-                        owner_tx,
+                        owner,
                         owned_resources,
                         next_resource_id,
                         v,
@@ -521,7 +525,7 @@ fn extract_callee_result(
                         extract_callee_result(
                             store,
                             callee_id,
-                            owner_tx,
+                            owner,
                             owned_resources,
                             next_resource_id,
                             k,
@@ -530,7 +534,7 @@ fn extract_callee_result(
                         extract_callee_result(
                             store,
                             callee_id,
-                            owner_tx,
+                            owner,
                             owned_resources,
                             next_resource_id,
                             v,
@@ -558,7 +562,7 @@ fn extract_callee_result(
                         extract_callee_result(
                             store,
                             callee_id,
-                            owner_tx,
+                            owner,
                             owned_resources,
                             next_resource_id,
                             v,
@@ -584,7 +588,7 @@ fn extract_callee_result(
                     extract_callee_result(
                         store,
                         callee_id,
-                        owner_tx,
+                        owner,
                         owned_resources,
                         next_resource_id,
                         v,
@@ -607,7 +611,7 @@ fn extract_callee_result(
                     Some(Box::new(extract_callee_result(
                         store,
                         callee_id,
-                        owner_tx,
+                        owner,
                         owned_resources,
                         next_resource_id,
                         *v,
@@ -624,7 +628,7 @@ fn extract_callee_result(
                 Some(v) => Some(Box::new(extract_callee_result(
                     store,
                     callee_id,
-                    owner_tx,
+                    owner,
                     owned_resources,
                     next_resource_id,
                     *v,
@@ -641,7 +645,7 @@ fn extract_callee_result(
                     extract_callee_result(
                         store,
                         callee_id,
-                        owner_tx,
+                        owner,
                         owned_resources,
                         next_resource_id,
                         *v,
@@ -658,7 +662,7 @@ fn extract_callee_result(
                     extract_callee_result(
                         store,
                         callee_id,
-                        owner_tx,
+                        owner,
                         owned_resources,
                         next_resource_id,
                         *v,
@@ -769,104 +773,5 @@ fn inject_result_val(
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    use super::*;
-    use crate::engine::ctx::Ctx;
-    use crate::engine::store::stream_pump;
-    use wasmtime::component::{Component, FutureReader, types::ComponentItem};
-
-    #[tokio::test]
-    async fn companion_futures_transfer_in_both_directions() -> anyhow::Result<()> {
-        #[cfg(feature = "wasi-tls")]
-        crate::init_crypto();
-        let mut config = wasmtime::Config::new();
-        config
-            .wasm_component_model(true)
-            .wasm_component_model_async(true);
-        let engine = wasmtime::Engine::new(&config)?;
-        let component = Component::new(
-            &engine,
-            wat::parse_str(
-                r#"(component
-                (type $value (future u32))
-                (import "f" (func (param "value" $value))))"#,
-            )?,
-        )?;
-        let ComponentItem::ComponentFunc(function) = component
-            .component_type()
-            .imports(&engine)
-            .next()
-            .unwrap()
-            .1
-            .ty
-        else {
-            unreachable!()
-        };
-        let ty = function.params().next().unwrap().1;
-
-        for returning in [false, true] {
-            let ctx = || SharedCtx::new(Ctx::builder("test", "companion").build());
-            let mut source = wasmtime::Store::new(&engine, ctx());
-            let mut destination = wasmtime::Store::new(&engine, ctx());
-            let reader = FutureReader::new(&mut source, async { Ok::<_, wasmtime::Error>(42u32) })?;
-            let value = Val::Future(reader.try_into_future_any(&mut source)?);
-            let (tx, _rx) = mpsc::unbounded_channel();
-            let resources = Arc::new(Mutex::new(HashMap::new()));
-            let sequence = Arc::new(AtomicU64::new(1));
-            let callee_id = Arc::from("companion");
-            let transferred = if returning {
-                extract_callee_results(
-                    &mut source.as_context_mut(),
-                    &callee_id,
-                    &tx,
-                    &resources,
-                    &sequence,
-                    vec![value],
-                    std::slice::from_ref(&ty),
-                )?
-                .pop()
-                .unwrap()
-            } else {
-                extract_val(&mut source.as_context_mut(), &value, &ty)?
-            };
-            let mut borrows = Vec::new();
-            let mut temporary = Vec::new();
-            let value = if returning {
-                inject_result_val(&mut destination.as_context_mut(), transferred)?
-            } else {
-                inject_param_into_callee(
-                    &mut destination.as_context_mut(),
-                    &callee_id,
-                    &resources,
-                    transferred,
-                    &mut borrows,
-                    &mut temporary,
-                )?
-            };
-            let Val::Future(future) = value else {
-                unreachable!()
-            };
-            let reader = FutureReader::<u32>::try_from_future_any(future)?;
-            let (sink, received, _done) = stream_pump::future_channel();
-            reader.pipe(&mut destination, sink)?;
-            let (stop, stopped) = oneshot::channel();
-            let (source_result, destination_result) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    tokio::join!(
-                        source.run_concurrent(async |_| {
-                            let _ = stopped.await;
-                        }),
-                        destination.run_concurrent(async |_| {
-                            let value = received.await;
-                            let _ = stop.send(());
-                            value
-                        }),
-                    )
-                })
-                .await?;
-            source_result?;
-            assert_eq!(destination_result??, 42);
-        }
-        Ok(())
-    }
-}
+#[path = "values_tests.rs"]
+mod tests;

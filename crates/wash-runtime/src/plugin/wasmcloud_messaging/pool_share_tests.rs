@@ -288,7 +288,7 @@ async fn a_store_reserved_after_admission_gives_the_host_permit_back_while_it_wa
 
 #[tokio::test]
 #[allow(clippy::disallowed_methods)] // Exercise admission against the raw Wasmtime pool.
-async fn linked_components_reserve_the_complete_store_and_leave_headroom() -> anyhow::Result<()> {
+async fn linked_calls_reserve_headroom_without_retaining_idle_callees() -> anyhow::Result<()> {
     let mut pooling = config();
     pooling
         .total_memories(12)
@@ -367,7 +367,9 @@ async fn linked_components_reserve_the_complete_store_and_leave_headroom() -> an
             .now_or_never()
             .is_none()
     );
-    assert_eq!(engine.pool_usage().unwrap().memories.in_use, 8);
+    // Each permit reserves room for the caller and a linked call, but the
+    // callees consume no guest memory until they are called.
+    assert_eq!(engine.pool_usage().unwrap().memories.in_use, 4);
     // A different trigger can still instantiate while messaging is at its cap.
     let other = component(&engine, 1, 0, 1);
     let mut store = Store::new(engine.inner(), ());

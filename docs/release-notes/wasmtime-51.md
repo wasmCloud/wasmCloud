@@ -17,24 +17,45 @@ use a per-call store or an explicitly configured warm instance pool.
 A long-running service calling these components does not retain an instance between calls
 unless the component has opted into pooling.
 
-Components used through synchronous handle-bearing imports instead run in lazily created companion stores.
+Components used through synchronous handle-bearing imports or resource-bearing async imports
+run in lazily created companion stores.
 A companion group belongs to the root caller's store;
 its nested calls share that group through weak references.
 Dropping the root store aborts the group's companion tasks and releases their stores.
 Guest resource handles remain in their owning companion,
 with host proxies forwarding ownership, borrows, and destructor requests across stores.
 A resource drop waits for outstanding borrows.
+Startup is serialized per callee; an initializer can invoke another companion
+without holding the group directory lock.
 All calls to a component selected for companion hosting use that same companion,
 including its plain-value methods, so resource state remains consistent.
-Such a component can therefore remain resident for the lifetime of a long-running root service.
+The group holds weak references to companions.
+Only active calls, outstanding resource proxies, pending destructors, and result stream/future pumps
+keep a companion alive.
+Once these leases end, the companion store is released even if the root service continues running.
+Store recipes instantiate only callees that actually require shared-store routing;
+other transitive dependencies retain native context metadata without retaining guest instances.
+Library start functions therefore run when the callee first instantiates,
+rather than merely because a caller imports its interface.
+Applications that need startup side effects should call an explicit initialization export.
 
 Streams and futures use the existing channel pumps when crossing a companion boundary.
-Scalar and string payloads are supported directly;
+Scalar, string, error-context, and payload-free stream/future values are supported directly;
 structured payloads require the existing `Engine::stream_payloads()` registration.
 The pumps preserve incremental delivery and backpressure.
-Wasmtime's public API still cannot reconstruct an `error-context` in another store:
-cross-store signatures should carry a plain error payload such as `result<_, string>`.
-An async call confined to a shared store continues to use its native store-bound handles.
+A pinned Wasmtime 51 patch snapshots host error-context messages and creates independent guest references
+when lowering them into another store.
+This preserves repeated use after the source guest handle and source store have been destroyed.
+The experimental async engine configuration also enables the error-context proposal.
+
+Async coverage is still incomplete for arbitrary unregistered structured payloads
+and payloads that themselves carry resources, streams, or futures.
+These shapes need a dynamic payload bridge; Wasmtime 51 exposes typed payload readers and writers.
+For component-to-component calls, unsupported async shapes still use shared-store routing
+and can keep their callees resident for the service lifetime.
+Companion-hosted paths reject payloads that cannot be relocated.
+External cross-store calls reject these unsupported signatures during deployment.
+This remains a blocker to claiming universal async support or universal service scale-to-zero.
 
 ## HTTP, sockets, and async execution
 
@@ -63,11 +84,20 @@ Embedding code that tracks concurrent invocations now obtains a `TaskGroupId`
 through the active call's `group()` method.
 Continue constructing store contexts with `SharedCtx::new`,
 which initializes the private companion ownership state.
-The public WebGPU `gpu` field now uses wgpu 30 through wasi-gfx 0.7.0;
+WebGPU uses wgpu 30 through the published wasi-gfx 0.7.0 packages;
 use the reexported dependency types consistently.
 
 The wasi-gfx Wasmtime compatibility change has been merged and published as 0.7.0.
-The runtime uses registry packages and requires no Git patches.
+The wasi-gfx packages come from the registry.
+Wasmtime itself is temporarily patched to
+[`cb0e711ac`](https://github.com/ricochet/wasmtime/commit/cb0e711ac8014faf98b9e0a9e0af8a60c360a5c1)
+for portable host error contexts.
+The fork remains based on 51.0.0; replace the pin with an upstream 51 patch release once available.
+Embedders consuming `wash-runtime` as a path or Git dependency must repeat the
+`patch.crates-io.wasmtime` override in their top-level workspace manifest.
+Cargo does not inherit a dependency workspace's patches;
+the build requires the patched host ownership API to prevent invalid cross-store index reuse.
+Upstream submission requires human review and manual PR creation under Wasmtime's contribution policy.
 The admission parser moves with Wasmtime's parser to wasmparser 0.263.0.
 Upstream changes also include host allocation fuel accounting,
 automatic cooperative yielding, stricter async borrow/reentrance checks,

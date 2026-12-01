@@ -1902,6 +1902,7 @@ impl WasmProposal {
         match self {
             WasmProposal::ComponentModelAsync => {
                 cfg.wasm_component_model_async(true);
+                cfg.wasm_component_model_error_context(true);
             }
             #[cfg(feature = "wasm_component_model_implements")]
             WasmProposal::WasmComponentModelImplements => {
