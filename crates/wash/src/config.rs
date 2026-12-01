@@ -1369,8 +1369,9 @@ pub struct DevConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_ca_path: Option<PathBuf>,
     /// Re-read `tls_cert_path`, `tls_key_path` and `tls_ca_path` on this
-    /// interval, such as `30s` or `5m`, so a rotated certificate is served
-    /// without restarting. Unset reads them once.
+    /// interval (minimum `1s`), such as `30s` or `5m`, so a rotated certificate
+    /// is served without restarting. Unset reads them once. CA revocation
+    /// requires a valid replacement bundle; invalid files retain prior trust.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_reload_interval: Option<String>,
 
@@ -1636,8 +1637,8 @@ impl DevConfig {
                 format!("dev.tls_reload_interval '{raw}' is not a valid duration (e.g. `30s`)")
             })?;
             anyhow::ensure!(
-                !interval.is_zero(),
-                "dev.tls_reload_interval must be greater than zero"
+                interval >= std::time::Duration::from_secs(1),
+                "dev.tls_reload_interval must be at least 1s"
             );
             tls = tls.with_reload_interval(interval);
         }
@@ -2448,8 +2449,10 @@ workload:
             tls_reload_interval: Some(interval.to_string()),
             ..Default::default()
         };
-        assert!(tls("30s").validate().is_ok());
-        for bad in ["0", "soon"] {
+        for valid in ["1s", "1000ms", "30s"] {
+            assert!(tls(valid).validate().is_ok(), "{valid}");
+        }
+        for bad in ["0", "1ns", "999ms", "soon"] {
             let err = tls(bad).validate().unwrap_err().to_string();
             assert!(err.contains("dev.tls_reload_interval"), "{err}");
         }

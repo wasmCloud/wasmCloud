@@ -56,13 +56,17 @@ impl TlsConfig {
         self
     }
 
-    /// Re-read the certificate, key and CA files every `interval`, and serve
-    /// new connections with them when they change.
+    /// Re-read the certificate, key and CA files every `interval` (at least
+    /// one second), and serve new connections with them when they change.
     ///
     /// Polling supports atomically relinked Kubernetes Secret volumes. A file
     /// set that fails to load is reported and the running configuration is
     /// kept. This includes a replacement certificate chain outside its
     /// validity period.
+    ///
+    /// To revoke a CA, supply a valid replacement bundle excluding it.
+    /// Empty, deleted or malformed CA files keep the previous CA trusted.
+    /// Existing connections retain their negotiated trust until closed.
     pub fn with_reload_interval(mut self, interval: Duration) -> Self {
         self.reload_interval = Some(interval);
         self
@@ -170,8 +174,8 @@ impl IngressTls {
     pub(crate) async fn load(config: TlsConfig) -> Result<Arc<Self>> {
         let interval = config.reload_interval;
         ensure!(
-            interval != Some(Duration::ZERO),
-            "the ingress TLS reload interval must be greater than zero"
+            interval.is_none_or(|interval| interval >= Duration::from_secs(1)),
+            "the ingress TLS reload interval must be at least 1s"
         );
         crate::init_crypto();
         let files = read_files(&config).await?;
@@ -512,6 +516,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ca_revocation_requires_a_valid_replacement_bundle() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pki = TestPki::new(dir.path());
+        let other_dir = tempfile::tempdir()?;
+        let other = TestPki::new(other_dir.path());
+        let tls =
+            IngressTls::load(TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path))
+                .await?;
+
+        std::fs::remove_file(&pki.ca_path)?;
+        assert!(tls.state.reload().await.is_err());
+        handshake(&tls, pki.client_config(Some(&pki))).await?;
+        for invalid in ["", " \n", "not a certificate"] {
+            std::fs::write(&pki.ca_path, invalid)?;
+            assert!(tls.state.reload().await.is_err());
+            handshake(&tls, pki.client_config(Some(&pki))).await?;
+        }
+
+        std::fs::copy(&other.ca_path, &pki.ca_path)?;
+        assert!(tls.state.reload().await?);
+        assert!(
+            handshake(&tls, pki.client_config(Some(&pki)))
+                .await
+                .is_err()
+        );
+        assert!(handshake(&tls, pki.client_config(None)).await.is_err());
+        handshake(&tls, pki.client_config(Some(&other))).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_reload_serves_the_rotated_certificate() {
         let dir = tempfile::tempdir().unwrap();
         let pki = TestPki::new(dir.path());
@@ -607,7 +642,7 @@ mod tests {
         let tls = IngressTls::load(
             TlsConfig::new(&pki.cert_path, &pki.key_path)
                 .with_ca(&pki.ca_path)
-                .with_reload_interval(Duration::from_millis(20)),
+                .with_reload_interval(Duration::from_secs(1)),
         )
         .await?;
         let initial = tls.state.current.load_full();
@@ -638,11 +673,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_zero_reload_interval_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn reload_intervals_below_one_second_are_rejected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let pki = TestPki::new(dir.path());
-        let config =
-            TlsConfig::new(&pki.cert_path, &pki.key_path).with_reload_interval(Duration::ZERO);
-        assert!(IngressTls::load(config).await.is_err());
+        for interval in [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::from_millis(999),
+        ] {
+            let config =
+                TlsConfig::new(&pki.cert_path, &pki.key_path).with_reload_interval(interval);
+            let err = IngressTls::load(config).await.unwrap_err();
+            assert!(err.to_string().contains("must be at least 1s"));
+        }
+        IngressTls::load(
+            TlsConfig::new(&pki.cert_path, &pki.key_path)
+                .with_reload_interval(Duration::from_secs(1)),
+        )
+        .await?;
+        Ok(())
     }
 }

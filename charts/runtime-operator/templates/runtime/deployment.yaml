@@ -164,6 +164,7 @@ spec:
         - name: tls-cert
           secret:
             secretName: {{ if and (.http.tls.certificate) (.http.tls.certificate.secretName) }}{{ .http.tls.certificate.secretName }}{{ else }}hostgroup-{{ .name }}-http-tls{{ end }}
+            defaultMode: 0400
         {{- end }}
         {{- end }}
         {{- /* Client identity is independent of the chart CA. */}}
@@ -311,14 +312,8 @@ spec:
             {{- /* Defaulted here rather than in values.yaml, which a
                    user's own hostGroups list replaces wholesale. An explicit
                    empty string reads the certificate once. */}}
-            {{- $interval := dig "reloadInterval" "30s" .http.tls }}
-            {{- if not (kindIs "string" $interval) }}
-            {{- fail "http.tls.reloadInterval must be a duration string such as 30s, or an empty string" }}
-            {{- end }}
+            {{- $interval := include "runtime-operator.tlsReloadInterval" (dig "reloadInterval" "30s" .http.tls) }}
             {{- with $interval }}
-            {{- if not (regexMatch "[1-9]" .) }}
-            {{- fail "http.tls.reloadInterval must be greater than zero; leave it empty to read the certificate once" }}
-            {{- end }}
             - name: WASH_TLS_RELOAD_INTERVAL
               value: {{ . | quote }}
             {{- end }}
