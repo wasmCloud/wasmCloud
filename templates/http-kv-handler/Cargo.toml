@@ -16,8 +16,8 @@ unused_extern_crates = "warn"
 trivial_numeric_casts = "warn"
 unstable_features = "warn"
 unused_import_braces = "warn"
-unused-lifetimes = "warn"
-unused-macro-rules = "warn"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
 
 [workspace.lints.clippy]
 unwrap_used = 'deny'
