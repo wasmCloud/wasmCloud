@@ -3,14 +3,15 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use tracing::warn;
 use wash_runtime::config_source::{open_secret_file, warn_if_in_repo};
 use wash_runtime::host::egress_credential::{
-    CredentialError, EgressCredentialSource, EgressSecret, MIN_SECRET_LEN, SecretBytes,
+    CredentialError, EgressCredentialSource, EgressSecret, LeasedSource, MIN_SECRET_LEN,
+    SecretBytes,
 };
 use zeroize::Zeroizing;
 
@@ -49,51 +50,53 @@ fn captured(value: SecretBytes) -> anyhow::Result<Captured> {
     Ok(Captured(value))
 }
 
-type Latest = RwLock<Result<SecretBytes, CredentialError>>;
+/// A stalled filesystem may never finish a read. Requests may use the last
+/// successful refresh for at most this long.
+const FILE_MAX_AGE: Duration = Duration::from_secs(5);
 
-/// Read when the session starts, then refreshed in the background, so a
-/// developer can rotate the value in place without a request ever waiting on
-/// the file.
-struct FromFile(Arc<Latest>);
-
-impl FromFile {
-    fn watch(path: &Path, project_dir: &Path, name: &str, every: Duration) -> anyhow::Result<Self> {
-        let path = path.to_owned();
-        let project_dir = project_dir.to_owned();
-        let (file, canonical) = open_secret_file(&path, &project_dir)?;
-        warn_if_in_repo(&canonical, Some(&project_dir), name);
-        let latest = Arc::new(RwLock::new(Ok(read_value(file, &canonical)?)));
-        let watched = Arc::downgrade(&latest);
-        std::thread::Builder::new()
-            .name("wash-dev-secret".into())
-            .spawn(move || {
-                loop {
-                    std::thread::sleep(every);
-                    let Some(latest) = watched.upgrade() else {
-                        return;
-                    };
-                    let next = open_secret_file(&path, &project_dir)
-                        .and_then(|(file, canonical)| read_value(file, &canonical));
-                    let mut current = latest.write().unwrap_or_else(|e| e.into_inner());
-                    if let (Ok(_), Err(err)) = (&*current, &next) {
-                        warn!(
-                            path = %path.display(),
-                            err = %err,
-                            "dev secret file is unreadable; requests carrying it are refused"
-                        );
+fn watch_file(
+    path: &Path,
+    project_dir: &Path,
+    name: &str,
+    every: Duration,
+    max_age: Duration,
+) -> anyhow::Result<Arc<LeasedSource>> {
+    let path = path.to_owned();
+    let project_dir = project_dir.to_owned();
+    let (file, canonical) = open_secret_file(&path, &project_dir)?;
+    warn_if_in_repo(&canonical, Some(&project_dir), name);
+    let source = Arc::new(LeasedSource::default());
+    source.renew(read_value(file, &canonical)?, max_age);
+    let watched = Arc::downgrade(&source);
+    std::thread::Builder::new()
+        .name("wash-dev-secret".into())
+        .spawn(move || {
+            let mut readable = true;
+            loop {
+                std::thread::sleep(every);
+                let Some(source) = watched.upgrade() else {
+                    return;
+                };
+                match open_secret_file(&path, &project_dir)
+                    .and_then(|(file, canonical)| read_value(file, &canonical))
+                {
+                    Ok(value) => {
+                        source.renew(value, max_age);
+                        readable = true;
                     }
-                    *current = next.map_err(|_| CredentialError::Unavailable);
+                    Err(err) => {
+                        source.revoke();
+                        if readable {
+                            warn!(path = %path.display(), err = %err,
+                                "dev secret file is unreadable; requests carrying it are refused");
+                        }
+                        readable = false;
+                    }
                 }
-            })
-            .context("could not start watching the file")?;
-        Ok(Self(latest))
-    }
-}
-
-impl EgressCredentialSource for FromFile {
-    fn current(&self) -> Result<SecretBytes, CredentialError> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
-    }
+            }
+        })
+        .context("could not start watching the file")?;
+    Ok(source)
 }
 
 /// The file's value, without trailing whitespace. Errors never show it.
@@ -169,9 +172,7 @@ fn secret(entry: ParsedSecret<'_>, project_dir: &Path) -> anyhow::Result<EgressS
                 .with_context(|| format!("`{var}` is not set in this shell"))?;
             Arc::new(captured(SecretBytes::new(value.into_encoded_bytes()))?)
         }
-        Source::File(path) => {
-            Arc::new(FromFile::watch(path, project_dir, entry.env, FILE_REFRESH)?)
-        }
+        Source::File(path) => watch_file(path, project_dir, entry.env, FILE_REFRESH, FILE_MAX_AGE)?,
     };
     entry.bind(source)
 }
@@ -289,10 +290,28 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         write_secret(&dir.path().join("short"), "short\n");
-        assert!(FromFile::watch(Path::new("short"), dir.path(), "TOKEN", FILE_REFRESH).is_err());
+        assert!(
+            watch_file(
+                Path::new("short"),
+                dir.path(),
+                "TOKEN",
+                FILE_REFRESH,
+                FILE_MAX_AGE
+            )
+            .is_err()
+        );
         let large = vec![b'x'; usize::try_from(MAX_FILE_LEN).unwrap() + 1];
         write_secret(&dir.path().join("large"), large);
-        assert!(FromFile::watch(Path::new("large"), dir.path(), "TOKEN", FILE_REFRESH).is_err());
+        assert!(
+            watch_file(
+                Path::new("large"),
+                dir.path(),
+                "TOKEN",
+                FILE_REFRESH,
+                FILE_MAX_AGE
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -313,15 +332,31 @@ mod tests {
     }
 
     #[test]
+    fn a_file_value_expires_if_the_next_refresh_has_not_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        write_secret(&dir.path().join("token"), "synthetic-credential");
+        let source = watch_file(
+            Path::new("token"),
+            dir.path(),
+            "TOKEN",
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(source.current(), Err(CredentialError::Unavailable));
+    }
+
+    #[test]
     fn a_file_source_is_refreshed_off_the_request_path() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
         write_secret(&path, "one-0123456789abcdef\n");
-        let source = FromFile::watch(
+        let source = watch_file(
             Path::new("token"),
             dir.path(),
             "TOKEN",
             Duration::from_millis(10),
+            FILE_MAX_AGE,
         )
         .unwrap();
         assert_eq!(

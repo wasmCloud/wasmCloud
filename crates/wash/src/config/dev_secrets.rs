@@ -33,6 +33,8 @@ pub struct DevSecret {
     /// rotate in place. Relative paths must stay inside the project. The file
     /// must be regular, at most 64 KiB, and mode 0600 or 0400 on Unix.
     /// Trailing whitespace is dropped. A dev volume cannot expose this path.
+    /// A failed refresh revokes the value. If a refresh stalls, the last
+    /// successful read expires after five seconds.
     #[serde(default, alias = "from_file", skip_serializing_if = "Option::is_none")]
     pub from_file: Option<PathBuf>,
     /// Exact https hosts the secret may be sent to, e.g. `https://api.github.com`.
