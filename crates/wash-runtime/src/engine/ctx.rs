@@ -128,6 +128,7 @@ pub struct SharedCtx {
     linked_calls_in_flight: usize,
     /// What a component linked through [`link_denied_egress`] reaches, made
     /// on first use.
+    #[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
     denied_egress: Option<Box<DeniedEgress>>,
 }
 
@@ -428,6 +429,7 @@ pub fn extract_sockets(ctx: &mut SharedCtx) -> crate::sockets::WasiSocketsCtxVie
 /// sockets have a policy of their own that allows nothing, not even the
 /// workload's virtual network, on a private one.
 #[derive(Default)]
+#[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
 struct DeniedEgress {
     http: WasiHttpCtx,
     hooks: DenyAllHttp,
@@ -449,6 +451,7 @@ impl WasiHttpHooks for DenyAllHttp {
     }
 }
 
+#[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
 fn denied_http(ctx: &mut SharedCtx) -> WasiHttpCtxView<'_> {
     let denied = ctx.denied_egress.get_or_insert_default();
     WasiHttpCtxView {
@@ -458,6 +461,7 @@ fn denied_http(ctx: &mut SharedCtx) -> WasiHttpCtxView<'_> {
     }
 }
 
+#[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
 fn denied_sockets(ctx: &mut SharedCtx) -> crate::sockets::WasiSocketsCtxView<'_> {
     crate::sockets::WasiSocketsCtxView {
         ctx: &mut ctx.denied_egress.get_or_insert_default().sockets,
@@ -469,6 +473,7 @@ fn denied_sockets(ctx: &mut SharedCtx) -> crate::sockets::WasiSocketsCtxView<'_>
 /// `wasi:sockets` interface on `linker` to reach nothing. The view is fixed at
 /// link time, so it holds whichever component the store's active context
 /// names when the call is made.
+#[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
 pub(crate) fn link_denied_egress(linker: &mut Linker<SharedCtx>) -> anyhow::Result<()> {
     use wasmtime_wasi_http::{
         WasiHttp, p2::bindings::http::outgoing_handler, p3::bindings::http::client,
@@ -597,11 +602,13 @@ impl Ctx {
     }
 
     /// The handler this store's egress goes through, or why there is none.
+    #[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
     pub(crate) fn egress_handler(&self) -> Result<Arc<dyn crate::host::http::HostHandler>, String> {
         self.http_hooks.host.handler()
     }
 
     /// The namespace and name this store's egress is attributed to.
+    #[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
     pub(crate) fn egress_names(&self) -> (Arc<str>, Arc<str>) {
         (
             Arc::clone(&self.http_hooks.workload_namespace),

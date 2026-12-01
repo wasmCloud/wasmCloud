@@ -694,7 +694,6 @@ pub(super) async fn send(
         {
             // An unread challenge body can hold the only connection slot.
             drop(outcome);
-            drop(attempt.response_tx);
             scrub = presented;
             attempt = issuer.issue(request);
             retried = true;

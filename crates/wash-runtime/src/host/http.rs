@@ -1247,6 +1247,7 @@ pub type SendResult =
 pub struct BrokeredRequest(());
 
 impl BrokeredRequest {
+    #[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
     pub(crate) fn new() -> Self {
         Self(())
     }

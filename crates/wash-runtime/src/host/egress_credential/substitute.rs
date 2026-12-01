@@ -52,6 +52,7 @@ impl Substituted {
     /// For a credential written in directly rather than by placeholder, so
     /// [`Self::revert`] swaps each spelling of one of `presented` for
     /// `redacted`, or drops the header.
+    #[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
     pub(crate) fn presented(presented: &[&[u8]], redacted: &[u8]) -> Self {
         let mut done = Self::default();
         for value in presented.iter().filter(|v| !v.is_empty()) {
