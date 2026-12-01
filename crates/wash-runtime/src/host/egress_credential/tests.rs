@@ -231,25 +231,27 @@ fn basic_credentials_are_decoded_and_encoded_again() {
 }
 
 #[test]
-fn basic_auth_with_tab_separator_is_recognised_and_substituted() {
+fn basic_auth_with_whitespace_variants_is_recognised_and_substituted() {
     let encoded = STANDARD.encode(format!("svc:{PLACEHOLDER}"));
-    let tab_header = ("authorization", format!("Basic\t{encoded}"));
+    for header_value in [
+        format!("Basic\t{encoded}"),
+        format!(" Basic {encoded}"),
+        format!("\tBasic\t{encoded}"),
+    ] {
+        let header = ("authorization", header_value);
+        let mut req = request("https://api.example.com/", std::slice::from_ref(&header));
+        assert!(carries_placeholder(&req), "{header:?}");
+        let secret = secret_in(SecretForm::BasicPassword, Some(b"pa55-0123456789abcdef"));
+        assert_eq!(run(&mut req, &[secret]), Ok(1), "{header:?}");
+        let expected = format!("Basic {}", STANDARD.encode("svc:pa55-0123456789abcdef"));
+        assert_eq!(req.headers()[header::AUTHORIZATION], expected.as_str());
 
-    let mut req = request(
-        "https://api.example.com/",
-        std::slice::from_ref(&tab_header),
-    );
-    assert!(carries_placeholder(&req));
-    let secret = secret_in(SecretForm::BasicPassword, Some(b"pa55-0123456789abcdef"));
-    assert_eq!(run(&mut req, &[secret]), Ok(1));
-    let expected = format!("Basic {}", STANDARD.encode("svc:pa55-0123456789abcdef"));
-    assert_eq!(req.headers()[header::AUTHORIZATION], expected.as_str());
-
-    let mut wrong_form = request("https://api.example.com/", &[tab_header]);
-    assert_eq!(
-        run(&mut wrong_form, &[api_secret(Some(b"s-0123456789abcdef"))]),
-        Err(CredentialError::Misplaced)
-    );
+        let mut wrong_form = request("https://api.example.com/", &[header]);
+        assert_eq!(
+            run(&mut wrong_form, &[api_secret(Some(b"s-0123456789abcdef"))]),
+            Err(CredentialError::Misplaced)
+        );
+    }
 }
 
 #[test]
@@ -426,6 +428,7 @@ fn duplicate_secret_query_parameters_refuse() {
         format!("key=guest-prefix&key={PLACEHOLDER}"),
         format!("key={PLACEHOLDER}&key=guest-suffix"),
         format!("%6b%65%79=guest-prefix&key={PLACEHOLDER}"),
+        format!("a=1;key=guest-prefix&key={PLACEHOLDER}"),
     ] {
         let mut req = request(&format!("https://api.example.com/?{query}"), &[]);
         assert_eq!(
@@ -520,6 +523,31 @@ fn redaction_drops_a_basic_echo_with_a_different_encoding() {
     assert!(!headers.contains_key("x-echo-metadata"));
     assert!(!headers.contains_key("x-echo-escaped"));
     assert_eq!(headers["x-other"], "Basic YTpi");
+
+    // A form-encoded `Basic+<base64>` echo where the base64 payload itself
+    // contains `+` must still be recognised and dropped.
+    let plus_password = b"pa55>0123456789abcdef";
+    let plus_encoded = STANDARD_NO_PAD.encode([b"svc:", plus_password.as_slice()].concat());
+    assert!(plus_encoded.contains('+'), "{plus_encoded}");
+    let mut req = request(
+        "https://api.example.com/",
+        &[("authorization", format!("Basic {template}"))],
+    );
+    let done = substitute(
+        &mut req,
+        &[secret_in(SecretForm::BasicPassword, Some(plus_password))],
+    )
+    .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::LOCATION,
+        HeaderValue::from_str(&format!(
+            "https://api.example.com/err?auth=Basic+{plus_encoded}"
+        ))
+        .unwrap(),
+    );
+    done.revert(&mut headers);
+    assert!(headers.get(header::LOCATION).is_none());
 }
 
 #[test]
@@ -721,6 +749,8 @@ fn destinations_are_exact_https_hosts_and_ports() {
         "http://api.example.com",
         "api.example.com.",
         "api..example.com",
+        "api.-example.com",
+        "api-.example.com",
         "user@api.example.com",
         "api.example.com/path",
         "api.example.com:0",
@@ -733,6 +763,7 @@ fn destinations_are_exact_https_hosts_and_ports() {
         ("api.example.com", "api.example.com", 443),
         ("API.example.com:8443", "api.example.com", 8443),
         ("https://api.example.com:8443/", "api.example.com", 8443),
+        ("HTTPS://API.example.com/", "api.example.com", 443),
         ("10.0.0.1", "10.0.0.1", 443),
         ("[::1]:8443", "[::1]", 8443),
     ] {
