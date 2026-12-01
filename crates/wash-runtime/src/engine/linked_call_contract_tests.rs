@@ -107,7 +107,6 @@ fn linked_signature_routing_checks_nested_streams_and_store_bound_handles() {
         "(variant (case \"empty\") (case \"value\" $payload))",
         "(result $payload (error string))",
         "(result string (error $payload))",
-        "(map string $payload)",
     ] {
         for (payload, ephemeral, bridge) in [
             ("u32", true, true),
@@ -148,6 +147,13 @@ fn linked_signature_routing_checks_nested_streams_and_store_bound_handles() {
             }
         }
     }
+    // Component-model maps disallow handle-bearing keys and values, so only
+    // plain payloads are valid map entries.
+    for position in POSITIONS {
+        let function = signature("u32", "(map string $payload)", position);
+        assert!(func_is_ephemeral_safe(&function));
+        assert!(func_is_bridge_safe(&function, &payloads));
+    }
 }
 
 #[test]
@@ -160,18 +166,16 @@ fn bare_streams_pin_the_store_but_bare_futures_bridge() {
         ("(future (own $resource))", false),
         ("(borrow $resource)", false),
     ] {
-        for aggregate in ["(option $payload)", "(map $payload string)"] {
-            let function = signature(payload, aggregate, Position::Param);
-            assert!(
-                !func_is_ephemeral_safe(&function),
-                "{payload} in {aggregate}"
-            );
-            assert_eq!(
-                func_is_bridge_safe(&function, &payloads),
-                bridge,
-                "{payload} in {aggregate}"
-            );
-        }
+        let function = signature(payload, "(option $payload)", Position::Param);
+        assert!(
+            !func_is_ephemeral_safe(&function),
+            "{payload} in (option $payload)"
+        );
+        assert_eq!(
+            func_is_bridge_safe(&function, &payloads),
+            bridge,
+            "{payload} in (option $payload)"
+        );
     }
 }
 
@@ -490,7 +494,7 @@ async fn linked_store_instantiation_failures_name_the_callee() -> anyhow::Result
 }
 
 #[tokio::test]
-async fn shared_store_sync_calls_need_a_pre_instantiated_exporter() -> anyhow::Result<()> {
+async fn shared_store_calls_need_a_pre_instantiated_exporter() -> anyhow::Result<()> {
     let engine = engine_builder().build()?;
     let active = template(&engine, "caller");
     let linked = template(&engine, "callee");
@@ -523,8 +527,11 @@ async fn shared_store_sync_calls_need_a_pre_instantiated_exporter() -> anyhow::R
         false,
     )
     .await?;
-    let error = invoke_linked_sync_export(store.as_context_mut(), &[], &mut [], &inv)
-        .await
+    let error = store
+        .run_concurrent(async |accessor| {
+            invoke_linked_async_export(accessor, &[], &mut [], &inv).await
+        })
+        .await?
         .expect_err("a callee that was never instantiated must be refused");
     assert!(
         format!("{error:#}")
@@ -543,7 +550,11 @@ async fn shared_store_sync_calls_need_a_pre_instantiated_exporter() -> anyhow::R
         false,
     )
     .await?;
-    invoke_linked_sync_export(store.as_context_mut(), &[], &mut [], &inv).await?;
+    store
+        .run_concurrent(async |accessor| {
+            invoke_linked_async_export(accessor, &[], &mut [], &inv).await
+        })
+        .await??;
     assert_eq!(store.data().active_ctx.component_id.as_ref(), "caller");
     assert!(inv.param_tys.get().is_some_and(|tys| tys.is_empty()));
     Ok(())

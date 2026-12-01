@@ -210,8 +210,15 @@ impl LoweredParams {
     ) -> wasmtime::Result<()> {
         for any in &self.identity_borrows {
             trace!(resource = ?any, "releasing identity-lowered borrow after linked call");
-            any.try_into_resource::<ResourceAny>(store.as_context_mut())
-                .context("failed to release identity-lowered borrow")?;
+            if any.ty() == ResourceType::host::<crate::engine::companion::CompanionResource>() {
+                any.try_into_resource::<crate::engine::companion::CompanionResource>(
+                    store.as_context_mut(),
+                )
+                .context("failed to release identity-lowered companion borrow")?;
+            } else {
+                any.try_into_resource::<ResourceAny>(store.as_context_mut())
+                    .context("failed to release identity-lowered borrow")?;
+            }
         }
         Ok(())
     }
@@ -269,8 +276,12 @@ fn lower_with_type(
     }
     match (ty, v) {
         (Type::Own(resource_ty) | Type::Borrow(resource_ty), &Val::Resource(any))
-            if *resource_ty == ResourceType::host::<ResourceAny>()
-                && any.ty() == ResourceType::host::<ResourceAny>() =>
+            if (*resource_ty == ResourceType::host::<ResourceAny>()
+                && any.ty() == ResourceType::host::<ResourceAny>())
+                || (*resource_ty
+                    == ResourceType::host::<crate::engine::companion::CompanionResource>()
+                    && any.ty()
+                        == ResourceType::host::<crate::engine::companion::CompanionResource>()) =>
         {
             trace!(resource = ?any, "lowering host resource by identity");
             if matches!(ty, Type::Borrow(_)) && !any.owned() {

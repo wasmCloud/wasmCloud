@@ -55,7 +55,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use anyhow::bail;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use wasmtime::component::{Accessor, AccessorTask, Instance, InstancePre};
+use wasmtime::component::{Accessor, Instance, InstancePre};
 
 use crate::engine::abandon::{AbandonFlag, DispatchedCall};
 use crate::engine::ctx::SharedCtx;
@@ -330,8 +330,8 @@ impl GuestTask {
     }
 }
 
-impl AccessorTask<SharedCtx> for GuestTask {
-    async fn run(self, accessor: &Accessor<SharedCtx>) -> wasmtime::Result<()> {
+impl GuestTask {
+    pub(crate) async fn run(self, accessor: &Accessor<SharedCtx>) -> wasmtime::Result<()> {
         let GuestTask {
             instance,
             call,

@@ -216,6 +216,7 @@ async fn link_imports(
             &exports,
             &bound,
             Some(&id),
+            &HashSet::new(),
         )
         .await?;
     assert!(linked.is_empty());

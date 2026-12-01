@@ -134,7 +134,7 @@ impl StreamConsumer<SharedCtx> for Collect {
         mut source: Source<'_, Entry>,
         _: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        let mut items = Vec::with_capacity(source.remaining(&mut store));
+        let mut items = Vec::with_capacity(source.remaining(&mut store)?);
         source.read(&mut store, &mut items)?;
         for item in items {
             if self.0.send(item).is_err() {

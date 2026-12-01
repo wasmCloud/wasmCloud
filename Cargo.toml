@@ -142,14 +142,14 @@ uuid = { version = "1.17.0", default-features = false }
 wasm-pkg-client = { version = "0.16.1", default-features = false }
 wasm-pkg-core = { version = "0.16.1", default-features = false }
 wasm-metadata = { version = "0.263.0", default-features = false, features = ["oci"] }
-wasmtime = { version = "48.0.11", default-features = false }
-wasmtime-wasi = { version = "48.0.11", default-features = false }
-wasmtime-wasi-io = { version = "48.0.11", default-features = false }
-wasmtime-wasi-http = { version = "48.0.11", default-features = false }
-wasmtime-wasi-tls = { version = "48.0.11", default-features = false }
-# The parser wasmtime-environ 48 depends on: GC admission reads components
+wasmtime = { version = "51.0.0", default-features = false }
+wasmtime-wasi = { version = "51.0.0", default-features = false }
+wasmtime-wasi-io = { version = "51.0.0", default-features = false }
+wasmtime-wasi-http = { version = "51.0.0", default-features = false }
+wasmtime-wasi-tls = { version = "51.0.0", default-features = false }
+# The parser wasmtime-environ 51 depends on: GC admission reads components
 # with the operator set wasmtime compiles them with, so bump it with wasmtime.
-wasmparser = { version = "0.254.2", default-features = false }
+wasmparser = { version = "0.263.0", default-features = false }
 windows-sys = { version = "0.61", default-features = false }
 wit-component = { version = "0.263.0", default-features = false }
 # `version` must match [workspace.package] version: `wash` is published to

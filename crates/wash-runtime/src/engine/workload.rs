@@ -1873,6 +1873,7 @@ impl ResolvedWorkload {
             "processing components in topological order"
         );
 
+        let companion_components = self.find_companion_components(exports).await?;
         let mut resolved_links: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
 
         for component_id in sorted_component_ids {
@@ -1895,6 +1896,7 @@ impl ResolvedWorkload {
                     exports,
                     &plugin_bound_instances,
                     Some(component_id.as_ref()),
+                    &companion_components,
                 )
                 .await
             {
@@ -1929,6 +1931,7 @@ impl ResolvedWorkload {
                     exports,
                     &plugin_bound_instances,
                     None,
+                    &companion_components,
                 )
                 .await
             {
@@ -1949,6 +1952,71 @@ impl ResolvedWorkload {
         Ok(())
     }
 
+    /// Identifies callee components that must run in a companion store because
+    /// at least one component or service imports a non-ephemeral sync function
+    /// (e.g. a guest resource constructor/method or handle-bearing sync call)
+    /// from them.
+    async fn find_companion_components(
+        &self,
+        exports: &ExportMaps,
+    ) -> anyhow::Result<HashSet<Arc<str>>> {
+        let mut companions = HashSet::new();
+        let components = self.components.read().await;
+
+        let mut scan = |component: &wasmtime::component::Component,
+                        plugin_bound_instances: &HashSet<String>,
+                        importer_id: Option<&str>|
+         -> anyhow::Result<()> {
+            let engine = component.engine();
+            for (import_name, import_item) in component.component_type().imports(engine) {
+                let ComponentItem::ComponentInstance(import_instance_ty) = import_item.ty else {
+                    continue;
+                };
+                if !should_link_component_import(import_name, plugin_bound_instances) {
+                    continue;
+                }
+                let (interface, label) = resolve_import(import_name, import_item.implements);
+                let resolved = match label {
+                    Some(l) => labelled_exporter(&exports.exporters, interface, l)?
+                        .map(|(id, _)| id.clone()),
+                    None => exports.unambiguous.get(interface).cloned(),
+                };
+                let Some(exporter_id) = resolved else {
+                    continue;
+                };
+                if importer_id.is_some_and(|self_id| self_id == exporter_id.as_ref()) {
+                    continue;
+                }
+                for (_, export_ty) in import_instance_ty.exports(engine) {
+                    if let ComponentItem::ComponentFunc(func_ty) = export_ty.ty
+                        && !func_ty.async_()
+                        && !func_is_ephemeral_safe(&func_ty)
+                    {
+                        companions.insert(exporter_id.clone());
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        for (id, wc) in components.iter() {
+            scan(
+                &wc.metadata.component,
+                &wc.metadata.plugin_bound_instances,
+                Some(id.as_ref()),
+            )?;
+        }
+        if let Some(service) = self.service.as_ref() {
+            scan(
+                &service.metadata.component,
+                &service.metadata.plugin_bound_instances,
+                None,
+            )?;
+        }
+        Ok(companions)
+    }
+
     async fn resolve_component_imports(
         &self,
         component: &wasmtime::component::Component,
@@ -1964,6 +2032,7 @@ impl ResolvedWorkload {
         // path too, where it turns that hard deploy failure into a silent skip
         // to host - which is what the unlabelled case meant all along.
         importer_id: Option<&str>,
+        companion_components: &HashSet<Arc<str>>,
     ) -> anyhow::Result<HashSet<Arc<str>>> {
         let mut linked_components = HashSet::new();
         let ty = component.component_type();
@@ -2130,27 +2199,25 @@ impl ResolvedWorkload {
                                     "linking function import"
                                 );
                                 let export_is_async = func_ty.async_();
-                                // Plain-value async calls always run ephemerally
-                                // (params copied). In a p3-service workload, a call
-                                // carrying only relocatable `stream<T>` handles also
-                                // runs ephemerally — its args/results are relocated
+                                // Without a companion, plain-value calls (sync and
+                                // async alike) run ephemerally, so stateless
+                                // components scale to zero even when called from
+                                // a long-lived service. In a p3-service workload,
+                                // an async call carrying only relocatable
+                                // `stream<T>`/`future<T>` handles also runs
+                                // ephemerally — its args/results are relocated
                                 // (see `relocate`) rather than copied — so a
                                 // stream-carrying backend call can't pin or freeze
                                 // the service store.
+                                let is_companion =
+                                    companion_components.contains(&plugin_component_id);
                                 let plain_safe = func_is_ephemeral_safe(&func_ty);
                                 let relocate = !plain_safe
+                                    && export_is_async
                                     && is_service_workload
                                     && func_is_bridge_safe(&func_ty, &self.stream_payloads);
-                                let target = if export_is_async && (plain_safe || relocate) {
-                                    let mode = if relocate {
-                                        EphemeralCallMode::Relocated {
-                                            param_tys: func_ty.params().map(|(_, ty)| ty).collect(),
-                                            result_tys: func_ty.results().collect(),
-                                        }
-                                    } else {
-                                        EphemeralCallMode::PlainValue
-                                    };
-                                    LinkedTarget::Ephemeral(Arc::new(EphemeralLinkedCall {
+                                let make_ephemeral_call = |mode| {
+                                    Arc::new(EphemeralLinkedCall {
                                         pre: pre.clone(),
                                         invocation: self.invocation.clone(),
                                         engine: plugin_engine.clone(),
@@ -2162,7 +2229,28 @@ impl ResolvedWorkload {
                                         #[cfg(feature = "wasi-tls")]
                                         tls_provider: self.tls_provider.clone(),
                                         mode,
-                                    }))
+                                    })
+                                };
+                                let target = if is_companion {
+                                    LinkedTarget::Companion(Arc::new(
+                                        crate::engine::companion::CompanionTarget {
+                                            call: make_ephemeral_call(
+                                                EphemeralCallMode::PlainValue,
+                                            ),
+                                            param_tys: func_ty.params().map(|(_, ty)| ty).collect(),
+                                            result_tys: func_ty.results().collect(),
+                                        },
+                                    ))
+                                } else if plain_safe || relocate {
+                                    let mode = if relocate {
+                                        EphemeralCallMode::Relocated {
+                                            param_tys: func_ty.params().map(|(_, ty)| ty).collect(),
+                                            result_tys: func_ty.results().collect(),
+                                        }
+                                    } else {
+                                        EphemeralCallMode::PlainValue
+                                    };
+                                    LinkedTarget::Ephemeral(make_ephemeral_call(mode))
                                 } else {
                                     LinkedTarget::SharedStore
                                 };
@@ -2258,16 +2346,45 @@ impl ResolvedWorkload {
 
                                 trace!(name = import_name, resource = export_name, ty = ?resource_ty, "linking resource import");
 
-                                linker_instance
-                                        .resource(export_name, ResourceType::host::<ResourceAny>(), |_, _| Ok(()))
-                                        .map_err(|e| {
-                                            e.context(format!(
-                                                "failed to define resource import: {import_name}.{export_name}"
-                                            ))
-                                        })
-                                        .unwrap_or_else(|e| {
-                                            trace!(name = import_name, resource = export_name, error = %e, "error defining resource import, skipping");
-                                        });
+                                let is_companion_resource = companion_components
+                                    .contains(&plugin_component_id)
+                                    || nested_linked_component_ids
+                                        .iter()
+                                        .any(|id| companion_components.contains(id));
+                                let resource_res = if is_companion_resource {
+                                    linker_instance.resource(
+                                        export_name,
+                                        ResourceType::host::<
+                                            crate::engine::companion::CompanionResource,
+                                        >(),
+                                        |mut store, rep| {
+                                            let res = wasmtime::component::Resource::<
+                                                crate::engine::companion::CompanionResource,
+                                            >::new_own(
+                                                rep
+                                            );
+                                            if let Ok(proxy) = store.data_mut().table.delete(res) {
+                                                drop(proxy);
+                                            }
+                                            Ok(())
+                                        },
+                                    )
+                                } else {
+                                    linker_instance.resource(
+                                        export_name,
+                                        ResourceType::host::<ResourceAny>(),
+                                        |_, _| Ok(()),
+                                    )
+                                };
+                                resource_res
+                                    .map_err(|e| {
+                                        e.context(format!(
+                                            "failed to define resource import: {import_name}.{export_name}"
+                                        ))
+                                    })
+                                    .unwrap_or_else(|e| {
+                                        trace!(name = import_name, resource = export_name, error = %e, "error defining resource import, skipping");
+                                    });
                             }
                             _ => {
                                 trace!(

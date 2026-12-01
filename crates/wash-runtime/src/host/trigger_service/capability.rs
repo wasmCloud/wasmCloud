@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicUsize;
 use wasmtime::AsContextMut;
 use wasmtime::Store;
 use wasmtime::component::types::Type;
-use wasmtime::component::{Accessor, AccessorTask, ComponentExportIndex, Instance, Val};
+use wasmtime::component::{Accessor, ComponentExportIndex, Instance, Val};
 use wasmtime::error::Context as _;
 
 use super::InFlightGuard;
@@ -208,7 +208,7 @@ pub(super) fn admit_and_spawn_call(
         reply,
         abandoned,
     } = call;
-    if let Err(e) = accessor.spawn(CapabilityTask {
+    let task = CapabilityTask {
         instance,
         func_idx,
         interface,
@@ -220,7 +220,8 @@ pub(super) fn admit_and_spawn_call(
         abandoned,
         in_flight: guard,
         job_guard,
-    }) {
+    };
+    if let Err(e) = accessor.spawn(async move |accessor| task.run(accessor).await) {
         tracing::error!(err = %e, "failed to spawn capability call task");
     }
 }
@@ -277,14 +278,15 @@ pub(super) fn admit_and_spawn_secret_source(
         reply,
         abandoned,
     } = call;
-    if let Err(e) = accessor.spawn(SecretSourceTask {
+    let task = SecretSourceTask {
         resolve,
         request,
         reply: replies.lend(reply, |_| Err(plugin_faulted())),
         abandoned,
         _in_flight: guard,
         job_guard,
-    }) {
+    };
+    if let Err(e) = accessor.spawn(async move |accessor| task.run(accessor).await) {
         tracing::error!(err = %e, "failed to spawn secret-source call task");
     }
 }
@@ -300,7 +302,7 @@ struct SecretSourceTask {
     job_guard: JobGuard,
 }
 
-impl AccessorTask<SharedCtx> for SecretSourceTask {
+impl SecretSourceTask {
     async fn run(self, accessor: &Accessor<SharedCtx>) -> wasmtime::Result<()> {
         let SecretSourceTask {
             resolve,
@@ -382,7 +384,7 @@ pub(super) async fn drain_plugin_resources(store: &mut Store<SharedCtx>) {
     }
 }
 
-impl AccessorTask<SharedCtx> for CapabilityTask {
+impl CapabilityTask {
     async fn run(self, accessor: &Accessor<SharedCtx>) -> wasmtime::Result<()> {
         let CapabilityTask {
             instance,
@@ -437,7 +439,7 @@ impl AccessorTask<SharedCtx> for CapabilityTask {
                 &arg_vals,
                 &mut results,
             )?;
-            let task_id = call.task();
+            let task_id = call.group();
             Ok((call, task_id))
         });
         let (call, task_id) = match started {

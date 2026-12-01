@@ -95,7 +95,7 @@ where
             }
             Poll::Pending => return Poll::Pending,
         }
-        let available = source.remaining(&mut store);
+        let available = source.remaining(&mut store)?;
         if available == 0 {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
@@ -171,7 +171,7 @@ where
         finish: bool,
     ) -> Poll<wasmtime::Result<()>> {
         let this = self.get_mut();
-        if source.remaining(&mut store) == 0 {
+        if source.remaining(&mut store)? == 0 {
             // `finish` means the read was cancelled before a value arrived.
             if finish {
                 this.finish();

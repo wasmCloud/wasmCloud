@@ -254,7 +254,7 @@ impl SecretSourceResolve {
                 .start_call_concurrent(access.as_context_mut(), (request,))
         })?;
         // Bound as the host, so no call it makes is attributed to a workload.
-        job_guard.set_task(call.task(), CallerIdentity::Host);
+        job_guard.set_task(call.group(), CallerIdentity::Host);
         let (answer,) = crate::engine::abandon::watch_until_abandoned(
             &calls,
             abandoned,
