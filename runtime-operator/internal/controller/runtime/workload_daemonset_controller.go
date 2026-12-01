@@ -188,7 +188,7 @@ func (r *WorkloadDaemonSetReconciler) resolveTemplate(
 // instances are made from it.
 func resolveDaemonSetTemplate(
 	ctx context.Context,
-	c client.Client,
+	c client.Reader,
 	daemonSet *runtimev1alpha1.WorkloadDaemonSet,
 	template *runtimev1alpha1.WorkloadReplicaTemplate,
 ) error {

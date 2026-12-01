@@ -736,6 +736,7 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	}
 
 	// Cleanup may have completed while a stale live object was still cached.
+	// Owner references and annotations can also change without a generation bump.
 	// Check durable intent immediately before dispatching a new start. The
 	// shared object budget keeps finalization from overlapping this operation.
 	if r.APIReader != nil {
@@ -744,7 +745,7 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 			return err
 		}
 		if current.UID != workload.UID || !current.DeletionTimestamp.IsZero() ||
-			current.Generation != workload.Generation || current.Status.HostID != workload.Status.HostID ||
+			current.ResourceVersion != workload.ResourceVersion || current.Status.HostID != workload.Status.HostID ||
 			current.Status.WorkloadID != workload.Status.WorkloadID {
 			return condition.ErrStatusUnknown(fmt.Errorf("workload changed before start; retrying"))
 		}
@@ -796,7 +797,7 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 // placementOwnerForHost records the verified owner before the first start and
 // returns its wire representation for hosts that advertise support.
 func (r *WorkloadReconciler) placementOwnerForHost(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) (*runtimev2.WorkloadOwner, error) {
-	owner, err := r.workloadOwner(ctx, workload)
+	owner, err := r.workloadOwner(ctx, workload, host)
 	if errors.Is(err, errOwnerUnverified) {
 		if !errors.Is(err, errSetNotRecorded) {
 			r.warn(workload, reasonOwnerUnverified, err)
@@ -1076,13 +1077,13 @@ func (r *WorkloadReconciler) replicaAnnotations(ctx context.Context, workload *r
 	switch owner.Kind {
 	case workloadDaemonSetKind:
 		var daemonSet runtimev1alpha1.WorkloadDaemonSet
-		if found, err := r.getOwner(ctx, key, owner, &daemonSet); !found {
+		if found, err := getOwner(ctx, r.Client, key, owner, &daemonSet); !found {
 			return annotations, err
 		}
 		annotations[workloadDaemonSetNameAnnotation] = daemonSet.Name
 	case workloadReplicaSetKind:
 		var replicaSet runtimev1alpha1.WorkloadReplicaSet
-		if found, err := r.getOwner(ctx, key, owner, &replicaSet); !found {
+		if found, err := getOwner(ctx, r.Client, key, owner, &replicaSet); !found {
 			return annotations, err
 		}
 		annotations[workloadReplicaSetNameAnnotation] = replicaSet.Name
@@ -1118,10 +1119,15 @@ func unverified(format string, args ...any) error {
 // UID, whose current template workload's spec must be, or workload itself.
 // A set stands for its deployment only while the deployment records it. A
 // failed check wraps errOwnerUnverified; any other error is a failed read.
-func (r *WorkloadReconciler) workloadOwner(ctx context.Context, workload *runtimev1alpha1.Workload) (*runtimev1alpha1.WorkloadOwner, error) {
+func (r *WorkloadReconciler) workloadOwner(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) (*runtimev1alpha1.WorkloadOwner, error) {
 	ref := metav1.GetControllerOf(workload)
 	if !inThisAPI(ref) {
 		return &runtimev1alpha1.WorkloadOwner{Kind: workloadKind, Name: workload.Name, UID: workload.UID}, nil
+	}
+	// Placement authorizes grants from the current controller chain.
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
 	}
 	key := client.ObjectKey{Namespace: workload.Namespace, Name: ref.Name}
 	gone := func(err error) error {
@@ -1130,11 +1136,11 @@ func (r *WorkloadReconciler) workloadOwner(ctx context.Context, workload *runtim
 	switch ref.Kind {
 	case workloadDaemonSetKind:
 		var daemonSet runtimev1alpha1.WorkloadDaemonSet
-		if found, err := r.getOwner(ctx, key, ref, &daemonSet); !found {
+		if found, err := getOwner(ctx, reader, key, ref, &daemonSet); !found {
 			return nil, gone(err)
 		}
 		template := daemonSet.Spec.Template.DeepCopy()
-		if err := resolveDaemonSetTemplate(ctx, r.Client, &daemonSet, template); err != nil {
+		if err := resolveDaemonSetTemplate(ctx, reader, &daemonSet, template); err != nil {
 			return nil, err
 		}
 		want := template.Spec.DeepCopy()
@@ -1143,17 +1149,21 @@ func (r *WorkloadReconciler) workloadOwner(ctx context.Context, workload *runtim
 			return nil, unverified("this Workload is not what WorkloadDaemonSet %s makes from its current template", daemonSet.Name)
 		}
 		// hostId is the one field an instance chooses for itself.
-		host, err := r.lookupHostByID(ctx, workload.Spec.HostID)
-		if err != nil {
-			return nil, err
+		if host != nil {
+			current := &runtimev1alpha1.Host{}
+			if err := reader.Get(ctx, client.ObjectKeyFromObject(host), current); err != nil {
+				return nil, err
+			}
+			host = current
 		}
-		if host == nil || !labels.SelectorFromSet(template.Spec.HostSelector).Matches(labels.Set(host.Labels)) {
+		if host == nil || host.HostID != workload.Spec.HostID || host.HostID != workload.Status.HostID ||
+			!labels.SelectorFromSet(template.Spec.HostSelector).Matches(labels.Set(host.Labels)) {
 			return nil, unverified("host %s is not one WorkloadDaemonSet %s selects", workload.Spec.HostID, daemonSet.Name)
 		}
 		return &runtimev1alpha1.WorkloadOwner{Kind: workloadDaemonSetKind, Name: daemonSet.Name, UID: daemonSet.UID}, nil
 	case workloadReplicaSetKind:
 		var replicaSet runtimev1alpha1.WorkloadReplicaSet
-		if found, err := r.getOwner(ctx, key, ref, &replicaSet); !found {
+		if found, err := getOwner(ctx, reader, key, ref, &replicaSet); !found {
 			return nil, gone(err)
 		}
 		if workload.Annotations[workloadReplicaSetGenerationAnnotation] != replicaSet.Spec.Template.Hash() ||
@@ -1166,7 +1176,7 @@ func (r *WorkloadReconciler) workloadOwner(ctx context.Context, workload *runtim
 		}
 		var deployment runtimev1alpha1.WorkloadDeployment
 		key.Name = deploymentRef.Name
-		if found, err := r.getOwner(ctx, key, deploymentRef, &deployment); !found {
+		if found, err := getOwner(ctx, reader, key, deploymentRef, &deployment); !found {
 			return nil, cmp.Or(err, unverified("WorkloadDeployment %s, which controls WorkloadReplicaSet %s, is gone or was replaced", deploymentRef.Name, replicaSet.Name))
 		}
 		for _, set := range []*runtimev1alpha1.WorkloadReplicaSetReference{deployment.Status.CurrentReplicaSet, deployment.Status.PreviousReplicaSet} {
@@ -1194,8 +1204,8 @@ func (r *WorkloadReconciler) warn(workload *runtimev1alpha1.Workload, reason str
 
 // getOwner reads the object owner names into obj. It reports false, with no
 // error, when the object is gone or has been replaced under the same name.
-func (r *WorkloadReconciler) getOwner(ctx context.Context, key client.ObjectKey, owner *metav1.OwnerReference, obj client.Object) (bool, error) {
-	err := r.Get(ctx, key, obj)
+func getOwner(ctx context.Context, reader client.Reader, key client.ObjectKey, owner *metav1.OwnerReference, obj client.Object) (bool, error) {
+	err := reader.Get(ctx, key, obj)
 	switch {
 	case apierrors.IsNotFound(err):
 		return false, nil

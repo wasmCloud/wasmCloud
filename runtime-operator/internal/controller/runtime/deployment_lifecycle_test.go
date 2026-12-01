@@ -222,7 +222,7 @@ func ownedReplicaSetFor(t *testing.T, d *runtimev1alpha1.WorkloadDeployment) *ru
 	rs := &runtimev1alpha1.WorkloadReplicaSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: d.Namespace,
-			Name:      deploymentReplicaSetName(d, deploymentTemplateHash(&d.Spec.Template)),
+			Name:      deploymentReplicaSetName(d, d.Spec.Template.Digest()),
 		},
 		Spec: d.Spec.WorkloadReplicaSetSpec,
 	}
