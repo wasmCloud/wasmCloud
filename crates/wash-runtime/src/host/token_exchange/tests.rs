@@ -284,6 +284,23 @@ async fn a_jwt_lease_ends_at_its_exp_and_matches_a_listed_audience() {
     );
 }
 
+#[test]
+fn transit_time_only_reduces_the_relative_lease() {
+    let uri = "https://idp.example/token".parse().unwrap();
+    let exchange = exchange(Grant::JwtBearer, uri);
+    let response = serde_json::from_value(serde_json::json!({
+        "access_token": jwt(serde_json::json!({"exp": now() + 90})),
+        "token_type": "Bearer",
+        "expires_in": 3600
+    }))
+    .unwrap();
+    let issued = exchange
+        .check(http::StatusCode::OK, response, Duration::from_secs(120))
+        .unwrap();
+    assert!(issued.lifetime > Duration::from_secs(60));
+    assert!(issued.lifetime <= Duration::from_secs(90));
+}
+
 #[tokio::test]
 async fn dpop_retries_once_with_the_servers_nonce_and_refuses_a_bearer_downgrade() {
     let (uri, seen) = endpoint(|n, seen| {
@@ -372,7 +389,7 @@ fn refresh_lands_before_expiry_and_failures_back_off_with_jitter() {
     );
     assert_eq!(
         refresh_after(Duration::from_millis(500)),
-        Duration::from_secs(1)
+        Duration::from_millis(250)
     );
     for failures in 1..40 {
         let ceiling = (RETRY * 2u32.pow((failures - 1).min(16))).min(MAX_BACKOFF);
@@ -456,13 +473,10 @@ async fn a_revoked_subject_ends_the_refresh_and_closes_the_exchange() {
     assert!(!exchange.is_revoked());
     revoked.cancel();
     assert!(exchange.is_revoked(), "revocation is forwarded");
-    for _ in 0..100 {
-        if exchange.current().is_err() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(exchange.current().is_err(), "the token is dropped");
+    assert!(
+        exchange.current().is_err(),
+        "presentation stops before the refresh task runs"
+    );
     exchange
         .held
         .renew(SecretBytes::new(b"late".to_vec()), Duration::from_secs(60));
