@@ -1543,7 +1543,7 @@ Then the host removes the workload from its internal state.</p></td>
 
       
         <h3 id="wasmcloud.runtime.v2.WorkloadIdentityRenewRequest">WorkloadIdentityRenewRequest</h3>
-        <p>Replace a running workload's scheduling lease, so the host keeps asking its</p><p>issuer for the workload's SVIDs. Refused when the lease is empty, already</p><p>expired, or expires before the one it replaces. Whoever may send</p><p>WorkloadStart and WorkloadStop to the host may send this; the issuer is what</p><p>checks the lease itself.</p>
+        <p>Replace a running workload's scheduling lease, so the host keeps asking its</p><p>issuer for the workload's SVIDs. Refused when the lease is empty, already</p><p>expired, or expires before the one it replaces, and when identity_ref is not</p><p>the one the workload started with. Whoever may send WorkloadStart and</p><p>WorkloadStop to the host may send this; the issuer is what checks the lease</p><p>itself.</p>
 
         
           <table class="field-table">
@@ -1571,6 +1571,14 @@ Then the host removes the workload from its internal state.</p></td>
                   <td><a href="#int64">int64</a></td>
                   <td></td>
                   <td><p>In seconds since the Unix epoch. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>identity_ref</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>The WorkloadIdentity.identity_ref the workload started with, so a renewal
+meant for another identity under the same workload_id is refused. </p></td>
                 </tr>
               
             </tbody>

@@ -45,14 +45,18 @@ message WorkloadStopResponse {
 
 // Replace a running workload's scheduling lease, so the host keeps asking its
 // issuer for the workload's SVIDs. Refused when the lease is empty, already
-// expired, or expires before the one it replaces. Whoever may send
-// WorkloadStart and WorkloadStop to the host may send this; the issuer is what
-// checks the lease itself.
+// expired, or expires before the one it replaces, and when identity_ref is not
+// the one the workload started with. Whoever may send WorkloadStart and
+// WorkloadStop to the host may send this; the issuer is what checks the lease
+// itself.
 message WorkloadIdentityRenewRequest {
   string workload_id = 1;
   bytes scheduling_lease = 2;
   // In seconds since the Unix epoch.
   int64 scheduling_lease_expires_at = 3;
+  // The WorkloadIdentity.identity_ref the workload started with, so a renewal
+  // meant for another identity under the same workload_id is refused.
+  string identity_ref = 4;
 }
 
 message WorkloadIdentityRenewResponse {

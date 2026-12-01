@@ -2216,6 +2216,7 @@ fn identity_renew(
         credentials
             .renew_lease(
                 &req.workload_id,
+                Some(req.identity_ref.as_str()).filter(|r| !r.is_empty()),
                 crate::host::workload_identity::SchedulingLease::new(
                     req.scheduling_lease,
                     expires_at,

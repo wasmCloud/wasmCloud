@@ -774,9 +774,10 @@ pub struct WorkloadStopResponse {
 }
 /// Replace a running workload's scheduling lease, so the host keeps asking its
 /// issuer for the workload's SVIDs. Refused when the lease is empty, already
-/// expired, or expires before the one it replaces. Whoever may send
-/// WorkloadStart and WorkloadStop to the host may send this; the issuer is what
-/// checks the lease itself.
+/// expired, or expires before the one it replaces, and when identity_ref is not
+/// the one the workload started with. Whoever may send WorkloadStart and
+/// WorkloadStop to the host may send this; the issuer is what checks the lease
+/// itself.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WorkloadIdentityRenewRequest {
     #[prost(string, tag = "1")]
@@ -786,6 +787,10 @@ pub struct WorkloadIdentityRenewRequest {
     /// In seconds since the Unix epoch.
     #[prost(int64, tag = "3")]
     pub scheduling_lease_expires_at: i64,
+    /// The WorkloadIdentity.identity_ref the workload started with, so a renewal
+    /// meant for another identity under the same workload_id is refused.
+    #[prost(string, tag = "4")]
+    pub identity_ref: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WorkloadIdentityRenewResponse {
