@@ -1118,11 +1118,12 @@ mod tests {
 
     #[test]
     fn config_debug_redacts_the_password() {
-        let config = OciConfig::new_with_credentials("registry-user", "registry-password");
+        let password = rand::random::<u128>().to_string();
+        let config = OciConfig::new_with_credentials("registry-user", password.clone());
         for output in [format!("{config:?}"), format!("{config:#?}")] {
             assert!(output.contains("registry-user"));
             assert!(output.contains("[REDACTED]"));
-            assert!(!output.contains("registry-password"));
+            assert!(!output.contains(&password));
         }
         assert!(format!("{:?}", OciConfig::default()).contains("credentials: None"));
     }
