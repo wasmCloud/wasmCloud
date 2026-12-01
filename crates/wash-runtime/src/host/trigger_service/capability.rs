@@ -259,7 +259,7 @@ pub(super) fn admit_and_spawn_secret_source(
 ) {
     let Some(resolve) = resolve else {
         let _ = call.reply.send(Err(wasmtime::format_err!(
-            "plugin exports neither wasmcloud:host/secret-source nor owned-secret-source"
+            "plugin does not export wasmcloud:host/secret-source"
         )));
         return;
     };

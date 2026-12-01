@@ -106,7 +106,14 @@ The router releases its credential bindings when the workload stops.
 ### Owner-qualified grants
 
 Upgrade the operator before the hosts so new work placements carry a verified owner.
+If the `runtime-operator` chart rolls the operator and hosts in one `helm upgrade`,
+new hosts running briefly under the old operator will refuse broker binds until the new operator re-places those workloads.
 Roll each deployment after the upgrade so its running replicas receive the owner.
+
+Host component plugins exporting `wasmcloud:host/secret-source` must rebuild against `wasmcloud:host@0.1.7`.
+Its `workload` record now carries `owner: option<workload-owner>` (from `wasmcloud:host/types@0.1.7`),
+and hosts refuse plugins built against earlier `secret-source` shapes at registration.
+
 In Rust, supply `owner` when constructing `Workload` or `RequestingWorkload`.
 Use `None` for a workload without a verified owner.
 For an owner-qualified grant, use `WorkloadSelector::owner` and match the caller's

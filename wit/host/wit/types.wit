@@ -1,4 +1,4 @@
-package wasmcloud:host@0.1.8;
+package wasmcloud:host@0.1.7;
 
 /// The identifiers every other `wasmcloud:host` interface names a workload and
 /// its components by, defined once so they mean the same thing in all of them:
@@ -23,6 +23,20 @@ interface types {
     /// `host.plugins` entry.
     @since(version = 0.1.5)
     type binding-name = string;
+
+    /// The object that controls a workload's replicas, as the control plane
+    /// verified it before the host started the workload. Under the Kubernetes
+    /// operator this is, for example, namespace `billing`, kind
+    /// `WorkloadDeployment`, its name and its UID, and a Workload with no
+    /// controller is its own owner. Kinds keep names apart, and the UID keeps
+    /// an object recreated under the same name apart from the one it replaced.
+    @since(version = 0.1.7)
+    record workload-owner {
+        namespace: string,
+        kind: string,
+        name: string,
+        uid: string,
+    }
 
     /// Why the host could not complete a plugin's call into a workload.
     ///
