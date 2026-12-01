@@ -111,14 +111,9 @@ rm -rf "${CARGO_TARGET_DIR}/criterion" "${CARGO_TARGET_DIR}/gungraun" "${CARGO_T
 # manual partial run), the marker still bounds what gets emitted.
 touch "$marker"
 
-# Build the wasm fixtures the benches `include_bytes!`. Guarded on the
-# xtask dir because compare-bench.sh checks out arbitrary refs: refs that
-# predate the xtask crate build their fixtures during `cargo bench`
-# themselves, so the explicit step is skipped for them.
-if [[ "$bench" != memory_pressure ]] && [ -d xtask ]; then
-  echo "building wasm test fixtures via xtask" | tee -a "$log"
-  cargo xtask build-fixtures 2>&1 | tee -a "$log"
-fi
+# Committed guest binaries keep comparison inputs identical across runtime refs.
+rustc --version --verbose | tee -a "$log"
+sha256sum crates/wash-runtime/tests/wasm/{http_handler_p2,http_handler_p3,svc_http_proxy}.wasm | tee -a "$log"
 
 # gungraun refuses to run unless gungraun-runner's version equals the gungraun
 # version resolved in Cargo.lock. Prefer the shared /usr/local copy that
@@ -182,11 +177,15 @@ case "$bench" in
     ;;
 esac
 
+if [[ "$bench" == http_invoke || "$bench" == service_http ]]; then
+  set -- "$bench" cold_invocation
+fi
+
 if [[ "$bench" == memory_pressure ]]; then
   cargo run -p bench-tools --quiet -- memory-pressure --target-dir "$CARGO_TARGET_DIR" "${@:2}" 2>&1 \
     | tee -a "$log"
 else
-  "${prefix[@]}" cargo bench -p wash-runtime "${features[@]}" --bench "$bench" -- "${@:2}" 2>&1 \
+  "${prefix[@]}" cargo bench --locked -p wash-runtime "${features[@]}" --bench "$bench" -- "${@:2}" 2>&1 \
     | tee -a "$log"
 fi
 
