@@ -239,13 +239,7 @@ impl TokenExchange {
             sent = Instant::now();
             (status, _, response) = self.attempt().await?;
         }
-        let mut issued = self.check(status, response)?;
-        issued.lifetime = issued.lifetime.saturating_sub(sent.elapsed());
-        anyhow::ensure!(
-            !issued.lifetime.is_zero(),
-            "the access token expired before it arrived"
-        );
-        Ok(issued)
+        self.check(status, response, sent.elapsed())
     }
 
     /// One post with the SVID read afresh, so a retry carries whatever the
@@ -340,6 +334,7 @@ impl TokenExchange {
         &self,
         status: http::StatusCode,
         mut response: TokenResponse,
+        elapsed: Duration,
     ) -> anyhow::Result<IssuedToken> {
         if !status.is_success() {
             let error = response.error.take().unwrap_or_default();
@@ -398,7 +393,13 @@ impl TokenExchange {
                 );
             }
         }
-        let lifetime = self.check_jwt(&access_token, lifetime)?;
+        // expires_in counts from the request. JWT exp is an absolute deadline
+        // and check_jwt measures its remaining time at receipt.
+        let lifetime = self.check_jwt(&access_token, lifetime.saturating_sub(elapsed))?;
+        anyhow::ensure!(
+            !lifetime.is_zero(),
+            "the access token expired before it arrived"
+        );
         Ok(IssuedToken {
             access_token,
             token_type,
@@ -458,6 +459,9 @@ impl TokenExchange {
 
 impl EgressCredentialSource for TokenExchange {
     fn current(&self) -> Result<SecretBytes, CredentialError> {
+        if self.subject.is_revoked() {
+            return Err(CredentialError::Unavailable);
+        }
         self.held.current()
     }
 
@@ -546,7 +550,7 @@ fn wipe(chunk: bytes::Bytes) {
 /// but never in the first half of a short token's life.
 fn refresh_after(lifetime: Duration) -> Duration {
     let skew = (lifetime / 5).max(MIN_SKEW).min(lifetime / 2);
-    lifetime.saturating_sub(skew).max(Duration::from_secs(1))
+    lifetime.saturating_sub(skew)
 }
 
 /// Equal jitter, half to all of an exponential ceiling, so many workloads failing
