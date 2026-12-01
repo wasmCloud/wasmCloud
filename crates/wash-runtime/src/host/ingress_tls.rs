@@ -19,7 +19,7 @@ use rustls::{RootCertStore, ServerConfig};
 use sha2::{Digest as _, Sha256};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::task::AbortOnDropHandle;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 use zeroize::Zeroizing;
 
 /// TLS configuration for [`IngressBuilder::tls`] / [`Ingress::new_with_tls`].
@@ -56,20 +56,35 @@ impl TlsConfig {
         self
     }
 
-    /// Re-read the certificate, key and CA files every `interval` (at least
-    /// one second), and serve new connections with them when they change.
+    /// The shortest interval [`TlsConfig::with_reload_interval`] accepts.
+    pub const MIN_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+
+    /// Re-read the certificate, key and CA files every `interval`, and serve
+    /// new connections with them when they change.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `interval` is shorter than [`TlsConfig::MIN_RELOAD_INTERVAL`].
+    ///
+    /// # Reload behavior
     ///
     /// Polling supports atomically relinked Kubernetes Secret volumes. A file
     /// set that fails to load is reported and the running configuration is
     /// kept. This includes a replacement certificate chain outside its
     /// validity period.
     ///
-    /// To revoke a CA, supply a valid replacement bundle excluding it.
-    /// Empty, deleted or malformed CA files keep the previous CA trusted.
-    /// Existing connections retain their negotiated trust until closed.
-    pub fn with_reload_interval(mut self, interval: Duration) -> Self {
+    /// To revoke a CA, supply a replacement bundle excluding it. A CA file
+    /// that is deleted, empty or holds no certificates rejects every client
+    /// until a bundle with certificates loads. A malformed CA file keeps the
+    /// previous CA trusted and is logged as an error. Existing connections
+    /// retain their negotiated trust until closed.
+    pub fn with_reload_interval(mut self, interval: Duration) -> Result<Self> {
+        ensure!(
+            interval >= Self::MIN_RELOAD_INTERVAL,
+            "the ingress TLS reload interval must be at least 1s"
+        );
         self.reload_interval = Some(interval);
-        self
+        Ok(self)
     }
 }
 
@@ -173,14 +188,12 @@ impl IngressTls {
     /// when it is sleeping between polls.
     pub(crate) async fn load(config: TlsConfig) -> Result<Arc<Self>> {
         let interval = config.reload_interval;
-        ensure!(
-            interval.is_none_or(|interval| interval >= Duration::from_secs(1)),
-            "the ingress TLS reload interval must be at least 1s"
-        );
         crate::init_crypto();
-        let files = read_files(&config).await?;
+        // At startup a missing or empty CA file is a configuration error, not
+        // a revocation, so the host refuses to start.
+        let files = read_files(&config, CaAbsence::Fail).await?;
         let chain = parse_certs(&files.cert, &config.cert_path, "certificate")?;
-        let acceptor = acceptor(&files, &config, chain)?;
+        let acceptor = acceptor(&files, &config, chain, CaAbsence::Fail)?;
         let state = Arc::new(TlsState {
             current: ArcSwap::from_pointee(Loaded {
                 digest: files.digest(),
@@ -210,7 +223,7 @@ impl TlsState {
     /// configuration, and so does a file set still being written: a change
     /// is applied only once a second read, [`SETTLE`] later, matches it.
     async fn reload(&self) -> Result<bool> {
-        let files = read_files(&self.config).await?;
+        let files = read_files(&self.config, CaAbsence::DenyAll).await?;
         self.reload_if_stable(files).await
     }
 
@@ -223,7 +236,7 @@ impl TlsState {
         // place can be read half-written, and a truncated chain or CA bundle
         // may still parse. Retry on the next tick if it moved.
         tokio::time::sleep(SETTLE).await;
-        if read_files(&self.config).await? != files {
+        if read_files(&self.config, CaAbsence::DenyAll).await? != files {
             return Ok(false);
         }
         let chain = parse_certs(&files.cert, &self.config.cert_path, "certificate")?;
@@ -234,7 +247,7 @@ impl TlsState {
             "replacement certificate chain is not valid yet"
         );
         ensure!(now < not_after, "replacement certificate chain has expired");
-        let acceptor = acceptor(&files, &self.config, chain)?;
+        let acceptor = acceptor(&files, &self.config, chain, CaAbsence::DenyAll)?;
         self.current.store(Arc::new(Loaded { digest, acceptor }));
         Ok(true)
     }
@@ -270,6 +283,13 @@ async fn reload_loop(tls: Arc<TlsState>, interval: Duration) {
                         cert = %tls.config.cert_path.display(),
                         "ingress TLS configuration still fails to reload"
                     );
+                } else if err.chain().any(|cause| cause.is::<CaError>()) {
+                    error!(
+                        err = ?err,
+                        ca = ?tls.config.ca_path,
+                        "failed to reload the ingress client CA; the previous CA stays trusted"
+                    );
+                    last_failure = Some(failure);
                 } else {
                     warn!(
                         err = ?err,
@@ -283,11 +303,30 @@ async fn reload_loop(tls: Arc<TlsState>, interval: Duration) {
     }
 }
 
-async fn read_files(config: &TlsConfig) -> Result<TlsFiles> {
+/// What a configured CA file with no certificates means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaAbsence {
+    /// A configuration error: the load fails. Used at startup.
+    Fail,
+    /// A revocation of every CA: all client certificates are rejected. Used
+    /// on reload, so removing the bundle fails closed.
+    DenyAll,
+}
+
+async fn read_files(config: &TlsConfig, absence: CaAbsence) -> Result<TlsFiles> {
     let cert = read(&config.cert_path, "certificate").await?;
     let key = Zeroizing::new(read(&config.key_path, "private key").await?);
     let ca = match &config.ca_path {
-        Some(path) => Some(read(path, "CA").await?),
+        Some(path) => match tokio::fs::read(path).await {
+            Err(err)
+                if absence == CaAbsence::DenyAll && err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Some(Vec::new())
+            }
+            result => Some(
+                result.with_context(|| format!("failed to read CA file: {}", path.display()))?,
+            ),
+        },
         None => None,
     };
     Ok(TlsFiles { cert, key, ca })
@@ -303,6 +342,7 @@ fn acceptor(
     files: &TlsFiles,
     config: &TlsConfig,
     cert_chain: Vec<CertificateDer<'static>>,
+    absence: CaAbsence,
 ) -> Result<TlsAcceptor> {
     let key = PrivateKeyDer::from_pem_slice(&files.key).with_context(|| {
         format!(
@@ -314,16 +354,34 @@ fn acceptor(
     let builder = ServerConfig::builder();
     let builder = match (&files.ca, &config.ca_path) {
         (Some(ca), Some(ca_path)) => {
-            let mut roots = RootCertStore::empty();
-            for cert in parse_certs(ca, ca_path, "CA")? {
-                roots
-                    .add(cert)
-                    .with_context(|| format!("invalid CA certificate in {}", ca_path.display()))?;
+            let certs = CertificateDer::pem_slice_iter(ca)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(CaError::Malformed)
+                .with_context(|| format!("failed to parse CA file: {}", ca_path.display()))?;
+            if certs.is_empty() {
+                ensure!(
+                    absence == CaAbsence::DenyAll,
+                    "no certificates found in CA file: {}",
+                    ca_path.display()
+                );
+                error!(
+                    ca = %ca_path.display(),
+                    "the ingress client CA file is missing or holds no certificates; \
+                     rejecting every client certificate until a CA bundle loads"
+                );
+                builder.with_client_cert_verifier(Arc::new(DenyAllClients::new()))
+            } else {
+                let mut roots = RootCertStore::empty();
+                for cert in certs {
+                    roots.add(cert).map_err(CaError::Invalid).with_context(|| {
+                        format!("invalid CA certificate in {}", ca_path.display())
+                    })?;
+                }
+                let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+                    .build()
+                    .context("failed to build the client certificate verifier")?;
+                builder.with_client_cert_verifier(verifier)
             }
-            let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-                .build()
-                .context("failed to build the client certificate verifier")?;
-            builder.with_client_cert_verifier(verifier)
         }
         _ => builder.with_no_client_auth(),
     };
@@ -333,6 +391,89 @@ fn acceptor(
         .context("failed to create TLS configuration")?;
     server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(server_config)))
+}
+
+/// A CA bundle that could not be used, kept in the error chain so the reload
+/// loop can report a failed CA change at error level: until it is fixed, a CA
+/// the operator meant to replace stays trusted.
+#[derive(Debug)]
+enum CaError {
+    Malformed(rustls::pki_types::pem::Error),
+    Invalid(rustls::Error),
+}
+
+impl std::fmt::Display for CaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed(err) => write!(f, "malformed PEM: {err}"),
+            Self::Invalid(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for CaError {}
+
+/// Rejects every client certificate. Installed when a reload finds the CA
+/// bundle removed, so revoking trust by deleting it fails closed.
+#[derive(Debug)]
+struct DenyAllClients {
+    schemes: Vec<rustls::SignatureScheme>,
+}
+
+impl DenyAllClients {
+    fn new() -> Self {
+        let schemes = rustls::crypto::CryptoProvider::get_default()
+            .map(|provider| {
+                provider
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            })
+            .unwrap_or_default();
+        Self { schemes }
+    }
+}
+
+impl rustls::server::danger::ClientCertVerifier for DenyAllClients {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
+        ))
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.schemes.clone()
+    }
 }
 
 fn parse_certs(pem: &[u8], path: &Path, label: &str) -> Result<Vec<CertificateDer<'static>>> {
@@ -516,7 +657,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ca_revocation_requires_a_valid_replacement_bundle() -> Result<()> {
+    async fn removing_the_ca_bundle_rejects_every_client() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pki = TestPki::new(dir.path());
+        let ca_pem = std::fs::read(&pki.ca_path)?;
+        let tls =
+            IngressTls::load(TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path))
+                .await?;
+
+        std::fs::remove_file(&pki.ca_path)?;
+        assert!(tls.state.reload().await?);
+        assert!(
+            handshake(&tls, pki.client_config(Some(&pki)))
+                .await
+                .is_err()
+        );
+        for empty in ["", " \n", "not a certificate"] {
+            std::fs::write(&pki.ca_path, &ca_pem)?;
+            assert!(tls.state.reload().await?);
+            handshake(&tls, pki.client_config(Some(&pki))).await?;
+
+            std::fs::write(&pki.ca_path, empty)?;
+            assert!(tls.state.reload().await?, "{empty:?}");
+            assert!(
+                handshake(&tls, pki.client_config(Some(&pki)))
+                    .await
+                    .is_err(),
+                "{empty:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_malformed_ca_bundle_keeps_the_previous_ca() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let pki = TestPki::new(dir.path());
         let other_dir = tempfile::tempdir()?;
@@ -525,12 +699,16 @@ mod tests {
             IngressTls::load(TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path))
                 .await?;
 
-        std::fs::remove_file(&pki.ca_path)?;
-        assert!(tls.state.reload().await.is_err());
-        handshake(&tls, pki.client_config(Some(&pki))).await?;
-        for invalid in ["", " \n", "not a certificate"] {
-            std::fs::write(&pki.ca_path, invalid)?;
-            assert!(tls.state.reload().await.is_err());
+        for malformed in [
+            "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n",
+        ] {
+            std::fs::write(&pki.ca_path, malformed)?;
+            let err = tls.state.reload().await.unwrap_err();
+            assert!(
+                err.chain().any(|cause| cause.is::<CaError>()),
+                "{malformed:?}: {err:#}"
+            );
             handshake(&tls, pki.client_config(Some(&pki))).await?;
         }
 
@@ -543,6 +721,18 @@ mod tests {
         );
         assert!(handshake(&tls, pki.client_config(None)).await.is_err());
         handshake(&tls, pki.client_config(Some(&other))).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_empty_ca_bundle_fails_at_startup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pki = TestPki::new(dir.path());
+        std::fs::write(&pki.ca_path, "")?;
+        let config = TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path);
+        assert!(IngressTls::load(config.clone()).await.is_err());
+        std::fs::remove_file(&pki.ca_path)?;
+        assert!(IngressTls::load(config).await.is_err());
         Ok(())
     }
 
@@ -615,7 +805,9 @@ mod tests {
             std::fs::read(&pki.key_path).unwrap(),
         );
         pki.issue_server_cert();
-        let first_read = read_files(&tls.state.config).await.unwrap();
+        let first_read = read_files(&tls.state.config, CaAbsence::DenyAll)
+            .await
+            .unwrap();
         std::fs::write(&pki.key_path, last_key).unwrap();
         std::fs::write(&pki.cert_path, last_cert).unwrap();
         assert!(
@@ -642,7 +834,7 @@ mod tests {
         let tls = IngressTls::load(
             TlsConfig::new(&pki.cert_path, &pki.key_path)
                 .with_ca(&pki.ca_path)
-                .with_reload_interval(Duration::from_secs(1)),
+                .with_reload_interval(Duration::from_secs(1))?,
         )
         .await?;
         let initial = tls.state.current.load_full();
@@ -672,25 +864,20 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn reload_intervals_below_one_second_are_rejected() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let pki = TestPki::new(dir.path());
+    #[test]
+    fn reload_intervals_below_one_second_are_rejected() {
+        let config = TlsConfig::new("cert.pem", "key.pem");
         for interval in [
             Duration::ZERO,
             Duration::from_nanos(1),
             Duration::from_millis(999),
         ] {
-            let config =
-                TlsConfig::new(&pki.cert_path, &pki.key_path).with_reload_interval(interval);
-            let err = IngressTls::load(config).await.unwrap_err();
+            let err = config.clone().with_reload_interval(interval).unwrap_err();
             assert!(err.to_string().contains("must be at least 1s"));
         }
-        IngressTls::load(
-            TlsConfig::new(&pki.cert_path, &pki.key_path)
-                .with_reload_interval(Duration::from_secs(1)),
-        )
-        .await?;
-        Ok(())
+        let config = config
+            .with_reload_interval(TlsConfig::MIN_RELOAD_INTERVAL)
+            .unwrap();
+        assert_eq!(config.reload_interval, Some(Duration::from_secs(1)));
     }
 }

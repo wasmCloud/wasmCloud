@@ -3711,9 +3711,12 @@ async fn run_http_server<T: Router>(
                             // after the handshake. Every request carries it, so
                             // a router can tell an authenticated caller apart.
                             let service = move |peer: IngressPeer| hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                                // This legacy identity header is caller-controlled,
-                                // including on direct connections to the host.
-                                req.headers_mut().remove("x-workload-id");
+                                // The gateway names the workload in X-Workload-Id.
+                                // Only a peer the listener verified with a client
+                                // certificate may set it; anyone else could forge it.
+                                if peer.client_certificate().is_none() {
+                                    req.headers_mut().remove("x-workload-id");
+                                }
                                 req.extensions_mut().insert(peer.clone());
                                 first_request.store(true, std::sync::atomic::Ordering::Relaxed);
                                 let handles = handles_clone.clone();
@@ -6779,9 +6782,16 @@ mod tests {
         };
         assert_eq!(peer.client_certificate(), Some(pki.client_cert.as_ref()));
         assert!(peer.addr().ip().is_loopback());
+        // A verified client, such as the gateway, keeps its X-Workload-Id.
         let headers = router.headers.lock().unwrap();
         assert_eq!(headers.len(), 1);
-        assert!(!headers[0].contains_key("x-workload-id"));
+        assert_eq!(
+            headers[0]
+                .get_all("x-workload-id")
+                .iter()
+                .collect::<Vec<_>>(),
+            ["forged-workload", "another-forged-workload"]
+        );
         assert_eq!(headers[0]["x-application-header"], "preserved");
     }
 
@@ -6803,6 +6813,7 @@ mod tests {
         };
         assert_eq!(peer.client_certificate(), None);
         assert!(peer.addr().ip().is_loopback());
+        // An unverified caller's X-Workload-Id is removed before routing.
         let headers = router.headers.lock().unwrap();
         assert_eq!(headers.len(), 1);
         assert!(!headers[0].contains_key("x-workload-id"));

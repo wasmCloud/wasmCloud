@@ -208,13 +208,15 @@ The minimum interval is `1s`; omitting it reads the files once at startup.
 `wash dev` uses `dev.tls_reload_interval`, and the runtime chart uses `http.tls.reloadInterval` (default `30s`, empty to disable).
 
 A failed reload logs a warning and keeps the running configuration.
-**To revoke a client CA, replace the bundle with a valid, nonempty bundle that excludes that CA.**
-Deleting, emptying, or corrupting the CA file leaves the previous CA trusted until a valid replacement loads or the host stops.
+**To revoke a client CA, replace the bundle with one that excludes that CA.**
+Deleting the CA file, or replacing it with one that holds no certificates, rejects every client until a bundle with certificates loads.
+A malformed CA file is logged as an error and leaves the previous CA trusted until a valid replacement loads or the host stops.
 Reloading affects new connections; close existing connections or restart the host to end their negotiated trust.
-To deny every client when no replacement CA is available, stop the listener or block access to it.
+At startup, a missing or empty CA file stops the host.
 
-The host removes the caller-controlled `X-Workload-Id` header from incoming network requests before routing them to workloads.
-It must not be used as proof of identity.
+The host removes the `X-Workload-Id` header from requests whose peer did not present a client certificate the listener verified.
+With a client CA configured, a verified caller such as the runtime gateway keeps it, so the gateway can name the workload.
+Without one, any caller could set it, so it never reaches routers or workloads.
 
 ### Shell completion
 

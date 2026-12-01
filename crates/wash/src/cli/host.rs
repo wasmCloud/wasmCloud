@@ -1744,7 +1744,7 @@ impl CliCommand for HostCommand {
                     tls = tls.with_ca(ca);
                 }
                 if let Some(interval) = self.tls_reload_interval {
-                    tls = tls.with_reload_interval(interval);
+                    tls = tls.with_reload_interval(interval)?;
                 }
                 ingress_builder = ingress_builder.tls(tls);
             }
@@ -2927,7 +2927,9 @@ mod tests {
 
 fn parse_tls_reload_interval(raw: &str) -> Result<Duration, String> {
     match wash_runtime::duration::parse_duration(raw) {
-        Ok(interval) if interval < Duration::from_secs(1) => Err("must be at least 1s".to_string()),
+        Ok(interval) if interval < wash_runtime::host::http::TlsConfig::MIN_RELOAD_INTERVAL => {
+            Err("must be at least 1s".to_string())
+        }
         Ok(interval) => Ok(interval),
         Err(err) => Err(format!("{err:#}")),
     }

@@ -1236,13 +1236,16 @@ runtime:
         tls:
           # -- Enable TLS for the HTTP server. Requires global.tls.enabled to be true.
           # When enabled, a certificate is generated (if global.certificates.generate is true)
-          # and the host serves HTTPS instead of HTTP.
+          # and the host serves HTTPS instead of HTTP. The key is mounted
+          # readable only through `runtime.podSecurityContext.fsGroup`, so keep
+          # fsGroup set unless the host runs as root.
           enabled: false
           # -- Re-read the serving certificate on this interval, such as `30s`
           # or `5m`, so a rotated Secret is served without restarting the host.
-          # Use ordered w/d/h/m/s/ms/us/ns shorthand with a minimum of `1s`.
-          # Only the last clock unit may have a fraction.
-          # Empty reads it once. Defaults to `30s` when the
+          # Accepts what `wash host --tls-reload-interval` accepts, such as
+          # `5 minutes` or `1 hour, 30 minutes`: units from weeks down to
+          # nanoseconds, largest first, a fraction only on the last unit, and
+          # a minimum of `1s`. Empty reads it once. Defaults to `30s` when the
           # key is absent. Older host images ignore this environment setting
           # and read their certificate once at startup.
           #

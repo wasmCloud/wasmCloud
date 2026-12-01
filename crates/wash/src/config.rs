@@ -1636,11 +1636,9 @@ impl DevConfig {
             let interval = wash_runtime::duration::parse_duration(raw).with_context(|| {
                 format!("dev.tls_reload_interval '{raw}' is not a valid duration (e.g. `30s`)")
             })?;
-            anyhow::ensure!(
-                interval >= std::time::Duration::from_secs(1),
-                "dev.tls_reload_interval must be at least 1s"
-            );
-            tls = tls.with_reload_interval(interval);
+            tls = tls
+                .with_reload_interval(interval)
+                .with_context(|| format!("dev.tls_reload_interval '{raw}' is invalid"))?;
         }
         Ok(Some(tls))
     }
