@@ -91,6 +91,14 @@ or `started_at.duration_since(std::time::UNIX_EPOCH)` to obtain a Unix timestamp
 Code that formats this field should convert the system time with its chosen date formatter.
 Heartbeat messages continue to carry seconds and nonnegative nanoseconds.
 
+### Federated workload identities
+
+When constructing `IdentityGrant` or the generated `WorkloadIdentity` message,
+use an empty `ingress_hosts` list for workloads that only present an outbound identity.
+The generated `MtlsDestination` also has a `server_spiffe_id` field.
+Leave the string empty to keep DNS-name verification with the host's roots,
+or set it to the SPIFFE identity the remote endpoint must present.
+
 ### Duration configuration
 
 CLI flags and configuration durations use Jiff's friendly format, such as `500ms`, `1m30s`, or `1.5h`.
