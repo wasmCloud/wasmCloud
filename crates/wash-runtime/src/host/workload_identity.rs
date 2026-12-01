@@ -1010,9 +1010,21 @@ impl WorkloadCredentials {
     }
 
     /// Whether a request for `workload_id` may be answered on a connection
-    /// whose client authenticated `served`: the workload's own SPIFFE ID, or,
-    /// before it has one, the ID a replica of the same identity presents.
+    /// whose client authenticated `served`: only when the workload presents
+    /// that SPIFFE ID itself. A replica the issuer has not yet issued an SVID
+    /// never answers for a sibling's, since its identity rests only on the
+    /// unsigned start message; see [`Self::awaiting_issuance`].
     pub(crate) fn serves_as(&self, workload_id: &str, served: &str) -> bool {
+        self.entry(workload_id)
+            .and_then(|entry| entry.presentable())
+            .is_some_and(|svid| svid.spiffe_id == served)
+    }
+
+    /// Whether `workload_id` has no SVID of its own yet while a replica of
+    /// the same identity presents `served`. Ingress answers such a request
+    /// with 503 instead of 421, so the client retries rather than treating
+    /// the route as misdirected.
+    pub(crate) fn awaiting_issuance(&self, workload_id: &str, served: &str) -> bool {
         let entries = self.entries();
         let Some(entry) = entries
             .get(workload_id)
@@ -1020,10 +1032,8 @@ impl WorkloadCredentials {
         else {
             return false;
         };
-        if let Some(svid) = entry.presentable() {
-            return svid.spiffe_id == served;
-        }
-        entry.identity.is_some()
+        entry.presentable().is_none()
+            && entry.identity.is_some()
             && entries.values().any(|other| {
                 other.identity == entry.identity
                     && other
