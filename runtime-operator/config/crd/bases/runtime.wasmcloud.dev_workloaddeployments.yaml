@@ -534,6 +534,9 @@ spec:
                             type: string
                         type: object
                         x-kubernetes-map-type: atomic
+                        x-kubernetes-validations:
+                        - message: identityRef.name is required
+                          rule: has(self.name) && self.name != ''
                       kubernetes:
                         description: |-
                           Kubernetes groups Kubernetes-specific configuration such as Service

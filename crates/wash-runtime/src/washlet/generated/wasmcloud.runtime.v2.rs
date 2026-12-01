@@ -86,6 +86,12 @@ pub struct HostHeartbeat {
     /// per-tenant isolation.
     #[prost(string, tag = "18")]
     pub environment: ::prost::alloc::string::String,
+    /// Whether the host understands Workload.identity: it starts a workload that
+    /// names one only once it can admit that identity, and refuses it otherwise.
+    /// A host that predates the field leaves it false and would ignore the
+    /// identity, so the operator does not place such a workload on it.
+    #[prost(bool, tag = "19")]
+    pub workload_identity: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HostHeartbeatRequest {

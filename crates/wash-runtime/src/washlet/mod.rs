@@ -2398,6 +2398,8 @@ impl From<crate::types::HostHeartbeat> for types::v2::HostHeartbeat {
             friendly_name: hb.friendly_name,
             http_port: hb.http_port.into(),
             environment: hb.environment,
+            // `bind_identity` refuses what this host cannot admit.
+            workload_identity: true,
         }
     }
 }

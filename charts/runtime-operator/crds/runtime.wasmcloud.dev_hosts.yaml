@@ -135,6 +135,12 @@ spec:
                 type: string
               workloadCount:
                 type: integer
+              workloadIdentity:
+                description: |-
+                  WorkloadIdentity is whether the host reports that it enforces a
+                  workload's identityRef. A workload that names one is placed only on
+                  such a host.
+                type: boolean
             type: object
         required:
         - hostId
