@@ -37,7 +37,7 @@ use crate::host::dpop::{DPOP, wants_nonce};
 use crate::host::egress_credential::{
     CarriesSecret, EgressCaller, EgressCredentialSource, OVERRIDE_HEADERS, PLACEHOLDER_MARKER,
     SecretRoute, Substituted, can_carry_secret, has_method_override_param, https_host_port,
-    is_ambiguous,
+    implicitly_allows_method, is_ambiguous,
 };
 use crate::host::http::{BrokeredRequest, HostHandler, RequestIoFuture, SendFuture};
 use crate::host::token_exchange::{TokenExchange, TokenType};
@@ -106,7 +106,9 @@ impl ClientBinding {
         self
     }
 
-    /// Restrict to these routes. With none, any method and path is allowed.
+    /// Restrict requests to these routes. With none, the standard methods
+    /// listed on [`SecretRoute::new`] are allowed on any path. An extension
+    /// method needs an explicit matching route.
     pub fn on(mut self, route: SecretRoute) -> Self {
         self.routes.push(route);
         self
@@ -115,7 +117,9 @@ impl ClientBinding {
     /// Check `request` against the binding and rewrite its destination to the
     /// one form the credential and any proof are bound to.
     fn authorize<B>(&self, request: &mut http::Request<B>) -> Result<(), DeniedReason> {
-        if !can_carry_secret(request.method()) {
+        if !can_carry_secret(request.method())
+            || (self.routes.is_empty() && !implicitly_allows_method(request.method()))
+        {
             return Err(DeniedReason::OperationNotAllowed);
         }
         let uri = request.uri();
@@ -916,6 +920,27 @@ mod tests {
             .body(())
             .unwrap();
         assert_eq!(named(b.authorize(&mut post)), Err("operation-not-allowed"));
+    }
+
+    #[test]
+    fn a_brokered_extension_method_requires_an_explicit_matching_route() {
+        let binding =
+            ClientBinding::new(Presenter::Bearer(source(b"tok"))).to("api.example.com", 443);
+        let mut req = request("https://api.example.com/dav/files");
+        assert!(binding.authorize(&mut req).is_ok());
+        let propfind = http::Method::from_bytes(b"PROPFIND").unwrap();
+        *req.method_mut() = propfind.clone();
+        assert_eq!(
+            named(binding.authorize(&mut req)),
+            Err("operation-not-allowed")
+        );
+        let binding = binding.on(SecretRoute::new(None, "/dav").unwrap());
+        assert_eq!(
+            named(binding.authorize(&mut req)),
+            Err("operation-not-allowed")
+        );
+        let binding = binding.on(SecretRoute::new(Some(propfind), "/dav").unwrap());
+        assert!(binding.authorize(&mut req).is_ok());
     }
 
     #[test]

@@ -825,7 +825,7 @@ pub(crate) fn is_ambiguous(path: &str) -> bool {
 
 /// Methods allowed without an explicit operator route. Method tokens are
 /// case-sensitive, so lowercase spellings are extension methods.
-fn implicitly_allows_method(method: &Method) -> bool {
+pub(crate) fn implicitly_allows_method(method: &Method) -> bool {
     matches!(
         *method,
         Method::GET
