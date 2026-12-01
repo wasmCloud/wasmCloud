@@ -121,6 +121,7 @@ impl TokenExchange {
             endpoint.scheme() == Some(&http::uri::Scheme::HTTPS),
             "the token endpoint must be https"
         );
+        let held = LeasedSource::with_revocation(subject.revocation());
         Ok(Self {
             endpoint,
             grant,
@@ -136,7 +137,7 @@ impl TokenExchange {
             dpop: None,
             endpoint_nonce: Mutex::default(),
             tls,
-            held: LeasedSource::default(),
+            held,
             token_type: Mutex::default(),
             refreshing: AtomicBool::new(false),
         })
@@ -355,22 +356,26 @@ impl TokenExchange {
         if !status.is_success() {
             // The refresh task logs this error. Only known protocol codes
             // may cross from a token response into a diagnostic.
-            let error = match response.error.as_deref() {
-                Some(
-                    known @ ("invalid_request"
-                    | "invalid_client"
-                    | "invalid_grant"
-                    | "unauthorized_client"
-                    | "unsupported_grant_type"
-                    | "invalid_scope"
-                    | "invalid_target"
-                    | "use_dpop_nonce"
-                    | "invalid_dpop_proof"
-                    | "server_error"
-                    | "temporarily_unavailable"),
-                ) => known,
-                _ => "unrecognized OAuth error",
-            };
+            let error = response
+                .error
+                .as_deref()
+                .filter(|code| {
+                    matches!(
+                        *code,
+                        "invalid_request"
+                            | "invalid_client"
+                            | "invalid_grant"
+                            | "unauthorized_client"
+                            | "unsupported_grant_type"
+                            | "invalid_scope"
+                            | "invalid_target"
+                            | "use_dpop_nonce"
+                            | "invalid_dpop_proof"
+                            | "server_error"
+                            | "temporarily_unavailable"
+                    )
+                })
+                .unwrap_or("unrecognized OAuth error");
             anyhow::bail!("the token endpoint refused the exchange ({status}, {error})");
         }
         let access_token = Zeroizing::new(
@@ -496,7 +501,11 @@ impl EgressCredentialSource for TokenExchange {
     }
 
     fn revocation(&self) -> Option<tokio_util::sync::CancellationToken> {
-        self.subject.revocation()
+        self.held.revocation()
+    }
+
+    fn is_revoked(&self) -> bool {
+        self.held.is_revoked() || self.subject.is_revoked()
     }
 }
 
