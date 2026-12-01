@@ -53,15 +53,15 @@ impl Substituted {
     /// [`Self::revert`] swaps each spelling of one of `presented` for
     /// `redacted`, or drops the header.
     #[cfg_attr(not(feature = "wasm_component_model_implements"), allow(dead_code))]
-    pub(crate) fn presented(presented: &[&[u8]], redacted: &[u8]) -> Self {
-        let mut done = Self::default();
+    pub(crate) fn note_presented(&mut self, presented: &[&[u8]], redacted: &[u8]) {
         for value in presented.iter().filter(|v| !v.is_empty()) {
-            done.sent
-                .push((Zeroizing::new(value.to_vec()), redacted.to_vec()));
+            if !self.sent.iter().any(|(sent, _)| sent.as_slice() == *value) {
+                self.sent
+                    .push((Zeroizing::new(value.to_vec()), redacted.to_vec()));
+            }
         }
-        done.sent
+        self.sent
             .sort_by_key(|(sent, _)| std::cmp::Reverse(sent.len()));
-        done
     }
 
     fn note_value(&mut self, secret: &EgressSecret, value: &[u8]) {

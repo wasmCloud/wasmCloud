@@ -898,3 +898,19 @@ async fn an_unbound_label_fails_the_workload() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crypto_bindings_only_resolve_their_declared_imports() -> Result<()> {
+    let mut request = workload();
+    request
+        .workload
+        .host_interfaces
+        .retain(|entry| entry.package != "credential-broker");
+    let running = start_with(Policy::new(true), false, Upstream::Echo, request).await?;
+    assert!(
+        running.policy.callers.lock().unwrap().is_empty(),
+        "an HTTP credential was requested while binding crypto"
+    );
+    assert_ne!(running.state, WorkloadState::Running);
+    Ok(())
+}

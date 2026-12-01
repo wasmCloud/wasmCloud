@@ -36,7 +36,7 @@ use crate::engine::ctx::SharedCtx;
 use crate::host::dpop::{DPOP, wants_nonce};
 use crate::host::egress_credential::{
     CarriesSecret, EgressCaller, EgressCredentialSource, OVERRIDE_HEADERS, PLACEHOLDER_MARKER,
-    SecretRoute, Substituted, can_carry_secret, has_method_override_param, is_ambiguous,
+    SecretRoute, Substituted, can_carry_secret, has_method_override_param, https_host_port, is_ambiguous,
 };
 use crate::host::http::{BrokeredRequest, HostHandler, RequestIoFuture, SendFuture};
 use crate::host::token_exchange::{TokenExchange, TokenType};
@@ -123,8 +123,9 @@ impl ClientBinding {
             .filter(|_| uri.scheme() == Some(&Scheme::HTTPS))
             .filter(|a| !a.as_str().contains('@'))
             .ok_or(DeniedReason::DestinationNotAllowed)?;
-        let host = authority.host().to_ascii_lowercase();
-        let port = authority.port_u16().unwrap_or(443);
+        let (host, port) =
+            https_host_port(authority.as_str()).ok_or(DeniedReason::DestinationNotAllowed)?;
+        let host = host.to_ascii_lowercase();
         if !self.destinations.contains(&(host.clone(), port)) {
             return Err(DeniedReason::DestinationNotAllowed);
         }
@@ -186,8 +187,12 @@ impl ClientBinding {
             || OVERRIDE_HEADERS.contains(&name.as_str())
     }
 
-    /// Write the credential in, returning what scrubs it from the response.
-    fn present<B>(&self, request: &mut http::Request<B>) -> Result<Substituted, DeniedReason> {
+    /// Write the credential in, retaining each attempt's values for response redaction.
+    fn present<B>(
+        &self,
+        request: &mut http::Request<B>,
+        scrub: &mut Substituted,
+    ) -> Result<(), DeniedReason> {
         let unavailable = |_| DeniedReason::CredentialUnavailable;
         let (name, secret, value, proof) = match &self.presenter {
             Presenter::Bearer(source) => {
@@ -219,7 +224,7 @@ impl ClientBinding {
             }
         };
         let mut value = value.ok_or(DeniedReason::CredentialUnavailable)?;
-        let scrub = Substituted::presented(
+        scrub.note_presented(
             &[
                 value.as_bytes(),
                 secret.as_bytes(),
@@ -236,7 +241,7 @@ impl ClientBinding {
         }
         request.extensions_mut().insert(CarriesSecret);
         request.extensions_mut().insert(BrokeredRequest::new());
-        Ok(scrub)
+        Ok(())
     }
 
     fn dpop_key(&self) -> Option<&Arc<crate::host::dpop::DpopKey>> {
@@ -575,7 +580,7 @@ pub(super) async fn send(
     let note = |seen| *op.lock().unwrap_or_else(|e| e.into_inner()) = seen;
     let audit = {
         let (bound, audit_id, op) = (Arc::clone(bound), audit_id.clone(), Arc::clone(&op));
-        Audit::new(move |outcome| {
+        Audit::new(BrokerOutcome::Indeterminate("canceled"), move |outcome| {
             let (method, uri) = &*op.lock().unwrap_or_else(|e| e.into_inner());
             let operation = BrokerOperation::Send {
                 method,
@@ -622,14 +627,14 @@ pub(super) async fn send(
             component_id: Arc::clone(&bound.caller.component_id),
             options: options.as_deref().copied(),
         };
+        let mut scrub = Substituted::default();
         let checked = binding
             .authorize(&mut request)
             .and_then(|()| issuer.allow(&request))
-            .and_then(|()| binding.present(&mut request));
-        let scrub = match checked {
-            Ok(scrub) => scrub,
-            Err(reason) => return Ok(Err(Unsent::Denied(reason))),
-        };
+            .and_then(|()| binding.present(&mut request, &mut scrub));
+        if let Err(reason) = checked {
+            return Ok(Err(Unsent::Denied(reason)));
+        }
         let uri = request.uri().clone();
         note((request.method().clone(), uri.clone()));
         let replay = binding.dpop_key().map(|_| {
@@ -688,13 +693,13 @@ pub(super) async fn send(
         );
         request.headers_mut().remove(header::AUTHORIZATION);
         request.headers_mut().remove(DPOP);
-        if let Ok(presented) = issuer
+        if issuer
             .allow(&request)
-            .and_then(|()| binding.present(&mut request))
+            .and_then(|()| binding.present(&mut request, &mut scrub))
+            .is_ok()
         {
             // An unread challenge body can hold the only connection slot.
             drop(outcome);
-            scrub = presented;
             attempt = issuer.issue(request);
             retried = true;
             outcome = Box::into_pin(attempt.send).await;
@@ -893,6 +898,7 @@ mod tests {
     fn overrides_userinfo_and_noncanonical_destinations_are_handled() {
         let b = binding();
         for uri in [
+            "https://api.example.com:65536/v1/repos",
             "https://user:pw@api.example.com/v1/repos",
             "https://api.example.com@evil.example.com/v1/repos",
         ] {
@@ -1062,7 +1068,9 @@ mod tests {
     #[test]
     fn presenting_writes_a_sensitive_credential_and_marks_the_request() {
         let mut req = request("https://api.example.com/v1/repos");
-        binding().present(&mut req).unwrap();
+        binding()
+            .present(&mut req, &mut Substituted::default())
+            .unwrap();
         let value = &req.headers()[header::AUTHORIZATION];
         assert_eq!(value, "Bearer tok");
         assert!(value.is_sensitive());
@@ -1072,7 +1080,7 @@ mod tests {
         let lapsed = ClientBinding::new(Presenter::Bearer(Arc::new(LeasedSource::default())));
         let mut req = request("https://api.example.com/");
         assert_eq!(
-            named(lapsed.present(&mut req).map(drop)),
+            named(lapsed.present(&mut req, &mut Substituted::default())),
             Err("credential-unavailable")
         );
     }
@@ -1080,7 +1088,9 @@ mod tests {
     #[test]
     fn the_credential_is_scrubbed_from_the_response_head_and_trailers() {
         let mut req = request("https://api.example.com/v1/repos");
-        let scrub = Arc::new(binding().present(&mut req).unwrap());
+        let mut scrub = Substituted::default();
+        binding().present(&mut req, &mut scrub).unwrap();
+        let scrub = Arc::new(scrub);
 
         let mut headers = http::HeaderMap::new();
         headers.insert("x-full", HeaderValue::from_static("Bearer tok"));
@@ -1132,12 +1142,17 @@ mod tests {
         let mut req = http::Request::put("https://api.example.com/v1/items/7?x=1")
             .body(())
             .unwrap();
-        let scrub = binding.present(&mut req).unwrap();
+        let mut scrub = Substituted::default();
+        binding.present(&mut req, &mut scrub).unwrap();
         assert_eq!(req.headers()[header::AUTHORIZATION], "DPoP bound-token");
         let mut echoed = http::HeaderMap::new();
+        echoed.insert("x-first-proof", req.headers()[DPOP].clone());
+        binding.present(&mut req, &mut scrub).unwrap();
         echoed.insert("x-echo-proof", req.headers()[DPOP].clone());
+        assert_ne!(echoed["x-first-proof"], echoed["x-echo-proof"]);
         scrub.revert(&mut echoed);
         assert_eq!(echoed["x-echo-proof"], "[redacted]");
+        assert_eq!(echoed["x-first-proof"], "[redacted]");
         let proof = req.headers()[DPOP].to_str().unwrap().to_string();
         let claims: serde_json::Value =
             serde_json::from_slice(&B64.decode(proof.split('.').nth(1).unwrap()).unwrap()).unwrap();
