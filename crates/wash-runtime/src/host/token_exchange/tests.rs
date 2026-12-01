@@ -468,8 +468,8 @@ impl EgressCredentialSource for Revocable {
         Ok(SecretBytes::new(b"svid.jwt.sig".to_vec()))
     }
 
-    fn revocation(&self) -> Option<tokio_util::sync::CancellationToken> {
-        Some(self.0.child_token())
+    fn revocation(&self) -> Option<CredentialRevocation> {
+        Some(CredentialRevocation(self.0.child_token()))
     }
 }
 

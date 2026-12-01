@@ -69,10 +69,8 @@ Use `SocketPolicy::default()` to inherit the host's socket defaults when
 constructing a policy. Set `no_virtual_connect` to deny virtual connections
 for components whose network access is brokered.
 
-`DevRouter` can hold user-provided credential sources, so it no longer
-implements `UnwindSafe` or `RefUnwindSafe`.
-An embedder using `catch_unwind` can construct and drop the router inside
-the closure to avoid reusing a credential source after a panic.
+`DevRouter::with_secrets` takes the workload ID chosen for the dev session.
+The router releases its credential bindings when the workload stops.
 
 ### Host heartbeat start time
 
