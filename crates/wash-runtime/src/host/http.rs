@@ -1258,8 +1258,9 @@ pub trait OutgoingHandler: Send + Sync + 'static {
     }
 
     /// [`Self::grpc_transport`] for a request carrying a secret, which must
-    /// use the host's own TLS configuration. `None` (the default) leaves the
-    /// runtime to open one connection with [`Self::client_tls_config`].
+    /// use the host's own TLS configuration and the workload's connection quota.
+    /// When ordinary gRPC uses a pool, returning `None` refuses secret-bearing
+    /// RPCs. Handlers using the direct transport for both use [`Self::client_tls_config`].
     fn grpc_transport_carrying_secret(
         &self,
         _workload_id: &str,
@@ -2350,6 +2351,7 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
         request: hyper::Request<WasiBody>,
         options: Option<RequestOptions>,
         fut: RequestIoFuture,
+        secret_grpc: Option<crate::host::http_client::PooledClient>,
     ) -> SendFuture {
         if !is_grpc_request(&request) {
             return self
@@ -2363,8 +2365,7 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
         // the same quota; otherwise the runtime opens a connection per
         // request.
         let transport = if request.extensions().get::<CarriesSecret>().is_some() {
-            self.outgoing_handler
-                .grpc_transport_carrying_secret(workload_id)
+            secret_grpc
         } else {
             self.outgoing_handler.grpc_transport(workload_id)
         };
@@ -3283,6 +3284,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
             warn!(workload_id = %workload_id, err = %e, "outgoing request denied by allowed_hosts policy");
             deny_request(request)
         } else {
+            let mut secret_grpc = None;
             let substituted = if !carries_placeholder(&request) {
                 Some(Substituted::default())
             } else {
@@ -3295,7 +3297,22 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                 };
                 let result = decided
                     .map_err(Refused::from)
-                    .and_then(|secrets| substitute(&mut request, &secrets));
+                    .and_then(|secrets| substitute(&mut request, &secrets))
+                    .and_then(|done| {
+                        if !done.used.is_empty() && is_grpc_request(&request) {
+                            secret_grpc = self
+                                .outgoing_handler
+                                .grpc_transport_carrying_secret(workload_id);
+                            // A pool may enforce a workload-specific quota. Falling back to
+                            // a direct connection here would silently discard that quota.
+                            if secret_grpc.is_none()
+                                && self.outgoing_handler.grpc_transport(workload_id).is_some()
+                            {
+                                return Err(CredentialError::Unsupported.into());
+                            }
+                        }
+                        Ok(done)
+                    });
                 let authority = request.uri().authority().map_or("", |a| a.as_str());
                 let event = |placeholder, outcome| {
                     SecretUse::new(
@@ -3334,8 +3351,13 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                 // A co-located workload can claim any name as a local route,
                 // so a request carrying a secret must not be offered one.
                 Some(done) if !done.used.is_empty() => {
-                    let send =
-                        Box::into_pin(self.send_over_network(workload_id, request, options, fut));
+                    let send = Box::into_pin(self.send_over_network(
+                        workload_id,
+                        request,
+                        options,
+                        fut,
+                        secret_grpc,
+                    ));
                     Box::new(async move {
                         let (mut response, io) = send.await?;
                         let done = Arc::new(done);
@@ -3377,7 +3399,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                                 options,
                             )
                         }
-                        None => self.send_over_network(workload_id, request, options, fut),
+                        None => self.send_over_network(workload_id, request, options, fut, None),
                     }
                 }
             }
@@ -6487,6 +6509,7 @@ mod tests {
         struct GrpcSpy {
             tls: Arc<rustls::ClientConfig>,
             asked: Arc<Mutex<Vec<&'static str>>>,
+            offer_secret_pool: Arc<std::sync::atomic::AtomicBool>,
         }
         impl OutgoingHandler for GrpcSpy {
             fn accepts_secrets(&self) -> bool {
@@ -6507,7 +6530,9 @@ mod tests {
             }
             fn grpc_transport_carrying_secret(&self, _workload_id: &str) -> Option<PooledClient> {
                 self.asked.lock().unwrap().push("secret");
-                Some(PooledClient::new(Arc::clone(&self.tls)))
+                self.offer_secret_pool
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(|| PooledClient::new(Arc::clone(&self.tls)))
             }
         }
 
@@ -6524,6 +6549,7 @@ mod tests {
             .build()
             .unwrap(),
             asked: Arc::default(),
+            offer_secret_pool: Arc::new(true.into()),
         };
         let secret = EgressSecret::new(
             PLACEHOLDER,
@@ -6581,6 +6607,18 @@ mod tests {
                 "/pkg.Svc/Call".to_string(),
                 Ok(())
             )]
+        );
+        spy.offer_secret_pool
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let result = send_from_component(&server, grpc(true), &allowed).await;
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(
+            server.router.audited.lock().unwrap().last().unwrap().2,
+            Err(CredentialError::Unsupported)
         );
     }
 
