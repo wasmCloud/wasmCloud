@@ -182,6 +182,10 @@ pub struct WorkloadMetadata {
     /// The remediation hints this workload deploy has already logged. One set
     /// is shared by every component of a deploy, so a redeploy starts fresh.
     pub(crate) trap_hints: Arc<crate::engine::trap_remediation::TrapHints>,
+    /// The teardown flag of the run this component belongs to (see
+    /// [`ResolvedWorkload::begin_teardown`]). Stores built for the run refuse
+    /// egress once it is set.
+    pub(crate) run_released: Arc<std::sync::atomic::AtomicBool>,
     /// Linked component ids
     linked_components: HashSet<Arc<str>>,
     /// Workload annotations
@@ -630,6 +634,7 @@ impl WorkloadService {
                 guest_memory: Arc::default(),
                 store_settings: Default::default(),
                 trap_hints: Arc::default(),
+                run_released: Arc::default(),
                 linked_components: Default::default(),
                 annotations: Arc::default(),
                 plugin_bound_instances: Default::default(),
@@ -758,6 +763,7 @@ impl WorkloadComponent {
                 guest_memory: Arc::default(),
                 store_settings: Default::default(),
                 trap_hints: Arc::default(),
+                run_released: Arc::default(),
                 linked_components: Default::default(),
                 annotations: Arc::default(),
                 plugin_bound_instances: Default::default(),
@@ -4156,6 +4162,17 @@ impl UnresolvedWorkload {
         meters: &crate::observability::Meters,
         cleanup: Option<&WorkloadResources>,
     ) -> anyhow::Result<ResolvedWorkload> {
+        // One flag per run, shared with every store the run builds. Guest code
+        // still running after teardown must not egress as a later run that
+        // holds this workload id with other credentials.
+        let released: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        for component in self.components.values_mut() {
+            component.metadata.run_released = Arc::clone(&released);
+        }
+        if let Some(service) = self.service.as_mut() {
+            service.metadata.run_released = Arc::clone(&released);
+        }
+
         // Bind to plugins
         let bound_plugins = if let Some(plugins) = plugins {
             trace!("binding plugins to workload");
@@ -4190,7 +4207,7 @@ impl UnresolvedWorkload {
             components: Arc::new(RwLock::new(self.components)),
             service: self.service.map(Arc::new),
             service_calls: Arc::default(),
-            released: Arc::default(),
+            released,
             host_interfaces: Arc::new(self.host_interfaces),
             teardown_bindings: Arc::default(),
             plugin_bindings: self.plugin_bindings.into(),

@@ -309,6 +309,7 @@ fn template(engine: &crate::engine::Engine, id: &str) -> ComponentCtxTemplate {
         guest_memory: Arc::clone(engine.guest_memory()),
         store_settings: engine.store_settings,
         trap_hints: Arc::default(),
+        run_released: Arc::default(),
         #[cfg(feature = "wasi-tls")]
         tls_provider: None,
     }

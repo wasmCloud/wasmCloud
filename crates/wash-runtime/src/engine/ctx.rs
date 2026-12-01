@@ -624,6 +624,9 @@ struct CtxHttpHooks {
     /// [`SharedCtx::caller_is_attested`]).
     caller_attested: bool,
     allowed_hosts: Arc<[AllowedHost]>,
+    /// Set once this store's run has begun teardown. From then on a later run
+    /// may hold the workload id, and with it the id's SVIDs and secrets.
+    run_released: Option<Arc<std::sync::atomic::AtomicBool>>,
     socket_addr_check: crate::sockets::SocketAddrCheck,
     http_egress_gate: Option<crate::host::egress_policy::EgressAddressGate>,
     /// Set once this store has reported that its egress cannot be served, so a
@@ -641,6 +644,17 @@ impl WasiHttpHooks for CtxHttpHooks {
         options: Option<wasmtime_wasi_http::RequestOptions>,
         fut: crate::host::http::RequestIoFuture,
     ) -> crate::host::http::SendFuture {
+        if self
+            .run_released
+            .as_ref()
+            .is_some_and(|released| released.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            tracing::debug!(
+                workload_id = %self.workload_id,
+                "refused an outgoing request from a workload run that has begun teardown"
+            );
+            return crate::host::http::deny_request(request);
+        }
         // This grant belongs to wasi:http only. Raw socket loopback stays on
         // the virtual network and the host sentinel still needs its port grant.
         if let Some(host) = request.uri().host()
@@ -805,6 +819,7 @@ pub struct CtxBuilder {
     store_plugins: Option<Arc<StorePlugins>>,
     http_handler: Option<crate::host::HostRef>,
     allowed_hosts: Arc<[AllowedHost]>,
+    run_released: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// TLS provider override for `wasi:tls` client connections.
     #[cfg(feature = "wasi-tls")]
     tls_provider: Option<SharedTlsProvider>,
@@ -825,6 +840,7 @@ impl CtxBuilder {
             plugins: HashMap::new(),
             store_plugins: None,
             allowed_hosts: Default::default(),
+            run_released: None,
             #[cfg(feature = "wasi-tls")]
             tls_provider: None,
         }
@@ -894,6 +910,16 @@ impl CtxBuilder {
         self
     }
 
+    /// Refuse every outgoing HTTP request once `released` is set: the run
+    /// this store belongs to has begun teardown.
+    pub(crate) fn with_run_released(
+        mut self,
+        released: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.run_released = Some(released);
+        self
+    }
+
     /// The namespace and name of the workload, reported with its egress.
     pub fn with_workload_names(mut self, namespace: Arc<str>, name: Arc<str>) -> Self {
         self.workload_namespace = namespace;
@@ -925,6 +951,7 @@ impl CtxBuilder {
             workload_name: self.workload_name,
             caller_attested: true,
             allowed_hosts: self.allowed_hosts,
+            run_released: self.run_released,
             socket_addr_check: sockets.socket_addr_check.clone(),
             http_egress_gate: sockets.http_egress_gate.clone(),
             warned_unserved: false,
@@ -1073,6 +1100,53 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Guest code still running after its run began teardown cannot egress,
+    /// so it cannot act with the credentials of a later run under its id.
+    #[tokio::test]
+    async fn a_released_run_cannot_egress() -> anyhow::Result<()> {
+        setup();
+        let recorder = Arc::new(LoopbackGrantRecorder::default());
+        let host = crate::host::HostBuilder::new()
+            .with_http_handler(recorder.clone())
+            .build()?;
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut ctx = Ctx::builder("reused-workload", "component")
+            .with_allowed_hosts(Arc::from([AllowedHost::Any]))
+            .with_run_released(Arc::clone(&released))
+            .with_host(&host.host_ref())
+            .build();
+        let send = |ctx: &mut Ctx| {
+            let request = hyper::Request::builder()
+                .uri("https://example.com/")
+                .body(wasmtime_wasi_http::WasiBody::default())
+                .unwrap();
+            Box::into_pin(
+                ctx.http_hooks
+                    .send_request(request, None, Box::new(async { Ok(()) })),
+            )
+        };
+
+        let result = send(&mut ctx).await;
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::InternalError(_))
+        ));
+        assert_eq!(recorder.0.lock().unwrap().len(), 1);
+
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = send(&mut ctx).await;
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        assert_eq!(
+            recorder.0.lock().unwrap().len(),
+            1,
+            "a released run's request must not reach the handler"
+        );
         Ok(())
     }
 
