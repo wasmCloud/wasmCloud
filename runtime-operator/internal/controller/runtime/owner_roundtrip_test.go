@@ -1,25 +1,29 @@
 package runtime
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
 )
 
-// Owner checks compare stored objects with the template the operator holds
-// in memory, so the API server must store a template as it was sent: a
-// default or a mutation would refuse every replica.
-func TestAStoredTemplateIsTheOneSent(t *testing.T) {
+func ownerTestClient(t *testing.T) client.WithWatch {
+	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("KUBEBUILDER_ASSETS not set; run via make test for envtest")
 	}
@@ -43,7 +47,7 @@ func TestAStoredTemplateIsTheOneSent(t *testing.T) {
 	if err := runtimev1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	c, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,6 +56,15 @@ func TestAStoredTemplateIsTheOneSent(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	return c
+}
+
+// Owner checks compare stored objects with the template the operator holds
+// in memory, so the API server must store a template as it was sent: a
+// default or a mutation would refuse every replica.
+func TestAStoredTemplateIsTheOneSent(t *testing.T) {
+	c := ownerTestClient(t)
+	ctx := t.Context()
 	_, fixture, _ := placementFixture(t)
 	template := runtimev1alpha1.WorkloadReplicaTemplate{
 		Labels:      map[string]string{"tier": "billing"},
@@ -88,5 +101,105 @@ func TestAStoredTemplateIsTheOneSent(t *testing.T) {
 	}
 	if !apiequality.Semantic.DeepEqual(replica.Spec, stored.Spec.Template.Spec) {
 		t.Fatalf("a stored replica's spec is not its set's template:\n%s", cmp.Diff(stored.Spec.Template.Spec, replica.Spec))
+	}
+}
+
+func TestReplacementSurvivesLostDeploymentStatus(t *testing.T) {
+	c := ownerTestClient(t)
+	ctx := t.Context()
+	d := &runtimev1alpha1.WorkloadDeployment{ObjectMeta: metav1.ObjectMeta{Name: testDeploymentName, Namespace: testTenant}}
+	_, workload, _ := placementFixture(t)
+	d.Spec.Template.Spec = workload.Spec
+	if err := c.Create(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	d.Status.SetConditions(condition.ReadyCondition(runtimev1alpha1.WorkloadDeploymentConditionArtifact))
+	deploy := func(d *runtimev1alpha1.WorkloadDeployment) {
+		t.Helper()
+		r := &WorkloadDeploymentReconciler{Client: c, APIReader: c, Scheme: c.Scheme()}
+		if err := r.reconcileDeploy(ctx, d); !errors.Is(err, condition.ErrSkipReconciliation()) {
+			t.Fatalf("deploy = %v", err)
+		}
+	}
+	deploy(d)
+	if err := c.Status().Update(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	original := *d.Status.CurrentReplicaSet
+	var set runtimev1alpha1.WorkloadReplicaSet
+	if err := c.Get(ctx, client.ObjectKey{Namespace: d.Namespace, Name: original.Name}, &set); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(ctx, &set); err != nil {
+		t.Fatal(err)
+	}
+
+	// Losing the earlier receipt write leaves an uncommitted, idle set.
+	// A fresh reconcile can discard it without changing the durable pin.
+	lost := errors.New("receipt write lost")
+	failing := interceptor.NewClient(c, interceptor.Funcs{
+		SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+			return lost
+		},
+	})
+	r := &WorkloadDeploymentReconciler{Client: failing, APIReader: c, Scheme: c.Scheme()}
+	if err := r.reconcileDeploy(ctx, d); !errors.Is(err, lost) {
+		t.Fatalf("receipt write = %v", err)
+	}
+	r.Client = c
+	if err := r.reconcileDeploy(ctx, d); !errors.Is(err, condition.ErrNoop()) || *d.Status.CurrentReplicaSet != original {
+		t.Fatalf("uncertified replacement changed the pin: %+v, %v", d.Status, err)
+	}
+
+	stale := d.DeepCopy()
+	deploy(stale)
+	successor := *stale.Status.CurrentReplicaSet
+	d.Annotations = map[string]string{"test": "advance resource version"}
+	if err := c.Update(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Status().Update(ctx, stale); !apierrors.IsConflict(err) {
+		t.Fatalf("replacement status write = %v, want conflict", err)
+	}
+
+	if err := c.Get(ctx, client.ObjectKeyFromObject(d), d); err != nil {
+		t.Fatal(err)
+	}
+	if *d.Status.CurrentReplicaSet != original {
+		t.Fatalf("durable pin changed after conflict: %+v", d.Status.CurrentReplicaSet)
+	}
+	deploy(d)
+	if *d.Status.CurrentReplicaSet != successor || successor.UID == original.UID ||
+		successor.TemplateDigest != original.TemplateDigest || d.Status.PreviousReplicaSet != nil {
+		t.Fatalf("retry recorded %+v, want successor %+v of %+v", d.Status, successor, original)
+	}
+
+	key := client.ObjectKey{Namespace: d.Namespace, Name: successor.Name}
+	if err := c.Get(ctx, key, &set); err != nil {
+		t.Fatal(err)
+	}
+	if set.Status.ReplacesReplicaSetUID != original.UID || set.Spec.Replicas == nil || *set.Spec.Replicas != 0 {
+		t.Fatalf("uncommitted set must be idle and certified for %s", original.UID)
+	}
+	if err := c.Status().Update(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileSync(ctx, d); err != nil {
+		t.Fatalf("sync after recovery: %v", err)
+	}
+
+	// A same-name object cannot inherit the certificate through Create.
+	if err := c.Delete(ctx, &set); err != nil {
+		t.Fatal(err)
+	}
+	set.ObjectMeta = metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, OwnerReferences: set.OwnerReferences}
+	if err := c.Create(ctx, &set); err != nil {
+		t.Fatal(err)
+	}
+	if set.Status.ReplacesReplicaSetUID != "" {
+		t.Fatal("a recreated set inherited the operator's receipt")
+	}
+	if err := r.reconcileDeploy(ctx, d); err == nil || !strings.Contains(err.Error(), "differs from the set this deployment recorded") {
+		t.Fatalf("deployment accepted a changed UID: %v", err)
 	}
 }

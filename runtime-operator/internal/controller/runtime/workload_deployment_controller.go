@@ -158,6 +158,17 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 	templateHash := replicaSetTemplate.Template.Digest()
 	replicaSetName := deploymentReplicaSetName(deployment, templateHash)
 
+	// A replacement may have a different name after the original set
+	// disappeared. A rollback must still consult the recorded UID.
+	var recorded *runtimev1alpha1.WorkloadReplicaSetReference
+	for _, ref := range []*runtimev1alpha1.WorkloadReplicaSetReference{deployment.Status.CurrentReplicaSet, deployment.Status.PreviousReplicaSet} {
+		if ref != nil && ref.UID != "" && (ref.Name == replicaSetName || ref.TemplateDigest == templateHash) {
+			recorded = ref
+			replicaSetName = ref.Name
+			break
+		}
+	}
+
 	// Copy the deployment's labels and stamp the managed selector label so the
 	// /scale subresource's selector actually matches this deployment's
 	// ReplicaSets. Build a fresh map to avoid mutating deployment.Labels.
@@ -179,18 +190,9 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 	if err := controllerutil.SetControllerReference(deployment, newReplicaSet, r.Scheme); err != nil {
 		return err
 	}
-	created := newReplicaSet
-	if err := r.Create(ctx, newReplicaSet); apierrors.IsAlreadyExists(err) {
-		existing, err := r.checkExistingReplicaSet(ctx, deployment, replicaSetName, &replicaSetTemplate.Template)
-		if err != nil {
-			return err
-		}
-		created = existing
-	} else if err != nil {
-		if isRefused(err) {
-			recordRefused(r.Recorder, deployment, nil, "Create", "WorkloadReplicaSet create refused", err)
-		}
-		return fmt.Errorf("creating WorkloadReplicaSet: %w", err)
+	created, err := r.ensureDeploymentReplicaSet(ctx, deployment, recorded, newReplicaSet)
+	if err != nil {
+		return err
 	}
 
 	if current := deployment.Status.CurrentReplicaSet; (current == nil || current.Name != replicaSetName) &&
@@ -221,6 +223,90 @@ func deploymentReplicaSetName(deployment *runtimev1alpha1.WorkloadDeployment, te
 	return rolloutChildName(deployment.Name, string(deployment.UID)+"/"+templateHash)
 }
 
+// ensureDeploymentReplicaSet reuses a recorded set only after checking its
+// pin. Only a confirmed deletion starts replacement of a recorded set.
+func (r *WorkloadDeploymentReconciler) ensureDeploymentReplicaSet(
+	ctx context.Context,
+	deployment *runtimev1alpha1.WorkloadDeployment,
+	recorded *runtimev1alpha1.WorkloadReplicaSetReference,
+	desired *runtimev1alpha1.WorkloadReplicaSet,
+) (*runtimev1alpha1.WorkloadReplicaSet, error) {
+	if recorded != nil {
+		set, err := r.checkExistingReplicaSet(ctx, deployment, recorded.Name, &desired.Spec.Template)
+		if apierrors.IsNotFound(err) {
+			return r.replaceMissingReplicaSet(ctx, deployment, recorded, desired)
+		}
+		return set, err
+	}
+	if err := r.createDeploymentReplicaSet(ctx, deployment, desired); !apierrors.IsAlreadyExists(err) {
+		return desired, err
+	}
+	set, err := r.checkExistingReplicaSet(ctx, deployment, desired.Name, &desired.Spec.Template)
+	if apierrors.IsNotFound(err) {
+		return nil, condition.ErrStatusUnknown(fmt.Errorf("WorkloadReplicaSet %s has not reached the cache", desired.Name))
+	}
+	return set, err
+}
+
+func (r *WorkloadDeploymentReconciler) createDeploymentReplicaSet(ctx context.Context, deployment *runtimev1alpha1.WorkloadDeployment, set *runtimev1alpha1.WorkloadReplicaSet) error {
+	if err := r.Create(ctx, set); err != nil {
+		if isRefused(err) {
+			recordRefused(r.Recorder, deployment, nil, "Create", "WorkloadReplicaSet create refused", err)
+		}
+		return fmt.Errorf("creating WorkloadReplicaSet: %w", err)
+	}
+	return nil
+}
+
+// replaceMissingReplicaSet prepares a zero-replica successor in a separate
+// name, leaving the deployment's UID pin intact until status is committed.
+// The receipt survives loss of the deployment status write and is written
+// with the resource version from Create, so it can only certify that object.
+func (r *WorkloadDeploymentReconciler) replaceMissingReplicaSet(
+	ctx context.Context,
+	deployment *runtimev1alpha1.WorkloadDeployment,
+	missing *runtimev1alpha1.WorkloadReplicaSetReference,
+	candidate *runtimev1alpha1.WorkloadReplicaSet,
+) (*runtimev1alpha1.WorkloadReplicaSet, error) {
+	candidate.Name = rolloutChildName(deployment.Name, string(deployment.UID)+"/replace/"+string(missing.UID))
+	for _, ref := range []*runtimev1alpha1.WorkloadReplicaSetReference{deployment.Status.CurrentReplicaSet, deployment.Status.PreviousReplicaSet} {
+		if ref != nil && ref.Name == candidate.Name {
+			return nil, fmt.Errorf("replacement name %s is already recorded by the deployment", candidate.Name)
+		}
+	}
+	candidate.Spec.Replicas = new(int32)
+	err := r.createDeploymentReplicaSet(ctx, deployment, candidate)
+	if err == nil {
+		base := candidate.DeepCopy()
+		candidate.Status.ReplacesReplicaSetUID = missing.UID
+		err = r.Status().Patch(ctx, candidate, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+		return candidate, err
+	}
+	if !apierrors.IsAlreadyExists(err) {
+		return nil, err
+	}
+	existing, err := r.checkExistingReplicaSet(ctx, deployment, candidate.Name, &candidate.Spec.Template)
+	if err != nil {
+		return nil, err
+	}
+	if existing.Status.ReplacesReplicaSetUID == missing.UID {
+		return existing, nil
+	}
+	// A lost Create response or receipt write leaves an idle, unrecorded
+	// candidate. Retire that exact object and retry from a fresh Create.
+	if existing.Status.ReplacesReplicaSetUID != "" || existing.Spec.Replicas == nil || *existing.Spec.Replicas != 0 {
+		return nil, fmt.Errorf("replacement name %s is occupied by another ReplicaSet", candidate.Name)
+	}
+	if err := r.confirmDeploymentForChildWrite(ctx, deployment); err != nil {
+		return nil, err
+	}
+	if err := deleteObservedObject(ctx, r.Client, existing); err != nil {
+		return nil, err
+	}
+	condition.ForceRequeue(ctx)
+	return nil, condition.ErrNoop()
+}
+
 // checkExistingReplicaSet verifies the set found on a create retry or rollback.
 func (r *WorkloadDeploymentReconciler) checkExistingReplicaSet(
 	ctx context.Context,
@@ -234,11 +320,6 @@ func (r *WorkloadDeploymentReconciler) checkExistingReplicaSet(
 	}
 	existing := &runtimev1alpha1.WorkloadReplicaSet{}
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: deployment.Namespace, Name: name}, existing); err != nil {
-		if client.IgnoreNotFound(err) == nil {
-			// The API server has it and the cache does not yet. Its watch event
-			// requeues this Deployment.
-			return nil, condition.ErrStatusUnknown(fmt.Errorf("WorkloadReplicaSet %s has not reached the cache", name))
-		}
 		return nil, fmt.Errorf("reading WorkloadReplicaSet %s: %w", name, err)
 	}
 	if !metav1.IsControlledBy(existing, deployment) {
@@ -300,7 +381,7 @@ func (r *WorkloadDeploymentReconciler) reconcileScale(ctx context.Context, deplo
 	// If all we touched was the replica-count, update-it
 	if deployment.Spec.Replicas != nil &&
 		(currentReplica.Spec.Replicas == nil || *currentReplica.Spec.Replicas != *deployment.Spec.Replicas) {
-		if err := r.confirmDeploymentForScale(ctx, deployment); err != nil {
+		if err := r.confirmDeploymentForChildWrite(ctx, deployment); err != nil {
 			return err
 		}
 		currentReplica.Spec.Replicas = deployment.Spec.Replicas
@@ -322,7 +403,7 @@ func (r *WorkloadDeploymentReconciler) reconcileScale(ctx context.Context, deplo
 		if rs.Name == curSetName || rs.Name == prevSetName {
 			continue
 		}
-		if err := r.confirmDeploymentForScale(ctx, deployment); err != nil {
+		if err := r.confirmDeploymentForChildWrite(ctx, deployment); err != nil {
 			return err
 		}
 		if err := deleteObservedObject(ctx, r.Client, rs); err != nil {
@@ -401,7 +482,7 @@ func (r *WorkloadDeploymentReconciler) deletePreviousReplicaSet(
 		return err
 	}
 	if err == nil && metav1.IsControlledBy(previous, deployment) {
-		if err := r.confirmDeploymentForScale(ctx, deployment); err != nil {
+		if err := r.confirmDeploymentForChildWrite(ctx, deployment); err != nil {
 			return err
 		}
 		if err := deleteObservedObject(ctx, r.Client, previous); err != nil {
@@ -414,7 +495,7 @@ func (r *WorkloadDeploymentReconciler) deletePreviousReplicaSet(
 // A deployment's status patch is optimistic, but scaling and retiring children
 // already have side effects by the time that patch runs. Check the parent
 // before those writes, since a stale current/previous pair can retire the new set.
-func (r *WorkloadDeploymentReconciler) confirmDeploymentForScale(ctx context.Context, deployment *runtimev1alpha1.WorkloadDeployment) error {
+func (r *WorkloadDeploymentReconciler) confirmDeploymentForChildWrite(ctx context.Context, deployment *runtimev1alpha1.WorkloadDeployment) error {
 	if r.APIReader == nil {
 		return nil
 	}
