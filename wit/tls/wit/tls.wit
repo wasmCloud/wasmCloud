@@ -1,0 +1,28 @@
+package wasmcloud:tls@0.1.0;
+
+/// Host-owned TLS connections. The guest never receives a raw socket.
+interface dialer {
+    /// An opaque TLS failure for diagnostics.
+    resource error {
+        to-debug-string: func() -> string;
+    }
+
+    /// Connect to `server-name` on `port` and complete TLS before returning.
+    ///
+    /// `server-name` is a DNS name or an IP address, and the name the server's
+    /// certificate must be valid for. The host checks it against the plugin's
+    /// grants as `tls://<server-name>:<port>`, resolves it, and checks every
+    /// address it would connect to.
+    connect: async func(server-name: string, port: u16) -> result<connection, error>;
+
+    resource connection {
+        /// Send application bytes once. Closing the stream sends close_notify.
+        send: func(data: stream<u8>) -> future<result<_, error>>;
+        /// Receive application bytes. May be called once.
+        receive: func() -> tuple<stream<u8>, future<result<_, error>>>;
+    }
+}
+
+world imports {
+    import dialer;
+}

@@ -1356,6 +1356,90 @@ pub trait OutgoingHandler: Send + Sync + 'static {
         None
     }
 
+    /// Install `caller`'s per-destination TLS policy, or remove it with
+    /// `None`: which trust verifies each destination the caller reaches and
+    /// which identity it presents there.
+    ///
+    /// A handler accepting one must apply it to every request from `caller`,
+    /// gRPC included. The default refuses, so a caller whose declared TLS this
+    /// handler cannot apply fails to start instead of sending without it.
+    ///
+    /// # Errors
+    ///
+    /// This handler cannot apply per-caller TLS.
+    fn set_caller_tls(
+        &self,
+        caller: &str,
+        policy: Option<Arc<dyn crate::host::http_client::CallerTlsPolicy>>,
+    ) -> anyhow::Result<()> {
+        match policy {
+            None => Ok(()),
+            Some(_) => anyhow::bail!(
+                "this host's outgoing HTTP handler cannot apply per-caller TLS, which '{caller}' \
+                 declares"
+            ),
+        }
+    }
+
+    /// The TLS decision for `caller`'s request to `uri`, made once, before the
+    /// host chooses between a co-located workload and the network: a request
+    /// whose TLS is selected or refused is never short-circuited, which would
+    /// bypass that decision. [`Self::send_request_with`] carries it to the
+    /// send. The default has nothing to decide.
+    fn destination_tls(
+        &self,
+        _caller: &str,
+        _uri: &http::Uri,
+    ) -> crate::host::http_client::TlsSelection {
+        crate::host::http_client::TlsSelection::Default
+    }
+
+    /// [`Self::send_request`] under the decision [`Self::destination_tls`]
+    /// made for this request. A handler that makes decisions sends by the one
+    /// it is given rather than deciding again. The default ignores it.
+    fn send_request_with(
+        &self,
+        workload_id: &str,
+        request: hyper::Request<WasiBody>,
+        options: Option<RequestOptions>,
+        fut: RequestIoFuture,
+        _tls: crate::host::http_client::TlsSelection,
+    ) -> SendFuture {
+        self.send_request(workload_id, request, options, fut)
+    }
+
+    /// Whether this handler never presents a client certificate for any
+    /// caller. A component plugin that declared no `tls` may run on a handler
+    /// that cannot take its caller policy only when this holds: otherwise the
+    /// plugin could authenticate with a credential it was never granted.
+    fn never_presents_client_identity(&self) -> bool {
+        false
+    }
+
+    /// [`Self::grpc_transport`] for a request to `uri`, so a handler applying
+    /// per-caller TLS can select it per destination. The default ignores `uri`.
+    ///
+    /// # Errors
+    ///
+    /// The caller's TLS refuses the destination.
+    fn grpc_transport_for(
+        &self,
+        workload_id: &str,
+        _uri: &http::Uri,
+    ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error> {
+        Ok(self.grpc_transport(workload_id))
+    }
+
+    /// The gRPC transport under the TLS decision already made for this request.
+    fn grpc_transport_with(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+        _tls: crate::host::http_client::TlsSelection,
+    ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error> {
+        self.grpc_transport_for(workload_id, uri)
+    }
+
     /// Pooled HTTP/2 transport for `workload_id`'s gRPC egress.
     ///
     /// gRPC requests never reach `send_request` — the
@@ -1463,6 +1547,15 @@ pub trait OutgoingHandler: Send + Sync + 'static {
     }
 }
 
+/// Per-caller TLS policies, by caller id. Read on every outgoing request and
+/// written only when a caller starts or stops, so a lock-free swap of the
+/// whole map.
+type CallerPolicies = Arc<
+    arc_swap::ArcSwap<
+        std::collections::BTreeMap<String, Arc<dyn crate::host::http_client::CallerTlsPolicy>>,
+    >,
+>;
+
 /// Default [`OutgoingHandler`] — sends requests through per-workload
 /// keep-alive connection pools ([`crate::host::http_client::WorkloadClients`])
 /// so a workload's repeated and concurrent requests to the same authority
@@ -1473,6 +1566,9 @@ pub trait OutgoingHandler: Send + Sync + 'static {
 /// Construction does no I/O: unless a configuration is supplied up front, the
 /// TLS configuration (and any trust-store read) is built lazily on first use.
 pub struct DefaultOutgoingHandler {
+    /// Per-destination TLS a caller registered (see
+    /// [`OutgoingHandler::set_caller_tls`]).
+    callers: CallerPolicies,
     /// Set eagerly by [`Self::with_tls_config`]; populated lazily with the
     /// process-wide default roots otherwise.
     clients: OnceLock<crate::host::http_client::WorkloadClients>,
@@ -1494,6 +1590,7 @@ impl Default for DefaultOutgoingHandler {
     /// [`DefaultOutgoingHandler::with_quotas`].
     fn default() -> Self {
         Self {
+            callers: CallerPolicies::default(),
             clients: OnceLock::new(),
             quotas: crate::host::quota::QuotaRegistry::new(Default::default(), None),
             egress: Arc::default(),
@@ -1532,6 +1629,7 @@ impl DefaultOutgoingHandler {
             .with_identity_cell(Arc::clone(&identity)),
         );
         Self {
+            callers: CallerPolicies::default(),
             clients: cell,
             quotas,
             egress,
@@ -1579,11 +1677,44 @@ impl DefaultOutgoingHandler {
             );
         }
         Self {
+            // Carried over, as the resolver is: a rebuilt cache must not forget
+            // a caller's TLS.
+            callers: self.callers,
             clients: cell,
             quotas,
             egress: self.egress,
             identity: self.identity,
         }
+    }
+
+    /// The TLS decision for `workload_id`'s request to `uri`: its registered
+    /// policy if it has one, and the resolver's otherwise.
+    fn selection(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+    ) -> crate::host::http_client::TlsSelection {
+        let callers = self.callers.load();
+        let policy = if callers.is_empty() {
+            None
+        } else {
+            callers.get(workload_id).cloned()
+        };
+        self.clients()
+            .selection(workload_id, uri, policy.as_deref())
+    }
+
+    /// `workload_id`'s pooled client under a decision already made.
+    fn client_with(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+        tls: crate::host::http_client::TlsSelection,
+    ) -> Result<crate::host::http_client::PooledClient, wasmtime_wasi_http::Error> {
+        self.clients().client_with(workload_id, tls).map_err(|reason| {
+            warn!(workload_id, uri = %uri, reason = %reason, "outgoing request refused by its TLS policy");
+            wasmtime_wasi_http::Error::HttpRequestDenied
+        })
     }
 
     fn clients(&self) -> &crate::host::http_client::WorkloadClients {
@@ -1604,14 +1735,42 @@ impl OutgoingHandler for DefaultOutgoingHandler {
         workload_id: &str,
         request: hyper::Request<WasiBody>,
         options: Option<RequestOptions>,
-        _fut: RequestIoFuture,
+        fut: RequestIoFuture,
     ) -> SendFuture {
-        let client = if request.extensions().get::<CarriesSecret>().is_some() {
-            self.clients().client_carrying_secret(workload_id)
-        } else {
-            self.clients().client(workload_id)
-        };
-        Box::new(async move { client.send_request(request, options).await })
+        if request.extensions().get::<CarriesSecret>().is_some() {
+            let client = self.clients().client_carrying_secret(workload_id);
+            return Box::new(async move { client.send_request(request, options).await });
+        }
+        let tls = self.selection(workload_id, request.uri());
+        self.send_request_with(workload_id, request, options, fut, tls)
+    }
+
+    fn send_request_with(
+        &self,
+        workload_id: &str,
+        request: hyper::Request<WasiBody>,
+        options: Option<RequestOptions>,
+        _fut: RequestIoFuture,
+        tls: crate::host::http_client::TlsSelection,
+    ) -> SendFuture {
+        if request.extensions().get::<CarriesSecret>().is_some() {
+            let client = self.clients().client_carrying_secret(workload_id);
+            return Box::new(async move { client.send_request(request, options).await });
+        }
+        match self.client_with(workload_id, request.uri(), tls) {
+            Ok(client) => Box::new(async move { client.send_request(request, options).await }),
+            // Drained as an allowed-hosts denial is, so a 0.2 guest still
+            // writing its body sees the denial rather than a reset.
+            Err(_) => deny_request(request),
+        }
+    }
+
+    fn destination_tls(
+        &self,
+        caller: &str,
+        uri: &http::Uri,
+    ) -> crate::host::http_client::TlsSelection {
+        self.selection(caller, uri)
     }
 
     fn client_tls_config(&self) -> Option<Arc<rustls::ClientConfig>> {
@@ -1647,6 +1806,49 @@ impl OutgoingHandler for DefaultOutgoingHandler {
             .resolver()
             .config_for_destination(workload_id, host, uri.port_u16().unwrap_or(443))
             .is_some()
+    }
+
+    fn grpc_transport_for(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+    ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error> {
+        self.client_with(workload_id, uri, self.selection(workload_id, uri))
+            .map(Some)
+    }
+
+    fn grpc_transport_with(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+        tls: crate::host::http_client::TlsSelection,
+    ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error> {
+        self.client_with(workload_id, uri, tls).map(Some)
+    }
+
+    fn set_caller_tls(
+        &self,
+        caller: &str,
+        policy: Option<Arc<dyn crate::host::http_client::CallerTlsPolicy>>,
+    ) -> anyhow::Result<()> {
+        self.callers.rcu(|callers| {
+            let mut callers = (**callers).clone();
+            match &policy {
+                Some(policy) => {
+                    callers.insert(caller.to_string(), Arc::clone(policy));
+                }
+                None => {
+                    callers.remove(caller);
+                }
+            }
+            callers
+        });
+        // Connections authenticated under the policy being replaced must not
+        // serve the new one.
+        if let Some(clients) = self.clients.get() {
+            clients.invalidate(caller);
+        }
+        Ok(())
     }
 
     fn on_workload_bind(&self, workload_id: &str, call_concurrency: usize) {
@@ -1929,6 +2131,32 @@ pub trait HostEgress: Send + Sync + 'static {
         credentials: crate::host::workload_identity::WorkloadCredentials,
     );
 
+    /// Install `caller`'s per-destination TLS policy for its outgoing
+    /// requests, or remove it with `None`. See
+    /// [`OutgoingHandler::set_caller_tls`]; the default refuses a policy.
+    ///
+    /// # Errors
+    ///
+    /// This handler cannot apply per-caller TLS.
+    fn set_caller_tls(
+        &self,
+        caller: &str,
+        policy: Option<Arc<dyn crate::host::http_client::CallerTlsPolicy>>,
+    ) -> anyhow::Result<()> {
+        match policy {
+            None => Ok(()),
+            Some(_) => anyhow::bail!(
+                "this host's HTTP handler cannot apply per-caller TLS, which '{caller}' declares"
+            ),
+        }
+    }
+
+    /// See [`OutgoingHandler::never_presents_client_identity`]. The default is
+    /// false.
+    fn never_presents_client_identity(&self) -> bool {
+        false
+    }
+
     /// Handle an outgoing HTTP request from a workload, enforcing its
     /// `allowed_hosts`. `fut` is as described on
     /// [`OutgoingHandler::send_request`].
@@ -2008,6 +2236,11 @@ impl HostHandler for NullServer {
 
     async fn start(&self) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// It sends nothing at all.
+    fn never_presents_client_identity(&self) -> bool {
+        true
     }
 
     async fn stop(&self) -> anyhow::Result<()> {
@@ -2680,6 +2913,7 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
         options: Option<RequestOptions>,
         fut: RequestIoFuture,
         secret_grpc: Option<crate::host::http_client::PooledClient>,
+        tls: Option<crate::host::http_client::TlsSelection>,
     ) -> SendFuture {
         let identity = self.identity_destination(workload_id, request.uri());
         if identity && !self.outgoing_handler.presents_workload_identity() {
@@ -2691,6 +2925,15 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
             return deny_request(request);
         }
         if !is_grpc_request(&request) {
+            if let Some(tls) = tls {
+                return self.outgoing_handler.send_request_with(
+                    workload_id,
+                    request,
+                    options,
+                    fut,
+                    tls,
+                );
+            }
             return self
                 .outgoing_handler
                 .send_request(workload_id, request, options, fut);
@@ -2704,7 +2947,20 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
         let transport = if request.extensions().get::<CarriesSecret>().is_some() {
             secret_grpc
         } else {
-            self.outgoing_handler.grpc_transport(workload_id)
+            let transport = match tls {
+                Some(tls) => {
+                    self.outgoing_handler
+                        .grpc_transport_with(workload_id, request.uri(), tls)
+                }
+                None => self
+                    .outgoing_handler
+                    .grpc_transport_for(workload_id, request.uri()),
+            };
+            match transport {
+                Ok(transport) => transport,
+                Err(wasmtime_wasi_http::Error::HttpRequestDenied) => return deny_request(request),
+                Err(err) => return Box::new(async move { Err(err) }),
+            }
         };
         match transport {
             Some(client) => {
@@ -3666,6 +3922,18 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
         self.router.allow_brokered_request(caller, call, request)
     }
 
+    fn set_caller_tls(
+        &self,
+        caller: &str,
+        policy: Option<Arc<dyn crate::host::http_client::CallerTlsPolicy>>,
+    ) -> anyhow::Result<()> {
+        self.outgoing_handler.set_caller_tls(caller, policy)
+    }
+
+    fn never_presents_client_identity(&self) -> bool {
+        self.outgoing_handler.never_presents_client_identity()
+    }
+
     fn outgoing_request(
         &self,
         workload_id: &str,
@@ -3742,7 +4010,7 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
             if self.outgoing_handler.accepts_secrets() {
                 match self.credential_grpc_transport(workload_id, &request) {
                     Ok(transport) => {
-                        self.send_over_network(workload_id, request, options, fut, transport)
+                        self.send_over_network(workload_id, request, options, fut, transport, None)
                     }
                     Err(_) => deny_request(request),
                 }
@@ -3834,6 +4102,7 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
                         options,
                         fut,
                         secret_grpc,
+                        None,
                     ));
                     Box::new(async move {
                         let (mut response, io) = send.await?;
@@ -3853,7 +4122,15 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
                     })
                 }
                 Some(_) => {
-                    let local = if is_grpc_request(&request) {
+                    use crate::host::http_client::TlsSelection;
+                    let tls = self
+                        .outgoing_handler
+                        .destination_tls(workload_id, request.uri());
+                    let local = if is_grpc_request(&request)
+                        || matches!(
+                            tls,
+                            TlsSelection::Selected { .. } | TlsSelection::Refused(_)
+                        ) {
                         None
                     } else {
                         self.local_destination(workload_id, request.uri())
@@ -3876,7 +4153,14 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
                                 options,
                             )
                         }
-                        None => self.send_over_network(workload_id, request, options, fut, None),
+                        None => self.send_over_network(
+                            workload_id,
+                            request,
+                            options,
+                            fut,
+                            None,
+                            Some(tls),
+                        ),
                     }
                 }
             }
@@ -6200,6 +6484,143 @@ mod tests {
                     "spy: no real request".to_string(),
                 )))
             })
+        }
+    }
+
+    /// A custom handler that never learned about caller TLS refuses a policy,
+    /// so the caller fails to start instead of sending without its trust.
+    #[tokio::test]
+    async fn caller_tls_cannot_fall_back_to_an_unaware_custom_handler() {
+        struct Nothing;
+        impl crate::host::http_client::CallerTlsPolicy for Nothing {
+            fn select(
+                &self,
+                _request: &crate::host::http_client::TlsRequest<'_>,
+            ) -> crate::host::http_client::TlsSelection {
+                crate::host::http_client::TlsSelection::Default
+            }
+        }
+        let server = Ingress::builder(DevRouter::default(), "127.0.0.1:0".parse().unwrap())
+            .outgoing_handler(SpyHandler {
+                called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            })
+            .build()
+            .await
+            .unwrap();
+        assert!(
+            server
+                .set_caller_tls("plugin", Some(Arc::new(Nothing)))
+                .is_err()
+        );
+        server.set_caller_tls("plugin", None).unwrap();
+    }
+
+    /// Destination overrides from the workload resolver stay on the network,
+    /// where the connector applies their identity and credential lifetime.
+    #[test]
+    fn destination_tls_overrides_keep_requests_on_the_network() {
+        use crate::host::http_client::{ClientTlsConfigResolver, DestinationTls};
+        struct OverrideInternal(Arc<rustls::ClientConfig>);
+        impl ClientTlsConfigResolver for OverrideInternal {
+            fn config_for(&self, _: &str) -> Arc<rustls::ClientConfig> {
+                Arc::clone(&self.0)
+            }
+            fn host_config(&self) -> Arc<rustls::ClientConfig> {
+                Arc::clone(&self.0)
+            }
+            fn destination_tls(&self, _: &str, host: &str, _: u16) -> Option<DestinationTls> {
+                (host == "selected.internal").then(|| DestinationTls::new(Arc::clone(&self.0)))
+            }
+        }
+        let handler = DefaultOutgoingHandler::with_tls_config_resolver(Arc::new(OverrideInternal(
+            crate::host::http_client::default_client_tls_config(),
+        )));
+        let network_only = |host: &str| {
+            handler.network_only("workload", &format!("https://{host}/").parse().unwrap())
+        };
+        assert!(network_only("selected.internal"));
+        assert!(!network_only("other.internal"));
+    }
+
+    /// A caller is kept off the co-located short-circuit exactly where its
+    /// policy decides something the short-circuit would skip, and only while
+    /// the policy is installed.
+    #[test]
+    fn a_callers_policy_decides_its_destination_tls() {
+        use crate::host::http_client::{CallerTlsPolicy, TlsRequest, TlsSelection};
+        struct ByHost;
+        impl CallerTlsPolicy for ByHost {
+            fn select(&self, request: &TlsRequest<'_>) -> TlsSelection {
+                match request.uri.host() {
+                    Some("selected.internal") => TlsSelection::Selected {
+                        key: "k".into(),
+                        config: crate::host::http_client::default_client_tls_config(),
+                    },
+                    Some("refused.internal") => TlsSelection::Refused("no".into()),
+                    Some("default.internal") => TlsSelection::Default,
+                    _ => TlsSelection::WithoutIdentity,
+                }
+            }
+        }
+        let handler = DefaultOutgoingHandler::default();
+        let applies = |caller: &str, host: &str| {
+            !matches!(
+                handler.destination_tls(caller, &format!("https://{host}/").parse().unwrap()),
+                TlsSelection::Default | TlsSelection::WithoutIdentity
+            )
+        };
+        assert!(!applies("plugin", "selected.internal"));
+        handler
+            .set_caller_tls("plugin", Some(Arc::new(ByHost)))
+            .unwrap();
+        assert!(applies("plugin", "selected.internal"));
+        assert!(applies("plugin", "refused.internal"));
+        assert!(!applies("plugin", "default.internal"));
+        assert!(!applies("plugin", "other.internal"));
+        assert!(!applies("other", "selected.internal"));
+        handler.set_caller_tls("plugin", None).unwrap();
+        assert!(!applies("plugin", "selected.internal"));
+    }
+
+    /// A refusal from the caller's policy reaches the guest as
+    /// `http-request-denied`, for gRPC as for plain HTTP.
+    #[tokio::test]
+    async fn a_refusing_caller_policy_denies_every_request() {
+        struct Refuse;
+        impl crate::host::http_client::CallerTlsPolicy for Refuse {
+            fn select(
+                &self,
+                _request: &crate::host::http_client::TlsRequest<'_>,
+            ) -> crate::host::http_client::TlsSelection {
+                crate::host::http_client::TlsSelection::Refused("test".into())
+            }
+        }
+        let server = Ingress::builder(DevRouter::default(), "127.0.0.1:0".parse().unwrap())
+            .build()
+            .await
+            .unwrap();
+        server
+            .set_caller_tls("plugin", Some(Arc::new(Refuse)))
+            .unwrap();
+        for grpc in [false, true] {
+            let mut request = build_request("https://example.com/");
+            if grpc {
+                request
+                    .headers_mut()
+                    .insert("content-type", "application/grpc".parse().unwrap());
+            }
+            let result = Box::into_pin(server.outgoing_request(
+                "plugin",
+                request,
+                None,
+                no_io(),
+                &[AllowedHost::Any],
+            ))
+            .await;
+            assert!(
+                matches!(result, Err(wasmtime_wasi_http::Error::HttpRequestDenied)),
+                "grpc: {grpc}"
+            );
         }
     }
 
