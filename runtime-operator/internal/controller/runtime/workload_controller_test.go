@@ -107,8 +107,27 @@ func TestPlacementCarriesComponentInstanceLimits(t *testing.T) {
 	}
 }
 
+const (
+	testIdentityRef      = "reports"
+	testIdentityWorkload = "identity"
+)
+
+// identityWorkload is a workload placed on the heartbeat host that names ref.
+func identityWorkload(ref *corev1.LocalObjectReference) *runtimev1alpha1.Workload {
+	return &runtimev1alpha1.Workload{
+		ObjectMeta: metav1.ObjectMeta{Name: testIdentityWorkload, Namespace: metav1.NamespaceDefault},
+		Spec: runtimev1alpha1.WorkloadSpec{
+			Components:  []runtimev1alpha1.WorkloadComponent{{Name: "web", Image: "example.com/web:1"}},
+			IdentityRef: ref,
+		},
+		Status: runtimev1alpha1.WorkloadStatus{HostID: testHeartbeatHostID, StableName: testIdentityWorkload},
+	}
+}
+
 // TestPlacementCarriesIdentityRef checks that a workload's identityRef reaches
-// the host, and that a workload without one is sent no identity.
+// the host, that a workload without one is sent no identity, and that one is
+// refused rather than started without its identity when its identityRef names
+// nothing or its host would ignore it.
 func TestPlacementCarriesIdentityRef(t *testing.T) {
 	reply, err := protojson.Marshal(&runtimev2.WorkloadStartResponse{
 		WorkloadStatus: &runtimev2.WorkloadStatus{
@@ -119,31 +138,41 @@ func TestPlacementCarriesIdentityRef(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal start response: %v", err)
 	}
-	host := &runtimev1alpha1.Host{
+	current := &runtimev1alpha1.Host{
 		ObjectMeta: metav1.ObjectMeta{Name: testHeartbeatHostID, Namespace: testNamespace},
 		HostID:     testHeartbeatHostID,
+		Status:     runtimev1alpha1.HostStatus{WorkloadIdentity: true},
 	}
+	old := current.DeepCopy()
+	old.Status.WorkloadIdentity = false
+	named := &corev1.LocalObjectReference{Name: testIdentityRef}
 	for _, tt := range []struct {
-		name string
-		ref  *corev1.LocalObjectReference
-		want *runtimev2.WorkloadIdentity
+		name    string
+		host    *runtimev1alpha1.Host
+		ref     *corev1.LocalObjectReference
+		want    *runtimev2.WorkloadIdentity
+		refused bool
 	}{
-		{"named", &corev1.LocalObjectReference{Name: "reports"}, &runtimev2.WorkloadIdentity{IdentityRef: "reports"}},
-		{"unset", nil, nil},
-		{"empty", &corev1.LocalObjectReference{}, nil},
+		{name: "named", host: current, ref: named, want: &runtimev2.WorkloadIdentity{IdentityRef: testIdentityRef}},
+		{name: "unset", host: current},
+		{name: "unset on a host without identity support", host: old},
+		{name: "empty", host: current, ref: &corev1.LocalObjectReference{}, refused: true},
+		{name: "named on a host without identity support", host: old, ref: named, refused: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			bus := &mockBus{reply: &wasmbus.Message{Data: reply}}
-			r := &WorkloadReconciler{Client: newWorkloadClient(t, host), Bus: bus, OperatorNamespace: testNamespace}
-			workload := &runtimev1alpha1.Workload{
-				ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: metav1.NamespaceDefault},
-				Spec: runtimev1alpha1.WorkloadSpec{
-					Components:  []runtimev1alpha1.WorkloadComponent{{Name: "web", Image: "example.com/web:1"}},
-					IdentityRef: tt.ref,
-				},
-				Status: runtimev1alpha1.WorkloadStatus{HostID: testHeartbeatHostID, StableName: "identity"},
+			r := &WorkloadReconciler{Client: newWorkloadClient(t, tt.host), Bus: bus, OperatorNamespace: testNamespace}
+			err := r.reconcilePlacement(context.Background(), identityWorkload(tt.ref))
+			if tt.refused {
+				if err == nil || errors.Is(err, condition.ErrSkipReconciliation()) {
+					t.Fatalf("reconcilePlacement: %v, want a refusal", err)
+				}
+				if bus.gotData != nil {
+					t.Fatal("a workload that would run without its identity reached the host")
+				}
+				return
 			}
-			if err := r.reconcilePlacement(context.Background(), workload); !errors.Is(err, condition.ErrSkipReconciliation()) {
+			if !errors.Is(err, condition.ErrSkipReconciliation()) {
 				t.Fatalf("reconcilePlacement: %v", err)
 			}
 			var req runtimev2.WorkloadStartRequest
@@ -154,6 +183,29 @@ func TestPlacementCarriesIdentityRef(t *testing.T) {
 				t.Fatalf("identity reached the host as %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestSupportsIdentity(t *testing.T) {
+	plain := &runtimev1alpha1.WorkloadSpec{}
+	named := &runtimev1alpha1.WorkloadSpec{IdentityRef: &corev1.LocalObjectReference{Name: testIdentityRef}}
+	current := &runtimev1alpha1.Host{Status: runtimev1alpha1.HostStatus{WorkloadIdentity: true}}
+	old := &runtimev1alpha1.Host{}
+	for _, tt := range []struct {
+		name string
+		host *runtimev1alpha1.Host
+		spec *runtimev1alpha1.WorkloadSpec
+		want bool
+	}{
+		{"no identity on an old host", old, plain, true},
+		{"no identity on an unregistered host", nil, plain, true},
+		{"identity on a current host", current, named, true},
+		{"identity on an old host", old, named, false},
+		{"identity on an unregistered host", nil, named, false},
+	} {
+		if got := supportsIdentity(tt.host, tt.spec); got != tt.want {
+			t.Errorf("%s: supportsIdentity = %v, want %v", tt.name, got, tt.want)
+		}
 	}
 }
 

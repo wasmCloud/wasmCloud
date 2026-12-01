@@ -22,6 +22,10 @@ type HostStatus struct {
 	SystemMemoryFree  int64  `json:"systemMemoryFree,omitempty"`
 	ComponentCount    int    `json:"componentCount,omitempty"`
 	WorkloadCount     int    `json:"workloadCount,omitempty"`
+	// WorkloadIdentity is whether the host reports that it enforces a
+	// workload's identityRef. A workload that names one is placed only on
+	// such a host.
+	WorkloadIdentity bool `json:"workloadIdentity,omitempty"`
 
 	LastSeen metav1.Time `json:"lastSeen,omitempty"`
 }

@@ -640,6 +640,16 @@ runtime-operator records this verbatim on the resulting Host CRD&#39;s
 per-tenant isolation. </p></td>
                 </tr>
               
+                <tr>
+                  <td>workload_identity</td>
+                  <td><a href="#bool">bool</a></td>
+                  <td></td>
+                  <td><p>Whether the host understands Workload.identity: it starts a workload that
+names one only once it can admit that identity, and refuses it otherwise.
+A host that predates the field leaves it false and would ignore the
+identity, so the operator does not place such a workload on it. </p></td>
+                </tr>
+              
             </tbody>
           </table>
 

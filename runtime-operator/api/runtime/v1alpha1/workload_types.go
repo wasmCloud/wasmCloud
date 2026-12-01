@@ -370,6 +370,7 @@ type WorkloadSpec struct {
 	// control plane that defines WorkloadIdentity supplies, and refuses the
 	// workload without them or without an identity issuer.
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:XValidation:rule="has(self.name) && self.name != ''",message="identityRef.name is required"
 	IdentityRef *corev1.LocalObjectReference `json:"identityRef,omitempty"`
 
 	// Kubernetes groups Kubernetes-specific configuration such as Service

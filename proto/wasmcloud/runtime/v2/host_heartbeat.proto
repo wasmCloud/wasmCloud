@@ -54,4 +54,10 @@ message HostHeartbeat {
   // `spec.environment` field, and the scheduler uses it to enforce
   // per-tenant isolation.
   string environment = 18;
+
+  // Whether the host understands Workload.identity: it starts a workload that
+  // names one only once it can admit that identity, and refuses it otherwise.
+  // A host that predates the field leaves it false and would ignore the
+  // identity, so the operator does not place such a workload on it.
+  bool workload_identity = 19;
 }

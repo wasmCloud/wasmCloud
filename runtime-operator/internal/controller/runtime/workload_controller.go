@@ -312,12 +312,39 @@ func (r *WorkloadReconciler) findFreeHost(ctx context.Context, workload *runtime
 	})
 	for i := range hostList.Items {
 		host := &hostList.Items[i]
-		if isSchedulable(host) {
+		if isSchedulable(host) && supportsIdentity(host, &workload.Spec) {
 			return host, nil
 		}
 	}
 
 	return nil, fmt.Errorf("no suitable host found")
+}
+
+// startSpec is the workload to send host, once the stable name it runs
+// under is reserved.
+func (r *WorkloadReconciler) startSpec(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) (*runtimev2.Workload, error) {
+	spec, err := r.materializeWorkload(ctx, workload)
+	if err != nil {
+		return nil, err
+	}
+	if !supportsIdentity(host, &workload.Spec) {
+		return nil, condition.ErrStatusUnknown(fmt.Errorf("host %s does not report workload identity support, so it is not sent a workload with an identityRef", workload.Status.HostID))
+	}
+	spec.Annotations, err = r.replicaAnnotations(ctx, workload)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.reserveStableName(ctx, workload, stableName(spec.Annotations, spec.Name)); err != nil {
+		return nil, err
+	}
+	return spec, nil
+}
+
+// supportsIdentity is whether host enforces spec's identityRef, if it has one.
+// A host that predates identity drops the field and would start the workload
+// without its approved-digest check.
+func supportsIdentity(host *runtimev1alpha1.Host, spec *runtimev1alpha1.WorkloadSpec) bool {
+	return spec.IdentityRef == nil || (host != nil && host.Status.WorkloadIdentity)
 }
 
 // denyHost records that host's Environment is outside the one the workload may
@@ -723,15 +750,8 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	if err := r.waitForPendingStop(ctx, workload); err != nil {
 		return err
 	}
-	spec, err := r.materializeWorkload(ctx, workload)
+	spec, err := r.startSpec(ctx, workload, host)
 	if err != nil {
-		return err
-	}
-	spec.Annotations, err = r.replicaAnnotations(ctx, workload)
-	if err != nil {
-		return err
-	}
-	if err := r.reserveStableName(ctx, workload, stableName(spec.Annotations, spec.Name)); err != nil {
 		return err
 	}
 	req := &runtimev2.WorkloadStartRequest{WorkloadId: string(workload.GetUID()), Workload: spec}
@@ -968,7 +988,12 @@ func (r *WorkloadReconciler) materializeWorkload(ctx context.Context, workload *
 	}
 
 	var identity *runtimev2.WorkloadIdentity
-	if ref := workload.Spec.IdentityRef; ref != nil && ref.Name != "" {
+	if ref := workload.Spec.IdentityRef; ref != nil {
+		// Refused rather than started without an identity, for objects
+		// admitted before the CRD required a name.
+		if ref.Name == "" {
+			return nil, errors.New("identityRef must name a WorkloadIdentity")
+		}
 		identity = &runtimev2.WorkloadIdentity{IdentityRef: ref.Name}
 	}
 

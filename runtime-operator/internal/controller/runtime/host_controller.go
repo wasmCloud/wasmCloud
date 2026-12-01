@@ -170,6 +170,7 @@ func (r *HostReconciler) reconcileReporting(ctx context.Context, host *runtimev1
 	host.Status.OSArch = heartbeat.GetOsArch()
 	host.Status.OSKernel = heartbeat.GetOsKernel()
 	host.Status.Version = heartbeat.GetVersion()
+	host.Status.WorkloadIdentity = heartbeat.GetWorkloadIdentity()
 
 	host.Status.LastSeen = metav1.Now()
 	return nil
