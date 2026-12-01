@@ -2213,6 +2213,11 @@ fn bind_identity(
         return Err(crate::host::NO_IDENTITY_ISSUER.into());
     }
     let expires_at = lease_expiry(identity.scheduling_lease_expires_at)?;
+    let mut scheduling_lease = SchedulingLease::new(lease.to_vec(), expires_at);
+    if !identity.signed_lease.is_empty() {
+        scheduling_lease =
+            scheduling_lease.with_signed_lease(std::mem::take(&mut identity.signed_lease));
+    }
     let mtls_destinations = identity
         .mtls_destinations
         .iter()
@@ -2232,7 +2237,7 @@ fn bind_identity(
         namespace: Some(namespace.to_string()).filter(|n| !n.is_empty()),
         identity_ref: Some(identity.identity_ref).filter(|r| !r.is_empty()),
         approved_digests: identity.approved_digests,
-        scheduling_lease: SchedulingLease::new(lease.to_vec(), expires_at),
+        scheduling_lease,
         mtls_destinations,
         jwt_audiences: identity.jwt_audiences,
         ingress_hosts: identity.ingress_hosts,
@@ -2259,11 +2264,17 @@ fn identity_renew(
         let credentials = host
             .workload_credentials()
             .ok_or_else(|| "this host has no identity issuer".to_string())?;
+        let mut scheduling_lease =
+            crate::host::workload_identity::SchedulingLease::new(lease.to_vec(), expires_at);
+        if !req.signed_lease.is_empty() {
+            scheduling_lease =
+                scheduling_lease.with_signed_lease(std::mem::take(&mut req.signed_lease));
+        }
         credentials
             .renew_lease(
                 &req.workload_id,
                 Some(req.identity_ref.as_str()).filter(|r| !r.is_empty()),
-                crate::host::workload_identity::SchedulingLease::new(lease.to_vec(), expires_at),
+                scheduling_lease,
             )
             .map_err(|e| format!("{e:#}"))
     });
@@ -2626,10 +2637,12 @@ mod tests {
         let token = b"secret-lease-token".to_vec();
         let identity = types::v2::WorkloadIdentity {
             scheduling_lease: token.clone(),
+            signed_lease: token.clone(),
             ..Default::default()
         };
         let renew = types::v2::WorkloadIdentityRenewRequest {
             scheduling_lease: token.clone(),
+            signed_lease: token.clone(),
             ..Default::default()
         };
         let nested = types::v2::Workload {
@@ -2642,6 +2655,7 @@ mod tests {
             format!("{nested:?}"),
         ] {
             assert!(!debug.contains("scheduling_lease:"), "{debug}");
+            assert!(!debug.contains("signed_lease:"), "{debug}");
             assert!(!debug.contains("secret-lease-token"), "{debug}");
             assert!(!debug.contains(&format!("{token:?}")), "{debug}");
         }

@@ -46,6 +46,7 @@ import (
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/logging"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/natsclient"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/wasmbus"
+	"go.wasmcloud.dev/runtime-operator/v2/pkg/workloadidentity"
 
 	"github.com/nats-io/nats.go"
 	runtime_operator "go.wasmcloud.dev/runtime-operator/v2"
@@ -86,6 +87,7 @@ func main() {
 // or the manager fails. getConfig runs after parsing so it sees -kubeconfig.
 func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() (*rest.Config, error)) error {
 	var (
+		identityConfig              string
 		metricsAddr                 string
 		natsUrl                     string
 		natsClient                  = natsclient.Flags{Name: "runtime-operator"}
@@ -111,6 +113,8 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 		readyRequeueInterval        time.Duration
 	)
 
+	fs.StringVar(&identityConfig, "workload-identity-config", "",
+		"Path to operator-controlled JSON identity policies and Ed25519 signing key configuration.")
 	fs.StringVar(&metricsAddr, "metrics-bind-address", ":8081", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	fs.StringVar(&probeAddr, "health-probe-bind-address", ":8082", "The address the probe endpoint binds to.")
@@ -214,6 +218,14 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 		Namespace:                 operatorNamespace,
 		HostNamespaces:            splitCSVList(hostNamespaces),
 		AllowSharedHosts:          allowSharedHosts,
+	}
+
+	if identityConfig != "" {
+		signer, err := workloadidentity.Load(identityConfig)
+		if err != nil {
+			return fmt.Errorf("configure workload identity leases: %w", err)
+		}
+		operatorCfg.IdentityLeases = signer
 	}
 
 	clientOptions, err := natsClient.Options()

@@ -2438,6 +2438,9 @@ impl serde::Serialize for WorkloadIdentity {
         if !self.ingress_hosts.is_empty() {
             len += 1;
         }
+        if !self.signed_lease.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.WorkloadIdentity", len)?;
         if !self.identity_ref.is_empty() {
             struct_ser.serialize_field("identityRef", &self.identity_ref)?;
@@ -2464,6 +2467,11 @@ impl serde::Serialize for WorkloadIdentity {
         if !self.ingress_hosts.is_empty() {
             struct_ser.serialize_field("ingressHosts", &self.ingress_hosts)?;
         }
+        if !self.signed_lease.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("signedLease", pbjson::private::base64::encode(&self.signed_lease).as_str())?;
+        }
         struct_ser.end()
     }
 }
@@ -2488,6 +2496,8 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
             "mtlsDestinations",
             "ingress_hosts",
             "ingressHosts",
+            "signed_lease",
+            "signedLease",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -2499,6 +2509,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
             JwtAudiences,
             MtlsDestinations,
             IngressHosts,
+            SignedLease,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -2527,6 +2538,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
                             "jwtAudiences" | "jwt_audiences" => Ok(GeneratedField::JwtAudiences),
                             "mtlsDestinations" | "mtls_destinations" => Ok(GeneratedField::MtlsDestinations),
                             "ingressHosts" | "ingress_hosts" => Ok(GeneratedField::IngressHosts),
+                            "signedLease" | "signed_lease" => Ok(GeneratedField::SignedLease),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -2553,6 +2565,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
                 let mut jwt_audiences__ = None;
                 let mut mtls_destinations__ = None;
                 let mut ingress_hosts__ = None;
+                let mut signed_lease__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::IdentityRef => {
@@ -2601,6 +2614,14 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
                             }
                             ingress_hosts__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::SignedLease => {
+                            if signed_lease__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("signedLease"));
+                            }
+                            signed_lease__ = 
+                                Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
+                            ;
+                        }
                     }
                 }
                 Ok(WorkloadIdentity {
@@ -2611,6 +2632,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
                     jwt_audiences: jwt_audiences__.unwrap_or_default(),
                     mtls_destinations: mtls_destinations__.unwrap_or_default(),
                     ingress_hosts: ingress_hosts__.unwrap_or_default(),
+                    signed_lease: signed_lease__.unwrap_or_default(),
                 })
             }
         }
@@ -2637,6 +2659,9 @@ impl serde::Serialize for WorkloadIdentityRenewRequest {
         if !self.identity_ref.is_empty() {
             len += 1;
         }
+        if !self.signed_lease.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.WorkloadIdentityRenewRequest", len)?;
         if !self.workload_id.is_empty() {
             struct_ser.serialize_field("workloadId", &self.workload_id)?;
@@ -2653,6 +2678,11 @@ impl serde::Serialize for WorkloadIdentityRenewRequest {
         }
         if !self.identity_ref.is_empty() {
             struct_ser.serialize_field("identityRef", &self.identity_ref)?;
+        }
+        if !self.signed_lease.is_empty() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("signedLease", pbjson::private::base64::encode(&self.signed_lease).as_str())?;
         }
         struct_ser.end()
     }
@@ -2672,6 +2702,8 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentityRenewRequest {
             "schedulingLeaseExpiresAt",
             "identity_ref",
             "identityRef",
+            "signed_lease",
+            "signedLease",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -2680,6 +2712,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentityRenewRequest {
             SchedulingLease,
             SchedulingLeaseExpiresAt,
             IdentityRef,
+            SignedLease,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -2705,6 +2738,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentityRenewRequest {
                             "schedulingLease" | "scheduling_lease" => Ok(GeneratedField::SchedulingLease),
                             "schedulingLeaseExpiresAt" | "scheduling_lease_expires_at" => Ok(GeneratedField::SchedulingLeaseExpiresAt),
                             "identityRef" | "identity_ref" => Ok(GeneratedField::IdentityRef),
+                            "signedLease" | "signed_lease" => Ok(GeneratedField::SignedLease),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -2728,6 +2762,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentityRenewRequest {
                 let mut scheduling_lease__ = None;
                 let mut scheduling_lease_expires_at__ = None;
                 let mut identity_ref__ = None;
+                let mut signed_lease__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::WorkloadId => {
@@ -2758,6 +2793,14 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentityRenewRequest {
                             }
                             identity_ref__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::SignedLease => {
+                            if signed_lease__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("signedLease"));
+                            }
+                            signed_lease__ = 
+                                Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
+                            ;
+                        }
                     }
                 }
                 Ok(WorkloadIdentityRenewRequest {
@@ -2765,6 +2808,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentityRenewRequest {
                     scheduling_lease: scheduling_lease__.unwrap_or_default(),
                     scheduling_lease_expires_at: scheduling_lease_expires_at__.unwrap_or_default(),
                     identity_ref: identity_ref__.unwrap_or_default(),
+                    signed_lease: signed_lease__.unwrap_or_default(),
                 })
             }
         }

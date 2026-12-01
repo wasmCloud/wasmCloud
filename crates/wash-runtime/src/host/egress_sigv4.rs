@@ -25,10 +25,10 @@ use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::host::egress_credential::{
-    CarriesSecret, CredentialError, CredentialRevocation, MAX_LEASE, MIN_RANDOM, MIN_SECRET_LEN,
-    PLACEHOLDER_MARKER, Refused, SecretDestination, SecretRoute, SecretString, can_carry_secret,
-    encoded_placeholder, has_method_override_param, has_placeholder, implicitly_allows_method,
-    is_override, routes_allow,
+    CarriesSecret, CredentialError, MAX_LEASE, MIN_RANDOM, MIN_SECRET_LEN, PLACEHOLDER_MARKER,
+    Refused, SecretDestination, SecretRoute, SecretString, can_carry_secret, encoded_placeholder,
+    has_method_override_param, has_placeholder, implicitly_allows_method, is_override,
+    routes_allow,
 };
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -193,7 +193,7 @@ pub struct LeasedAwsCredentials {
 struct AwsLease {
     credentials: Option<(Arc<AwsCredentials>, Instant)>,
     closed: bool,
-    source_revocation: Option<CredentialRevocation>,
+    source: Option<Arc<dyn super::egress_credential::EgressCredentialSource>>,
 }
 
 impl LeasedAwsCredentials {
@@ -206,13 +206,13 @@ impl LeasedAwsCredentials {
         &self,
         credentials: AwsCredentials,
         valid_for: std::time::Duration,
-        source_revocation: Option<CredentialRevocation>,
+        source: Option<Arc<dyn super::egress_credential::EgressCredentialSource>>,
     ) {
         let now = Instant::now();
         let until = now.checked_add(valid_for.min(MAX_LEASE)).unwrap_or(now);
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         if !held.closed {
-            held.source_revocation = source_revocation;
+            held.source = source;
             held.credentials = Some((Arc::new(credentials), until));
         }
     }
@@ -231,11 +231,12 @@ impl AwsCredentialSource for LeasedAwsCredentials {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         match &held.credentials {
             Some((credentials, until))
-                if !held
-                    .source_revocation
-                    .as_ref()
-                    .is_some_and(CredentialRevocation::is_cancelled)
-                    && Instant::now() < *until
+                if !held.source.as_ref().is_some_and(|source| {
+                    source.is_revoked()
+                        || source
+                            .lease_expires_at()
+                            .is_some_and(|expires| expires <= SystemTime::now())
+                }) && Instant::now() < *until
                     && credentials
                         .expires_at
                         .is_none_or(|at| at > SystemTime::now()) =>

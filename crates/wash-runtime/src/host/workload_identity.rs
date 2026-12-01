@@ -28,6 +28,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use tracing::{debug, warn};
 use zeroize::{Zeroize as _, Zeroizing};
 
+mod lease;
+pub use lease::{Ed25519LeaseVerifier, LeaseClaims, LeaseRequest, LeaseVerifier};
+
 use crate::host::client_identity::RotatingClientIdentity;
 use crate::host::egress_credential::{CredentialError, EgressCredentialSource, SecretBytes};
 use crate::host::http_client::{ClientTlsConfigResolver, DestinationTls};
@@ -58,12 +61,15 @@ const MAX_JWT_AUDIENCES: usize = 16;
 pub const SPIFFE_CONNECTION_REUSE: Duration = Duration::from_secs(5 * 60);
 
 /// Proof from the control plane that this host may run a workload, presented
-/// to the issuer with every request. Opaque to the host apart from its expiry.
+/// to the issuer with every request. Signed leases are authenticated before
+/// they are bound or renewed when a lease verifier is configured.
 /// The held token is zeroized on drop; earlier transport and protobuf copies
 /// are outside this type's control.
 pub struct SchedulingLease {
     token: Zeroizing<Vec<u8>>,
     expires_at: SystemTime,
+    signed: bool,
+    sequence: Option<u64>,
 }
 
 impl SchedulingLease {
@@ -71,7 +77,21 @@ impl SchedulingLease {
         Self {
             token: Zeroizing::new(token.into()),
             expires_at,
+            signed: false,
+            sequence: None,
         }
+    }
+
+    /// Use this compact signed lease as the issuer token too. Legacy opaque
+    /// token bytes cannot replace or poison an authenticated lease.
+    pub fn with_signed_lease(mut self, signed_lease: impl Into<Vec<u8>>) -> Self {
+        self.token = Zeroizing::new(signed_lease.into());
+        self.signed = true;
+        self
+    }
+
+    pub(crate) fn is_signed(&self) -> bool {
+        self.signed
     }
 
     pub fn expires_at(&self) -> SystemTime {
@@ -372,6 +392,10 @@ impl EgressCredentialSource for JwtSvidSource {
         }
     }
 
+    fn lease_expires_at(&self) -> Option<SystemTime> {
+        Some(read_expiry(&self.lease_expiry))
+    }
+
     fn revocation(&self) -> Option<super::egress_credential::CredentialRevocation> {
         Some(super::egress_credential::CredentialRevocation(
             self.revoked.child_token(),
@@ -503,6 +527,7 @@ impl rustls::sign::Signer for SvidSigner {
 
 /// One workload's identity material.
 struct Entry {
+    host_id: String,
     /// The grant's, fixed at bind, so a handshake reads them with no lock.
     ingress_hosts: Vec<String>,
     /// The grant's namespace and identity_ref, when it names one.
@@ -639,6 +664,8 @@ struct Inner {
     entries: Mutex<HashMap<String, Arc<Entry>>>,
     retry: Duration,
     x509_trust: Option<X509Trust>,
+    lease_verifier: Option<Arc<dyn LeaseVerifier>>,
+    allow_legacy_leases: bool,
 }
 
 struct X509Trust {
@@ -667,8 +694,58 @@ impl WorkloadCredentials {
                 entries: Mutex::default(),
                 retry: RETRY,
                 x509_trust: None,
+                lease_verifier: None,
+                allow_legacy_leases: false,
             }),
         }
+    }
+
+    /// Authenticate starts and renewals with locally configured trust. Set
+    /// before cloning. Unsigned leases are refused by default with a verifier.
+    pub fn with_lease_verifier(mut self, verifier: Arc<dyn LeaseVerifier>) -> anyhow::Result<Self> {
+        let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
+            anyhow::anyhow!("configure lease verification before cloning the store")
+        })?;
+        inner.lease_verifier = Some(verifier);
+        Ok(self)
+    }
+
+    /// Temporary compatibility for one release. With a verifier, unsigned
+    /// leases require this explicit opt-in; signed leases always authenticate.
+    /// A workload started with a signed lease can never downgrade to unsigned.
+    pub fn with_legacy_leases(mut self, allow: bool) -> anyhow::Result<Self> {
+        let inner = Arc::get_mut(&mut self.inner)
+            .ok_or_else(|| anyhow::anyhow!("configure legacy leases before cloning the store"))?;
+        inner.allow_legacy_leases = allow;
+        Ok(self)
+    }
+
+    fn authenticate_lease(
+        &self,
+        request: &LeaseRequest<'_>,
+        lease: &mut SchedulingLease,
+    ) -> anyhow::Result<()> {
+        let now = SystemTime::now();
+        anyhow::ensure!(
+            lease.is_current(now),
+            "the scheduling lease is empty or has expired"
+        );
+        validate_lease_expiry(lease, now)?;
+        if !lease.signed {
+            anyhow::ensure!(
+                self.inner.lease_verifier.is_none() || self.inner.allow_legacy_leases,
+                "a signed scheduling lease is required"
+            );
+            return Ok(());
+        }
+        let verifier = self
+            .inner
+            .lease_verifier
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("this host has no lease verifier"))?;
+        let claims = verifier.verify(&lease.token)?;
+        lease.sequence = Some(claims.validate(request, lease.expires_at, now)?);
+        Ok(())
     }
 
     /// Verify issued X.509-SVIDs against this trust domain and CA bundle.
@@ -730,7 +807,12 @@ impl WorkloadCredentials {
     /// Refused once the workload has been admitted: a running workload's grant
     /// changes only through [`Self::renew_lease`] or a new start. Refused too
     /// without a scheduling lease or approved digests.
-    pub(crate) fn bind(&self, workload_id: &str, grant: IdentityGrant) -> anyhow::Result<()> {
+    pub(crate) fn bind_for_host(
+        &self,
+        host_id: &str,
+        workload_id: &str,
+        mut grant: IdentityGrant,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(!workload_id.is_empty(), "workload id is required");
         anyhow::ensure!(
             !grant.scheduling_lease.token.is_empty(),
@@ -740,7 +822,16 @@ impl WorkloadCredentials {
             grant.scheduling_lease.is_current(SystemTime::now()),
             "the identity grant's scheduling lease has expired"
         );
-        validate_lease_expiry(&grant.scheduling_lease, SystemTime::now())?;
+        self.authenticate_lease(
+            &LeaseRequest {
+                host_id,
+                workload_id,
+                namespace: grant.namespace.as_deref(),
+                identity_ref: grant.identity_ref.as_deref(),
+                approved_digests: &grant.approved_digests,
+            },
+            &mut grant.scheduling_lease,
+        )?;
         anyhow::ensure!(
             !grant.approved_digests.is_empty(),
             "an identity grant needs the digests its components must have"
@@ -788,6 +879,21 @@ impl WorkloadCredentials {
                 !entry.admitted() && !entry.released(),
                 "workload {workload_id} already runs with an identity, or is stopping"
             );
+            if let Some(previous) = entry
+                .grant
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .scheduling_lease
+                .sequence
+            {
+                anyhow::ensure!(
+                    grant
+                        .scheduling_lease
+                        .sequence
+                        .is_some_and(|sequence| sequence > previous),
+                    "the scheduling lease sequence is stale or unsigned"
+                );
+            }
         }
         for (other, entry) in entries.iter() {
             if other == workload_id || entry.released() {
@@ -819,6 +925,7 @@ impl WorkloadCredentials {
         entries.insert(
             workload_id.to_string(),
             Arc::new(Entry {
+                host_id: host_id.to_owned(),
                 ingress_hosts,
                 identity,
                 grant: Mutex::new(grant),
@@ -833,6 +940,11 @@ impl WorkloadCredentials {
             }),
         );
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind(&self, workload_id: &str, grant: IdentityGrant) -> anyhow::Result<()> {
+        self.bind_for_host("host-1", workload_id, grant)
     }
 
     /// Whether `workload_id` has a grant.
@@ -861,12 +973,14 @@ impl WorkloadCredentials {
     /// cannot shorten or roll back the current one. Refused too unless
     /// `identity_ref` is the one the workload was bound with, so a renewal
     /// meant for another identity under the same id is never installed.
-    /// Expiry must be within one hour plus 60 seconds of host clock skew.
+    /// With a verifier, authenticate every binding claim and require a higher
+    /// signed sequence before changing any stored state. Expiry must be within
+    /// one hour plus 60 seconds of host clock skew.
     pub fn renew_lease(
         &self,
         workload_id: &str,
         identity_ref: Option<&str>,
-        lease: SchedulingLease,
+        mut lease: SchedulingLease,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(!lease.token.is_empty(), "the scheduling lease is empty");
         anyhow::ensure!(
@@ -883,6 +997,22 @@ impl WorkloadCredentials {
                 grant.identity_ref.as_deref() == identity_ref,
                 "the renewal names a different identity than workload {workload_id} runs as"
             );
+            self.authenticate_lease(
+                &LeaseRequest {
+                    host_id: &entry.host_id,
+                    workload_id,
+                    namespace: grant.namespace.as_deref(),
+                    identity_ref: grant.identity_ref.as_deref(),
+                    approved_digests: &grant.approved_digests,
+                },
+                &mut lease,
+            )?;
+            if let Some(previous) = grant.scheduling_lease.sequence {
+                anyhow::ensure!(
+                    lease.sequence.is_some_and(|sequence| sequence > previous),
+                    "the scheduling lease sequence is stale or unsigned"
+                );
+            }
             anyhow::ensure!(
                 lease.expires_at >= grant.scheduling_lease.expires_at,
                 "the scheduling lease expires before the one it would replace"

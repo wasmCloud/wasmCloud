@@ -11,6 +11,7 @@ import (
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
 	runtime_controllers "go.wasmcloud.dev/runtime-operator/v2/internal/controller/runtime"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/wasmbus"
+	"go.wasmcloud.dev/runtime-operator/v2/pkg/workloadidentity"
 	"k8s.io/client-go/discovery"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 )
@@ -25,6 +26,8 @@ const DefaultHeartbeatTTL = 60 * time.Second
 const MinHeartbeatTTL = 30 * time.Second
 
 type EmbeddedOperatorConfig struct {
+	// IdentityLeases enables signed leases from fixed operator policy.
+	IdentityLeases *workloadidentity.Signer
 	// NATS connection string. Used to communicate with hosts.
 	NatsURL string
 	// NATS options. Used to configure the NATS connection.
@@ -146,6 +149,7 @@ func NewEmbeddedOperator(
 	}
 
 	if err = (&runtime_controllers.WorkloadReconciler{
+		IdentityLeases:       cfg.IdentityLeases,
 		Concurrency:          cfg.WorkloadConcurrency,
 		CleanupConcurrency:   cfg.CleanupConcurrency,
 		HostConcurrency:      cfg.HostConcurrency,

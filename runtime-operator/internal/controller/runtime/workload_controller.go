@@ -33,6 +33,7 @@ import (
 
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/wasmbus"
+	"go.wasmcloud.dev/runtime-operator/v2/pkg/workloadidentity"
 
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
 	runtimev2 "go.wasmcloud.dev/runtime-operator/v2/pkg/rpc/wasmcloud/runtime/v2"
@@ -77,10 +78,12 @@ const (
 
 // WorkloadReconciler reconciles a Workload object
 type WorkloadReconciler struct {
-	APIReader     client.Reader
-	objectSlots   hostSlots
-	busyWaits     busyBackoff
-	statusBatches *statusBatches
+	// IdentityLeases signs grants from operator-controlled identity policies.
+	IdentityLeases *workloadidentity.Signer
+	APIReader      client.Reader
+	objectSlots    hostSlots
+	busyWaits      busyBackoff
+	statusBatches  *statusBatches
 	client.Client
 	ReadyRequeueInterval time.Duration
 	Concurrency          int
@@ -345,6 +348,12 @@ func (r *WorkloadReconciler) startSpec(ctx context.Context, workload *runtimev1a
 		return nil, err
 	}
 	spec.Annotations = annotationsForOwner(workload.Annotations, names)
+	if spec.Identity != nil && r.IdentityLeases != nil {
+		spec.Identity, err = r.mintIdentityLease(ctx, workload)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return spec, nil
 }
 
@@ -1255,6 +1264,9 @@ func (r *WorkloadReconciler) reconcileSync(ctx context.Context, workload *runtim
 
 	if state := status.GetWorkloadState(); state == runtimev2.WorkloadState_WORKLOAD_STATE_RUNNING ||
 		state == runtimev2.WorkloadState_WORKLOAD_STATE_COMPLETED {
+		if state == runtimev2.WorkloadState_WORKLOAD_STATE_RUNNING {
+			return r.renewIdentityLease(ctx, workload)
+		}
 		return nil
 	}
 
@@ -1393,8 +1405,23 @@ func (r *WorkloadReconciler) stopOnHost(ctx context.Context, workload *runtimev1
 // the behavior.
 func (r *WorkloadReconciler) newReconciler() *condition.ConditionedReconciler[*runtimev1alpha1.Workload] {
 	reconciler := condition.NewConditionedReconciler(r.Client, r.Scheme(), &runtimev1alpha1.Workload{}, workloadReconcileInterval)
-	reconciler.ReadyRequeueInterval(r.ReadyRequeueInterval)
+	readyInterval := r.ReadyRequeueInterval
+	if r.IdentityLeases != nil && (readyInterval == 0 || readyInterval > workloadidentity.RenewInterval) {
+		readyInterval = workloadidentity.RenewInterval
+	}
+	reconciler.ReadyRequeueInterval(readyInterval)
 	reconciler.OptimisticStatusWrites()
+	if r.IdentityLeases != nil {
+		reader := client.Reader(r.Client)
+		if r.APIReader != nil {
+			reader = r.APIReader
+		}
+		// A sequence reservation advances metadata during this pass. Rebase
+		// only onto that exact write; any concurrent change still requeues.
+		reconciler.RetryStatusConflicts(reader, func(fresh, desired *runtimev1alpha1.Workload) bool {
+			return fresh.ResourceVersion == desired.ResourceVersion
+		})
+	}
 	reconciler.BatchStatusUpdates()
 	reconciler.SetFinalizer(workloadFinalizerName, r.finalize)
 	reconciler.SetCondition(runtimev1alpha1.WorkloadConditionConfig, r.reconcileConfig)

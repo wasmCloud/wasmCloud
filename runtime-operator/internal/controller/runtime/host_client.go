@@ -53,6 +53,18 @@ func (w *WashHostClient) Start(ctx context.Context, req *runtimev2.WorkloadStart
 	return &resp, nil
 }
 
+// RenewIdentity replaces only a lease the host authenticates and accepts.
+func (w *WashHostClient) RenewIdentity(ctx context.Context, req *runtimev2.WorkloadIdentityRenewRequest) error {
+	var resp runtimev2.WorkloadIdentityRenewResponse
+	if err := RoundTrip(ctx, w.Bus, w.subject("workload.identity.renew"), req, &resp); err != nil {
+		return err
+	}
+	if resp.Error != "" {
+		return fmt.Errorf("host refused identity renewal: %s", resp.Error)
+	}
+	return nil
+}
+
 func (w *WashHostClient) Status(ctx context.Context, req *runtimev2.WorkloadStatusRequest) (*runtimev2.WorkloadStatusResponse, error) {
 	var resp runtimev2.WorkloadStatusResponse
 	if err := RoundTrip(ctx, w.Bus, w.subject("workload.status"), req, &resp); err != nil {

@@ -299,6 +299,13 @@ impl std::error::Error for CredentialError {}
 pub trait EgressCredentialSource: Send + Sync + 'static {
     fn current(&self) -> Result<SecretBytes, CredentialError>;
 
+    /// The authority's lease deadline, if any, independent of this token's
+    /// expiry. Derived sources must check and forward it on every use so a
+    /// renewal moves their deadline too. `None` means no authority lease.
+    fn lease_expires_at(&self) -> Option<std::time::SystemTime> {
+        None
+    }
+
     /// A token cancelled once this source is gone for good, so anything
     /// derived from it should be dropped too. `None`, the default, is never.
     ///

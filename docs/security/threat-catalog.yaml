@@ -414,3 +414,30 @@ threats:
       - id: hostile-component
         name: Hostile component code
         type: Software
+
+  - id: WASMCLOUD.WASH.HOST.THR20
+    title: Forged Workload Identity Grants or Lease Renewals
+    description: |
+      A publisher on a host's control subjects claims another workload's
+      identity, extends its presentation lifetime, or replaces its issuer
+      token with one that prevents real renewal. Embedders can configure
+      WorkloadCredentials with a LeaseVerifier: starts and renewals then
+      authenticate the host, workload, namespace, identity and approved
+      digests, bounded issue and expiry times, and increasing sequences
+      before storing anything. Refused renewals preserve presentation and
+      cannot consume a sequence or lock out the next valid renewal. OAuth
+      and STS credentials derived from the JWT-SVID stop serving at the
+      shared lease deadline. Unsigned leases require an explicit migration
+      setting with a verifier and retain trust in the control plane.
+      The shipped wash binary does not install workload credentials; this
+      is defense in depth for embedders, not a change to the trusted
+      control-plane boundary in THREAT_MODEL.md.
+    group: spoofing
+    capabilities:
+      - reference-id: WASMCLOUD.WASH.HOST.CAPS
+        entries:
+          - reference-id: WASMCLOUD.WASH.HOST.CAP03
+    actors:
+      - id: control-plane-publisher
+        name: Publisher with host control-plane NATS credentials
+        type: Software
