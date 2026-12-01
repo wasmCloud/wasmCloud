@@ -454,7 +454,7 @@ impl SecretDestination {
 
 /// Only an omitted port defaults to 443. HTTP's Authority::port_u16 also
 /// returns None for an explicit port that it cannot represent.
-fn https_host_port(authority: &str) -> Option<(&str, u16)> {
+pub(crate) fn https_host_port(authority: &str) -> Option<(&str, u16)> {
     if !authority.ends_with(']')
         && let Some((host, port)) = authority.rsplit_once(':')
     {

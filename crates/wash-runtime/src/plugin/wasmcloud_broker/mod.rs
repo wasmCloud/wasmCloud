@@ -159,16 +159,25 @@ impl<T: ?Sized> Bound<T> {
 type Record<'a> = Box<dyn for<'o> FnOnce(BrokerOutcome<'o>) + Send + 'a>;
 
 /// One operation's audit record, written once: by [`Audit::record`], or as
-/// `Indeterminate("canceled")` if the guest drops the call first.
-pub(super) struct Audit<'a>(Option<Record<'a>>);
+/// the operation's cancellation outcome if the guest drops the call first.
+pub(super) struct Audit<'a> {
+    record: Option<Record<'a>>,
+    on_cancel: BrokerOutcome<'static>,
+}
 
 impl<'a> Audit<'a> {
-    pub(super) fn new(record: impl for<'o> FnOnce(BrokerOutcome<'o>) + Send + 'a) -> Self {
-        Self(Some(Box::new(record)))
+    pub(super) fn new(
+        on_cancel: BrokerOutcome<'static>,
+        record: impl for<'o> FnOnce(BrokerOutcome<'o>) + Send + 'a,
+    ) -> Self {
+        Self {
+            record: Some(Box::new(record)),
+            on_cancel,
+        }
     }
 
     pub(super) fn record(mut self, outcome: BrokerOutcome<'_>) {
-        if let Some(record) = self.0.take() {
+        if let Some(record) = self.record.take() {
             record(outcome);
         }
     }
@@ -176,8 +185,8 @@ impl<'a> Audit<'a> {
 
 impl Drop for Audit<'_> {
     fn drop(&mut self) {
-        if let Some(record) = self.0.take() {
-            record(BrokerOutcome::Indeterminate("canceled"));
+        if let Some(record) = self.record.take() {
+            record(self.on_cancel);
         }
     }
 }
@@ -376,47 +385,60 @@ impl HostPlugin for WasmcloudBroker {
             linker,
             extract_active_ctx,
         )?;
-        bindings::named_imports::wasmcloud::credential_broker::http_client::add_to_linker::<
-            _,
-            SharedCtx,
-        >(
-            linker,
-            &component,
-            |label| {
+        use bindings::named_imports::wasmcloud::{
+            credential_broker::http_client,
+            crypto::{signer, verifier},
+        };
+
+        // A label may belong to another provider even when this plugin serves
+        // a different import of the same component.
+        for (label, import) in component.component_type().imports(component.engine()) {
+            let declared = |package: &str, interface: &str| {
+                interfaces.iter().any(|entry| {
+                    entry.name.as_deref() == Some(label)
+                        && crate::plugin::entry_matches(entry, "wasmcloud", package, &[interface])
+                })
+            };
+            if import.is_implements("wasmcloud:credential-broker/http-client@0.1.0")
+                && declared("credential-broker", "http-client")
+            {
                 let inner = self
                     .policy
                     .client(&caller, label)
                     .ok_or_else(|| unbound(label))?;
-                Ok(self.bound(&caller, label, inner, keys::Limits::default()))
-            },
-            extract_active_ctx,
-        )?;
-        bindings::named_imports::wasmcloud::crypto::signer::add_to_linker::<_, SharedCtx>(
-            linker,
-            &component,
-            |label| {
+                http_client::add_to_linker_instance::<_, SharedCtx>(
+                    &mut linker.instance(label)?,
+                    self.bound(&caller, label, inner, keys::Limits::default()),
+                    extract_active_ctx,
+                )?;
+            } else if import.is_implements("wasmcloud:crypto/signer@0.1.0")
+                && declared("crypto", "signer")
+            {
                 let inner = self
                     .policy
                     .signer(&caller, label)
                     .ok_or_else(|| unbound(label))?;
                 let limits = inner.limits();
-                Ok(self.bound(&caller, label, inner, limits))
-            },
-            extract_active_ctx,
-        )?;
-        bindings::named_imports::wasmcloud::crypto::verifier::add_to_linker::<_, SharedCtx>(
-            linker,
-            &component,
-            |label| {
+                signer::add_to_linker_instance::<_, SharedCtx>(
+                    &mut linker.instance(label)?,
+                    self.bound(&caller, label, inner, limits),
+                    extract_active_ctx,
+                )?;
+            } else if import.is_implements("wasmcloud:crypto/verifier@0.1.0")
+                && declared("crypto", "verifier")
+            {
                 let inner = self
                     .policy
                     .verifier(&caller, label)
                     .ok_or_else(|| unbound(label))?;
                 let limits = inner.limits();
-                Ok(self.bound(&caller, label, inner, limits))
-            },
-            extract_active_ctx,
-        )?;
+                verifier::add_to_linker_instance::<_, SharedCtx>(
+                    &mut linker.instance(label)?,
+                    self.bound(&caller, label, inner, limits),
+                    extract_active_ctx,
+                )?;
+            }
+        }
         Ok(())
     }
 }
@@ -434,7 +456,9 @@ impl bindings::named_imports::wasmcloud::crypto::signer::HostWithStore<SharedCtx
         message: wasmtime::component::StreamReader<u8>,
     ) -> wasmtime::Result<Result<Vec<u8>, ErrorCode>> {
         let audit_id = crate::ids::now_v7().to_string();
-        let audit = Audit::new(|outcome| bound.audit(&audit_id, BrokerOperation::Sign, outcome));
+        let audit = Audit::new(BrokerOutcome::Failed("canceled"), |outcome| {
+            bound.audit(&audit_id, BrokerOperation::Sign, outcome)
+        });
         let result = keys::sign(accessor, &bound.inner, &bound.limits, message).await;
         audit.record(key_outcome(&result));
         result
@@ -462,7 +486,9 @@ impl bindings::named_imports::wasmcloud::crypto::verifier::HostWithStore<SharedC
         tag: Vec<u8>,
     ) -> wasmtime::Result<Result<bool, ErrorCode>> {
         let audit_id = crate::ids::now_v7().to_string();
-        let audit = Audit::new(|outcome| bound.audit(&audit_id, BrokerOperation::Verify, outcome));
+        let audit = Audit::new(BrokerOutcome::Failed("canceled"), |outcome| {
+            bound.audit(&audit_id, BrokerOperation::Verify, outcome)
+        });
         let result = keys::verify(accessor, &bound.inner, &bound.limits, message, &tag).await;
         audit.record(key_outcome(&result));
         result
@@ -508,16 +534,21 @@ mod tests {
     #[test]
     fn an_audit_dropped_before_its_outcome_records_a_cancel() {
         let seen = std::sync::Mutex::new(Vec::new());
-        let audit = || {
-            Audit::new(|outcome: BrokerOutcome<'_>| {
+        let audit = |on_cancel| {
+            Audit::new(on_cancel, |outcome: BrokerOutcome<'_>| {
                 seen.lock().unwrap().push(format!("{outcome:?}"));
             })
         };
-        drop(audit());
-        audit().record(BrokerOutcome::Completed);
+        drop(audit(BrokerOutcome::Failed("canceled")));
+        drop(audit(BrokerOutcome::Indeterminate("canceled")));
+        audit(BrokerOutcome::Failed("canceled")).record(BrokerOutcome::Completed);
         assert_eq!(
             *seen.lock().unwrap(),
-            [r#"Indeterminate("canceled")"#, "Completed"]
+            [
+                r#"Failed("canceled")"#,
+                r#"Indeterminate("canceled")"#,
+                "Completed"
+            ]
         );
     }
 
