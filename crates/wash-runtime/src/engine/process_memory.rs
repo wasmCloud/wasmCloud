@@ -38,16 +38,22 @@
 //! | Platform | Reading |
 //! | --- | --- |
 //! | macOS | `phys_footprint` from `proc_pid_rusage`, what Activity Monitor shows as Memory: resident plus compressed |
-//! | Linux | `RssAnon + VmSwap + VmPTE + VmPMD` from `/proc/self/status` (`VmRSS` in place of `RssAnon` on kernels without it) |
+//! | gVisor (`-gvisor` kernel release) | `VmRSS` from `/proc/self/status`; unavailable page-table counters are omitted |
+//! | native Linux | `RssAnon + VmSwap + VmPTE + VmPMD` from `/proc/self/status` (`VmRSS` in place of `RssAnon` on kernels without it) |
 //! | elsewhere | the resident size `sysinfo` reports, which leaves out page tables |
 //!
-//! On Linux, file and shmem pages are left out: `VmRSS` counts a shared page
+//! On native Linux, file and shmem pages are left out: `VmRSS` counts a shared page
 //! once per mapping, and wasmtime maps each instance's copy-on-write memory
 //! image separately, so it would count one copy of the image per warm
 //! instance though memory holds one.
 //!
-//! Page tables are counted in, though they are not pages of the process's
-//! own: the kernel allocates them for it, charges them to it and counts them
+//! gVisor's RSS fallback can overcount shared mappings and does not include
+//! Sentry/gofer overhead or outer-kernel page tables. Reserve headroom
+//! and enforce a container limit outside the sandbox; the process guard is not
+//! a measurement of the whole sandbox's footprint.
+//!
+//! On native Linux, page tables are counted in, though they are not pages of
+//! the process's own: the kernel allocates them for it, charges them to it and counts them
 //! when it picks a process to OOM-kill. A dense warm pool makes them about a
 //! tenth of the footprint, because every pooled slot is a sparse region that
 //! needs page-table pages of its own. Leaving them out let a host pass its
@@ -85,8 +91,6 @@ mod footprint;
 mod metrics;
 mod sampling;
 use footprint::FootprintReader;
-#[cfg(test)]
-use footprint::linux_footprint;
 pub use footprint::{pid_footprint, process_footprint};
 use sampling::{SAMPLED, live_guards, lock_ignoring_poison, sample_forever};
 
@@ -575,6 +579,10 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1024 * 1024;
+
+    fn linux_footprint(status: &str) -> Option<u64> {
+        footprint::linux_footprint(status, footprint::LinuxAccounting::Native)
+    }
 
     #[test]
     fn metrics_follow_provider_lifetimes_without_duplicate_series() -> anyhow::Result<()> {
