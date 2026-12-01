@@ -237,23 +237,101 @@ struct Presenting {
 /// Presents one fixed credential, so a connection's certificate and its
 /// deadline always come from the same SVID.
 #[derive(Debug)]
-struct FixedClientCert {
-    key: Arc<rustls::sign::CertifiedKey>,
-    not_after: SystemTime,
-    revoked: tokio_util::sync::CancellationToken,
+struct FixedClientCert(Arc<rustls::sign::CertifiedKey>);
+
+impl FixedClientCert {
+    /// `key`, gated by [`SvidKey`] so the SVID signs only while it is valid.
+    fn new(
+        key: &rustls::sign::CertifiedKey,
+        not_after: SystemTime,
+        revoked: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        Self(Arc::new(rustls::sign::CertifiedKey {
+            cert: key.cert.clone(),
+            key: Arc::new(SvidKey {
+                inner: Arc::clone(&key.key),
+                validity: SvidValidity { not_after, revoked },
+            }),
+            ocsp: key.ocsp.clone(),
+        }))
+    }
 }
 
 impl rustls::client::ResolvesClientCert for FixedClientCert {
+    // Always present the SVID: returning `None` would send no client
+    // certificate, so an expired or revoked SVID fails at signing instead.
     fn resolve(
         &self,
         _root_hint_subjects: &[&[u8]],
         _sigschemes: &[rustls::SignatureScheme],
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        self.has_certs().then(|| Arc::clone(&self.key))
+        Some(Arc::clone(&self.0))
     }
 
     fn has_certs(&self) -> bool {
-        !self.revoked.is_cancelled() && self.not_after > SystemTime::now()
+        true
+    }
+}
+
+/// When one X.509-SVID stops being presentable.
+#[derive(Debug, Clone)]
+struct SvidValidity {
+    not_after: SystemTime,
+    revoked: tokio_util::sync::CancellationToken,
+}
+
+impl SvidValidity {
+    fn check(&self) -> Result<(), rustls::Error> {
+        if self.revoked.is_cancelled() || self.not_after <= SystemTime::now() {
+            return Err(NotIssued::refuse());
+        }
+        Ok(())
+    }
+}
+
+/// An SVID's private key that refuses to sign once the SVID has expired or
+/// been revoked, failing the handshake that would present it.
+#[derive(Debug)]
+struct SvidKey {
+    inner: Arc<dyn rustls::sign::SigningKey>,
+    validity: SvidValidity,
+}
+
+impl rustls::sign::SigningKey for SvidKey {
+    fn choose_scheme(
+        &self,
+        offered: &[rustls::SignatureScheme],
+    ) -> Option<Box<dyn rustls::sign::Signer>> {
+        let inner = self.inner.choose_scheme(offered)?;
+        Some(Box::new(SvidSigner {
+            inner,
+            validity: self.validity.clone(),
+        }))
+    }
+
+    fn public_key(&self) -> Option<rustls::pki_types::SubjectPublicKeyInfoDer<'_>> {
+        self.inner.public_key()
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        self.inner.algorithm()
+    }
+}
+
+#[derive(Debug)]
+struct SvidSigner {
+    inner: Box<dyn rustls::sign::Signer>,
+    validity: SvidValidity,
+}
+
+impl rustls::sign::Signer for SvidSigner {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        self.validity.check()?;
+        self.inner.sign(message)
+    }
+
+    fn scheme(&self) -> rustls::SignatureScheme {
+        self.inner.scheme()
     }
 }
 
@@ -889,11 +967,11 @@ async fn issue_x509(
             .certified()
             .ok_or_else(|| anyhow::anyhow!("the installed X.509-SVID was not held"))?;
         let mut config = (*inner.host_tls).clone();
-        config.client_auth_cert_resolver = Arc::new(FixedClientCert {
-            key: certified,
-            not_after: expires,
-            revoked: entry.revoked.clone(),
-        });
+        config.client_auth_cert_resolver = Arc::new(FixedClientCert::new(
+            &certified,
+            expires,
+            entry.revoked.clone(),
+        ));
         config.resumption = rustls::client::Resumption::disabled();
         debug!(
             workload_id = request.workload_id,
@@ -975,7 +1053,6 @@ fn jwt_claims(token: &str) -> anyhow::Result<Claims> {
     Ok(Claims { exp, aud })
 }
 
-/// The one `spiffe://` URI SAN of the leaf.
 fn leaf_spiffe_id(chain: &[CertificateDer<'_>]) -> anyhow::Result<String> {
     let leaf = chain
         .first()
