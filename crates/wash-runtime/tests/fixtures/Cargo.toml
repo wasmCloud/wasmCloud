@@ -99,9 +99,10 @@ members = [
     "dispatch-target",
 ]
 
-# Remove unused guest code across crate boundaries, as the component templates do.
+# Optimize guest code for size, as the component templates do.
 [profile.release]
 lto = true
+opt-level = "s"
 
 [workspace.dependencies]
 anyhow = "1.0"

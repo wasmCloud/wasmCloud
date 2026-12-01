@@ -798,7 +798,8 @@ for the profiling bindings.
 Profiles collected with the earlier function-name toggles can omit request work
 and must not be compared with the corrected instruction counts.
 
-Rust guest fixtures use release LTO, as the component templates do.
+Rust guest fixtures use release LTO and optimize for size,
+as the component templates do.
 Guest code size affects cold compilation cost;
 use the shared inputs in comparison runs to isolate host-runtime changes.
 
