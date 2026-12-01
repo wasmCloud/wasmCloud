@@ -53,9 +53,9 @@ use wasmtime_wasi_http::p3::bindings::Service;
 use crate::engine::ctx::SharedCtx;
 use crate::engine::dispatch::{GuestJob, GuestTask, Placement};
 use crate::engine::instance_pool::ComponentInstance;
-use crate::engine::lent_reply::{LentReplies, LentReply};
+use crate::engine::lent_reply::{LentReplies, LentReply, StoreEnd};
 use crate::host::http::ServiceHttpJob;
-use crate::host::trigger_service::HttpTask;
+use crate::host::trigger_service::{HttpTask, delivery_ended, request_ended};
 
 /// A plain-value call from another component in the workload, routed to this
 /// one's instance, and where its answer goes.
@@ -116,19 +116,20 @@ impl InstanceJob {
     /// Answer this job, which never ran, with the fault that ended its
     /// instance.
     fn fail(self, err: &wasmtime::Error) {
+        let end = StoreEnd::Faulted(err);
         match self {
             InstanceJob::Http(job) => {
-                let _ = job.resp_tx.send(Err(anyhow::anyhow!("{FAULTED}: {err:#}")));
+                let _ = job.resp_tx.send(Err(request_ended(POOLED, end)));
             }
             InstanceJob::Linked(job) => {
                 let _ = job
                     .reply
-                    .send(Err(wasmtime::format_err!("{FAULTED}: {err:#}")));
+                    .send(Err(wasmtime::format_err!("{}", end.describe(POOLED))));
             }
             InstanceJob::Messaging(job) => {
-                let _ = job.result_tx.send(Err(format!("{FAULTED}: {err:#}")));
+                let _ = job.result_tx.send(Err(delivery_ended(POOLED, end)));
             }
-            InstanceJob::Guest(job) => job.refuse(anyhow::anyhow!("{FAULTED}: {err:#}")),
+            InstanceJob::Guest(job) => job.refuse(anyhow::anyhow!(end.describe(POOLED))),
         }
     }
 }
@@ -239,8 +240,8 @@ impl PoolSlot {
     }
 }
 
-/// What a call on a pooled instance hears when the instance traps.
-const FAULTED: &str = "pooled instance faulted";
+/// What a call on a pooled instance names when the instance ends under it.
+const POOLED: &str = "pooled instance";
 
 /// Serves one linked call on a shared instance. Uses `call_concurrent`, so
 /// calls interleave rather than taking the store in turn.
@@ -519,7 +520,8 @@ impl InstanceDriver {
                                 accessor.spawn(HttpTask {
                                     service,
                                     req,
-                                    resp_tx,
+                                    resp_tx: replies
+                                        .lend(resp_tx, |end| Err(request_ended(POOLED, end))),
                                     abandoned,
                                     pool_slot: Some(slot),
                                 })
@@ -545,7 +547,8 @@ impl InstanceDriver {
                                 accessor.spawn(crate::host::trigger_service::MessagingTask {
                                     handler,
                                     msg,
-                                    result_tx,
+                                    result_tx: replies
+                                        .lend(result_tx, |end| Err(delivery_ended(POOLED, end))),
                                     abandoned,
                                     attributes,
                                     pool_slot: Some(slot),
@@ -556,8 +559,8 @@ impl InstanceDriver {
                                 accessor.spawn(LinkedTask {
                                     instance,
                                     call,
-                                    reply: replies.lend(reply, |err| {
-                                        Err(wasmtime::format_err!("{FAULTED}: {err:#}"))
+                                    reply: replies.lend(reply, |end| {
+                                        Err(wasmtime::format_err!("{}", end.describe(POOLED)))
                                     }),
                                     slot,
                                 })
@@ -567,7 +570,7 @@ impl InstanceDriver {
                                 *job,
                                 Placement::Pooled(slot),
                                 &replies,
-                                FAULTED,
+                                POOLED,
                             )),
                         };
                         if let Err(e) = spawned {
@@ -579,18 +582,31 @@ impl InstanceDriver {
             // Gone before any caller hears of a fault, so a call made on
             // hearing it is not admitted here.
             rx.close();
-            if let Err(e) = outcome {
-                // The store is poisoned: every call in flight on this instance
-                // died with it, and is answered with the fault. The pool reaps
-                // the handle and the next call starts a fresh instance.
-                tracing::error!(err = ?e, "pooled instance faulted; its in-flight calls failed");
-                crate::engine::trap_remediation::note_guest_fault(store.data(), &e);
-                task_state.retire();
-                replies.fault(&e);
-                drop(store);
-                // Sends reserved before close can still arrive.
-                while let Some((job, _guard)) = rx.recv().await {
-                    job.fail(&e);
+            match outcome {
+                // The pool dropped the handle, or a retired instance drained.
+                // Draining leaves nothing in flight, but a dropped handle can
+                // leave calls on the store, whose replies would drop with it.
+                Ok(()) => {
+                    replies.stop();
+                    drop(store);
+                }
+                Err(e) => {
+                    // The store is poisoned: every call in flight on this
+                    // instance died with it, and is answered with the fault.
+                    // The pool reaps the handle and the next call starts a
+                    // fresh instance.
+                    tracing::error!(
+                        err = %format_args!("{e:#}"),
+                        "pooled instance faulted; its in-flight calls failed"
+                    );
+                    crate::engine::trap_remediation::note_guest_fault(store.data(), &e);
+                    task_state.retire();
+                    replies.fault(&e);
+                    drop(store);
+                    // Sends reserved before close can still arrive.
+                    while let Some((job, _guard)) = rx.recv().await {
+                        job.fail(&e);
+                    }
                 }
             }
         });

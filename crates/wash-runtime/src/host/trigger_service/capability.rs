@@ -15,7 +15,7 @@ use wasmtime::error::Context as _;
 
 use super::InFlightGuard;
 use crate::engine::ctx::{CallerIdentity, SharedCtx, WorkloadCaller};
-use crate::engine::lent_reply::{LentReplies, LentReply};
+use crate::engine::lent_reply::{LentReplies, LentReply, StoreEnd};
 use crate::engine::store::relocate::{self, Relocated};
 use crate::host::job_registry::{JobGuard, JobRegistry};
 use crate::plugin::SecretValue;
@@ -218,7 +218,7 @@ pub(super) fn admit_and_spawn_call(
         caller,
         args,
         result_tys,
-        reply: replies.lend(reply, |_| Err(plugin_faulted())),
+        reply: replies.lend(reply, |end| Err(plugin_ended(end))),
         abandoned,
         in_flight: guard,
         job_guard,
@@ -227,11 +227,11 @@ pub(super) fn admit_and_spawn_call(
     }
 }
 
-/// What a caller hears when the plugin's store faults. One store serves every
-/// workload, and the trap may come from another workload's call, so the cause
-/// stays in the host log rather than reaching each caller.
-pub(super) fn plugin_faulted() -> wasmtime::Error {
-    wasmtime::format_err!("host component plugin faulted; the host log has the cause")
+/// What a caller hears when the plugin's store ends under its call. One store
+/// serves every workload, and a trap may come from another workload's call, so
+/// the cause stays in the host log rather than reaching each caller.
+pub(super) fn plugin_ended(end: StoreEnd<'_>) -> wasmtime::Error {
+    wasmtime::format_err!("{}", end.summarize("host component plugin"))
 }
 
 /// Take one in-flight slot under [`MAX_INFLIGHT_CAPABILITY_CALLS`], without
@@ -256,6 +256,7 @@ pub(super) fn admit_and_spawn_secret_source(
     resolve: Option<SecretSourceResolve>,
     registry: &Arc<JobRegistry>,
     in_flight: &Arc<AtomicUsize>,
+    replies: &Arc<LentReplies>,
     call: SecretSourceCall,
 ) {
     let Some(resolve) = resolve else {
@@ -273,9 +274,16 @@ pub(super) fn admit_and_spawn_secret_source(
     };
     let job = registry.admit(CallerIdentity::Host);
     let job_guard = JobGuard::new(Arc::clone(registry), job);
+    let SecretSourceCall {
+        request,
+        reply,
+        abandoned,
+    } = call;
     if let Err(e) = accessor.spawn(SecretSourceTask {
         resolve,
-        call,
+        request,
+        reply: replies.lend(reply, |end| Err(plugin_ended(end))),
+        abandoned,
         _in_flight: guard,
         job_guard,
     }) {
@@ -287,7 +295,9 @@ pub(super) fn admit_and_spawn_secret_source(
 /// [`CapabilityTask`] does a capability call.
 struct SecretSourceTask {
     resolve: SecretSourceResolve,
-    call: SecretSourceCall,
+    request: SecretSourceRequest,
+    reply: LentReply<wasmtime::Result<SecretSourceReply>>,
+    abandoned: Arc<crate::engine::abandon::AbandonFlag>,
     _in_flight: InFlightGuard,
     job_guard: JobGuard,
 }
@@ -296,12 +306,9 @@ impl AccessorTask<SharedCtx> for SecretSourceTask {
     async fn run(self, accessor: &Accessor<SharedCtx>) -> wasmtime::Result<()> {
         let SecretSourceTask {
             resolve,
-            call:
-                SecretSourceCall {
-                    request,
-                    reply,
-                    abandoned,
-                },
+            request,
+            reply,
+            abandoned,
             _in_flight,
             mut job_guard,
         } = self;
@@ -314,7 +321,7 @@ impl AccessorTask<SharedCtx> for SecretSourceTask {
         let call = match started {
             Ok(call) => call,
             Err(e) => {
-                let _ = reply.send(Err(e));
+                reply.send(Err(e));
                 return Ok(());
             }
         };
@@ -326,16 +333,25 @@ impl AccessorTask<SharedCtx> for SecretSourceTask {
             resolve.finish_call_concurrent(accessor, call),
         )
         .await;
-        let _ = reply.send(match result {
-            Ok((answer,)) => Ok(answer.map(|pairs| {
-                pairs
-                    .into_iter()
-                    .map(|(key, value)| (key, secret_value(value)))
-                    .collect()
-            })),
-            Err(e) => Err(e.context("secret-source resolve trapped")),
-        });
-        Ok(())
+        match result {
+            Ok((answer,)) => {
+                reply.send(Ok(answer.map(|pairs| {
+                    pairs
+                        .into_iter()
+                        .map(|(key, value)| (key, secret_value(value)))
+                        .collect()
+                })));
+                Ok(())
+            }
+            // The resolve may be any workload's, so its caller hears only that
+            // the plugin faulted. The error faults the store, so the plugin is
+            // rebuilt rather than left serving on an instance it may no longer
+            // be able to enter.
+            Err(e) => {
+                reply.send(Err(plugin_ended(StoreEnd::Faulted(&e))));
+                Err(e.context("secret-source resolve trapped"))
+            }
+        }
     }
 }
 

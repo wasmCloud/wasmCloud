@@ -52,7 +52,7 @@ use wasmtime_wasi_http::p3::bindings::Service;
 use crate::engine::ctx::CallerIdentity;
 use crate::engine::ctx::SharedCtx;
 use crate::engine::dispatch::{GuestJob, GuestTask, Placement};
-use crate::engine::lent_reply::LentReplies;
+use crate::engine::lent_reply::{LentReplies, StoreEnd};
 use crate::host::http::ServiceHttpJob;
 #[cfg(feature = "host-component-plugins")]
 use crate::host::job_registry::JobRegistry;
@@ -62,6 +62,7 @@ mod capability;
 mod http;
 mod messaging;
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
 
 #[cfg(feature = "host-component-plugins")]
@@ -71,7 +72,7 @@ pub use capability::{
 };
 pub use messaging::{BrokerMessage, MessagingJob};
 // The pooled path binds and drives the same handler the service ingress does.
-pub(crate) use messaging::{AsyncMessaging, MessagingTask};
+pub(crate) use messaging::{AsyncMessaging, MessagingTask, deliver_message, delivery_ended};
 
 #[cfg(feature = "host-component-plugins")]
 pub(crate) use capability::decode_bind_reply;
@@ -81,7 +82,7 @@ use capability::{
     admit_and_spawn_call, admit_and_spawn_secret_source, drain_plugin_resources,
     flush_pending_resource_drops,
 };
-pub(crate) use http::HttpTask;
+pub(crate) use http::{HttpTask, request_ended};
 
 /// A host-invoked handler export the TriggerService serves, carrying the receiver end
 /// of its delivery channel. The paired sender is handed to the host-side ingress
@@ -131,6 +132,7 @@ impl Ingress {
                 Ok(PreparedIngress::Http {
                     service: Arc::new(service),
                     rx,
+                    replies: Arc::default(),
                 })
             }
             Ingress::Messaging(rx) => {
@@ -141,6 +143,7 @@ impl Ingress {
                 Ok(PreparedIngress::Messaging {
                     handler: Arc::new(handler),
                     rx,
+                    replies: Arc::default(),
                 })
             }
             // Nothing to bind up front: a dispatched call brings its own
@@ -210,10 +213,16 @@ enum PreparedIngress {
     Http {
         service: Arc<Service>,
         rx: tokio::sync::mpsc::Receiver<ServiceHttpJob>,
+        /// Replies of the requests in flight, answered with the fault if the
+        /// instance traps.
+        replies: Arc<LentReplies>,
     },
     Messaging {
         handler: Arc<messaging::AsyncMessaging>,
         rx: tokio::sync::mpsc::Receiver<MessagingJob>,
+        /// Replies of the deliveries in flight, answered with the fault if the
+        /// instance traps.
+        replies: Arc<LentReplies>,
     },
     Guest {
         instance: Instance,
@@ -253,37 +262,51 @@ enum ServeOutcome {
     FlushDrops,
 }
 
-/// What a call to a service hears when its store faults.
-const SERVICE_FAULTED: &str = "the workload's service faulted";
+/// What a call to a service names when the service's store ends under it.
+const SERVICE: &str = "the workload's service";
 
 impl PreparedIngress {
+    /// Answer the calls this ingress still has in flight on a store the driver
+    /// stopped serving cleanly, before the store drops with their tasks on it.
+    /// Nothing is queued by then: every channel has closed and been drained.
+    fn stop(&self) {
+        match self {
+            PreparedIngress::Http { replies, .. }
+            | PreparedIngress::Messaging { replies, .. }
+            | PreparedIngress::Guest { replies, .. } => replies.stop(),
+            #[cfg(feature = "host-component-plugins")]
+            PreparedIngress::Capability { replies, .. } => replies.stop(),
+        }
+    }
+
     /// Answer the calls this ingress has in flight or queued on a store that
     /// faulted. The channel closes first, so a call made on hearing the fault
-    /// is refused rather than queued on an incarnation that is gone. HTTP and
-    /// messaging calls in flight already answer a dropped reply.
+    /// is refused rather than queued on an incarnation that is gone.
     fn fault(&mut self, err: &wasmtime::Error) {
         match self {
-            PreparedIngress::Http { rx, .. } => {
+            PreparedIngress::Http { rx, replies, .. } => {
                 rx.close();
+                replies.fault(err);
                 while let Ok(job) = rx.try_recv() {
                     let _ = job
                         .resp_tx
-                        .send(Err(anyhow::anyhow!("{SERVICE_FAULTED}: {err:#}")));
+                        .send(Err(request_ended(SERVICE, StoreEnd::Faulted(err))));
                 }
             }
-            PreparedIngress::Messaging { rx, .. } => {
+            PreparedIngress::Messaging { rx, replies, .. } => {
                 rx.close();
+                replies.fault(err);
                 while let Ok(job) = rx.try_recv() {
                     let _ = job
                         .result_tx
-                        .send(Err(format!("{SERVICE_FAULTED}: {err:#}")));
+                        .send(Err(delivery_ended(SERVICE, StoreEnd::Faulted(err))));
                 }
             }
             PreparedIngress::Guest { rx, replies, .. } => {
                 rx.close();
                 replies.fault(err);
                 while let Ok(job) = rx.try_recv() {
-                    job.refuse(anyhow::anyhow!("{SERVICE_FAULTED}: {err:#}"));
+                    job.refuse(anyhow::anyhow!(StoreEnd::Faulted(err).describe(SERVICE)));
                 }
             }
             #[cfg(feature = "host-component-plugins")]
@@ -293,13 +316,18 @@ impl PreparedIngress {
                 while let Ok(job) = rx.try_recv() {
                     match job {
                         CapabilityJob::Call(call) => {
-                            let _ = call.reply.send(Err(capability::plugin_faulted()));
+                            let _ = call
+                                .reply
+                                .send(Err(capability::plugin_ended(StoreEnd::Faulted(err))));
                         }
                         CapabilityJob::SecretSource(call) => {
-                            let _ = call.reply.send(Err(capability::plugin_faulted()));
+                            let _ = call
+                                .reply
+                                .send(Err(capability::plugin_ended(StoreEnd::Faulted(err))));
                         }
                         CapabilityJob::DropResource { reply, .. } => {
-                            let _ = reply.send(Err(capability::plugin_faulted()));
+                            let _ =
+                                reply.send(Err(capability::plugin_ended(StoreEnd::Faulted(err))));
                         }
                     }
                 }
@@ -316,7 +344,11 @@ impl PreparedIngress {
     /// [`FlushDrops`]: ServeOutcome::FlushDrops
     async fn serve(&mut self, accessor: &Accessor<SharedCtx>) -> ServeOutcome {
         match self {
-            PreparedIngress::Http { service, rx } => {
+            PreparedIngress::Http {
+                service,
+                rx,
+                replies,
+            } => {
                 while let Some(ServiceHttpJob {
                     req,
                     resp_tx,
@@ -326,7 +358,7 @@ impl PreparedIngress {
                     if let Err(e) = accessor.spawn(HttpTask {
                         service: Arc::clone(service),
                         req,
-                        resp_tx,
+                        resp_tx: replies.lend(resp_tx, |end| Err(request_ended(SERVICE, end))),
                         abandoned,
                         pool_slot: None,
                     }) {
@@ -335,7 +367,11 @@ impl PreparedIngress {
                 }
                 ServeOutcome::Shutdown
             }
-            PreparedIngress::Messaging { handler, rx } => {
+            PreparedIngress::Messaging {
+                handler,
+                rx,
+                replies,
+            } => {
                 while let Some(MessagingJob {
                     msg,
                     result_tx,
@@ -346,7 +382,7 @@ impl PreparedIngress {
                     if let Err(e) = accessor.spawn(MessagingTask {
                         handler: Arc::clone(handler),
                         msg,
-                        result_tx,
+                        result_tx: replies.lend(result_tx, |end| Err(delivery_ended(SERVICE, end))),
                         abandoned,
                         attributes,
                         pool_slot: None,
@@ -383,13 +419,7 @@ impl PreparedIngress {
                     }
                     // Services are not pooled and cannot be retired.
                     let spawned = accessor.spawn(GuestServeTask {
-                        task: GuestTask::new(
-                            *instance,
-                            job,
-                            Placement::Service,
-                            replies,
-                            SERVICE_FAULTED,
-                        ),
+                        task: GuestTask::new(*instance, job, Placement::Service, replies, SERVICE),
                         in_flight: InFlightGuard::new(Arc::clone(in_flight)),
                     });
                     if let Err(e) = spawned {
@@ -505,6 +535,7 @@ impl PreparedIngress {
                                 *secret_source,
                                 registry,
                                 in_flight,
+                                replies,
                                 call,
                             );
                         }
@@ -588,7 +619,7 @@ impl TriggerService {
             if let Err(e) =
                 run_trigger_driver(&mut store, &pre, ingresses, CliRunError::Logged).await
             {
-                tracing::error!(err = %e, "trigger service driver faulted");
+                tracing::error!(err = %format_args!("{e:#}"), "trigger service driver faulted");
             }
         });
 
@@ -707,6 +738,11 @@ impl PreparedTriggerDriver {
         // Teardown: drop every resource the plugin still owns.
         #[cfg(feature = "host-component-plugins")]
         drain_plugin_resources(&mut *store).await;
+        // Every channel has closed, but calls can still be on the store, and
+        // the caller drops it next.
+        for ingress in &prepared {
+            ingress.stop();
+        }
         Ok(())
     }
 }

@@ -295,7 +295,7 @@ pub(crate) async fn deliver_pooled(
 ) -> anyhow::Result<Result<(), String>> {
     use crate::engine::instance_driver::InstanceJob;
     use crate::engine::instance_pool::{ComponentInstance, Declined, Dispatch};
-    use crate::host::trigger_service::{MessagingJob, MessagingTask};
+    use crate::host::trigger_service::{MessagingJob, deliver_message};
 
     /// The subject a shed is attributed to, read back off the job.
     fn subject_of(job: &InstanceJob) -> &str {
@@ -406,18 +406,14 @@ pub(crate) async fn deliver_pooled(
     // runs inside `await_reply`, so a cold delivery that skipped it would be
     // unbounded while looking bounded. No pool slot — the store goes when this
     // future is dropped, which is what ends the guest's work.
-    let task = MessagingTask {
-        handler,
-        msg,
-        result_tx,
-        abandoned,
-        attributes,
-        pool_slot: None,
-    };
+    //
     // Two unwraps, not one: the outer is `run_concurrent` faulting, the inner
-    // the task's own trap.
+    // the delivery's own trap.
     call.await_reply(store.run_concurrent(async move |accessor| {
-        wasmtime::component::AccessorTask::run(task, accessor).await
+        let (reply, outcome) =
+            deliver_message(accessor, &handler, msg, abandoned, attributes, None).await;
+        let _ = result_tx.send(reply);
+        outcome
     }))
     .await
     .ok_or_else(|| anyhow::anyhow!("delivery produced no message response in time"))?
