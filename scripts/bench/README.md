@@ -858,6 +858,16 @@ workflow; supply:
 - `ref_b` — candidate ref. To compare a PR, paste the PR's head sha
   here (the PR page shows it; `gh pr view <N> --json headRefOid` also
   works).
+- `toolchain` — optional common Rust toolchain, such as `1.100.0`.
+- `fixtures_ref` — optional source ref for a single build of the HTTP guest fixtures,
+  shared by both measured refs. Supported for `http_invoke`, `service_http`, and `gungraun`.
+
+Leaving these controls empty measures each ref with its own build inputs.
+Setting both holds the native compiler and guest bytes constant for a host-runtime comparison.
+This matters for cold starts: a new guest compiler can emit more functions
+and make component compilation slower even when the host runtime's compiler work is unchanged.
+The summary records the shared toolchain, fixture source commit, and guest SHA-256 hashes.
+Instruction comparisons also require both refs to include the corrected profiling windows from #6072.
 
 **Variance handling:**
 
@@ -867,7 +877,9 @@ workflow; supply:
   (a₁ b₁ a₂ b₂ a₃ b₃); the median of the three is what the delta is
   computed from. ~30 min per bench.
 
-Output: a markdown delta table on the run's step summary. Comparison
+Output: a markdown delta table on the run's step summary,
+plus an artifact containing the measurement snapshots, per-run logs, and shared inputs.
+Comparison
 runs do **not** push to S3 or update `history.json`, and they do
 **not** post a comment back to any PR — they are ephemeral by design.
 
