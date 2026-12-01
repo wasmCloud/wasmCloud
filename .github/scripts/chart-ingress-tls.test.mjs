@@ -25,6 +25,7 @@ it('defaults TLS reload for custom host groups and honors explicit overrides', (
     [{ reloadInterval: '1s' }, ['1s']],
     [{ reloadInterval: '1000ms' }, ['1000ms']],
     [{ reloadInterval: '1000000us' }, ['1000000us']],
+    [{ reloadInterval: '1s100µs' }, ['1s100µs']],
     [{ reloadInterval: '1000000000ns' }, ['1000000000ns']],
     [{ reloadInterval: '999ms999us1000ns' }, ['999ms999us1000ns']],
     [{ reloadInterval: '1s1.0000001ms' }, ['1s1.0000001ms']],
@@ -53,7 +54,7 @@ it('refuses TLS reload intervals below one second and invalid durations at rende
     0, '0s', '0h0m', '1ns', '999ms', '0.999999999s', '0.0001h',
     '999ms999us999ns', '999.999999999ms',
     '-1s', 'soon', '1', '1h1h', '1s1h', '0.5m30s', '0.5d',
-    '1.5ns', '0.0000000001s', ' ',
+    '1.5ns', '0.0000000001s', '1s100μs', ' ',
   ]) {
     assert.throws(() => render({ enabled: true, reloadInterval }), /http\.tls\.reloadInterval must/, String(reloadInterval));
   }

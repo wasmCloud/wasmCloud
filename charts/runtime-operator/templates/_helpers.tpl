@@ -711,15 +711,15 @@ and does not support days or weeks.
 {{- end }}
 {{- if ne . "" }}
 {{- $interval := trim . }}
-{{- $pattern := "^([0-9]+w *)?([0-9]+d *)?([0-9]+(\\.[0-9]{1,9})?h *)?([0-9]+(\\.[0-9]{1,9})?m *)?([0-9]+(\\.[0-9]{1,9})?s *)?([0-9]+(\\.[0-9]{1,9})?ms *)?([0-9]+(\\.[0-9]{1,9})?(us|µs|μs) *)?([0-9]+ns *)?$" }}
-{{- $fraction := regexFind "[0-9]+\\.[0-9]+[a-zµμ]+" $interval }}
+{{- $pattern := "^([0-9]+w *)?([0-9]+d *)?([0-9]+(\\.[0-9]{1,9})?h *)?([0-9]+(\\.[0-9]{1,9})?m *)?([0-9]+(\\.[0-9]{1,9})?s *)?([0-9]+(\\.[0-9]{1,9})?ms *)?([0-9]+(\\.[0-9]{1,9})?(us|µs) *)?([0-9]+ns *)?$" }}
+{{- $fraction := regexFind "[0-9]+\\.[0-9]+[a-zµ]+" $interval }}
 {{- if or (not $interval) (not (regexMatch $pattern $interval)) (and $fraction (not (hasSuffix $fraction $interval))) }}
 {{- fail $error }}
 {{- end }}
-{{- $secondsPerUnit := dict "w" 604800.0 "d" 86400.0 "h" 3600.0 "m" 60.0 "s" 1.0 "ms" 0.001 "us" 0.000001 "µs" 0.000001 "μs" 0.000001 "ns" 0.000000001 }}
+{{- $secondsPerUnit := dict "w" 604800.0 "d" 86400.0 "h" 3600.0 "m" 60.0 "s" 1.0 "ms" 0.001 "us" 0.000001 "µs" 0.000001 "ns" 0.000000001 }}
 {{- $seconds := 0.0 }}
-{{- range regexFindAll "[0-9]+(\\.[0-9]+)?(ms|us|µs|μs|ns|s|m|h|d|w)" $interval -1 }}
-{{- $unit := regexFind "[a-zµμ]+$" . }}
+{{- range regexFindAll "[0-9]+(\\.[0-9]+)?(ms|us|µs|ns|s|m|h|d|w)" $interval -1 }}
+{{- $unit := regexFind "[a-zµ]+$" . }}
 {{- $seconds = addf $seconds (mulf (float64 (trimSuffix $unit .)) (get $secondsPerUnit $unit)) }}
 {{- end }}
 {{- if lt $seconds 1.0 }}
