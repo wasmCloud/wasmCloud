@@ -63,7 +63,8 @@ it('refuses TLS reload intervals below one second and invalid durations at rende
     0, '0s', '0h0m', '1ns', '999ms', '0.999999999s', '0.0001h',
     '999ms999us999ns', '999.999999999ms',
     '-1s', 'soon', '1', '1h1h', '1s1h', '0.5m30s', '0.5d',
-    '1.5ns', '0.0000000001s', '1s100μs', ' ',
+    '1.5ns', '1s1.5ns', '1s1,5 nanoseconds', '1s0.0nsec',
+    '0.0000000001s', '1s100μs', ' ',
     // The host's parser rejects these too.
     '1μs', '1h,30m', '1 .5s', '1s ago', '1H', '1h,', '1mo', '1y', '+', '00:00:00.5',
     // Above the host's limits for weeks and days.
@@ -97,6 +98,7 @@ it('requires fsGroup to read the owner-only TLS key as a non-root host', () => {
   for (const runtime of [
     { podSecurityContext: { fsGroup: null, runAsUser: 0, runAsNonRoot: false } },
     { podSecurityContext: { fsGroup: null }, securityContext: { runAsUser: 0, runAsNonRoot: false } },
+    { podSecurityContext: null, securityContext: { runAsUser: 0, runAsNonRoot: false } },
   ]) {
     render({ enabled: true }, runtime);
   }

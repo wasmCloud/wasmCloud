@@ -212,9 +212,12 @@ pub struct HostCommand {
     /// fails to load is logged and the current configuration is kept. Without
     /// it, the files are read once at startup. To revoke a CA, provide a
     /// replacement bundle excluding it. A deleted or empty CA file rejects
-    /// every client until a bundle with certificates loads; a malformed one
-    /// keeps the previous CA trusted. Close existing connections to revoke
-    /// their negotiated trust.
+    /// every client after two consecutive reloads until a bundle with
+    /// certificates loads; a malformed one keeps the previous CA trusted.
+    /// An unreadable key or invalid replacement certificate chain also keeps
+    /// the previous CA trusted, even if its file is deleted. Restore valid
+    /// serving files or stop the host in that case. Close existing connections
+    /// to revoke their negotiated trust.
     #[arg(
         long = "tls-reload-interval",
         env = "WASH_TLS_RELOAD_INTERVAL",
