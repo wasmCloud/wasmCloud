@@ -29,6 +29,21 @@ secrets withhold guest error details.
 
 ## Usage
 
+### HTTP ingress TLS
+
+Configure a serving certificate and key with `TlsConfig::new`
+(or `wash host --http-addr … --tls-cert-path … --tls-key-path …`).
+Adding `TlsConfig::with_ca` or `--tls-ca-path` now requires every client to present a certificate issued by that CA.
+To migrate, provision certificates for all clients before enabling the CA,
+or omit the CA to keep server-only TLS.
+The runtime gateway currently connects to workload hosts over plain HTTP.
+
+A custom `Router` can read the verified leaf certificate from the request’s `IngressPeer` extension
+to authorize a gateway before using headers such as `X-Workload-Id`.
+Set `--tls-reload-interval=30s` (or `dev.tls_reload_interval` for `wash dev`) to pick up rotated files.
+Publish the certificate, key and CA together using an atomic update, such as a Kubernetes Secret volume.
+New connections use the replacement configuration and established connections keep theirs.
+
 ### Host heartbeat start time
 
 `HostHeartbeat::started_at` uses `std::time::SystemTime`.
