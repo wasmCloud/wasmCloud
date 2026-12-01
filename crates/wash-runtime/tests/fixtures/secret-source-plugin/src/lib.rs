@@ -1,11 +1,10 @@
-//! Host component plugin exporting only `wasmcloud:host/secret-source@0.1.6`,
-//! built against the released WIT, so the host's real call path into a plugin
-//! secret is testable end to end with a plugin that predates
-//! `owned-secret-source`.
+//! Host component plugin exporting `wasmcloud:host/secret-source@0.1.7`, so
+//! the host's real call path into a plugin secret is testable end to end.
 //!
 //! Answers from a fixed table, plus probes:
 //! - `who`: `<consumer>/<binding or "-">`, so a test sees what the host sent.
 //! - `workload`: `<namespace>/<name>` of the workload whose bind asked.
+//! - `owner`: `<namespace>/<kind>/<name>/<uid>` of its owner, or `-` with none.
 //! - `binary`: bytes that are not UTF-8.
 //! - `denied`: refused with `access-denied`.
 //! - `twice`: answered twice.
@@ -43,6 +42,15 @@ impl Guest for Component {
                 "workload" => SecretValue::String(format!(
                     "{}/{}",
                     request.workload.namespace, request.workload.name
+                )),
+                "owner" => SecretValue::String(request.workload.owner.as_ref().map_or_else(
+                    || "-".to_string(),
+                    |owner| {
+                        format!(
+                            "{}/{}/{}/{}",
+                            owner.namespace, owner.kind, owner.name, owner.uid
+                        )
+                    },
                 )),
                 "binary" => SecretValue::Bytes(vec![0xff, 0xfe]),
                 "tier" => SecretValue::String("platinum".to_string()),

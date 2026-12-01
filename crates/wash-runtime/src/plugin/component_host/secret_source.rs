@@ -1,13 +1,12 @@
-//! The optional `wasmcloud:host/secret-source` or `owned-secret-source`
-//! export: a host component plugin answering the host's own request for
-//! secrets that feed another plugin's bindings (a plugin-backed `secrets:`
-//! catalog entry).
+//! The optional `wasmcloud:host/secret-source` export: a host component plugin
+//! answering the host's own request for secrets that feed another plugin's
+//! bindings (a plugin-backed `secrets:` catalog entry).
 //!
 //! The host calls it, never a workload, so it is reserved like the lifecycle
 //! export and kept apart from any workload-facing secrets interface the plugin
 //! serves. The call runs as [`CallerIdentity::Host`], and the `request` record
-//! names the consuming binding and the workload whose bind needs the values.
-//! `owned-secret-source` also names that workload's verified owner.
+//! names the consuming binding and the workload (and verified owner) whose bind
+//! needs the values.
 //!
 //! [`CallerIdentity::Host`]: crate::engine::ctx::CallerIdentity::Host
 
@@ -17,7 +16,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use wasmtime::component::types::Type;
-use wasmtime::component::{Accessor, ComponentNamedList, Instance, Lift, Lower, TypedFunc};
+use wasmtime::component::{Accessor, Instance, TypedFunc};
 use wasmtime::{AsContextMut as _, Store};
 
 use crate::engine::abandon::{AbandonFlag, DispatchedCall};
@@ -28,56 +27,25 @@ use crate::plugin::{HostSecretSource, SecretKey, SecretRequest, SecretSourceErro
 
 use super::{ComponentHostPluginState, ExportedInterface};
 
-mod named {
+mod bindings {
     crate::wasmtime::component::bindgen!({
         world: "wasmcloud:host/secret-source-provider",
         exports: { default: async },
     });
     pub(super) use exports::wasmcloud::host::secret_source::*;
+    pub(super) use wasmcloud::host::types::WorkloadOwner;
 }
 
-mod owned {
-    crate::wasmtime::component::bindgen!({
-        world: "wasmcloud:host/owned-secret-source-provider",
-        exports: { default: async },
-    });
-    pub(super) use exports::wasmcloud::host::owned_secret_source::*;
-}
-
-type Resolve<Request, Value, Error> = TypedFunc<(Request,), (Result<Vec<(String, Value)>, Error>,)>;
-
-/// Interface names of the exports, matched by name for the same reason as
+/// Interface name of the export, matched by name for the same reason as
 /// [`super::HOST_LIFECYCLE_EXPORT`].
 pub(super) const HOST_SECRET_SOURCE_EXPORT: &str = "secret-source";
-pub(super) const HOST_OWNED_SECRET_SOURCE_EXPORT: &str = "owned-secret-source";
 const RESOLVE: &str = "resolve";
 
-/// A plugin's secret-source export, by instance name and shape.
-#[derive(Clone, Debug)]
-pub struct SecretSourceExport {
-    pub(crate) name: Arc<str>,
-    /// `owned-secret-source`, whose `workload` record carries the owner.
-    pub(crate) owned: bool,
-}
+type ResolveResult = Result<Vec<(String, bindings::SecretValue)>, bindings::SourceError>;
 
-/// The export the host calls, of `held` and a later `found`: the owned one
-/// when a plugin exports both, whichever it lists first.
-pub(super) fn prefer_owned(
-    held: Option<SecretSourceExport>,
-    found: SecretSourceExport,
-) -> SecretSourceExport {
-    match held {
-        Some(held) if held.owned && !found.owned => held,
-        _ => found,
-    }
-}
-
-/// The typed `resolve` of a plugin's secret-source export.
+/// The typed `resolve` of a plugin's `secret-source` export.
 #[derive(Clone, Copy)]
-pub(crate) enum SecretSourceResolve {
-    Named(Resolve<named::Request, named::SecretValue, named::SourceError>),
-    Owned(Resolve<owned::Request, owned::SecretValue, owned::SourceError>),
-}
+pub(crate) struct SecretSourceResolve(TypedFunc<(bindings::Request,), (ResolveResult,)>);
 
 /// Check `resolve` against the published WIT at registration, so a plugin
 /// built against another `request` or `source-error` shape fails host start
@@ -86,25 +54,19 @@ pub(crate) enum SecretSourceResolve {
 pub(super) fn check_secret_source_export(
     id: &str,
     export: &ExportedInterface,
-    owned: bool,
 ) -> anyhow::Result<()> {
-    let interface = if owned {
-        HOST_OWNED_SECRET_SOURCE_EXPORT
-    } else {
-        HOST_SECRET_SOURCE_EXPORT
-    };
     let resolve = export
         .funcs
         .iter()
         .find(|f| f.name.as_ref() == RESOLVE)
         .with_context(|| {
-            format!("host component plugin '{id}' {interface} export is missing {RESOLVE}")
+            format!("host component plugin '{id}' secret-source export is missing {RESOLVE}")
         })?;
     anyhow::ensure!(
         resolve.is_async
-            && matches!(resolve.param_tys.as_ref(), [request] if is_request(request, owned))
+            && matches!(resolve.param_tys.as_ref(), [request] if is_request(request))
             && matches!(resolve.result_tys.as_ref(), [result] if is_resolve_result(result)),
-        "host component plugin '{id}' {RESOLVE} does not match wasmcloud:host/{interface}: \
+        "host component plugin '{id}' {RESOLVE} does not match wasmcloud:host/secret-source: \
          expected `async func(request: request) -> result<list<tuple<secret-key, \
          secret-value>>, source-error>`"
     );
@@ -112,7 +74,7 @@ pub(super) fn check_secret_source_export(
 }
 
 /// `record request { consumer: consumer, workload: workload, keys: list<string> }`
-fn is_request(ty: &Type, owned: bool) -> bool {
+fn is_request(ty: &Type) -> bool {
     let Type::Record(record) = ty else {
         return false;
     };
@@ -120,7 +82,7 @@ fn is_request(ty: &Type, owned: bool) -> bool {
     matches!(
         fields.as_slice(),
         [("consumer", consumer), ("workload", workload), ("keys", Type::List(keys))]
-            if is_consumer(consumer) && is_workload(workload, owned) && matches!(keys.ty(), Type::String)
+            if is_consumer(consumer) && is_workload(workload) && matches!(keys.ty(), Type::String)
     )
 }
 
@@ -137,30 +99,24 @@ fn is_consumer(ty: &Type) -> bool {
     )
 }
 
-/// `record workload { id: string, name: string, namespace: string }`, and
-/// `owner: option<workload-owner>` after them when `owned`.
-fn is_workload(ty: &Type, owned: bool) -> bool {
+/// `record workload { id: string, name: string, namespace: string, owner: option<workload-owner> }`
+fn is_workload(ty: &Type) -> bool {
     let Type::Record(record) = ty else {
         return false;
     };
     let fields: Vec<_> = record.fields().map(|f| (f.name, f.ty)).collect();
-    match fields.as_slice() {
-        [
-            ("id", Type::String),
-            ("name", Type::String),
-            ("namespace", Type::String),
-        ] => !owned,
+    matches!(
+        fields.as_slice(),
         [
             ("id", Type::String),
             ("name", Type::String),
             ("namespace", Type::String),
             ("owner", Type::Option(owner)),
-        ] => owned && is_owner(&owner.ty()),
-        _ => false,
-    }
+        ] if is_owner(&owner.ty())
+    )
 }
 
-/// `record workload-owner { kind: string, name: string, uid: string }`
+/// `record workload-owner { namespace: string, kind: string, name: string, uid: string }`
 fn is_owner(ty: &Type) -> bool {
     let Type::Record(record) = ty else {
         return false;
@@ -169,9 +125,10 @@ fn is_owner(ty: &Type) -> bool {
     matches!(
         fields.as_slice(),
         [
+            ("namespace", Type::String),
             ("kind", Type::String),
             ("name", Type::String),
-            ("uid", Type::String)
+            ("uid", Type::String),
         ]
     )
 }
@@ -228,7 +185,7 @@ fn is_resolve_result(ty: &Type) -> bool {
     ok && err
 }
 
-/// The typed `resolve` of the plugin's secret-source export.
+/// The typed `resolve` of the plugin's `interface` export.
 ///
 /// # Errors
 ///
@@ -236,59 +193,21 @@ fn is_resolve_result(ty: &Type) -> bool {
 pub(crate) fn secret_source_resolve(
     store: &mut Store<SharedCtx>,
     instance: &Instance,
-    export: &SecretSourceExport,
+    interface: &str,
 ) -> anyhow::Result<SecretSourceResolve> {
-    let interface = export.name.as_ref();
     let iface = instance
         .get_export_index(&mut *store, None, interface)
         .with_context(|| format!("plugin is missing {interface} export"))?;
     let func = instance
         .get_export_index(&mut *store, Some(&iface), RESOLVE)
         .with_context(|| format!("{interface} is missing {RESOLVE}"))?;
-    let mismatch = || format!("{interface}#{RESOLVE} does not match the published WIT");
-    Ok(if export.owned {
-        SecretSourceResolve::Owned(
-            instance
-                .get_typed_func(&mut *store, func)
-                .map_err(anyhow::Error::from)
-                .with_context(mismatch)?,
-        )
-    } else {
-        SecretSourceResolve::Named(
-            instance
-                .get_typed_func(&mut *store, func)
-                .map_err(anyhow::Error::from)
-                .with_context(mismatch)?,
-        )
-    })
-}
-
-macro_rules! answer {
-    ($module:ident, $answer:expr) => {
-        $answer
-            .map(|pairs| {
-                pairs
-                    .into_iter()
-                    .map(|(key, value)| {
-                        let value = match value {
-                            $module::SecretValue::String(text) => SecretValue::new(text),
-                            $module::SecretValue::Bytes(bytes) => SecretValue::from_bytes(bytes),
-                        };
-                        (key, value)
-                    })
-                    .collect()
-            })
-            .map_err(|error| match error {
-                $module::SourceError::NotFound(keys) => {
-                    SecretSourceError::NotFound(keys.into_iter().map(SecretKey::from).collect())
-                }
-                $module::SourceError::AccessDenied(detail) => {
-                    SecretSourceError::AccessDenied(detail)
-                }
-                $module::SourceError::Unavailable(detail) => SecretSourceError::Unavailable(detail),
-                $module::SourceError::Other(detail) => SecretSourceError::Other(detail),
-            })
-    };
+    instance
+        .get_typed_func(&mut *store, func)
+        .map(SecretSourceResolve)
+        .map_err(anyhow::Error::from)
+        .with_context(|| {
+            format!("{interface}#{RESOLVE} does not match wasmcloud:host/secret-source")
+        })
 }
 
 impl SecretSourceResolve {
@@ -306,79 +225,73 @@ impl SecretSourceResolve {
             workload,
             keys,
         } = request;
-        let plugin = consumer.plugin.into_string();
-        let binding = consumer.binding.map(|b| b.into_string());
-        let keys: Vec<String> = keys.into_iter().map(|k| k.into_string()).collect();
-        Ok(match self {
-            Self::Named(resolve) => {
-                let request = named::Request {
-                    consumer: named::Consumer { plugin, binding },
-                    workload: named::Workload {
-                        id: workload.id,
-                        name: workload.name,
-                        namespace: workload.namespace,
-                    },
-                    keys,
-                };
-                answer!(
-                    named,
-                    call_typed(resolve, accessor, request, job_guard, abandoned).await?
-                )
-            }
-            Self::Owned(resolve) => {
-                let request = owned::Request {
-                    consumer: owned::Consumer { plugin, binding },
-                    workload: owned::Workload {
-                        id: workload.id,
-                        name: workload.name,
-                        namespace: workload.namespace,
-                        owner: workload.owner.map(|owner| owned::WorkloadOwner {
-                            kind: owner.kind().to_string(),
-                            name: owner.name().to_string(),
-                            uid: owner.uid().to_string(),
-                        }),
-                    },
-                    keys,
-                };
-                answer!(
-                    owned,
-                    call_typed(resolve, accessor, request, job_guard, abandoned).await?
-                )
-            }
-        })
+        let owner = workload.owner.map(|owner| bindings::WorkloadOwner {
+            namespace: workload.namespace.clone(),
+            kind: owner.kind().to_string(),
+            name: owner.name().to_string(),
+            uid: owner.uid().to_string(),
+        });
+        let request = bindings::Request {
+            consumer: bindings::Consumer {
+                plugin: consumer.plugin.into_string(),
+                binding: consumer.binding.map(|b| b.into_string()),
+            },
+            workload: bindings::Workload {
+                id: workload.id,
+                name: workload.name,
+                namespace: workload.namespace,
+                owner,
+            },
+            keys: keys.into_iter().map(|k| k.into_string()).collect(),
+        };
+
+        let calls = accessor.with(|mut access| {
+            crate::engine::abandon::rearm_for_call(&mut access);
+            Arc::clone(&access.get().abandoned)
+        });
+        let call = accessor.with(|mut access| {
+            self.0
+                .start_call_concurrent(access.as_context_mut(), (request,))
+        })?;
+        // Bound as the host, so no call it makes is attributed to a workload.
+        job_guard.set_task(call.task(), CallerIdentity::Host);
+        let (answer,) = crate::engine::abandon::watch_until_abandoned(
+            &calls,
+            abandoned,
+            self.0.finish_call_concurrent(accessor, call),
+        )
+        .await
+        .map_err(|e| e.context("secret-source resolve trapped"))?;
+
+        Ok(answer
+            .map(|pairs| {
+                pairs
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let value = match value {
+                            bindings::SecretValue::String(text) => SecretValue::new(text),
+                            bindings::SecretValue::Bytes(bytes) => SecretValue::from_bytes(bytes),
+                        };
+                        (key, value)
+                    })
+                    .collect()
+            })
+            .map_err(|error| match error {
+                bindings::SourceError::NotFound(keys) => {
+                    SecretSourceError::NotFound(keys.into_iter().map(SecretKey::from).collect())
+                }
+                bindings::SourceError::AccessDenied(detail) => {
+                    SecretSourceError::AccessDenied(detail)
+                }
+                bindings::SourceError::Unavailable(detail) => {
+                    SecretSourceError::Unavailable(detail)
+                }
+                bindings::SourceError::Other(detail) => SecretSourceError::Other(detail),
+            }))
     }
 }
 
-async fn call_typed<Params, Return>(
-    resolve: TypedFunc<(Params,), (Return,)>,
-    accessor: &Accessor<SharedCtx>,
-    request: Params,
-    job_guard: &mut JobGuard,
-    abandoned: Arc<AbandonFlag>,
-) -> wasmtime::Result<Return>
-where
-    (Params,): ComponentNamedList + Lower + Send + Sync + 'static,
-    (Return,): ComponentNamedList + Lift + Send + Sync + 'static,
-{
-    let calls = accessor.with(|mut access| {
-        crate::engine::abandon::rearm_for_call(&mut access);
-        Arc::clone(&access.get().abandoned)
-    });
-    let call = accessor
-        .with(|mut access| resolve.start_call_concurrent(access.as_context_mut(), (request,)))?;
-    // Bound as the host, so no call it makes is attributed to a workload.
-    job_guard.set_task(call.task(), CallerIdentity::Host);
-    let (answer,) = crate::engine::abandon::watch_until_abandoned(
-        &calls,
-        abandoned,
-        resolve.finish_call_concurrent(accessor, call),
-    )
-    .await
-    .map_err(|e| e.context("secret-source resolve trapped"))?;
-    Ok(answer)
-}
-
-/// [`HostSecretSource`] over a component plugin's secret-source export.
+/// [`HostSecretSource`] over a component plugin's `secret-source` export.
 pub(super) struct ComponentSecretSource {
     pub(super) state: Arc<ComponentHostPluginState>,
 }
@@ -465,10 +378,42 @@ mod tests {
     use crate::host::job_registry::JobRegistry;
     use crate::host::trigger_service::{CliRunError, Ingress, run_trigger_driver};
 
-    const INTERFACE: &str = "wasmcloud:host/secret-source@0.1.6";
+    const INTERFACE: &str = "wasmcloud:host/secret-source@0.1.7";
 
     /// A plugin exporting a `secret-source` whose `resolve` traps.
     const TRAPPING_SOURCE: &str = r#"(component
+        (type $consumer (record (field "plugin" string) (field "binding" (option string))))
+        (type $owner (record (field "namespace" string) (field "kind" string)
+            (field "name" string) (field "uid" string)))
+        (type $workload (record (field "id" string) (field "name" string)
+            (field "namespace" string) (field "owner" (option $owner))))
+        (type $request (record (field "consumer" $consumer) (field "workload" $workload)
+            (field "keys" (list string))))
+        (type $secret-value (variant (case "string" string) (case "bytes" (list u8))))
+        (type $source-error (variant (case "not-found" (list string))
+            (case "access-denied" (option string)) (case "unavailable" (option string))
+            (case "other" (option string))))
+        (core module $m
+            (memory (export "memory") 1)
+            (func (export "resolve") (param i32) (result i32) unreachable)
+            (func (export "realloc") (param i32 i32 i32 i32) (result i32) unreachable)
+            (func (export "callback") (param i32 i32 i32) (result i32) unreachable))
+        (core instance $m (instantiate $m))
+        (alias core export $m "memory" (core memory $memory))
+        (alias core export $m "realloc" (core func $realloc))
+        (func $resolve async (param "request" $request)
+            (result (result (list (tuple string $secret-value)) (error $source-error)))
+            (canon lift (core func $m "resolve") async (memory $memory) (realloc $realloc)
+                (callback (core func $m "callback"))))
+        (instance $source
+            (export "workload-owner" (type $owner))
+            (export "consumer" (type $consumer)) (export "workload" (type $workload))
+            (export "request" (type $request)) (export "secret-value" (type $secret-value))
+            (export "source-error" (type $source-error)) (export "resolve" (func $resolve)))
+        (export "wasmcloud:host/secret-source@0.1.7" (instance $source)))"#;
+
+    /// A pre-0.1.7 `secret-source` whose `workload` record omits `owner`.
+    const LEGACY_SOURCE: &str = r#"(component
         (type $consumer (record (field "plugin" string) (field "binding" (option string))))
         (type $workload (record (field "id" string) (field "name" string)
             (field "namespace" string)))
@@ -542,10 +487,7 @@ mod tests {
             rx,
             registry: JobRegistry::new(),
             replay: vec![],
-            secret_source: Some(SecretSourceExport {
-                name: INTERFACE.into(),
-                owned: false,
-            }),
+            secret_source: Some(INTERFACE.into()),
         };
         let driven = run_trigger_driver(&mut store, &pre, vec![ingress], CliRunError::Logged);
         let fault = tokio::time::timeout(std::time::Duration::from_secs(10), driven)
@@ -569,51 +511,35 @@ mod tests {
         Ok(())
     }
 
-    /// Each secret-source export of the fixture `wasm`, by whether it is
-    /// `owned-secret-source`.
-    async fn exports(wasm: &str) -> Vec<(bool, ExportedInterface)> {
-        let path = format!("{}/tests/wasm/{wasm}", env!("CARGO_MANIFEST_DIR"));
-        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("fixture {path}: {e}"));
+    /// `secret-source@0.1.7` passes the shape check; a pre-0.1.7 export
+    /// without `workload.owner` is refused at registration.
+    #[tokio::test]
+    async fn an_export_must_include_workload_owner() {
         let engine = Engine::builder().build().unwrap();
+        let path = format!(
+            "{}/tests/wasm/secret_source_plugin.wasm",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("fixture {path}: {e}"));
         let (component, _) = engine.prepare_host_component(&bytes).await.unwrap();
-        super::super::introspect_exports(&component)
+        let exports: Vec<_> = super::super::introspect_exports(&component)
             .unwrap()
             .into_iter()
-            .filter_map(|export| {
-                let owned = export
-                    .wit
-                    .interfaces
-                    .contains(HOST_OWNED_SECRET_SOURCE_EXPORT);
-                (owned || export.wit.interfaces.contains(HOST_SECRET_SOURCE_EXPORT))
-                    .then_some((owned, export))
-            })
-            .collect()
-    }
+            .filter(|e| e.wit.interfaces.contains(HOST_SECRET_SOURCE_EXPORT))
+            .collect();
+        assert!(matches!(exports.as_slice(), [e] if e.name.ends_with("@0.1.7")));
+        check_secret_source_export("test", &exports[0])
+            .unwrap_or_else(|e| panic!("{}: {e:#}", exports[0].name));
 
-    /// Each export passes the check for its own shape and fails the other's,
-    /// including `secret-source@0.1.6` as released.
-    #[tokio::test]
-    async fn an_export_matches_only_its_own_shape() {
-        let named = exports("secret_source_plugin.wasm").await;
-        assert!(matches!(named.as_slice(), [(false, e)] if e.name.ends_with("@0.1.6")));
-        let both = exports("owned_secret_source_plugin.wasm").await;
-        assert_eq!(both.len(), 2);
-        for (owned, export) in named.iter().chain(&both) {
-            check_secret_source_export("test", export, *owned)
-                .unwrap_or_else(|e| panic!("{}: {e:#}", export.name));
-            let err = check_secret_source_export("test", export, !*owned).unwrap_err();
-            assert!(format!("{err:#}").contains("does not match"), "{err:#}");
-        }
-    }
-
-    #[test]
-    fn the_owned_export_wins_in_either_order() {
-        let export = |owned| SecretSourceExport {
-            name: Arc::from(if owned { "owned" } else { "named" }),
-            owned,
-        };
-        assert!(prefer_owned(Some(export(true)), export(false)).owned);
-        assert!(prefer_owned(Some(export(false)), export(true)).owned);
-        assert!(!prefer_owned(None, export(false)).owned);
+        let legacy_bytes = wat::parse_str(LEGACY_SOURCE).unwrap();
+        let (legacy, _) = engine.prepare_host_component(&legacy_bytes).await.unwrap();
+        let legacy_exports: Vec<_> = super::super::introspect_exports(&legacy)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.wit.interfaces.contains(HOST_SECRET_SOURCE_EXPORT))
+            .collect();
+        assert_eq!(legacy_exports.len(), 1);
+        let err = check_secret_source_export("test", &legacy_exports[0]).unwrap_err();
+        assert!(format!("{err:#}").contains("does not match"), "{err:#}");
     }
 }
