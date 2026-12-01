@@ -1,0 +1,561 @@
+//! Request placeholder substitution and response secret redaction.
+
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use zeroize::Zeroizing;
+
+use super::{
+    CarriesSecret, CredentialError, EgressSecret, MIN_RANDOM, PLACEHOLDER_MARKER, SecretForm,
+};
+
+/// A refused substitution and the placeholder it was for, when known.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Refused {
+    pub placeholder: Option<Arc<str>>,
+    pub error: CredentialError,
+}
+
+impl From<CredentialError> for Refused {
+    fn from(error: CredentialError) -> Self {
+        Self {
+            placeholder: None,
+            error,
+        }
+    }
+}
+
+/// What a substitution wrote, kept until the response head is back.
+#[derive(Default)]
+pub(crate) struct Substituted {
+    pub used: Vec<Arc<str>>,
+    /// Each spelling of a secret that went out, and the placeholder spelling
+    /// it replaced, longest first.
+    sent: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
+    /// Each secret's own value.
+    values: Vec<Zeroizing<Vec<u8>>>,
+}
+
+impl std::fmt::Debug for Substituted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Substituted")
+            .field("used", &self.used)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Substituted {
+    fn note_value(&mut self, secret: &EgressSecret, value: &[u8]) {
+        if !self.values.iter().any(|v| **v == *value) {
+            self.values.push(Zeroizing::new(value.to_vec()));
+        }
+        self.note(secret, value, secret.placeholder.as_bytes());
+    }
+
+    fn note(&mut self, secret: &EgressSecret, sent: &[u8], placeholder: &[u8]) {
+        if !self.used.contains(&secret.placeholder) {
+            self.used.push(Arc::clone(&secret.placeholder));
+        }
+        if !sent.is_empty() && !self.sent.iter().any(|(s, _)| **s == *sent) {
+            self.sent
+                .push((Zeroizing::new(sent.to_vec()), placeholder.to_vec()));
+        }
+    }
+
+    /// Swap every secret in `headers` back for its placeholder.
+    ///
+    /// A value that still holds a secret in some other spelling after the
+    /// swap (including a differently encoded Basic credential), or that no
+    /// longer parses as a header, is dropped. Other encodings, such as JSON
+    /// escaping or arbitrary base64, and response bodies are outside this check.
+    pub(crate) fn revert(&self, headers: &mut HeaderMap) {
+        if self.sent.is_empty() {
+            return;
+        }
+        let mut dropped = Vec::new();
+        let contains_secret = |bytes: &[u8]| self.values.iter().any(|v| contains(bytes, v));
+        for (name, value) in headers.iter_mut() {
+            let mut text = Zeroizing::new(value.as_bytes().to_vec());
+            let mut changed = false;
+            for (sent, placeholder) in &self.sent {
+                if contains(&text, sent) {
+                    text = Zeroizing::new(replace(&text, sent, placeholder));
+                    changed = true;
+                }
+            }
+            if any_spelling(&text, |spelling| {
+                contains_secret(spelling) || contains_basic_credential(spelling, contains_secret)
+            }) {
+                dropped.push(name.clone());
+            } else if changed {
+                match HeaderValue::from_bytes(&text) {
+                    Ok(reverted) => *value = reverted,
+                    Err(_) => dropped.push(name.clone()),
+                }
+            }
+        }
+        for name in dropped {
+            headers.remove(name);
+        }
+    }
+}
+
+/// Swap every placeholder in `request` for its secret.
+pub(crate) fn substitute<B>(
+    request: &mut hyper::Request<B>,
+    secrets: &[EgressSecret],
+) -> Result<Substituted, Refused> {
+    let in_uri = placeholder_in_uri(request.uri());
+    let mut done = Substituted::default();
+    if !in_uri && !placeholder_in_headers(request.headers()) {
+        return Ok(done);
+    }
+
+    let uri = if in_uri {
+        substitute_uri(request, secrets, &mut done)?
+    } else {
+        None
+    };
+    let rewrites = substitute_headers(request, secrets, &mut done)?;
+
+    if let Some(uri) = uri {
+        *request.uri_mut() = uri;
+    }
+    let mut rewrites = rewrites.into_iter().peekable();
+    for (index, (_, value)) in request.headers_mut().iter_mut().enumerate() {
+        if let Some((_, rewritten)) = rewrites.next_if(|(i, _)| *i == index) {
+            *value = rewritten;
+        }
+    }
+    if !done.used.is_empty() {
+        request.extensions_mut().insert(CarriesSecret);
+    }
+    done.sent
+        .sort_by_key(|(sent, _)| std::cmp::Reverse(sent.len()));
+    Ok(done)
+}
+
+/// Whether `request` holds anything shaped like a placeholder in its URI or
+/// headers, in any spelling the host decodes. Outbound, the router is asked
+/// for secrets only when this holds.
+///
+/// Inbound, ingress refuses such a request. A placeholder is worthless outside
+/// its workload, but a workload that copies caller input into its own outgoing
+/// requests would turn one sent in from outside into an authenticated call.
+/// That check is best-effort: a body, or an encoding the host does not decode,
+/// still carries one in.
+pub(crate) fn carries_placeholder<B>(request: &hyper::Request<B>) -> bool {
+    placeholder_in_uri(request.uri()) || placeholder_in_headers(request.headers())
+}
+
+fn placeholder_in_uri(uri: &hyper::Uri) -> bool {
+    [
+        uri.authority().map_or("", |a| a.as_str()),
+        uri.path_and_query().map_or("", |p| p.as_str()),
+    ]
+    .iter()
+    .any(|part| any_spelling(part.as_bytes(), has_placeholder))
+}
+
+fn placeholder_in_headers(headers: &HeaderMap) -> bool {
+    headers
+        .iter()
+        .any(|(name, value)| placeholder_in_header(name, value))
+}
+
+fn placeholder_in_header(name: &HeaderName, value: &HeaderValue) -> bool {
+    any_spelling(value.as_bytes(), has_placeholder)
+        || basic_credentials(name, value).is_some_and(|b| any_spelling(&b, has_placeholder))
+}
+
+/// The URI with the query value substituted, or `None` if there was nothing
+/// to substitute.
+fn substitute_uri<B>(
+    request: &hyper::Request<B>,
+    secrets: &[EgressSecret],
+    done: &mut Substituted,
+) -> Result<Option<hyper::Uri>, Refused> {
+    let uri = request.uri();
+    let authority = uri.authority().map_or("", |a| a.as_str());
+    for part in [authority, uri.path()] {
+        refuse_any_placeholder(part.as_bytes(), secrets)?;
+    }
+    let Some(query) = uri.query() else {
+        return Ok(None);
+    };
+
+    let mut changed = false;
+    let mut pieces = Vec::new();
+    for piece in query.split('&') {
+        if !any_spelling(piece.as_bytes(), has_placeholder) {
+            pieces.push(Zeroizing::new(piece.to_string()));
+            continue;
+        }
+        let (raw_name, raw_value) = piece.split_once('=').unwrap_or((piece, ""));
+        let Some((name, value)) = url::form_urlencoded::parse(piece.as_bytes()).next() else {
+            pieces.push(Zeroizing::new(piece.to_string()));
+            continue;
+        };
+        refuse_any_placeholder(name.as_bytes(), secrets)?;
+        let placed = secrets.iter().find(|s| {
+            *s.placeholder == *value && matches!(&s.form, SecretForm::Query(q) if **q == *name)
+        });
+        let Some(secret) = placed else {
+            refuse_any_placeholder(value.as_bytes(), secrets)?;
+            pieces.push(Zeroizing::new(piece.to_string()));
+            continue;
+        };
+
+        // Refuse duplicate query parameters with the same name so a guest
+        // cannot splice guest-chosen text alongside the secret via HTTP
+        // parameter pollution.
+        let param_occurrences = query
+            .split('&')
+            .filter(|candidate| {
+                url::form_urlencoded::parse(candidate.as_bytes())
+                    .next()
+                    .is_some_and(|(candidate_name, _)| *candidate_name == *name)
+            })
+            .count();
+        if param_occurrences > 1 {
+            return Err(secret.refuse(CredentialError::Misplaced));
+        }
+
+        secret.check(request).map_err(|e| secret.refuse(e))?;
+        let value = secret.value()?;
+        let value = std::str::from_utf8(&value)
+            .map_err(|_| secret.refuse(CredentialError::InvalidValue))?;
+        let encoded = Zeroizing::new(
+            url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>(),
+        );
+        done.note_value(secret, value.as_bytes());
+        done.note(secret, encoded.as_bytes(), raw_value.as_bytes());
+        pieces.push(Zeroizing::new(format!("{raw_name}={}", encoded.as_str())));
+        changed = true;
+    }
+
+    if !changed {
+        return Ok(None);
+    }
+    let path_and_query = Zeroizing::new(format!("{}?{}", uri.path(), join(&pieces).as_str()));
+    let mut builder = hyper::Uri::builder().path_and_query(path_and_query.as_str());
+    if let Some(scheme) = uri.scheme() {
+        builder = builder.scheme(scheme.clone());
+    }
+    if let Some(authority) = uri.authority() {
+        builder = builder.authority(authority.clone());
+    }
+    builder
+        .build()
+        .map(Some)
+        .map_err(|_| CredentialError::InvalidValue.into())
+}
+
+/// How a header holds a placeholder when it holds one in a substitutable
+/// place.
+enum Placed {
+    Bearer,
+    Basic { user: Zeroizing<Vec<u8>> },
+    Whole,
+}
+
+/// The secret whose placeholder is the whole credential in this header, and
+/// how. `None` if no secret's form puts its placeholder here.
+fn placed_in<'s>(
+    name: &HeaderName,
+    value: &HeaderValue,
+    secrets: &'s [EgressSecret],
+) -> Option<(&'s EgressSecret, Placed)> {
+    let bytes = value.as_bytes();
+    let find = |token: &[u8], form: &dyn Fn(&SecretForm) -> bool| {
+        secrets
+            .iter()
+            .find(|s| s.placeholder.as_bytes() == token && form(&s.form))
+    };
+    if let Some(secret) = find(
+        bytes,
+        &|form| matches!(form, SecretForm::Header(h) if h == name),
+    ) {
+        return Some((secret, Placed::Whole));
+    }
+    if name != header::AUTHORIZATION {
+        return None;
+    }
+    if let Some(token) = bearer_token(bytes) {
+        return find(token, &|form| *form == SecretForm::Bearer).map(|s| (s, Placed::Bearer));
+    }
+    let decoded = basic_credentials(name, value)?;
+    let colon = decoded.iter().position(|b| *b == b':')?;
+    let (user, password) = decoded.split_at(colon);
+    let password = password.get(1..).unwrap_or_default();
+    let secret = find(password, &|form| *form == SecretForm::BasicPassword)?;
+    Some((
+        secret,
+        Placed::Basic {
+            user: Zeroizing::new(user.to_vec()),
+        },
+    ))
+}
+
+fn substitute_headers<B>(
+    request: &hyper::Request<B>,
+    secrets: &[EgressSecret],
+    done: &mut Substituted,
+) -> Result<Vec<(usize, HeaderValue)>, Refused> {
+    let mut rewrites = Vec::new();
+    for (index, (name, value)) in request.headers().iter().enumerate() {
+        if !placeholder_in_header(name, value) {
+            continue;
+        }
+        let Some((secret, placed)) = placed_in(name, value, secrets) else {
+            refuse_any_placeholder(value.as_bytes(), secrets)?;
+            if let Some(decoded) = &basic_credentials(name, value) {
+                refuse_any_placeholder(decoded, secrets)?;
+            }
+            continue;
+        };
+        // Refuse duplicate occurrences of any header carrying a secret so
+        // proxies or servers cannot join guest-chosen values with the secret.
+        if request.headers().get_all(name).iter().count() > 1 {
+            return Err(secret.refuse(CredentialError::Misplaced));
+        }
+        if let Placed::Basic { user } = &placed {
+            refuse_any_placeholder(user, secrets)?;
+        }
+        secret.check(request).map_err(|e| secret.refuse(e))?;
+        let current = secret.value()?;
+        done.note_value(secret, &current);
+        let bytes = match &placed {
+            Placed::Whole => current,
+            Placed::Bearer => {
+                let mut out = Zeroizing::new(b"Bearer ".to_vec());
+                out.extend_from_slice(&current);
+                out
+            }
+            Placed::Basic { user } => {
+                let mut credential = Zeroizing::new(user.to_vec());
+                credential.push(b':');
+                credential.extend_from_slice(&current);
+                let encoded = Zeroizing::new(STANDARD.encode(&*credential));
+                let mut original = user.to_vec();
+                original.push(b':');
+                original.extend_from_slice(secret.placeholder.as_bytes());
+                done.note(
+                    secret,
+                    encoded.as_bytes(),
+                    STANDARD.encode(original).as_bytes(),
+                );
+                Zeroizing::new(format!("Basic {}", encoded.as_str()).into_bytes())
+            }
+        };
+        let mut value = HeaderValue::from_bytes(&bytes)
+            .map_err(|_| secret.refuse(CredentialError::InvalidValue))?;
+        value.set_sensitive(true);
+        rewrites.push((index, value));
+    }
+    Ok(rewrites)
+}
+
+/// The token of a `Bearer` credential.
+fn bearer_token(value: &[u8]) -> Option<&[u8]> {
+    let (scheme, token) = value.split_at_checked(7)?;
+    scheme.eq_ignore_ascii_case(b"bearer ").then_some(token)
+}
+
+/// Refuse if `text` holds any placeholder in any spelling: misplaced if the
+/// caller holds it, unknown if not.
+fn refuse_any_placeholder(text: &[u8], secrets: &[EgressSecret]) -> Result<(), Refused> {
+    try_each_spelling(text, |text| {
+        if let Some(secret) = secrets.iter().find(|s| s.found_in(text)) {
+            return Err(secret.refuse(CredentialError::Misplaced));
+        }
+        if has_placeholder(text) {
+            return Err(CredentialError::Unknown.into());
+        }
+        Ok(())
+    })
+}
+
+/// Whether `text` holds the marker followed by enough random characters to be
+/// a placeholder.
+fn has_placeholder(text: &[u8]) -> bool {
+    let marker = PLACEHOLDER_MARKER.as_bytes();
+    let mut rest = text;
+    while let Some(at) = rest.windows(marker.len()).position(|w| w == marker) {
+        rest = rest.get(at + marker.len()..).unwrap_or_default();
+        let random = rest
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        if random >= MIN_RANDOM {
+            return true;
+        }
+    }
+    false
+}
+
+fn join(pieces: &[Zeroizing<String>]) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::new());
+    for (i, piece) in pieces.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        out.push_str(piece);
+    }
+    out
+}
+
+/// Decodes `Basic` payloads with or without padding, and with stray low bits,
+/// so a placeholder cannot hide in a non-canonical encoding.
+const LENIENT_BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true),
+);
+
+/// How many times a value is percent-decoded when looking for a placeholder or
+/// a secret, so one escaped two or three times over is still found.
+const DECODE_ROUNDS: usize = 3;
+
+/// Run `f` on `text` and on each reading a server might decode it to:
+/// percent-decoded up to [`DECODE_ROUNDS`] times, with `+` read as a space and
+/// as itself. Stops at the first error. Never used to rewrite a request.
+fn try_each_spelling<E>(text: &[u8], mut f: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+    f(text)?;
+    if !text.iter().any(|b| *b == b'%' || *b == b'+') {
+        return Ok(());
+    }
+    let mut seen = vec![Zeroizing::new(text.to_vec())];
+    let mut round = 0..seen.len();
+    for _ in 0..DECODE_ROUNDS {
+        let end = seen.len();
+        for i in round {
+            for plus_as_space in [true, false] {
+                let Some(current) = seen.get(i) else {
+                    continue;
+                };
+                let decoded = Zeroizing::new(percent_decode(current, plus_as_space).into_owned());
+                if seen.iter().any(|s| **s == *decoded) {
+                    continue;
+                }
+                f(&decoded)?;
+                seen.push(decoded);
+            }
+        }
+        round = end..seen.len();
+    }
+    Ok(())
+}
+
+fn any_spelling(text: &[u8], mut found: impl FnMut(&[u8]) -> bool) -> bool {
+    try_each_spelling(text, |t| if found(t) { Err(()) } else { Ok(()) }).is_err()
+}
+
+/// `text` with `%XX` escapes decoded, and `+` read as a space if
+/// `plus_as_space`.
+fn percent_decode(text: &[u8], plus_as_space: bool) -> std::borrow::Cow<'_, [u8]> {
+    if !text
+        .iter()
+        .any(|b| *b == b'%' || (plus_as_space && *b == b'+'))
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let hex = |b: u8| {
+        char::from(b)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(&b) = text.get(i) {
+        let escaped = (b == b'%')
+            .then(|| Some(hex(*text.get(i + 1)?)? << 4 | hex(*text.get(i + 2)?)?))
+            .flatten();
+        match (b, escaped) {
+            (_, Some(decoded)) => {
+                out.push(decoded);
+                i += 3;
+            }
+            (b'+', None) if plus_as_space => {
+                out.push(b' ');
+                i += 1;
+            }
+            (b, None) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// The scheme-stripped, decoded payload of a `Basic` credential.
+fn basic_credentials(name: &HeaderName, value: &HeaderValue) -> Option<Zeroizing<Vec<u8>>> {
+    if name != header::AUTHORIZATION && name != header::PROXY_AUTHORIZATION {
+        return None;
+    }
+    decode_basic(value.as_bytes())
+}
+
+fn decode_basic(value: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let [scheme @ .., separator] = value.get(..6)? else {
+        return None;
+    };
+    if !scheme.eq_ignore_ascii_case(b"basic") || !separator.is_ascii_whitespace() {
+        return None;
+    }
+    decode_basic_payload(value.get(6..)?.trim_ascii())
+}
+
+fn decode_basic_payload(encoded: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    LENIENT_BASE64.decode(encoded).ok().map(Zeroizing::new)
+}
+
+/// Response metadata can put a Basic credential inside a larger header value.
+fn contains_basic_credential(value: &[u8], contains_secret: impl Fn(&[u8]) -> bool) -> bool {
+    value.windows(6).enumerate().any(|(offset, prefix)| {
+        let [scheme @ .., separator] = prefix else {
+            return false;
+        };
+        if !scheme.eq_ignore_ascii_case(b"basic") || !separator.is_ascii_whitespace() {
+            return false;
+        }
+        let Some(payload) = value.get(offset + prefix.len()..) else {
+            return false;
+        };
+        let payload = payload.trim_ascii_start();
+        let end = payload
+            .iter()
+            .position(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'+' | b'/' | b'='))
+            .unwrap_or(payload.len());
+        payload
+            .get(..end)
+            .and_then(decode_basic_payload)
+            .is_some_and(|decoded| contains_secret(&decoded))
+    })
+}
+
+pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn replace(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
+    if needle.is_empty() {
+        return haystack.to_vec();
+    }
+    let mut out = Vec::with_capacity(haystack.len() + with.len());
+    let mut rest = haystack;
+    while let Some(at) = rest.windows(needle.len()).position(|w| w == needle) {
+        let Some((before, after)) = rest.split_at_checked(at) else {
+            break;
+        };
+        out.extend_from_slice(before);
+        out.extend_from_slice(with);
+        rest = after.get(needle.len()..).unwrap_or_default();
+    }
+    out.extend_from_slice(rest);
+    out
+}

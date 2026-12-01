@@ -959,6 +959,12 @@ impl PooledClient {
 /// `workload_id` is the host-assigned identifier described on
 /// [`WorkloadClients::client`], never guest-controlled, which is what makes
 /// it safe to key an identity on.
+///
+/// When [`Self::config_for`] returns a different `Arc` than
+/// [`Self::host_config`], [`WorkloadClients`] keeps separate transports for
+/// ordinary and secret-carrying requests and disables idle connection pooling
+/// on both so idle sockets in one transport cannot starve the other under
+/// their shared connection quota.
 pub trait ClientTlsConfigResolver: Send + Sync + 'static {
     /// The configuration `workload_id`'s connections use.
     fn config_for(&self, workload_id: &str) -> Arc<rustls::ClientConfig>;
@@ -1127,7 +1133,11 @@ impl WorkloadClients {
     /// per workload, so each can present its own client identity.
     ///
     /// Otherwise identical to [`Self::with_quotas`], which is this with a
-    /// resolver that answers every workload the same way.
+    /// resolver that answers every workload the same way. For any workload
+    /// whose resolved configuration differs from
+    /// [`ClientTlsConfigResolver::host_config`], idle connection pooling is
+    /// disabled on both its regular and secret-carrying transports so neither
+    /// can pin connection quota slots away from the other.
     pub fn with_tls_config_resolver(
         tls: Arc<dyn ClientTlsConfigResolver>,
         quotas: Arc<crate::host::quota::QuotaRegistry>,

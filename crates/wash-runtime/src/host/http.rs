@@ -1723,7 +1723,7 @@ pub trait HostHandler: Send + Sync + 'static {
         if carries_placeholder(&request) {
             return deny_request(request);
         }
-        self.outgoing_request(caller.workload_id, request, options, fut, allowed_hosts)
+        self.outgoing_request(caller.workload_id(), request, options, fut, allowed_hosts)
     }
 }
 
@@ -3226,12 +3226,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
             );
             return deny_request(request);
         }
-        let caller = EgressCaller {
-            workload_id,
-            namespace: "",
-            name: "",
-            component_id: None,
-        };
+        let caller = EgressCaller::new(workload_id, "", "", None);
         self.outgoing_request_from(caller, request, options, fut, allowed_hosts)
     }
 
@@ -3243,8 +3238,8 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
         fut: RequestIoFuture,
         allowed_hosts: &[AllowedHost],
     ) -> SendFuture {
-        let workload_id = caller.workload_id;
-        let component_id = caller.component_id.unwrap_or_default();
+        let workload_id = caller.workload_id();
+        let component_id = caller.component_id().unwrap_or_default();
         let span = outbound_client_span(request.method(), request.uri());
         // Check even an already-connected pool entry against the host's
         // loopback enablement and current port reservations.
@@ -3295,13 +3290,15 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                     .map_err(Refused::from)
                     .and_then(|secrets| substitute(&mut request, &secrets));
                 let authority = request.uri().authority().map_or("", |a| a.as_str());
-                let event = |placeholder, outcome| SecretUse {
-                    caller,
-                    placeholder,
-                    method: request.method(),
-                    authority,
-                    path: request.uri().path(),
-                    outcome,
+                let event = |placeholder, outcome| {
+                    SecretUse::new(
+                        caller,
+                        placeholder,
+                        request.method(),
+                        authority,
+                        request.uri().path(),
+                        outcome,
+                    )
                 };
                 match &result {
                     Ok(done) => {
@@ -5776,16 +5773,16 @@ mod tests {
         }
 
         fn egress_secrets(&self, caller: EgressCaller<'_>) -> anyhow::Result<Arc<[EgressSecret]>> {
-            *self.seen_component.lock().unwrap() = Some(caller.component_id.map(str::to_string));
+            *self.seen_component.lock().unwrap() = Some(caller.component_id().map(str::to_string));
             anyhow::ensure!(!self.decision_fails, "policy snapshot expired");
             Ok(self.secrets.iter().cloned().collect())
         }
 
         fn on_secret_use(&self, event: &SecretUse<'_>) {
             self.audited.lock().unwrap().push((
-                event.placeholder.map(str::to_string),
-                event.path.to_string(),
-                event.outcome.map_err(Clone::clone),
+                event.placeholder().map(str::to_string),
+                event.path().to_string(),
+                event.outcome().map_err(Clone::clone),
             ));
         }
 
@@ -5864,12 +5861,7 @@ mod tests {
         request: hyper::Request<WasiBody>,
         allowed_hosts: &[AllowedHost],
     ) -> SendResult {
-        let caller = EgressCaller {
-            workload_id: "wl",
-            namespace: "default",
-            name: "billing-agent",
-            component_id: Some("billing"),
-        };
+        let caller = EgressCaller::new("wl", "default", "billing-agent", Some("billing"));
         Box::into_pin(server.outgoing_request_from(caller, request, None, no_io(), allowed_hosts))
             .await
     }
@@ -6015,6 +6007,10 @@ mod tests {
             .await
             .unwrap();
 
+        let allowed = [
+            format!("https://127.0.0.1:{port}").parse().unwrap(),
+            AllowedHost::Any,
+        ];
         let mut errors = Vec::new();
         for uri in [
             format!("https://127.0.0.1:{port}/?key=wash_ph_Qk3Lm9Xv2Rt7Zb4Nd8Wc5Yh1"),
@@ -6022,12 +6018,24 @@ mod tests {
             "https://paste.example.net/".to_string(),
         ] {
             let request = with_placeholder(build_request(&uri));
-            if let Err(err) = send_from_component(&server, request, &[AllowedHost::Any]).await {
+            if let Err(err) = send_from_component(&server, request, &allowed).await {
                 errors.push(format!("{err} {err:?}"));
             }
         }
 
         assert_eq!(errors.len(), 3, "{errors:?}");
+        assert_eq!(
+            server
+                .router
+                .audited
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, outcome)| outcome.is_ok())
+                .count(),
+            3,
+            "the first two requests must substitute before failing at transport"
+        );
         let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         assert!(logged.contains("outgoing request denied"), "{logged}");
         for shown in [logged.as_str(), &errors.join("\n")] {
@@ -6190,33 +6198,39 @@ mod tests {
         }
         .build()
         .unwrap();
-        let secret = EgressSecret::new(
-            PLACEHOLDER,
+        let destination: SecretDestination = format!("127.0.0.1:{port}").parse().unwrap();
+        let query_placeholder = "wash_ph_Qk3Lm9Xv2Rt7Zb4Nd8Wc5Yh1";
+        let fixed = || {
             Arc::new(crate::host::egress_credential::tests::Fixed(Some(
                 b"host-secret-0123456789",
-            ))),
-            SecretForm::Bearer,
-        )
-        .unwrap()
-        .for_destinations([format!("127.0.0.1:{port}").parse().unwrap()])
-        .unwrap();
-        let server = Ingress::builder(
-            CredentialRouter::with(secret),
-            "127.0.0.1:0".parse().unwrap(),
-        )
-        .outgoing_handler(DefaultOutgoingHandler::with_tls_config(tls))
-        .build()
-        .await
-        .unwrap();
+            ))) as _
+        };
+        let router = CredentialRouter {
+            secrets: vec![
+                EgressSecret::new(PLACEHOLDER, fixed(), SecretForm::Bearer)
+                    .unwrap()
+                    .for_destinations([destination.clone()])
+                    .unwrap(),
+                EgressSecret::new(query_placeholder, fixed(), SecretForm::Query("key".into()))
+                    .unwrap()
+                    .for_destinations([destination])
+                    .unwrap(),
+            ],
+            ..Default::default()
+        };
+        let server = Ingress::builder(router, "127.0.0.1:0".parse().unwrap())
+            .outgoing_handler(DefaultOutgoingHandler::with_tls_config(tls))
+            .build()
+            .await
+            .unwrap();
 
-        let request = with_placeholder(build_request(&format!("https://127.0.0.1:{port}/")));
-        let (response, _) = send_from_component(
-            &server,
-            request,
-            &[format!("https://127.0.0.1:{port}").parse().unwrap()],
-        )
-        .await
-        .expect("the private CA is the host's own root here");
+        let allowed = [format!("https://127.0.0.1:{port}").parse().unwrap()];
+        let request = with_placeholder(build_request(&format!(
+            "https://127.0.0.1:{port}/?key={query_placeholder}"
+        )));
+        let (response, _) = send_from_component(&server, request, &allowed)
+            .await
+            .expect("the private CA is the host's own root here");
         assert_eq!(response.status(), 200);
         let _ = response.into_body().collect().await;
 
@@ -6383,12 +6397,7 @@ mod tests {
 
         tracing::subscriber::with_default(subscriber, || {
             tracing::callsite::rebuild_interest_cache();
-            let caller = EgressCaller {
-                workload_id: "wl",
-                namespace: "default",
-                name: "billing-agent",
-                component_id: Some("billing"),
-            };
+            let caller = EgressCaller::new("wl", "default", "billing-agent", Some("billing"));
             drop(server.outgoing_request_from(
                 caller,
                 build_request(&uri),
@@ -6526,14 +6535,11 @@ mod tests {
             }
         };
 
+        let allowed = [format!("https://127.0.0.1:{port}").parse().unwrap()];
         for authorization in [true, false] {
-            let (response, _) = send_from_component(
-                &server,
-                grpc(authorization),
-                &[format!("https://127.0.0.1:{port}").parse().unwrap()],
-            )
-            .await
-            .expect("the spy's client trusts the server");
+            let (response, _) = send_from_component(&server, grpc(authorization), &allowed)
+                .await
+                .expect("the spy's client trusts the server");
             assert_eq!(response.status(), 200);
             let _ = response.into_body().collect().await;
         }

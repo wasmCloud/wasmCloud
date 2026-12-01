@@ -746,13 +746,12 @@ impl WasiHttpHooks for CtxHttpHooks {
         }
         match self.host.handler() {
             Ok(handler) => handler.outgoing_request_from(
-                crate::host::egress_credential::EgressCaller {
-                    workload_id: &self.workload_id,
-                    namespace: &self.workload_namespace,
-                    name: &self.workload_name,
-                    component_id: Some(&*self.component_id)
-                        .filter(|id| self.caller_attested && !id.is_empty()),
-                },
+                crate::host::egress_credential::EgressCaller::new(
+                    &self.workload_id,
+                    &self.workload_namespace,
+                    &self.workload_name,
+                    Some(&*self.component_id).filter(|id| self.caller_attested && !id.is_empty()),
+                ),
                 request,
                 options,
                 fut,

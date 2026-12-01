@@ -15,7 +15,8 @@ use wash_runtime::{
         HostApi, HostBuilder,
         allowed_hosts::AllowedHost,
         egress_credential::{
-            CredentialError, EgressCaller, EgressCredentialSource, EgressSecret, SecretForm,
+            CredentialError, EgressCaller, EgressCredentialSource, EgressSecret, SecretBytes,
+            SecretForm,
         },
         http::{
             DynamicRouter, Ingress, IngressRoute, OutgoingHandler, RequestIoFuture, RouteError,
@@ -26,7 +27,6 @@ use wash_runtime::{
     types::{Component, LocalResources, Workload, WorkloadStartRequest},
     wit::WitInterface,
 };
-use zeroize::Zeroizing;
 
 const HTTP_ALLOWED_HOSTS_WASM: &[u8] = include_bytes!("wasm/http_allowed_hosts.wasm");
 
@@ -78,8 +78,8 @@ impl OutgoingHandler for RecordingOutgoing {
 struct Fixed;
 
 impl EgressCredentialSource for Fixed {
-    fn current(&self) -> Result<Zeroizing<Vec<u8>>, CredentialError> {
-        Ok(Zeroizing::new(b"host-secret-0123456789".to_vec()))
+    fn current(&self) -> Result<SecretBytes, CredentialError> {
+        Ok(SecretBytes::new(b"host-secret-0123456789"))
     }
 }
 
@@ -132,9 +132,9 @@ impl Router for CredentialingRouter {
         self.callers
             .lock()
             .unwrap()
-            .push(caller.component_id.map(str::to_string));
+            .push(caller.component_id().map(str::to_string));
         anyhow::ensure!(
-            (caller.namespace, caller.name) == ("test", "http-egress-credential"),
+            (caller.namespace(), caller.name()) == ("test", "http-egress-credential"),
             "egress names its workload: {caller:?}"
         );
         let secret = EgressSecret::new(PLACEHOLDER, Arc::new(Fixed), SecretForm::Bearer)?
