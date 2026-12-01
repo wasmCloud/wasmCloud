@@ -56,7 +56,6 @@ impl Substituted {
     pub(crate) fn presented(presented: &[&[u8]], redacted: &[u8]) -> Self {
         let mut done = Self::default();
         for value in presented.iter().filter(|v| !v.is_empty()) {
-            done.values.push(Zeroizing::new(value.to_vec()));
             done.sent
                 .push((Zeroizing::new(value.to_vec()), redacted.to_vec()));
         }
