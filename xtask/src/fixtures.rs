@@ -73,6 +73,8 @@ pub(crate) const P3_FIXTURES: &[&str] = &[
     "keyvalue-default-p3",
     "broker-client-p3",
     "broker-slow-p3",
+    "http-broker-caller",
+    "http-broker-plugin",
     "postgres-stream-p3",
     "svc-counter",
     "svc-http-proxy",

@@ -15,6 +15,8 @@
 //! `resource` handle relocates as a cross-store **proxy** for host component
 //! plugins (see [`resource_bridge`]): the plugin store keeps the real resource,
 //! the caller holds an opaque proxy, and method calls and drops route back.
+//! Owned WASIp3 HTTP requests and responses instead move through the HTTP
+//! transport representation, keeping their bodies streaming between stores.
 //!
 //! `error-context` is rejected here, and cannot be relocated with wasmtime's
 //! current public API: its `Val` carries a store-scoped table index (a `rep`
@@ -45,6 +47,8 @@ pub enum Relocated {
     /// A `future<T>`, carried the same way as a stream — a closure that builds
     /// the destination future from the paired receiver.
     Future(ValFactory),
+    /// A host-owned HTTP resource rebuilt in the destination store.
+    Http(ValFactory),
     /// A `resource` handle, carried as a `proxy_id` into the plugin store's
     /// [`resource_bridge::ResourceRegistry`]. `owned` records whether it crossed
     /// as `own` (ownership transferred) or `borrow` (lent for the call).
@@ -197,6 +201,9 @@ fn extract_resource(
     any: ResourceAny,
     owned: bool,
 ) -> wasmtime::Result<Relocated> {
+    if let Some(factory) = super::http_resource::extract(store.as_context_mut(), any, owned)? {
+        return Ok(Relocated::Http(factory));
+    }
     if any.ty() == resource_bridge::proxy_resource_type() {
         let res = any.try_into_resource::<ProxyResource>(store.as_context_mut())?;
         let proxy_id = if owned {
@@ -389,7 +396,9 @@ pub fn extract(
 pub fn inject(mut store: StoreContextMut<SharedCtx>, r: Relocated) -> wasmtime::Result<Val> {
     match r {
         Relocated::Val(v) => Ok(v),
-        Relocated::Stream(factory) | Relocated::Future(factory) => factory(store),
+        Relocated::Stream(factory) | Relocated::Future(factory) | Relocated::Http(factory) => {
+            factory(store)
+        }
         Relocated::Resource { proxy_id, owned } => inject_resource(store, proxy_id, owned),
         Relocated::List(rs) => {
             let mut out = Vec::with_capacity(rs.len());

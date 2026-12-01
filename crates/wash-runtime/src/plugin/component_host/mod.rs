@@ -82,7 +82,8 @@ use tracing::{debug, error, warn};
 use wasmtime::AsContextMut;
 use wasmtime::component::types::Type;
 use wasmtime::component::{
-    Accessor, Component, GuestTaskId, InstancePre, Linker, Resource, Val, types::ComponentItem,
+    Accessor, Component, GuestTaskId, InstancePre, Linker, LinkerInstance, Resource, Val,
+    types::ComponentItem,
 };
 use wasmtime::{Store, StoreContextMut};
 
@@ -307,6 +308,7 @@ pub struct ComponentHostPlugin {
     runtime: PluginRuntime,
     egress_policy: crate::plugin::PluginEgressPolicy,
     world: WitWorld,
+    wasi_overrides: WitWorld,
     exports: Arc<Vec<ExportedInterface>>,
     /// Every exported function, flattened, for the TriggerService to resolve up front.
     capability_funcs: Vec<CapabilityFunc>,
@@ -531,6 +533,7 @@ impl ComponentHostPlugin {
             },
             egress_policy,
             world,
+            wasi_overrides: WitWorld::default(),
             exports: Arc::new(exports),
             capability_funcs,
             lifecycle: lifecycle.map(Arc::new),
@@ -539,6 +542,37 @@ impl ComponentHostPlugin {
             state,
             _port_reservations: port_reservations,
         })
+    }
+
+    /// Declare the host-linked WASI interfaces this component overrides.
+    ///
+    /// Every declaration must name one supported, versioned WASI interface
+    /// exported by this component as async functions, without redefining its
+    /// resource types. Workloads opt in through a matching
+    /// `host_interfaces` entry. Calls run in the plugin's separate store.
+    pub fn with_wasi_overrides(mut self, overrides: WitWorld) -> anyhow::Result<Self> {
+        for interface in &overrides.imports {
+            anyhow::ensure!(
+                interface.is_host_builtin()
+                    && interface.version.is_some()
+                    && interface.interfaces.len() == 1
+                    && self.exports.iter().any(|export| {
+                        export.wit.contains(interface)
+                            && !export.funcs.is_empty()
+                            && export.funcs.iter().all(|function| function.is_async)
+                    }),
+                "host component plugin '{}' cannot override {interface}: name one supported, \
+                 versioned host-linked WASI interface the component exports as async functions \
+                 without redefining resources",
+                self.id
+            );
+        }
+        anyhow::ensure!(
+            overrides.exports.is_empty(),
+            "WASI overrides must be imports"
+        );
+        self.wasi_overrides = overrides;
+        Ok(self)
     }
 
     /// Override the number of supervised driver restarts before the plugin is
@@ -628,7 +662,6 @@ impl ComponentHostPlugin {
             );
         }
 
-        let linker = item.linker()?;
         for exported in self.exports.iter() {
             // Shared value types carry no callable capability or resource.
             // WIT imports them plainly even when every operation is labeled.
@@ -697,12 +730,25 @@ impl ComponentHostPlugin {
                     ),
                 }
                 .map(Arc::<str>::from);
-                add_capabilities_to_linker(
-                    linker,
+                let instance_name = label.as_deref().unwrap_or(&exported.name);
+                let is_override = label.is_none()
+                    && self
+                        .wasi_overrides
+                        .imports
+                        .iter()
+                        .any(|overridden| exported.wit.contains(overridden));
+                let instance = if is_override {
+                    item.wasi_override_instance(&exported.name)?
+                } else {
+                    item.linker()?.instance(instance_name)?
+                };
+                add_capabilities_to_instance(
+                    instance,
                     &self.state,
                     exported,
-                    label.as_deref(),
+                    instance_name,
                     binding.clone(),
+                    !is_override,
                 )?;
                 debug!(
                     id = self.id,
@@ -828,6 +874,10 @@ impl HostPlugin for ComponentHostPlugin {
 
     fn world(&self) -> WitWorld {
         self.world.clone()
+    }
+
+    fn wasi_overrides(&self) -> WitWorld {
+        self.wasi_overrides.clone()
     }
 
     fn configure_egress_policy(
@@ -1476,13 +1526,21 @@ async fn build_plugin_linker(
                     .any(|i| imported.wit.interfaces.contains(i))
         });
         if let Some(own) = own {
-            add_capabilities_to_linker(&mut linker, state, own, imported.wit.name.as_deref(), None)
-                .with_context(|| {
-                    format!(
-                        "failed to wire self-import {} on plugin '{id}'",
-                        imported.name
-                    )
-                })?;
+            let instance_name = imported.wit.name.as_deref().unwrap_or(&own.name);
+            add_capabilities_to_instance(
+                linker.instance(instance_name)?,
+                state,
+                own,
+                instance_name,
+                None,
+                true,
+            )
+            .with_context(|| {
+                format!(
+                    "failed to wire self-import {} on plugin '{id}'",
+                    imported.name
+                )
+            })?;
             linked.insert(Arc::clone(&imported.name));
         }
     }
@@ -1816,7 +1874,7 @@ fn install_host_cancel(
     Ok(())
 }
 
-/// Add this plugin's capability for `iface` to `linker` — the cross-store
+/// Add this plugin's capability for `iface` to a linker instance — the cross-store
 /// counterpart of a Rust `HostPlugin`'s `add_to_linker`. Where `add_to_linker`
 /// installs host functions that run in the caller's own store, these
 /// `func_new_concurrent` shims route each call across the store boundary to the
@@ -1824,28 +1882,24 @@ fn install_host_cancel(
 /// workload's linker ([`ComponentHostPlugin::on_workload_item_bind`]) and on the
 /// plugin's own linker for self-imports ([`build_plugin_linker`]).
 ///
-/// `label` is the `(implements ..)` name the caller imports the interface
-/// under, if any: the component model names such an import by its label, so
-/// that is the linker instance defined, and `iface.name` otherwise. `binding`
+/// `instance_name` is the label or interface name used for diagnostics. `binding`
 /// rides along on every routed call for `wasmcloud:host/identity#get-binding-name`.
 /// The plugin's own instance is always addressed by `iface.name`.
-fn add_capabilities_to_linker(
-    linker: &mut Linker<SharedCtx>,
+fn add_capabilities_to_instance(
+    mut linker_instance: LinkerInstance<'_, SharedCtx>,
     state: &Arc<ComponentHostPluginState>,
     iface: &ExportedInterface,
-    label: Option<&str>,
+    instance_name: &str,
     binding: Option<Arc<str>>,
+    proxy_resources: bool,
 ) -> anyhow::Result<()> {
-    let instance_name = label.unwrap_or(&iface.name);
-    let mut linker_instance = linker
-        .instance(instance_name)
-        .map_err(|e| e.context(format!("failed to open linker instance {instance_name}")))?;
-
     // Register each resource the interface defines as a cross-store proxy. A
     // caller holds an opaque proxy; dropping it here routes a drop of the real
     // resource back to the plugin store. (Methods/constructors/statics are
     // ordinary functions, installed below.)
-    for resource in &iface.resources {
+    // A WASI override keeps native resource types. Its exported aliases (for
+    // example HTTP request/response) must not be replaced by proxy types.
+    for resource in iface.resources.iter().filter(|_| proxy_resources) {
         let state = Arc::clone(state);
         linker_instance
             .resource_concurrent(

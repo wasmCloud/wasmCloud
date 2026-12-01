@@ -47,6 +47,8 @@ members = [
     "http-handler-p3",
     "broker-client-p3",
     "broker-slow-p3",
+    "http-broker-caller",
+    "http-broker-plugin",
     "http-local-caller-p3",
     "http-memory-grow",
     "http-ip-name-lookup-p3",
