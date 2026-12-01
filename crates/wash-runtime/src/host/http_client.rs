@@ -40,6 +40,9 @@
 //! mappings and serve the gRPC egress fast path in `host::http`, which manages
 //! its own HTTP/2 connections rather than going through the pool.
 
+mod grpc_pool;
+
+use grpc_pool::{ActivePools, GrpcPool, StreamingBody};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -782,7 +785,7 @@ pub struct PooledClient {
 struct PooledClientInner {
     tls: Arc<rustls::ClientConfig>,
     client: PoolClient,
-    grpc: PoolClient,
+    grpc: GrpcPool,
 }
 
 impl PooledClient {
@@ -847,7 +850,11 @@ impl PooledClient {
         // between components; widening either pool beyond one workload would
         // break that, whatever the protocol.
         let client = pool().build(connector(Alpn::Http1));
-        let grpc = pool().http2_only(true).build(connector(Alpn::H2));
+        let grpc = if idle_per_authority == 0 {
+            GrpcPool::Active(ActivePools::new(connector(Alpn::H2)))
+        } else {
+            GrpcPool::Persistent(Arc::new(pool().http2_only(true).build(connector(Alpn::H2))))
+        };
         Self {
             inner: Arc::new(PooledClientInner { tls, client, grpc }),
         }
@@ -892,10 +899,25 @@ impl PooledClient {
         options: Option<RequestOptions>,
     ) -> SendResult {
         let (parts, body) = request.into_parts();
+        let pool = match &self.inner.grpc {
+            GrpcPool::Persistent(pool) => pool.clone(),
+            GrpcPool::Active(pools) => pools.for_uri(&parts.uri)?,
+        };
+        let streaming = matches!(&self.inner.grpc, GrpcPool::Active(_));
+        let body = if streaming {
+            StreamingBody::hold(body, Arc::clone(&pool))
+        } else {
+            body
+        };
         let (body, upload_rx) = UploadProbe::new(body);
         let request = hyper::Request::from_parts(parts, client_body(body));
-        self.send(&self.inner.grpc, request, upload_rx, options)
-            .await
+        let (response, io) = self.send(&pool, request, upload_rx, options).await?;
+        let response = if streaming {
+            response.map(|body| StreamingBody::hold(body, pool))
+        } else {
+            response
+        };
+        Ok((response, io))
     }
 
     async fn send(
@@ -1055,7 +1077,7 @@ impl WorkloadClient {
         // Connections authenticated under different TLS configurations
         // cannot be shared. With one quota for both clients, a retained idle
         // socket would deny capacity to the other client even if it had
-        // no active request. Disable pooling for these transports.
+        // no active request. Retain HTTP/2 pools only during active RPCs.
         bounds.idle_per_authority = 0;
         Self {
             regular: PooledClient::bounded(workload_tls, bounds.clone()),
@@ -3523,6 +3545,33 @@ pub(crate) mod tests {
             &clients.client("shared").inner,
             &clients.client_carrying_secret("shared").inner,
         ));
+    }
+
+    #[tokio::test]
+    async fn overlapping_rpcs_share_one_slot_within_each_tls_identity() {
+        use std::sync::atomic::Ordering;
+
+        let (addr, connections) = spawn_counting_h2c_server().await;
+        let uri = format!("http://{addr}/svc.Test/Call");
+        let clients =
+            WorkloadClients::with_tls_config_resolver(per_workload_resolver(), test_quotas(1, 1));
+        for (expected, client) in [
+            (1, clients.client("a")),
+            (2, clients.client_carrying_secret("a")),
+        ] {
+            let (first, _) = client
+                .send_grpc_request(grpc_request(&uri), test_options())
+                .await
+                .unwrap();
+            // Keep the first response body open while a second stream uses the only slot.
+            let (second, _) = client
+                .send_grpc_request(grpc_request(&uri), test_options())
+                .await
+                .unwrap();
+            assert_eq!(second.into_body().collect().await.unwrap().to_bytes(), "ok");
+            assert_eq!(first.into_body().collect().await.unwrap().to_bytes(), "ok");
+            assert_eq!(connections.load(Ordering::SeqCst), expected);
+        }
     }
 
     #[tokio::test]
