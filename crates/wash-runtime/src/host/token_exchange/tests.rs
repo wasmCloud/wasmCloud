@@ -427,7 +427,7 @@ fn refresh_lands_before_expiry_and_failures_back_off_with_jitter() {
 
 #[tokio::test]
 async fn the_refresh_task_leases_the_token_it_was_issued() {
-    let (uri, _) = endpoint(|_, _| ok("Bearer")).await;
+    let (uri, seen) = endpoint(|_, _| ok("Bearer")).await;
     let exchange = Arc::new(exchange(Grant::TokenExchange, uri));
     assert!(exchange.current().is_err());
     let task = spawn_token_refresh(Arc::clone(&exchange)).unwrap();
@@ -461,6 +461,9 @@ async fn the_refresh_task_leases_the_token_it_was_issued() {
         "a renewal racing the drop stores nothing"
     );
     assert!(spawn_token_refresh(Arc::clone(&exchange)).is_err());
+    let sent = seen.lock().unwrap().len();
+    assert!(exchange.exchange().await.is_err());
+    assert_eq!(seen.lock().unwrap().len(), sent);
 }
 
 /// An SVID source that can be revoked.
@@ -512,6 +515,28 @@ async fn a_revoked_subject_ends_the_refresh_and_closes_the_exchange() {
         exchange.current().is_err(),
         "the exchange is closed for good"
     );
+}
+
+#[tokio::test]
+async fn a_direct_exchange_withholds_the_response_if_the_subject_was_revoked() {
+    let revoked = tokio_util::sync::CancellationToken::new();
+    let subject = Arc::new(Revocable(revoked.clone()));
+    let (uri, seen) = endpoint(move |_, _| {
+        revoked.cancel();
+        ok("Bearer")
+    })
+    .await;
+    let exchange = TokenExchange::new(
+        "https://idp.example/token",
+        Grant::TokenExchange,
+        subject,
+        crate::host::http_client::default_client_tls_config(),
+    )
+    .unwrap()
+    .with_test_endpoint(uri);
+    assert!(exchange.exchange().await.is_err());
+    assert!(exchange.exchange().await.is_err());
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
