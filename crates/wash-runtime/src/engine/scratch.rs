@@ -60,22 +60,44 @@ fn prepare_root(root: &Path) -> anyhow::Result<PathBuf> {
         "scratch root {} must be a directory, not a symlink",
         root.display()
     );
+    #[cfg(unix)]
+    return canonicalize_root(&root, &validate_root(&root)?);
+
+    // On Windows, directory access is governed by the user's inherited ACLs.
+    #[cfg(not(unix))]
+    root.canonicalize()
+        .with_context(|| format!("failed to resolve scratch root {}", root.display()))
+}
+
+/// Preserve the validated directory identity while resolving ancestor symlinks.
+#[cfg(unix)]
+fn canonicalize_root(root: &Path, original: &std::fs::Metadata) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+
     let root = root
         .canonicalize()
         .with_context(|| format!("failed to resolve scratch root {}", root.display()))?;
-    #[cfg(unix)]
-    validate_root(&root)?;
-    // On Windows, directory access is governed by the user's inherited ACLs.
+    let resolved = validate_root(&root)?;
+    anyhow::ensure!(
+        (original.dev(), original.ino()) == (resolved.dev(), resolved.ino()),
+        "scratch root {} changed while resolving it",
+        root.display()
+    );
     Ok(root)
 }
 
 /// An existing root must belong to this user and keep other users out.
 #[cfg(unix)]
-fn validate_root(root: &Path) -> anyhow::Result<()> {
+fn validate_root(root: &Path) -> anyhow::Result<std::fs::Metadata> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let metadata = std::fs::metadata(root)
+    let metadata = std::fs::symlink_metadata(root)
         .with_context(|| format!("failed to inspect scratch root {}", root.display()))?;
+    anyhow::ensure!(
+        metadata.is_dir(),
+        "scratch root {} must be a directory, not a symlink",
+        root.display()
+    );
     let uid = rustix::process::geteuid().as_raw();
     let owner = metadata.uid();
     anyhow::ensure!(
@@ -83,12 +105,13 @@ fn validate_root(root: &Path) -> anyhow::Result<()> {
         "scratch root {} is owned by uid {owner}, expected {uid}",
         root.display()
     );
+    let mode = metadata.mode() & 0o7777;
     anyhow::ensure!(
-        metadata.mode() & 0o077 == 0,
-        "scratch root {} must have private permissions (0700)",
+        mode & 0o077 == 0,
+        "scratch root {} has mode {mode:04o}; must have private permissions (0700)",
         root.display()
     );
-    Ok(())
+    Ok(metadata)
 }
 
 /// `tempfile` directories otherwise inherit the process umask.
@@ -171,8 +194,16 @@ pub(crate) struct ScratchDir {
 }
 
 impl ScratchDir {
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// A new directory for one `emptyDir` volume inside this workload's scratch.
+    pub(crate) fn volume_dir(&self) -> anyhow::Result<PathBuf> {
+        Ok(private_tempdir("volume-", &self.path)
+            .context("failed to create an emptyDir volume")?
+            .keep())
     }
 
     /// Remove the directory now, whoever else holds it (an open handle keeps
@@ -317,11 +348,13 @@ mod tests {
         let root = parent.path().join("new/scratch");
         let scratch = ScratchRoot::open(&root)?;
         let workload = scratch.workload_dir()?;
+        let volume = workload.volume_dir()?;
         for path in [
             parent.path().join("new"),
             root,
             scratch.dir.clone(),
             workload.path().to_path_buf(),
+            volume,
         ] {
             let metadata = std::fs::metadata(path)?;
             assert_eq!(metadata.uid(), rustix::process::geteuid().as_raw());
@@ -340,8 +373,14 @@ mod tests {
         let root = volume.path().join("private/scratch");
         let scratch = ScratchRoot::open(&root)?;
         let workload = scratch.workload_dir()?;
+        let volume_dir = workload.volume_dir()?;
         let gid = std::fs::metadata(volume.path())?.gid();
-        for path in [root, scratch.dir.clone(), workload.path().to_path_buf()] {
+        for path in [
+            root,
+            scratch.dir.clone(),
+            workload.path().to_path_buf(),
+            volume_dir,
+        ] {
             let metadata = std::fs::metadata(path)?;
             assert_eq!(metadata.gid(), gid);
             assert_eq!(metadata.mode() & 0o077, 0);
@@ -365,7 +404,10 @@ mod tests {
 
         for mode in [0o755, 0o770, 0o777] {
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode))?;
-            assert!(ScratchRoot::open(&root).is_err());
+            let error = ScratchRoot::open(&root)
+                .err()
+                .context("a permissive root was accepted")?;
+            assert!(error.to_string().contains(&format!("{mode:04o}")));
             assert_eq!(std::fs::metadata(&root)?.permissions().mode() & 0o777, mode);
             assert_eq!(std::fs::read(&data)?, b"keep");
         }
@@ -373,11 +415,36 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
         let link = parent.path().join("link");
         symlink(&root, &link)?;
+        assert!(validate_root(&link).is_err());
         for path in [link.join("."), link.join(""), link] {
             assert!(ScratchRoot::open(&path).is_err());
             assert!(data.exists());
         }
 
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_replaced_before_canonicalization_is_refused() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let parent = test_root()?;
+        let root = parent.path().join("scratch");
+        let original = private_tempdir("original-", parent.path())?;
+        std::fs::rename(original.path(), &root)?;
+        let metadata = validate_root(&root)?;
+        std::fs::rename(&root, original.path())?;
+
+        let victim = private_tempdir("victim-", parent.path())?;
+        let data = victim.path().join("keep");
+        std::fs::write(&data, b"keep")?;
+        symlink(victim.path(), &root)?;
+        let error = canonicalize_root(&root, &metadata)
+            .err()
+            .context("a replaced root was accepted")?;
+        assert!(error.to_string().contains("changed while resolving"));
+        assert_eq!(std::fs::read(data)?, b"keep");
         Ok(())
     }
 

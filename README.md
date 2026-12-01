@@ -188,9 +188,9 @@ Run `wash --help` or `wash help <command>` for detailed usage.
 Workload `emptyDir` volumes use a private scratch root at `wasmcloud/scratch` under the host user's cache directory.
 Set `wash host --scratch-root <path>` or `WASH_SCRATCH_ROOT` to choose another location.
 On Unix, an existing root must belong to the host user with private permissions (`0700`),
-and its parent directory must be trusted so other users cannot replace it.
-The root itself cannot be a symlink.
+and the root itself cannot be a symlink.
 An unsafe root disables `emptyDir` volumes; the host logs the reason.
+Choose a trusted parent directory that other users cannot modify so the root cannot be replaced.
 Each workload's scratch is removed when it stops, and a restarted host reclaims scratch left by crashed hosts at the same root.
 Scratch left at the previous defaults under the system temporary directory or the wash cache's `scratch` directory must be removed separately after the old hosts stop.
 
