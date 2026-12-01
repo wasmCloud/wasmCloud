@@ -1,5 +1,53 @@
 # Runtime Operator
 
+## Signed workload identity leases
+
+For hosts embedded with workload credentials and a lease verifier, configure the operator with
+`--workload-identity-config=/etc/wasmcloud/identity-leases.json`.
+The configuration and private key are operator-controlled files, such as read-only Secret mounts.
+They are loaded at startup; changing policy or signing keys requires an operator restart.
+The signing key is an Ed25519 private key in PKCS#8 PEM format.
+A relative key path is resolved against the configuration directory.
+
+```json
+{
+  "key_id": "operator-2026-12",
+  "private_key_file": "lease-key.pem",
+  "identities": [
+    {
+      "namespace": "payments",
+      "identity": {
+        "identity_ref": "api",
+        "approved_digests": ["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        "jwt_audiences": ["sts.amazonaws.com"],
+        "ingress_hosts": ["api.example.com"]
+      }
+    }
+  ]
+}
+```
+
+Replace the example digest with the SHA-256 digest of each approved component's uncompressed Wasm bytes.
+An OCI manifest digest is not a component digest.
+Policies use the generated `WorkloadIdentity` JSON field names and may also set `mtls_destinations`.
+A workload's `spec.identityRef.name` selects a policy within its namespace.
+Missing policy refuses placement; the operator never takes approved digests from control-plane messages or workload annotations.
+Kubernetes RBAC and admission policy must restrict who can grant an identity through workload specs.
+Embedded operators can instead set `EmbeddedOperatorConfig.IdentityLeases` with `workloadidentity.NewSigner`.
+
+The operator signs a ten-minute compact JWS for the selected host and workload UID.
+It reserves increasing sequences with optimistic Kubernetes writes before sending starts or renewals,
+and renews running workloads every two minutes, including when healthy polling is configured longer.
+Keep the `runtime.wasmcloud.dev/identity-lease-seq` annotation intact for a workload's lifetime.
+A stopped, deleted or unsynced workload receives no further lease renewal.
+Grant policy is fixed at host bind time; changing approved digests or identity requires a new workload start.
+The issuer receives the authenticated JWS as its scheduling token and must support that format.
+
+Configure matching public keys on the host's `Ed25519LeaseVerifier` before enabling signing.
+Preload old and new public keys during rotation; the operator emits the configured `key_id` in the protected header.
+The shipped `wash` binary does not install workload credentials; this configuration serves embedding hosts that do.
+When signing is disabled, the existing identity-ref forwarding behavior is retained.
+
 ## NATS authentication
 
 The operator and its hosts share one NATS control plane. On a NATS that

@@ -43,12 +43,11 @@ message WorkloadStopResponse {
   WorkloadStatus workload_status = 1;
 }
 
-// Replace a running workload's scheduling lease, so the host keeps asking its
-// issuer for the workload's SVIDs. Refused when the lease is empty, already
-// expired, or expires before the one it replaces, and when identity_ref is not
-// the one the workload started with. Whoever may send WorkloadStart and
-// WorkloadStop to the host may send this; the issuer is what checks the lease
-// itself.
+// Replace a running workload's scheduling lease. Hosts with a lease verifier
+// authenticate the signature and claims before changing any stored state.
+// Renewals must have a higher signed seq and cannot shorten the current lease.
+// Legacy unsigned leases require the host's explicit migration setting when a
+// verifier is configured.
 message WorkloadIdentityRenewRequest {
   string workload_id = 1;
   bytes scheduling_lease = 2;
@@ -57,6 +56,8 @@ message WorkloadIdentityRenewRequest {
   // The WorkloadIdentity.identity_ref the workload started with, so a renewal
   // meant for another identity under the same workload_id is refused.
   string identity_ref = 4;
+  // Same compact JWS format as WorkloadIdentity.signed_lease.
+  bytes signed_lease = 5;
 }
 
 message WorkloadIdentityRenewResponse {

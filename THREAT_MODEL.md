@@ -23,7 +23,7 @@ Out of scope:
 | Actor | Trust | Why |
 | --- | --- | --- |
 | Operator | Trusted | Runs the cluster and the hosts, and sets host flags and chart values. Anything an operator can configure is not an attack. |
-| Control plane | Trusted | `runtime-operator`, and anyone who can publish on the host's `runtime.host.>` NATS subjects. Either can start any workload with any grant. |
+| Control plane | Trusted | `runtime-operator`, and anyone who can publish on the host's `runtime.host.>` NATS subjects. Either can start workloads with grants; embedders can require independently signed identity leases as described below. |
 | Workload spec author | Trusted to grant | A workload's spec (allowed hosts, volumes, config, secrets, interfaces) is a set of grants. The host cannot tell who wrote it. Host flags bound what any spec can grant. |
 | Plugin author | Trusted | A native plugin is host code. A Wasm host component plugin is sandboxed, but it serves every workload that binds it. |
 | Component code | **Untrusted** | The primary adversary. We assume it is hostile from its first instruction. |
@@ -69,6 +69,29 @@ The host asserts the caller's workload identity to the plugin, and a guest canno
 Egress a workload originates is limited by its `allowedHosts` and by the host's address policy. Ingress reaches only the workloads that declared a route. Native plugins are host code: their own connections follow their configuration, not any workload's grants.
 
 Every peer is untrusted, in both directions. The host parses HTTP, TLS, NATS and OCI registry traffic from peers, and no malformed request or response may crash it or corrupt its memory. Request, response and message bodies pass to the component unparsed; how it handles their content (XML, JSON or anything else) is its own concern, confined to its sandbox.
+
+### Authenticated workload identity leases
+
+Rust embedders that install `WorkloadCredentials` can configure a `LeaseVerifier`.
+With a verifier, the host requires signed leases by default and authenticates each start and renewal before storing its identity grant or lease.
+The built-in verifier checks a compact Ed25519 JWS using locally configured public keys.
+Its claims bind the host ID, workload ID, namespace, `identity_ref`, and approved component digests,
+with bounded issue and expiry times and a strictly increasing renewal sequence.
+A refused renewal changes neither the issuer token, sequence, lease expiry nor identity presentation.
+Publishing to the host's control subjects alone cannot mint an identity grant, extend its authenticated lease, or poison the issuer token.
+The authenticated JWS itself is presented to the issuer, which still decides whether to issue an SVID.
+
+Identity presentation and credentials derived through OAuth token exchange or AWS STS stop serving when the last authenticated lease expires, even without a stop or revocation.
+This is local enforcement; it does not revoke tokens already presented to external services.
+The operator can sign leases from fixed namespace-scoped identity policies and a locally held key.
+It persists sequences before dispatch so restarts and leader changes cannot roll a renewal back.
+
+This is defense in depth for embedders; the shipped `wash` binary does not install workload credentials.
+Without a verifier, legacy leases retain the existing trust in the control plane.
+For one release, `with_legacy_leases(true)` permits unsigned leases with a verifier for migration.
+Those unsigned starts do not have the authenticated-lease guarantee, and a signed workload cannot downgrade through renewal.
+NATS credentials still authorize scheduling, stopping and other control-plane actions.
+Keep them protected, configure verification before accepting identity-bearing starts, and preload overlapping public keys before signing-key rotation.
 
 ## Security goals
 

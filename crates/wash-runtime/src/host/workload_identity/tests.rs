@@ -2009,3 +2009,6 @@ fn an_svid_refuses_to_sign_once_the_lease_lapses() {
     *lease_expiry.lock().unwrap() = SystemTime::now();
     assert!(validity.check().is_err());
 }
+
+#[path = "lease_tests.rs"]
+mod lease_tests;

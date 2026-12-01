@@ -108,6 +108,14 @@ impl Drop for TokenResponse {
 }
 
 impl TokenExchange {
+    #[cfg(test)]
+    pub(crate) fn hold_test_token(&self) {
+        self.held.renew(
+            SecretBytes::new(b"access-token-for-test".to_vec()),
+            Duration::from_secs(3600),
+        );
+    }
+
     /// `subject` serves the workload's JWT-SVID, as
     /// [`crate::host::workload_identity::WorkloadCredentials::jwt_source`] does.
     pub fn new(
@@ -503,10 +511,18 @@ impl TokenExchange {
 
 impl EgressCredentialSource for TokenExchange {
     fn current(&self) -> Result<SecretBytes, CredentialError> {
-        if self.subject.is_revoked() {
+        if self.subject.is_revoked()
+            || self
+                .lease_expires_at()
+                .is_some_and(|expires| expires <= std::time::SystemTime::now())
+        {
             return Err(CredentialError::Unavailable);
         }
         self.held.current()
+    }
+
+    fn lease_expires_at(&self) -> Option<std::time::SystemTime> {
+        self.subject.lease_expires_at()
     }
 
     fn revocation(&self) -> Option<CredentialRevocation> {

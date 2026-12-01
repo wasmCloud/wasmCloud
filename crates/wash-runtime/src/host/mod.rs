@@ -942,6 +942,14 @@ impl Host {
         grant: crate::host::workload_identity::IdentityGrant,
     ) -> anyhow::Result<WorkloadStartResponse> {
         let workload_id = request.workload_id.clone();
+        if grant.scheduling_lease().is_signed()
+            && grant.namespace().unwrap_or_default() != request.workload.namespace
+        {
+            return Ok(refused_start(
+                workload_id,
+                "the identity grant names a different namespace".into(),
+            ));
+        }
         if self.workload_credentials.is_none() {
             return Ok(refused_start(workload_id, NO_IDENTITY_ISSUER.into()));
         }
@@ -976,7 +984,7 @@ impl Host {
                 && matches!(workloads.get(workload_id), Some(HostWorkload::Starting(held)) if *held == reservation),
             "workload {workload_id} is no longer starting"
         );
-        credentials.bind(workload_id, grant)
+        credentials.bind_for_host(&self.id, workload_id, grant)
     }
 
     /// Drop an identity bound for a start that was refused before it reserved

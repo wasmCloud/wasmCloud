@@ -1470,6 +1470,15 @@ Required. Replaced with WorkloadIdentityRenew before it expires. </p></td>
 picked by SNI. Requests on such a connection must route to this workload. </p></td>
                 </tr>
               
+                <tr>
+                  <td>signed_lease</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>Compact Ed25519 JWS authenticating the host, workload, namespace, identity,
+approved digests, iat, exp and monotonically increasing seq.
+Required by hosts with a lease verifier unless legacy leases are enabled. </p></td>
+                </tr>
+              
             </tbody>
           </table>
 
@@ -1626,7 +1635,7 @@ Then the host removes the workload from its internal state.</p></td>
 
       
         <h3 id="wasmcloud.runtime.v2.WorkloadIdentityRenewRequest">WorkloadIdentityRenewRequest</h3>
-        <p>Replace a running workload's scheduling lease, so the host keeps asking its</p><p>issuer for the workload's SVIDs. Refused when the lease is empty, already</p><p>expired, or expires before the one it replaces, and when identity_ref is not</p><p>the one the workload started with. Whoever may send WorkloadStart and</p><p>WorkloadStop to the host may send this; the issuer is what checks the lease</p><p>itself.</p>
+        <p>Replace a running workload's scheduling lease. Hosts with a lease verifier</p><p>authenticate the signature and claims before changing any stored state.</p><p>Renewals must have a higher signed seq and cannot shorten the current lease.</p><p>Legacy unsigned leases require the host's explicit migration setting when a</p><p>verifier is configured.</p>
 
         
           <table class="field-table">
@@ -1662,6 +1671,13 @@ Then the host removes the workload from its internal state.</p></td>
                   <td></td>
                   <td><p>The WorkloadIdentity.identity_ref the workload started with, so a renewal
 meant for another identity under the same workload_id is refused. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>signed_lease</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>Same compact JWS format as WorkloadIdentity.signed_lease. </p></td>
                 </tr>
               
             </tbody>

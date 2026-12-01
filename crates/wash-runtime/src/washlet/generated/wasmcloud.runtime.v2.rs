@@ -479,6 +479,11 @@ pub struct WorkloadIdentity {
     /// picked by SNI. Requests on such a connection must route to this workload.
     #[prost(string, repeated, tag = "7")]
     pub ingress_hosts: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Compact Ed25519 JWS authenticating the host, workload, namespace, identity,
+    /// approved digests, iat, exp and monotonically increasing seq.
+    /// Required by hosts with a lease verifier unless legacy leases are enabled.
+    #[prost(bytes = "vec", tag = "8")]
+    pub signed_lease: ::prost::alloc::vec::Vec<u8>,
 }
 /// An exact HTTPS host and port the X.509-SVID is presented to. The server is
 /// verified against the host's roots, by host name, unless server_spiffe_id is
@@ -813,12 +818,11 @@ pub struct WorkloadStopResponse {
     #[prost(message, optional, tag = "1")]
     pub workload_status: ::core::option::Option<WorkloadStatus>,
 }
-/// Replace a running workload's scheduling lease, so the host keeps asking its
-/// issuer for the workload's SVIDs. Refused when the lease is empty, already
-/// expired, or expires before the one it replaces, and when identity_ref is not
-/// the one the workload started with. Whoever may send WorkloadStart and
-/// WorkloadStop to the host may send this; the issuer is what checks the lease
-/// itself.
+/// Replace a running workload's scheduling lease. Hosts with a lease verifier
+/// authenticate the signature and claims before changing any stored state.
+/// Renewals must have a higher signed seq and cannot shorten the current lease.
+/// Legacy unsigned leases require the host's explicit migration setting when a
+/// verifier is configured.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 #[prost(skip_debug)]
 pub struct WorkloadIdentityRenewRequest {
@@ -833,6 +837,9 @@ pub struct WorkloadIdentityRenewRequest {
     /// meant for another identity under the same workload_id is refused.
     #[prost(string, tag = "4")]
     pub identity_ref: ::prost::alloc::string::String,
+    /// Same compact JWS format as WorkloadIdentity.signed_lease.
+    #[prost(bytes = "vec", tag = "5")]
+    pub signed_lease: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WorkloadIdentityRenewResponse {

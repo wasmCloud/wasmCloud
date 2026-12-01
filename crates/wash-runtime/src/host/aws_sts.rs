@@ -9,7 +9,9 @@ use http_body_util::{BodyExt as _, Full, Limited};
 use tracing::warn;
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::host::egress_credential::{CredentialRevocation, EgressCredentialSource, SecretString};
+#[cfg(test)]
+use crate::host::egress_credential::CredentialRevocation;
+use crate::host::egress_credential::{EgressCredentialSource, SecretString};
 use crate::host::egress_sigv4::{AwsCredentials, LeasedAwsCredentials};
 use crate::host::http_client::{Alpn, https_connector};
 
@@ -244,8 +246,14 @@ impl Drop for RefreshLease {
 }
 
 impl RefreshLease {
-    fn renew(&self, credentials: AwsCredentials, left: Duration, revoked: &CredentialRevocation) {
-        self.0.renew_from(credentials, left, Some(revoked.clone()));
+    fn renew(
+        &self,
+        credentials: AwsCredentials,
+        left: Duration,
+        identity: &Arc<dyn EgressCredentialSource>,
+    ) {
+        self.0
+            .renew_from(credentials, left, Some(Arc::clone(identity)));
     }
 }
 
@@ -288,7 +296,7 @@ pub fn spawn_web_identity_refresh(
                                 .expires_at
                                 .and_then(|at| at.duration_since(SystemTime::now()).ok())
                                 .unwrap_or_default();
-                            lease.renew(credentials, left, &revoked);
+                            lease.renew(credentials, left, &identity);
                             backoff = RETRY;
                             (left / 2).max(RETRY)
                         }

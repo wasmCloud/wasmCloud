@@ -87,6 +87,33 @@ Preload overlapping old and new CAs before a SPIFFE CA rollover; a new issuer CA
 Issued certificates must chain to that bundle, name the configured trust domain,
 declare `CA=false`, and carry critical digital signature key usage without CA signing permissions.
 When extended key usage is present, it must allow both client and server authentication.
+Configure lease authentication with `WorkloadCredentials::with_lease_verifier` before cloning the store.
+`Ed25519LeaseVerifier::new` takes key IDs paired with raw 32-byte Ed25519 public keys.
+The host obtains its own ID from `HostBuilder`; a lease cannot choose that ID.
+Custom `LeaseVerifier` implementations must authenticate the token using locally configured trust and return only authenticated `LeaseClaims`.
+Verification is synchronous and must not perform network I/O.
+
+Generated Rust `WorkloadIdentity` and `WorkloadIdentityRenewRequest` struct literals must initialize `signed_lease` (or use `..Default::default()`).
+The operator sends `WorkloadIdentity.signed_lease` on starts and `WorkloadIdentityRenewRequest.signed_lease` on renewals.
+Native embedders use `SchedulingLease::new(...).with_signed_lease(jws_bytes)` and the signed integral Unix expiry.
+The compact JWS has protected header `{"alg":"EdDSA","typ":"wasmcloud-lease+jwt","kid":"<configured key ID>"}`.
+Claims are `host_id`, `workload_id`, `namespace`, `identity_ref`, `approved_digests`, `iat`, `exp`, and positive `seq`.
+Names and digests must match the start's grant; renewal checks the stored binding and requires a higher sequence.
+Digest order is immaterial; changing the approved set requires a new start.
+The native start's namespace must match the signed grant too.
+The authenticated JWS becomes `IssueRequest.scheduling_lease`, so an unsigned opaque token cannot poison issuance.
+Issuers must accept this signed lease format and still authorize the requested SVID.
+A rejected start stores no grant; a rejected renewal leaves all stored identity state and presentation intact.
+
+With a verifier, unsigned leases are refused by default.
+For one release, `with_legacy_leases(true)` permits the old token and expiry fields for migration.
+Signed requests always authenticate, even during migration; a signed workload cannot renew with an unsigned lease.
+Without a verifier, legacy grants keep trusting the control plane; signed requests fail closed.
+Configure overlapping verifier keys before rotating the operator key, then restart the operator with its new key.
+OAuth token exchange and STS credential sources follow the shared workload lease expiry on every use,
+so a renewal updates their deadline and a lapsed lease makes their `current()` calls fail without requiring revocation.
+Custom `EgressCredentialSource` wrappers must forward `lease_expires_at()` as well as revocation.
+
 Scheduling leases are refused if they expire more than one hour plus 60 seconds of clock skew after the host's current time.
 The skew allowance only affects validation and does not extend a lease's expiry.
 Grants may request at most 16 JWT audiences, and successful issuance is renewed no sooner than 30 seconds later.
