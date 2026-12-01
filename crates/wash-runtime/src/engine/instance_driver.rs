@@ -53,9 +53,9 @@ use wasmtime_wasi_http::p3::bindings::Service;
 use crate::engine::ctx::SharedCtx;
 use crate::engine::dispatch::{GuestJob, GuestTask, Placement};
 use crate::engine::instance_pool::ComponentInstance;
-use crate::engine::lent_reply::{LentReplies, LentReply};
+use crate::engine::lent_reply::{LentReplies, LentReply, StoreEnd};
 use crate::host::http::ServiceHttpJob;
-use crate::host::trigger_service::{HttpTask, delivery_faulted, request_faulted};
+use crate::host::trigger_service::{HttpTask, delivery_ended, request_ended};
 
 /// A plain-value call from another component in the workload, routed to this
 /// one's instance, and where its answer goes.
@@ -116,19 +116,20 @@ impl InstanceJob {
     /// Answer this job, which never ran, with the fault that ended its
     /// instance.
     fn fail(self, err: &wasmtime::Error) {
+        let end = StoreEnd::Faulted(err);
         match self {
             InstanceJob::Http(job) => {
-                let _ = job.resp_tx.send(Err(request_faulted(FAULTED, err)));
+                let _ = job.resp_tx.send(Err(request_ended(POOLED, end)));
             }
             InstanceJob::Linked(job) => {
                 let _ = job
                     .reply
-                    .send(Err(wasmtime::format_err!("{FAULTED}: {err:#}")));
+                    .send(Err(wasmtime::format_err!("{}", end.describe(POOLED))));
             }
             InstanceJob::Messaging(job) => {
-                let _ = job.result_tx.send(Err(delivery_faulted(FAULTED, err)));
+                let _ = job.result_tx.send(Err(delivery_ended(POOLED, end)));
             }
-            InstanceJob::Guest(job) => job.refuse(anyhow::anyhow!("{FAULTED}: {err:#}")),
+            InstanceJob::Guest(job) => job.refuse(anyhow::anyhow!(end.describe(POOLED))),
         }
     }
 }
@@ -257,26 +258,29 @@ impl Drop for PoolSlot {
     }
 }
 
-/// What a linked call hears when its pooled instance faults.
+/// What a linked call hears when its pooled instance ends under it.
 ///
-/// The fault is the store's, shared by every call in flight, so the reply
+/// A fault is the store's, shared by every call in flight, so the reply
 /// carries it as text. The exception is a guest leaving through
 /// `wasi:cli/exit`: its status is kept as a typed [`wasmtime_wasi::I32Exit`],
 /// so a linked `wasi:cli/run` caller can still read the exit as the run's
 /// answer rather than fault its own store on it (see
 /// `linked_call::contain_cli_run_exit`).
-fn linked_fault(err: &wasmtime::Error) -> wasmtime::Result<Vec<Val>> {
-    match err
-        .chain()
-        .find_map(|e| e.downcast_ref::<wasmtime_wasi::I32Exit>())
-    {
+fn linked_ended(end: StoreEnd<'_>) -> wasmtime::Result<Vec<Val>> {
+    let exit = match end {
+        StoreEnd::Faulted(err) => err
+            .chain()
+            .find_map(|e| e.downcast_ref::<wasmtime_wasi::I32Exit>()),
+        StoreEnd::Stopped => None,
+    };
+    match exit {
         Some(exit) => Err(wasmtime_wasi::I32Exit(exit.0).into()),
-        None => Err(wasmtime::format_err!("{FAULTED}: {err:#}")),
+        None => Err(wasmtime::format_err!("{}", end.describe(POOLED))),
     }
 }
 
-/// What a call on a pooled instance hears when the instance traps.
-const FAULTED: &str = "pooled instance faulted";
+/// What a call on a pooled instance names when the instance ends under it.
+const POOLED: &str = "pooled instance";
 
 /// Serves one linked call on a shared instance. Uses `call_concurrent`, so
 /// calls interleave rather than taking the store in turn.
@@ -554,7 +558,7 @@ impl InstanceDriver {
                                     service,
                                     req,
                                     resp_tx: replies
-                                        .lend(resp_tx, |err| Err(request_faulted(FAULTED, err))),
+                                        .lend(resp_tx, |end| Err(request_ended(POOLED, end))),
                                     abandoned,
                                     pool_slot: Some(slot),
                                 })
@@ -581,7 +585,7 @@ impl InstanceDriver {
                                     handler,
                                     msg,
                                     result_tx: replies
-                                        .lend(result_tx, |err| Err(delivery_faulted(FAULTED, err))),
+                                        .lend(result_tx, |end| Err(delivery_ended(POOLED, end))),
                                     abandoned,
                                     attributes,
                                     pool_slot: Some(slot),
@@ -592,7 +596,7 @@ impl InstanceDriver {
                                 accessor.spawn(LinkedTask {
                                     instance,
                                     call,
-                                    reply: replies.lend(reply, linked_fault),
+                                    reply: replies.lend(reply, linked_ended),
                                     slot,
                                 })
                             }
@@ -601,7 +605,7 @@ impl InstanceDriver {
                                 *job,
                                 Placement::Pooled(slot),
                                 &replies,
-                                FAULTED,
+                                POOLED,
                             )),
                         };
                         if let Err(e) = spawned {
@@ -613,30 +617,47 @@ impl InstanceDriver {
             // Gone before any caller hears of a fault, so a call made on
             // hearing it is not admitted here.
             rx.close();
-            if let Err(e) = outcome {
-                task_state.retire();
-                // Count only the calls running on this store. Sends reserved
-                // before close never reach it, and waiting for them first would
-                // hold every caller's answer hostage to whoever holds a permit.
-                let sole_in_flight = task_state.on_store.load(Ordering::SeqCst) == 1;
-                let clean_sole_exit = sole_in_flight
-                    && e.chain()
-                        .find_map(|cause| cause.downcast_ref::<wasmtime_wasi::I32Exit>())
-                        .is_some_and(|exit| exit.0 == 0);
-                if clean_sole_exit {
-                    tracing::debug!(err = ?e, "pooled instance exited cleanly");
-                } else {
-                    // The store is poisoned: every call in flight on this instance
-                    // died with it, and is answered with the fault. The pool reaps
-                    // the handle and the next call starts a fresh instance.
-                    tracing::error!(err = ?e, "pooled instance faulted; its in-flight calls failed");
+            match outcome {
+                // The pool dropped the handle, or a retired instance drained.
+                // Draining leaves nothing in flight, but a dropped handle can
+                // leave calls on the store, whose replies would drop with it.
+                Ok(()) => {
+                    replies.stop();
+                    drop(store);
                 }
-                crate::engine::trap_remediation::note_guest_fault(store.data(), &e);
-                replies.fault(&e, sole_in_flight);
-                drop(store);
-                // Sends reserved before close can still arrive.
-                while let Some((job, _guard)) = rx.recv().await {
-                    job.fail(&e);
+                Err(e) => {
+                    task_state.retire();
+                    // Count only the calls running on this store. Sends
+                    // reserved before close never reach it, and waiting for
+                    // them first would hold every caller's answer hostage to
+                    // whoever holds a permit.
+                    let sole_in_flight = task_state.on_store.load(Ordering::SeqCst) == 1;
+                    let clean_sole_exit = sole_in_flight
+                        && e.chain()
+                            .find_map(|cause| cause.downcast_ref::<wasmtime_wasi::I32Exit>())
+                            .is_some_and(|exit| exit.0 == 0);
+                    if clean_sole_exit {
+                        tracing::debug!(
+                            err = %format_args!("{e:#}"),
+                            "pooled instance exited cleanly"
+                        );
+                    } else {
+                        // The store is poisoned: every call in flight on this
+                        // instance died with it, and is answered with the
+                        // fault. The pool reaps the handle and the next call
+                        // starts a fresh instance.
+                        tracing::error!(
+                            err = %format_args!("{e:#}"),
+                            "pooled instance faulted; its in-flight calls failed"
+                        );
+                    }
+                    crate::engine::trap_remediation::note_guest_fault(store.data(), &e);
+                    replies.fault(&e, sole_in_flight);
+                    drop(store);
+                    // Sends reserved before close can still arrive.
+                    while let Some((job, _guard)) = rx.recv().await {
+                        job.fail(&e);
+                    }
                 }
             }
         });

@@ -210,6 +210,15 @@ pub(crate) fn secret_source_resolve(
         })
 }
 
+/// How a `resolve` call on the shared plugin instance failed.
+pub(crate) enum ResolveFailed {
+    /// The call never started. Only this resolve fails.
+    Start(wasmtime::Error),
+    /// The guest trapped running the call, so the plugin's store may not be
+    /// enterable again.
+    Trapped(wasmtime::Error),
+}
+
 impl SecretSourceResolve {
     /// Call `resolve` with `request` on the shared plugin instance, as the
     /// host, until it answers or `abandoned` gives up on it.
@@ -219,7 +228,7 @@ impl SecretSourceResolve {
         request: SecretRequest,
         job_guard: &mut JobGuard,
         abandoned: Arc<AbandonFlag>,
-    ) -> wasmtime::Result<SecretSourceReply> {
+    ) -> Result<SecretSourceReply, ResolveFailed> {
         let SecretRequest {
             consumer,
             workload,
@@ -249,10 +258,12 @@ impl SecretSourceResolve {
             crate::engine::abandon::rearm_for_call(&mut access);
             Arc::clone(&access.get().abandoned)
         });
-        let call = accessor.with(|mut access| {
-            self.0
-                .start_call_concurrent(access.as_context_mut(), (request,))
-        })?;
+        let call = accessor
+            .with(|mut access| {
+                self.0
+                    .start_call_concurrent(access.as_context_mut(), (request,))
+            })
+            .map_err(ResolveFailed::Start)?;
         // Bound as the host, so no call it makes is attributed to a workload.
         job_guard.set_task(call.task(), CallerIdentity::Host);
         let (answer,) = crate::engine::abandon::watch_until_abandoned(
@@ -261,7 +272,7 @@ impl SecretSourceResolve {
             self.0.finish_call_concurrent(accessor, call),
         )
         .await
-        .map_err(|e| e.context("secret-source resolve trapped"))?;
+        .map_err(|e| ResolveFailed::Trapped(e.context("secret-source resolve trapped")))?;
 
         Ok(answer
             .map(|pairs| {
@@ -334,7 +345,7 @@ impl HostSecretSource for ComponentSecretSource {
         let pairs = match call.await_reply(reply_rx).await {
             Some(Ok(reply)) => reply.map_err(|e| {
                 SecretSourceError::Call(
-                    anyhow::Error::from(e).context(format!("host component plugin '{}'", state.id)),
+                    anyhow::Error::from(e).context(format!("plugin '{}'", state.id)),
                 )
             })??,
             Some(Err(_)) => {
