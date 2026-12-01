@@ -97,13 +97,9 @@ impl CliCommand for DevCommand {
         let dev_config = config.dev();
         let ingress_tls = dev_config.ingress_tls()?;
 
-        // Resolve the environments before opening listeners, fetching sidecars, or running the build.
+        // Before opening listeners or running the build.
         let dev_secrets = secrets::mint(&dev_config.secrets, project_dir)?;
         secrets::ensure_not_mounted(&dev_config.secrets, &dev_config.volumes, project_dir)?;
-        let mut resolved_workload = resolve_workload(&config, project_dir, Some(project_dir))
-            .context("failed to resolve workload-level configuration")?;
-        secrets::deliver(&dev_secrets, &mut resolved_workload.environment)?;
-        let sidecars = resolve_sidecars(&config, &dev_config, project_dir, &resolved_workload)?;
 
         // Shared by every image source a dev session can name: the dev
         // component's sidecars, its service, and the host component plugins.
@@ -477,6 +473,9 @@ impl CliCommand for DevCommand {
         let wasm_bytes = tokio::fs::read(&build_result.component_path)
             .await
             .context("failed to read component file")?;
+        // After the build, which may write a `file:` source these read.
+        let (resolved_workload, sidecars) =
+            resolve_environments(&config, &dev_config, project_dir, &dev_secrets)?;
         if resolved_workload
             .allowed_hosts
             .contains(&wash_runtime::host::allowed_hosts::AllowedHost::Any)
@@ -617,6 +616,21 @@ fn partition_local_routes(host_interfaces: &[WitInterface]) -> (Vec<&str>, Vec<&
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
         .partition(|entry| wash_runtime::host::http::parse_local_route(entry).is_some())
+}
+
+/// Resolve the workload and sidecar environments, with each dev secret's
+/// placeholder in place of its value.
+fn resolve_environments<'a>(
+    config: &Config,
+    dev_config: &'a DevConfig,
+    project_dir: &Path,
+    dev_secrets: &[secrets::Minted],
+) -> anyhow::Result<(ResolvedWorkload, Vec<(&'a DevComponent, ResolvedWorkload)>)> {
+    let mut workload = resolve_workload(config, project_dir, Some(project_dir))
+        .context("failed to resolve workload-level configuration")?;
+    secrets::deliver(dev_secrets, &mut workload.environment)?;
+    let sidecars = resolve_sidecars(config, dev_config, project_dir, &workload)?;
+    Ok((workload, sidecars))
 }
 
 fn resolve_sidecars<'a>(
@@ -1034,16 +1048,12 @@ mod lifecycle_tests {
         }
     }
 
-    #[tokio::test]
-    async fn environment_conflicts_precede_host_setup_and_component_loading() -> anyhow::Result<()>
-    {
+    #[test]
+    fn an_environment_that_replaces_a_placeholder_is_refused() -> anyhow::Result<()> {
         use std::io::Write as _;
         let dir = tempfile::tempdir()?;
-        let ctx = crate::cli::test_support::context(dir.path());
         let mut token = tempfile::NamedTempFile::new_in(dir.path())?;
         token.write_all(b"synthetic-credential")?;
-        let path = ctx.project_config_path();
-        std::fs::create_dir_all(path.parent().unwrap())?;
         for (section, expected) in [
             (
                 "workload:\n  environment: {configFrom: [shared]}",
@@ -1055,11 +1065,13 @@ mod lifecycle_tests {
             ),
         ] {
             let yaml = format!(
-                "configs:\n  shared:\n    inline: {{TOKEN: overridden}}\ndev:\n  address: invalid\n  secrets:\n    - env: TOKEN\n      fromFile: {}\n      destinations: [api.example.com]\n{section}\n",
+                "configs:\n  shared:\n    inline: {{TOKEN: overridden}}\ndev:\n  secrets:\n    - env: TOKEN\n      fromFile: {}\n      destinations: [api.example.com]\n{section}\n",
                 token.path().file_name().unwrap().to_string_lossy()
             );
-            std::fs::write(&path, yaml)?;
-            let err = DevCommand {}.handle(&ctx).await.unwrap_err();
+            let config: Config = serde_saphyr::from_str(&yaml)?;
+            let dev = config.dev();
+            let minted = secrets::mint(&dev.secrets, dir.path())?;
+            let err = resolve_environments(&config, &dev, dir.path(), &minted).unwrap_err();
             assert!(format!("{err:#}").contains(expected), "{err:#}");
         }
         Ok(())
