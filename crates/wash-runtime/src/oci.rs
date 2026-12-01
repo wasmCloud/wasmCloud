@@ -593,7 +593,12 @@ pub(crate) async fn pull_component_bytes(
                         {
                             return Ok(pulled);
                         }
-                        Ok(_) => {}
+                        Ok(Some(pulled)) => warn!(
+                            size = pulled.bytes.len(),
+                            max_size = key.max_component_size_bytes,
+                            "completed pull cache returned a component over the size limit; ignoring it"
+                        ),
+                        Ok(None) => {}
                         Err(error) => warn!(
                             error = format!("{error:#}"),
                             "completed pull cache lookup failed; pulling instead"
@@ -731,7 +736,17 @@ async fn pull_uncoalesced(
             .oci_get_artifact_within(key, max_size)
             .await
             .context("OCI artifact cache lookup failed")?
-            .filter(|entry| entry.artifact.bytes.len() as u64 <= max_size)
+            .filter(|entry| {
+                let fits = entry.artifact.bytes.len() as u64 <= max_size;
+                if !fits {
+                    warn!(
+                        size = entry.artifact.bytes.len(),
+                        max_size,
+                        "OCI artifact cache returned a component over the size limit; ignoring it"
+                    );
+                }
+                fits
+            })
     {
         if *pull_policy == OciPullPolicy::Never {
             if !entry.credentials_match {
