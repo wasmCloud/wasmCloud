@@ -368,10 +368,7 @@ mod tests {
             );
         }
         for secret in refused {
-            assert!(
-                mint(std::slice::from_ref(&secret), project.path()).is_err(),
-                "{secret:?}"
-            );
+            assert!(mint(std::slice::from_ref(&secret), project.path()).is_err());
         }
         assert!(
             mint(&[entry(), entry()], project.path()).is_err(),
