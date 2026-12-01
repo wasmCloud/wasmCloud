@@ -753,7 +753,7 @@ fn report_failure(
 
 /// Install this plugin's shims for `iface` — an interface it imports that a
 /// workload exports — on the plugin's own linker. Where
-/// [`super::add_capabilities_to_linker`] routes a *workload's* call into the
+/// [`super::add_capabilities_to_instance`] routes a *workload's* call into the
 /// plugin store, these route the plugin's call out to a workload's store.
 ///
 /// Every function has to be `async func`, because every shim the host installs

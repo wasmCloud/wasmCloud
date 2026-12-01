@@ -386,6 +386,11 @@ required-features = ["wasi-config", "wasi-keyvalue"]
 name = "integration_nats_plugin"
 required-features = ["wasmcloud-nats"]
 
+[[example]]
+name = "http_credential_broker"
+test = true
+required-features = ["wasm_component_model_implements", "host-component-plugins", "oci"]
+
 [[bench]]
 name = "http_invoke"
 harness = false

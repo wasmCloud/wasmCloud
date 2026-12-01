@@ -41,6 +41,10 @@ Requests without a placeholder are unaffected by these method restrictions.
 
 ## Usage
 
+For a runnable example of a Wasm component overriding `wasi:http/client` at runtime and using
+host-held credentials through the credential broker,
+see [credential brokering for a runtime WASI HTTP override](examples/README.md).
+
 ### HTTP ingress TLS
 
 Configure a serving certificate and key with `TlsConfig::new`
