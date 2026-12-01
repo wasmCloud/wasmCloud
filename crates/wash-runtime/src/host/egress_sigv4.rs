@@ -48,7 +48,7 @@ const OBJECT_LAMBDA: &str = "s3-object-lambda";
 /// another object into it, or change who may access it or how it is
 /// protected. S3 also takes them as query parameters. Refused unless the
 /// grant opts in with [`SigV4Secret::allowing_access_changes`].
-pub const ACCESS_CHANGE_HEADERS: [&str; 10] = [
+pub const ACCESS_CHANGE_HEADERS: &[&str] = &[
     "x-amz-copy-source",
     "x-amz-rename-source",
     "x-amz-acl",
@@ -64,7 +64,7 @@ pub const ACCESS_CHANGE_HEADERS: [&str; 10] = [
 /// Query subresources that read or change a bucket's or object's access,
 /// protection or configuration rather than its data, or move data from
 /// another key. Refused on the same terms.
-pub const ACCESS_SUBRESOURCES: [&str; 25] = [
+pub const ACCESS_SUBRESOURCES: &[&str] = &[
     "renameObject",
     "abac",
     "requestPayment",
