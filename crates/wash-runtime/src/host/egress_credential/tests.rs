@@ -625,6 +625,150 @@ fn routes_bound_where_the_secret_may_be_sent() {
 }
 
 #[test]
+fn implicit_routes_allow_only_standard_methods() -> anyhow::Result<()> {
+    let default = api_secret(Some(b"s-0123456789abcdef"));
+    let anywhere = default.clone().any_route();
+    let scoped = default
+        .clone()
+        .for_routes([SecretRoute::new(None, "/dav")?])?;
+    for secret in [default, anywhere, scoped] {
+        for name in [
+            "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "trace",
+            "CONNECT", "connect", "TRACK", "track", "DEBUG", "debug", "PROPFIND", "FOO", "get",
+        ] {
+            let mut req = request_with(
+                Method::from_bytes(name.as_bytes())?,
+                "https://api.example.com/dav/x",
+                &[bearer()],
+            );
+            let expected = match name {
+                "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" => Ok(1),
+                _ => Err(CredentialError::Route),
+            };
+            assert_eq!(
+                run(&mut req, std::slice::from_ref(&secret)),
+                expected,
+                "{name}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn extension_methods_need_an_exact_operator_route() -> anyhow::Result<()> {
+    for name in ["PROPFIND", "FOO", "get"] {
+        let method = Method::from_bytes(name.as_bytes())?;
+        let secret = api_secret(Some(b"s-0123456789abcdef"))
+            .for_routes([SecretRoute::new(Some(method.clone()), "/dav")?])?;
+        for (requested, path, expected) in [
+            (method.clone(), "/dav/x", Ok(1)),
+            (method, "/other", Err(CredentialError::Route)),
+            (Method::GET, "/dav/x", Err(CredentialError::Route)),
+            (
+                Method::from_bytes(b"propfind")?,
+                "/dav/x",
+                Err(CredentialError::Route),
+            ),
+        ] {
+            let mut req = request_with(
+                requested.clone(),
+                &format!("https://api.example.com{path}"),
+                &[bearer()],
+            );
+            assert_eq!(
+                run(&mut req, std::slice::from_ref(&secret)),
+                expected,
+                "{requested} {path}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_explicit_method_does_not_widen_other_routes_or_bypass_overrides() -> anyhow::Result<()> {
+    let method = Method::from_bytes(b"PROPFIND")?;
+    let secret = api_secret(Some(b"s-0123456789abcdef")).for_routes([
+        SecretRoute::new(Some(method.clone()), "/dav")?,
+        SecretRoute::new(None, "/public")?,
+    ])?;
+    for (path, expected) in [
+        ("/dav/x", Ok(1)),
+        ("/public/x", Err(CredentialError::Route)),
+        ("/davx", Err(CredentialError::Route)),
+        ("/dav/../other", Err(CredentialError::Route)),
+        ("/dav/x?_method=GET", Err(CredentialError::Overridden)),
+    ] {
+        let mut req = request_with(
+            method.clone(),
+            &format!("https://api.example.com{path}"),
+            &[bearer()],
+        );
+        assert_eq!(
+            run(&mut req, std::slice::from_ref(&secret)),
+            expected,
+            "{path}"
+        );
+    }
+    for name in OVERRIDE_HEADERS {
+        let mut req = request_with(method.clone(), "https://api.example.com/dav/x", &[bearer()]);
+        req.headers_mut().insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static("GET"),
+        );
+        assert_eq!(
+            run(&mut req, std::slice::from_ref(&secret)),
+            Err(CredentialError::Overridden),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn reflecting_debugging_and_tunneling_methods_cannot_be_enabled() -> anyhow::Result<()> {
+    for name in [
+        "TRACE", "trace", "TrAcE", "CONNECT", "connect", "CoNnEcT", "TRACK", "track", "TrAcK",
+        "DEBUG", "debug", "DeBuG",
+    ] {
+        let method = Method::from_bytes(name.as_bytes())?;
+        assert!(
+            SecretRoute::new(Some(method.clone()), "/").is_err(),
+            "{name}"
+        );
+        // Even an invalid route cannot bypass the request's hard refusal.
+        let secret = api_secret(Some(b"s-0123456789abcdef")).for_routes([SecretRoute {
+            method: Some(method.clone()),
+            path_prefix: "/".into(),
+        }])?;
+        let mut req = request_with(method, "https://api.example.com/", &[bearer()]);
+        assert_eq!(
+            run(&mut req, &[secret]),
+            Err(CredentialError::Route),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn method_restrictions_do_not_apply_without_a_placeholder() -> anyhow::Result<()> {
+    for name in [
+        "PROPFIND", "FOO", "get", "TRACE", "trace", "CONNECT", "TRACK", "DEBUG",
+    ] {
+        let mut req = request_with(
+            Method::from_bytes(name.as_bytes())?,
+            "https://api.example.com/",
+            &[],
+        );
+        assert_eq!(run(&mut req, &[api_secret(None)]), Ok(0), "{name}");
+        assert!(req.extensions().get::<CarriesSecret>().is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn duplicate_secret_headers_refuse() {
     let bearer_secret = api_secret(Some(b"s-0123456789abcdef"));
     for headers in [

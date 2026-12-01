@@ -6628,6 +6628,41 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_refused_secret_method_is_audited_without_the_query() -> anyhow::Result<()> {
+        let (server, spy) = credential_ingress(CredentialRouter::with(api_secret(Some(
+            b"host-secret-0123456789",
+        ))))
+        .await;
+        let mut request =
+            with_placeholder(build_request("https://api.example.com/dav/x?private=value"));
+        *request.method_mut() = hyper::Method::from_bytes(b"PROPFIND")?;
+        let result = send_from_component(&server, request, &[AllowedHost::Any]).await;
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        assert!(
+            spy.sent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        assert_eq!(
+            *server
+                .router
+                .audited
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [(
+                Some(PLACEHOLDER.to_string()),
+                "/dav/x".to_string(),
+                Err(CredentialError::Route)
+            )]
+        );
+        Ok(())
+    }
+
     /// `wasi:http` does not follow redirects; the guest does. So the hop to a
     /// redirect's target comes back through the same check as the first.
     #[tokio::test]

@@ -9,6 +9,11 @@
 //! else refuses the request, and so does any placeholder the caller holds no
 //! secret for.
 //!
+//! Implicit method permission allows only GET, HEAD, POST, PUT, PATCH, DELETE
+//! and OPTIONS, with exact case. Operators can opt into another method with
+//! [`SecretRoute::new`] and an explicit method. TRACE, CONNECT, TRACK and DEBUG
+//! are always refused, regardless of case.
+//!
 //! The request must not set `Host` apart from its authority, which `wasi:http`
 //! already forbids, nor any header that asks a server to treat it as another
 //! method, path or host (see [`OVERRIDE_HEADERS`]). In the response head the
@@ -510,12 +515,16 @@ pub struct SecretRoute {
 }
 
 impl SecretRoute {
-    /// `method` of `None` allows any method. `path_prefix` matches whole
-    /// segments: `/v1/repos` allows `/v1/repos/x` but not `/v1/reposx`.
+    /// `method` of `None` allows only GET, HEAD, POST, PUT, PATCH, DELETE and
+    /// OPTIONS, with exact case. `Some(method)` opts into that exact method,
+    /// including extension methods such as PROPFIND. TRACE, CONNECT, TRACK and
+    /// DEBUG are refused regardless of case, even when explicitly named.
+    /// `path_prefix` matches whole segments: `/v1/repos` allows `/v1/repos/x`
+    /// but not `/v1/reposx`.
     pub fn new(method: Option<Method>, path_prefix: &str) -> anyhow::Result<Self> {
         anyhow::ensure!(
             method.as_ref().is_none_or(can_carry_secret),
-            "TRACE and CONNECT cannot carry an egress secret"
+            "TRACE, CONNECT, TRACK and DEBUG cannot carry an egress secret"
         );
         anyhow::ensure!(
             path_prefix.starts_with('/')
@@ -541,7 +550,10 @@ impl SecretRoute {
     }
 
     pub(crate) fn allows(&self, method: &Method, path: &str) -> bool {
-        self.method.as_ref().is_none_or(|m| m == method) && is_under(path, &self.path_prefix)
+        self.method.as_ref().map_or_else(
+            || implicitly_allows_method(method),
+            |allowed| allowed == method,
+        ) && is_under(path, &self.path_prefix)
     }
 }
 
@@ -639,7 +651,11 @@ impl EgressSecret {
     }
 
     /// Methods and paths the secret may be sent on. An empty list is refused,
-    /// since it reads as "none"; use [`Self::any_route`] to allow every route.
+    /// since it reads as "none"; use [`Self::any_route`] to allow every path.
+    /// Routes without a method allow only GET, HEAD, POST, PUT, PATCH, DELETE
+    /// and OPTIONS, with exact case. To opt into an extension method, name it
+    /// explicitly in [`SecretRoute::new`]. TRACE, CONNECT, TRACK and DEBUG are
+    /// always refused, regardless of case.
     pub fn for_routes(
         mut self,
         routes: impl IntoIterator<Item = SecretRoute>,
@@ -653,8 +669,11 @@ impl EgressSecret {
         Ok(self)
     }
 
-    /// Send the secret on any method and path of its destinations, which is
-    /// also the default.
+    /// Send the secret on any path of its destinations with GET, HEAD, POST,
+    /// PUT, PATCH, DELETE or OPTIONS, with exact case. This is also the default.
+    /// To opt into another method, use [`Self::for_routes`] with an explicit
+    /// method in [`SecretRoute::new`]. TRACE, CONNECT, TRACK and DEBUG are always
+    /// refused, regardless of case.
     pub fn any_route(mut self) -> Self {
         self.routes = Arc::from([]);
         self
@@ -696,7 +715,9 @@ impl EgressSecret {
         if uri.scheme() != Some(&Scheme::HTTPS) {
             return Err(CredentialError::NotTls);
         }
-        if !can_carry_secret(request.method()) {
+        if !can_carry_secret(request.method())
+            || (self.routes.is_empty() && !implicitly_allows_method(request.method()))
+        {
             return Err(CredentialError::Route);
         }
         if !self.destinations.iter().any(|d| d.matches(uri)) {
@@ -802,11 +823,28 @@ pub(crate) fn is_ambiguous(path: &str) -> bool {
             .any(|segment| segment == "." || segment == "..")
 }
 
-/// TRACE reflects request headers in the body. CONNECT opens a tunnel beyond
-/// the authorized HTTP route.
+/// Methods allowed without an explicit operator route. Method tokens are
+/// case-sensitive, so lowercase spellings are extension methods.
+fn implicitly_allows_method(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::GET
+            | Method::HEAD
+            | Method::POST
+            | Method::PUT
+            | Method::PATCH
+            | Method::DELETE
+            | Method::OPTIONS
+    )
+}
+
+/// TRACE and TRACK reflect request headers in the body. DEBUG enables server
+/// diagnostics. CONNECT opens a tunnel beyond the authorized HTTP route.
 pub(crate) fn can_carry_secret(method: &Method) -> bool {
     !method.as_str().eq_ignore_ascii_case("TRACE")
         && !method.as_str().eq_ignore_ascii_case("CONNECT")
+        && !method.as_str().eq_ignore_ascii_case("TRACK")
+        && !method.as_str().eq_ignore_ascii_case("DEBUG")
 }
 
 fn is_under(path: &str, prefix: &str) -> bool {
