@@ -127,6 +127,7 @@ async fn issue_x509(
             &certified,
             expires,
             entry.revoked.clone(),
+            Arc::clone(&entry.lease_expiry),
         ));
         config.resumption = rustls::client::Resumption::disabled();
         debug!(
