@@ -652,7 +652,10 @@ fn contains_basic_credential(
         }
         *candidates += 1;
 
-        let payload = value[offset + prefix.len()..].trim_ascii_start();
+        let Some(payload) = value.get(offset + prefix.len()..) else {
+            return true;
+        };
+        let payload = payload.trim_ascii_start();
         let start = value.len() - payload.len();
         // Candidate starts advance monotonically. Cache each maximal base64
         // run's end so overlapping `basic+` candidates never rescan its suffix.
@@ -671,9 +674,10 @@ fn contains_basic_credential(
         if run_end - start > MAX_BASIC_PAYLOAD {
             return true;
         }
-        if decode_basic_payload(&value[start..run_end])
-            .is_some_and(|decoded| contains_secret(&decoded))
-        {
+        let Some(encoded) = value.get(start..run_end) else {
+            return true;
+        };
+        if decode_basic_payload(encoded).is_some_and(|decoded| contains_secret(&decoded)) {
             return true;
         }
     }
