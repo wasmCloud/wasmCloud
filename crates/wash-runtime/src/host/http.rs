@@ -1346,11 +1346,21 @@ pub trait OutgoingHandler: Send + Sync + 'static {
     /// [`EgressAddressGate::filter`]: crate::host::egress_policy::EgressAddressGate::filter
     fn install_egress_gate(&self, _gate: crate::host::egress_policy::EgressAddressGate) {}
 
+    /// Whether this handler presents each workload's X.509-SVID to its granted
+    /// mTLS destinations, as installed by
+    /// [`Self::install_workload_credentials`]. Default: `false`, and the host
+    /// then refuses every request to a granted destination rather than send it
+    /// without the workload's identity.
+    fn presents_workload_identity(&self) -> bool {
+        false
+    }
+
     /// Called once, when the host is built with
     /// [`HostBuilder::with_workload_credentials`]. A handler that makes its
     /// own TLS connections presents each workload's X.509-SVID to its granted
     /// mTLS destinations by resolving through
-    /// [`WorkloadCredentials::tls_resolver`]. The default ignores it.
+    /// [`WorkloadCredentials::tls_resolver`], and returns `true` from
+    /// [`Self::presents_workload_identity`]. The default ignores it.
     ///
     /// [`HostBuilder::with_workload_credentials`]: crate::host::HostBuilder::with_workload_credentials
     /// [`WorkloadCredentials::tls_resolver`]: crate::host::workload_identity::WorkloadCredentials::tls_resolver
@@ -1563,6 +1573,10 @@ impl OutgoingHandler for DefaultOutgoingHandler {
         // Into the shared cell, which every client cache this handler builds
         // reads, so no cache needs visiting.
         let _ = self.egress.set(gate);
+    }
+
+    fn presents_workload_identity(&self) -> bool {
+        true
     }
 
     fn install_workload_credentials(
@@ -2167,6 +2181,10 @@ pub struct Ingress<T: Router, O: OutgoingHandler = DefaultOutgoingHandler> {
     /// The host's address check, for the gRPC path that connects without the
     /// outgoing handler; installed by [`HostHandler::install_egress_gate`].
     egress_gate: OnceLock<crate::host::egress_policy::EgressAddressGate>,
+    /// The host's workload identities, to refuse a granted mTLS destination
+    /// on any path that cannot present the SVID; installed by
+    /// [`HostHandler::install_workload_credentials`].
+    identity: OnceLock<crate::host::workload_identity::WorkloadCredentials>,
     /// Same-host local routing: when enabled, outgoing requests whose
     /// authority matches a hostname this ingress serves are dispatched
     /// in-memory to the co-located workload instead of egressing to the
@@ -2338,6 +2356,7 @@ impl<T: Router, O: OutgoingHandler> IngressBuilder<T, O> {
             meters: RwLock::new(Meters::new(MeterKind::Off)),
             grpc_tls: OnceLock::new(),
             egress_gate: OnceLock::new(),
+            identity: OnceLock::new(),
             local_routing: self.local_routing,
             // Always a registry: see `take_local_slot` for why an unbounded
             // local-dispatch path is not an option.
@@ -2442,6 +2461,11 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
         fut: RequestIoFuture,
         secret_grpc: Option<crate::host::http_client::PooledClient>,
     ) -> SendFuture {
+        let identity = self.identity_destination(workload_id, request.uri());
+        if identity && !self.outgoing_handler.presents_workload_identity() {
+            warn!(workload_id, uri = %request.uri(), "outgoing request denied: the outgoing handler cannot present the workload's X.509-SVID");
+            return deny_request(request);
+        }
         if !is_grpc_request(&request) {
             return self
                 .outgoing_handler
@@ -2462,6 +2486,10 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
             Some(client) => {
                 Box::new(async move { client.send_grpc_request(request, options).await })
             }
+            None if identity => {
+                warn!(workload_id, uri = %request.uri(), "outgoing gRPC request denied: no transport can present the workload's X.509-SVID");
+                deny_request(request)
+            }
             None => Box::new(send_grpc_request(
                 request,
                 options,
@@ -2469,6 +2497,21 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
                 self.egress_gate.get().cloned(),
             )),
         }
+    }
+
+    /// Whether `uri` is one of `workload_id`'s granted mTLS destinations.
+    fn identity_destination(&self, workload_id: &str, uri: &hyper::Uri) -> bool {
+        let Some(credentials) = self.identity.get() else {
+            return false;
+        };
+        uri.scheme() == Some(&http::uri::Scheme::HTTPS)
+            && uri.host().is_some_and(|host| {
+                credentials.grants_mtls_destination(
+                    workload_id,
+                    host,
+                    uri.port_u16().unwrap_or(443),
+                )
+            })
     }
 
     /// The h2 (ALPN) variant of the outgoing handler's client TLS
@@ -2582,7 +2625,10 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
         workload_id: &str,
         uri: &hyper::Uri,
     ) -> Option<(String, LocalTarget)> {
-        if !self.local_routing || self.outgoing_handler.network_only(workload_id, uri) {
+        if !self.local_routing
+            || self.outgoing_handler.network_only(workload_id, uri)
+            || self.identity_destination(workload_id, uri)
+        {
             return None;
         }
         let mut matched = false;
@@ -3044,6 +3090,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
         &self,
         credentials: crate::host::workload_identity::WorkloadCredentials,
     ) {
+        let _ = self.identity.set(credentials.clone());
         self.outgoing_handler
             .install_workload_credentials(credentials);
     }
@@ -6599,6 +6646,76 @@ mod tests {
             *server.router.audited.lock().unwrap(),
             [(None, "/".to_string(), Err(CredentialError::Unknown))]
         );
+    }
+
+    #[tokio::test]
+    async fn a_handler_without_identity_support_is_refused_granted_destinations() {
+        use crate::host::workload_identity::{
+            IdentityGrant, IdentityIssuer, IssueRequest, IssuerError, JwtSvid, MtlsDestination,
+            SchedulingLease, WorkloadCredentials, X509Svid, sha256_digest,
+        };
+        struct NoIssuer;
+        #[async_trait::async_trait]
+        impl IdentityIssuer for NoIssuer {
+            async fn issue_x509(
+                &self,
+                _: &IssueRequest<'_>,
+                _: &[u8],
+            ) -> Result<X509Svid, IssuerError> {
+                Err(IssuerError::Unavailable("test".into()))
+            }
+            async fn issue_jwt(
+                &self,
+                _: &IssueRequest<'_>,
+                _: &str,
+            ) -> Result<JwtSvid, IssuerError> {
+                Err(IssuerError::Unavailable("test".into()))
+            }
+        }
+
+        let (server, spy) = credential_ingress(CredentialRouter::default()).await;
+        let credentials = WorkloadCredentials::new(
+            Arc::new(NoIssuer),
+            crate::host::http_client::default_client_tls_config(),
+        );
+        credentials
+            .bind(
+                "wl",
+                IdentityGrant {
+                    namespace: None,
+                    identity_ref: None,
+                    approved_digests: vec![sha256_digest(b"code")],
+                    scheduling_lease: SchedulingLease::new(
+                        b"lease".to_vec(),
+                        std::time::SystemTime::now() + Duration::from_secs(60),
+                    ),
+                    mtls_destinations: vec![MtlsDestination::new("api.example.com", 443).unwrap()],
+                    jwt_audiences: Vec::new(),
+                },
+            )
+            .unwrap();
+        HostHandler::install_workload_credentials(&server, credentials);
+
+        let result = send_from_component(
+            &server,
+            build_request("https://api.example.com/"),
+            &[AllowedHost::Any],
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        assert!(spy.sent.lock().unwrap().is_empty());
+
+        // Destinations outside the grant still reach the handler.
+        let _ = send_from_component(
+            &server,
+            build_request("https://other.example.com/"),
+            &[AllowedHost::Any],
+        )
+        .await;
+        assert_eq!(spy.sent.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
