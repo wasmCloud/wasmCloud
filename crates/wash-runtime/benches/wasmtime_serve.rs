@@ -47,7 +47,7 @@ use hyper_util::{
 use tokio::{net::TcpListener, runtime::Runtime, sync::oneshot, task::JoinHandle};
 use wasmtime::{
     Engine, Store, StoreContextMut,
-    component::{Component, GuestTaskId, Linker, ResourceTable},
+    component::{Component, Linker, ResourceTable, TaskGroupId},
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{
@@ -220,7 +220,7 @@ impl WorkerState for ReuseState {
         &self,
         _store: StoreContextMut<'_, Ctx>,
         _id: u64,
-        _task: GuestTaskId,
+        _task_group: TaskGroupId,
     ) -> Pin<Box<dyn Future<Output = ()> + 'static + Send + Sync>> {
         // The bench never expires requests; this future stays pending so the
         // guest is the only thing that ends a request.

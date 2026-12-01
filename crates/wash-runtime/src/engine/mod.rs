@@ -217,6 +217,7 @@ pub mod stream_payload;
 pub use instance_pool::{InstancePolicy, ReclaimPolicy};
 #[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
 mod address_space;
+pub(crate) mod companion;
 pub mod host_memory;
 pub(crate) mod linked_call;
 mod pool_gc;
@@ -2998,7 +2999,7 @@ fn is_pooling_allocator_supported() -> anyhow::Result<bool> {
     let mut store = wasmtime::Store::new(&engine, ());
     // NB: the maximum size is in wasm pages to take out the 16-bits of wasm
     // page size here from the maximum size.
-    let ty = wasmtime::MemoryType::new64(0, Some(1 << (BITS_TO_TEST - 16)));
+    let ty = wasmtime::MemoryType::new64(0, Some(1 << (BITS_TO_TEST - 16)))?;
     Ok(wasmtime::Memory::new(&mut store, ty).is_ok())
 }
 
@@ -3723,7 +3724,7 @@ mod tests {
                 .with_guest_memory(engine.guest_memory());
             let mut store = wasmtime::Store::new(engine.inner(), ctx);
             install_memory_limiter(&mut store);
-            let memory = wasmtime::Memory::new(&mut store, wasmtime::MemoryType::new(16, None))?;
+            let memory = wasmtime::Memory::new(&mut store, wasmtime::MemoryType::new(16, None)?)?;
             memory.grow(&mut store, 16)?;
             assert_eq!(memory.data_size(&store) as u64, 2 * MIB);
             assert_eq!(engine.guest_memory().in_use(), 2 * MIB);

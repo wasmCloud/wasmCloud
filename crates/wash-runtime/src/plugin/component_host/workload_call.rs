@@ -40,7 +40,7 @@ use anyhow::Context as _;
 use tracing::{debug, warn};
 use wasmtime::AsContextMut;
 use wasmtime::component::types::Type;
-use wasmtime::component::{Accessor, GuestTaskId, Linker, Resource, ResourceType, Val};
+use wasmtime::component::{Accessor, Linker, Resource, ResourceType, TaskGroupId, Val};
 
 use crate::engine::ctx::{CallerIdentity, SharedCtx};
 use crate::engine::dispatch::ServiceClaim;
@@ -74,7 +74,7 @@ const SERVICE_ROUTE_NAME: &str = "<service>";
 struct TargetHandle {
     workload_id: Arc<str>,
     interface: Arc<str>,
-    task: Option<GuestTaskId>,
+    task: Option<TaskGroupId>,
 }
 
 /// The one item of a workload serving an interface this plugin imports, with a
@@ -194,11 +194,11 @@ pub(super) struct WorkloadCalls {
     /// workload the handle it shadowed names.
     ///
     /// The key is an `Option` only so the tests below can name a task: a
-    /// `GuestTaskId` is minted by wasmtime and cannot be constructed here.
+    /// `TaskGroupId` is minted by wasmtime and cannot be constructed here.
     /// Nothing ever stores a `None` key in production — `open` refuses to hand
     /// out a handle whose task it could not resolve — so a `None` lookup is a
     /// miss, which is the answer a caller with no resolvable task should get.
-    targets: Mutex<BTreeMap<Option<GuestTaskId>, TargetStack>>,
+    targets: Mutex<BTreeMap<Option<TaskGroupId>, TargetStack>>,
 }
 
 impl WorkloadCalls {
@@ -462,7 +462,7 @@ impl WorkloadCalls {
     }
 
     /// Push a newly opened `target` handle onto its task's stack.
-    fn push_target(&self, task: Option<GuestTaskId>, frame: TargetFrame) {
+    fn push_target(&self, task: Option<TaskGroupId>, frame: TargetFrame) {
         self.targets
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -474,7 +474,7 @@ impl WorkloadCalls {
     /// Remove a dropped handle from its task's stack. Removes by `rep` rather
     /// than popping, so handles dropped out of order still each remove their
     /// own entry; the task's entry goes when its last handle does.
-    fn pop_target(&self, task: Option<GuestTaskId>, rep: u32) {
+    fn pop_target(&self, task: Option<TaskGroupId>, rep: u32) {
         let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
         let Entry::Occupied(mut stack) = targets.entry(task) else {
             return;
@@ -510,7 +510,7 @@ impl WorkloadCalls {
     /// call's target and is ignored.
     fn current_target(
         &self,
-        task: Option<GuestTaskId>,
+        task: Option<TaskGroupId>,
         job: Option<crate::host::job_registry::JobId>,
         interface: &str,
     ) -> Option<(Arc<str>, Generation, Arc<InterfaceRoute>)> {
@@ -851,10 +851,7 @@ async fn route_workload_call(
     params: &[Val],
     results: &mut [Val],
 ) -> wasmtime::Result<()> {
-    let task = accessor.with(|mut access| {
-        let mut store = access.as_context_mut();
-        caller_root_task(&mut store)
-    });
+    let task = caller_root_task(state);
     let job = task.and_then(|task| state.registry()?.job_for_task(task));
 
     let held = match state.workload_calls.current_target(task, job, &interface) {
@@ -1040,7 +1037,7 @@ pub(super) fn install_host_workload(
                 // task cannot be resolved gets no handle at all: minting one
                 // anyway would pool it with every other unresolvable caller and
                 // could send their calls to a workload they never named.
-                let Some(task) = caller_root_task(&mut store) else {
+                let Some(task) = caller_root_task(&open_state) else {
                     wasmtime::bail!(
                         "cannot name a workload target from here: the calling task is unknown, so \
                          the handle would have no call to scope"

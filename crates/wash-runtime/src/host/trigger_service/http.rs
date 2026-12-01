@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use http_body_util::BodyExt;
-use wasmtime::component::{Accessor, AccessorTask};
+use wasmtime::component::Accessor;
 use wasmtime_wasi_http::p3::bindings::Service;
 use wasmtime_wasi_http::{Error, WasiBody};
 
@@ -45,8 +45,8 @@ pub(crate) struct HttpTask {
     pub(crate) pool_slot: Option<crate::engine::instance_driver::PoolSlot>,
 }
 
-impl AccessorTask<SharedCtx> for HttpTask {
-    async fn run(self, accessor: &Accessor<SharedCtx>) -> wasmtime::Result<()> {
+impl HttpTask {
+    pub(crate) async fn run(self, accessor: &Accessor<SharedCtx>) -> wasmtime::Result<()> {
         let HttpTask {
             service,
             req,

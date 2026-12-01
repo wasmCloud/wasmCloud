@@ -314,7 +314,7 @@ impl StreamConsumer<SharedCtx> for NameCollector {
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
         let this = self.get_mut();
-        let available = source.remaining(&mut store);
+        let available = source.remaining(&mut store)?;
         if available == 0 {
             return Poll::Ready(Ok(if finish {
                 StreamResult::Cancelled

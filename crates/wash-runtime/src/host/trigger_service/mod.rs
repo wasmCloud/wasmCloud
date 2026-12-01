@@ -43,7 +43,7 @@ use std::sync::Arc;
 use wasmtime::Store;
 #[cfg(feature = "host-component-plugins")]
 use wasmtime::component::ComponentExportIndex;
-use wasmtime::component::{Accessor, AccessorTask, Instance, InstancePre};
+use wasmtime::component::{Accessor, Instance, InstancePre};
 use wasmtime::error::Context as _;
 use wasmtime_wasi::p3::bindings::Command;
 use wasmtime_wasi_http::p3::bindings::Service;
@@ -335,14 +335,15 @@ impl PreparedIngress {
                     abandoned,
                 }) = rx.recv().await
                 {
-                    if let Err(e) = accessor.spawn(HttpTask {
+                    let task = HttpTask {
                         service: Arc::clone(service),
                         req,
                         resp_tx: replies
                             .lend(resp_tx, |err| Err(request_faulted(SERVICE_FAULTED, err))),
                         abandoned,
                         pool_slot: None,
-                    }) {
+                    };
+                    if let Err(e) = accessor.spawn(async move |accessor| task.run(accessor).await) {
                         tracing::error!(err = %e, "failed to spawn HTTP invocation task");
                     }
                 }
@@ -360,7 +361,7 @@ impl PreparedIngress {
                     attributes,
                 }) = rx.recv().await
                 {
-                    if let Err(e) = accessor.spawn(MessagingTask {
+                    let task = MessagingTask {
                         handler: Arc::clone(handler),
                         msg,
                         result_tx: replies
@@ -368,7 +369,8 @@ impl PreparedIngress {
                         abandoned,
                         attributes,
                         pool_slot: None,
-                    }) {
+                    };
+                    if let Err(e) = accessor.spawn(async move |accessor| task.run(accessor).await) {
                         tracing::error!(err = %e, "failed to spawn messaging invocation task");
                     }
                 }
@@ -400,7 +402,7 @@ impl PreparedIngress {
                         continue;
                     }
                     // Services are not pooled and cannot be retired.
-                    let spawned = accessor.spawn(GuestServeTask {
+                    let task = GuestServeTask {
                         task: GuestTask::new(
                             *instance,
                             job,
@@ -409,7 +411,8 @@ impl PreparedIngress {
                             SERVICE_FAULTED,
                         ),
                         in_flight: InFlightGuard::new(Arc::clone(in_flight)),
-                    });
+                    };
+                    let spawned = accessor.spawn(async move |accessor| task.run(accessor).await);
                     if let Err(e) = spawned {
                         tracing::error!(err = %e, "failed to spawn dispatched call task");
                     }
@@ -643,6 +646,19 @@ impl PreparedTriggerDriver {
         pre: &InstancePre<SharedCtx>,
         ingresses: Vec<Ingress>,
     ) -> anyhow::Result<Self> {
+        // Wasmtime 51 caps a store at 64 simultaneously-live fibers by default.
+        // A long-lived service or host component plugin can serve up to
+        // `MAX_INFLIGHT_GUEST_CALLS` (512) concurrent calls alongside HTTP,
+        // messaging, and `wasi:cli/run`, so give the store enough fiber budget
+        // for its concurrency ceiling.
+        store.set_max_fibers(u32::try_from(MAX_INFLIGHT_GUEST_CALLS * 2).unwrap_or(1024));
+        #[cfg(feature = "host-component-plugins")]
+        for ingress in &ingresses {
+            if let Ingress::Capability { registry, .. } = ingress {
+                store.task_group_hook(registry.task_group_hook());
+                break;
+            }
+        }
         let instance = pre
             .instantiate_async(&mut *store)
             .await
@@ -691,13 +707,16 @@ impl PreparedTriggerDriver {
             let outcomes = store
                 .run_concurrent(async |accessor| {
                     // Spawn the cli/run co-driver once (first entry only).
-                    if let Some(command) = command.take()
-                        && let Err(e) = accessor.spawn(RunTask {
+                    if let Some(command) = command.take() {
+                        let task = RunTask {
                             command,
                             on_error: cli_run_error,
-                        })
-                    {
-                        tracing::error!(err = %e, "failed to spawn cli/run co-driver task");
+                        };
+                        if let Err(e) =
+                            accessor.spawn(async move |accessor| task.run(accessor).await)
+                        {
+                            tracing::error!(err = %e, "failed to spawn cli/run co-driver task");
+                        }
                     }
                     // Capability stores have one ingress, so proxy drops can flush
                     // without waiting for other ingress channels to close.
@@ -783,7 +802,7 @@ struct GuestServeTask {
     in_flight: InFlightGuard,
 }
 
-impl AccessorTask<SharedCtx> for GuestServeTask {
+impl GuestServeTask {
     async fn run(self, accessor: &Accessor<SharedCtx>) -> wasmtime::Result<()> {
         let GuestServeTask { task, in_flight } = self;
         let outcome = task.run(accessor).await;
@@ -798,7 +817,7 @@ struct RunTask {
     on_error: CliRunError,
 }
 
-impl AccessorTask<SharedCtx> for RunTask {
+impl RunTask {
     async fn run(self, accessor: &Accessor<SharedCtx>) -> wasmtime::Result<()> {
         match self.command.wasi_cli_run().call_run(accessor).await {
             Ok(Ok(())) => tracing::info!("service cli/run exited successfully"),

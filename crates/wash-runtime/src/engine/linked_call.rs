@@ -5,10 +5,9 @@
 //! Each call is dispatched, by signature, down one of these paths (see
 //! [`LinkedTarget`]):
 //!
-//! - the **shared-store path** ([`invoke_shared_store_linked_export`] /
-//!   [`invoke_linked_sync_export`]), where the callee was pre-instantiated into
-//!   the caller's long-lived store and handles can cross the boundary by
-//!   identity,
+//! - the **shared-store path** ([`invoke_shared_store_linked_export`]), where
+//!   the callee was pre-instantiated into the caller's long-lived store and
+//!   handles can cross the boundary by identity,
 //! - the **ephemeral path** ([`invoke_ephemeral_linked_export`]), where a
 //!   plain-value call runs in a throwaway store built per call, and
 //! - the **service path** ([`invoke_service_export`]), where the callee is the
@@ -41,7 +40,7 @@ use wasmtime_wasi::WasiCtxBuilder;
 use crate::engine::abandon::AbandonedCallPolicy;
 #[cfg(feature = "wasi-tls")]
 use crate::engine::ctx::SharedTlsProvider;
-use crate::engine::ctx::{AccessorActiveCtxGuard, Ctx, SharedCtx, StoreActiveCtxGuard};
+use crate::engine::ctx::{AccessorActiveCtxGuard, Ctx, SharedCtx};
 use crate::engine::instance_driver::{InstanceJob, LinkedCall, LinkedJob};
 use crate::engine::instance_pool::{self, ComponentInstance, InstancePool};
 use crate::engine::store::relocate::{self, Relocated};
@@ -508,7 +507,7 @@ async fn linked_attributes(
     )
 }
 
-async fn new_ephemeral_store(
+pub(crate) async fn new_ephemeral_store(
     call: &EphemeralLinkedCall,
 ) -> anyhow::Result<wasmtime::Store<SharedCtx>> {
     let mut component_ids = call.linked_component_ids.clone();
@@ -619,6 +618,10 @@ pub(crate) enum LinkedTarget {
     /// built for this call — and the call's values are copied or relocated into
     /// it.
     Ephemeral(Arc<EphemeralLinkedCall>),
+    /// The callee runs in a lazily started companion store scoped to the root
+    /// caller's store lifetime so handle-bearing sync calls never re-enter the
+    /// caller's event loop.
+    Companion(Arc<crate::engine::companion::CompanionTarget>),
     /// The callee is the workload's long-lived service, which is never
     /// instantiated a second time: the call is delivered to the instance
     /// already running (see [`crate::engine::dispatch`]). Only a host component
@@ -636,6 +639,12 @@ pub(crate) async fn invoke_linked_async_export(
     match &inv.target {
         LinkedTarget::Ephemeral(call) => {
             invoke_ephemeral_linked_export(accessor, params, results, inv, call).await
+        }
+        LinkedTarget::Companion(target) => {
+            crate::engine::companion::invoke_companion_async_export(
+                accessor, params, results, inv, target,
+            )
+            .await
         }
         #[cfg(feature = "host-component-plugins")]
         LinkedTarget::Service(service_call) => {
@@ -1345,8 +1354,15 @@ async fn invoke_shared_store_linked_export(
         trace!(name = %inv.import_name, fn_name = %inv.export_name, "invoking dynamic export");
 
         let mut results_buf = vec![Val::Bool(false); results.len()];
-        func.call_concurrent(accessor, &lowered.vals, &mut results_buf)
-            .await?;
+        let call_timeout = crate::timeouts::shared_store_call();
+        timeout(
+            call_timeout,
+            func.call_concurrent(accessor, &lowered.vals, &mut results_buf),
+        )
+        .await
+        .map_err(|e| {
+            wasmtime::format_err!("function call timed out after {call_timeout:?}: {e}")
+        })??;
 
         accessor.with(|mut access| -> wasmtime::Result<_> {
             lift_results(&mut access.as_context_mut(), results_buf, results)?;
@@ -1370,53 +1386,28 @@ pub(crate) async fn invoke_linked_sync_export(
     results: &mut [Val],
     inv: &LinkedExportInvocation,
 ) -> wasmtime::Result<()> {
-    let mut active_ctx = StoreActiveCtxGuard::new(store, &inv.plugin_component_id)?;
-    let mut store = active_ctx.store_mut();
-
-    async {
-        let instance = store
-            .data()
-            .exporter_instances
-            .get(&inv.plugin_component_id)
-            .copied()
-            .with_context(|| {
-                format!(
-                    "linked component '{}' was not pre-instantiated in this store",
-                    inv.plugin_component_id
-                )
-            })?;
-
-        let func = instance
-            .get_func(&mut store, inv.func_idx)
-            .context("function not found")?;
-        let tys = inv.param_tys.get_or_init(|| {
-            func.ty(store.as_context())
-                .params()
-                .map(|(_, ty)| ty)
-                .collect::<Vec<_>>()
-                .into()
-        });
-        let lowered = lower_params(store, params, tys)?;
-        trace!(name = %inv.import_name, fn_name = %inv.export_name, "invoking dynamic export");
-
-        let mut results_buf = vec![Val::Bool(false); results.len()];
-
-        let call_timeout = crate::timeouts::shared_store_call();
-        timeout(
-            call_timeout,
-            func.call_async(&mut store, &lowered.vals, &mut results_buf),
-        )
-        .await
-        .map_err(|e| {
-            wasmtime::format_err!("function call timed out after {call_timeout:?}: {e}")
-        })??;
-
-        lift_results(store, results_buf, results)?;
-        lowered.release_identity_borrows(&mut *store)?;
-        trace!(name = %inv.import_name, fn_name = %inv.export_name, "invoked dynamic export");
-        Ok(())
+    match &inv.target {
+        LinkedTarget::Ephemeral(ephemeral) => {
+            invoke_ephemeral_plain(params, results, inv, ephemeral).await
+        }
+        LinkedTarget::Companion(target) => {
+            crate::engine::companion::invoke_companion_sync_export(
+                store, params, results, inv, target,
+            )
+            .await
+        }
+        LinkedTarget::SharedStore => Err(wasmtime::format_err!(
+            "sync linked call {}.{} carries store-bound handles and requires a companion store",
+            inv.import_name,
+            inv.export_name
+        )),
+        #[cfg(feature = "host-component-plugins")]
+        LinkedTarget::Service(_) => Err(wasmtime::format_err!(
+            "sync linked call {}.{} cannot target a service directly",
+            inv.import_name,
+            inv.export_name
+        )),
     }
-    .await
 }
 
 #[cfg(test)]
