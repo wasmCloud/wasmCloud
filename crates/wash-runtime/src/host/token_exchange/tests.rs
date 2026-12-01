@@ -317,6 +317,9 @@ async fn dpop_retries_once_with_the_servers_nonce_and_refuses_a_bearer_downgrade
     })
     .await;
     let key = Arc::new(DpopKey::generate().unwrap());
+    let mut resource_headers = http::HeaderMap::new();
+    resource_headers.insert(DPOP_NONCE, "resource-nonce".parse().unwrap());
+    assert!(key.observe(&uri, &resource_headers));
     let issued = TokenExchange::new(
         "https://idp.example/token",
         Grant::JwtBearer,
@@ -324,7 +327,7 @@ async fn dpop_retries_once_with_the_servers_nonce_and_refuses_a_bearer_downgrade
         crate::host::http_client::default_client_tls_config(),
     )
     .unwrap()
-    .with_test_endpoint(uri)
+    .with_test_endpoint(uri.clone())
     .with_dpop(Arc::clone(&key))
     .exchange()
     .await
@@ -338,6 +341,19 @@ async fn dpop_retries_once_with_the_servers_nonce_and_refuses_a_bearer_downgrade
         let first = seen[0].dpop.as_ref().unwrap();
         assert_eq!(first["htm"], "POST");
         assert!(first.get("ath").is_none());
+        assert!(
+            first.get("nonce").is_none(),
+            "the endpoint has its own nonce"
+        );
+    }
+    {
+        let proof = key
+            .proof(&http::Method::GET, &uri, Some(b"access-token"))
+            .unwrap();
+        let payload = proof.to_str().unwrap().split('.').nth(1).unwrap();
+        let claims: serde_json::Value =
+            serde_json::from_slice(&B64.decode(payload).unwrap()).unwrap();
+        assert_eq!(claims["nonce"], "resource-nonce");
     }
 
     let (uri, _) = endpoint(|_, _| ok("Bearer")).await;

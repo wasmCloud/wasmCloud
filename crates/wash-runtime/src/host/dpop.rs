@@ -68,6 +68,16 @@ impl DpopKey {
         uri: &http::Uri,
         access_token: Option<&[u8]>,
     ) -> anyhow::Result<http::HeaderValue> {
+        self.proof_with_nonce(method, uri, access_token, self.nonce_for(uri))
+    }
+
+    pub(crate) fn proof_with_nonce(
+        &self,
+        method: &http::Method,
+        uri: &http::Uri,
+        access_token: Option<&[u8]>,
+        nonce: Option<String>,
+    ) -> anyhow::Result<http::HeaderValue> {
         let htu = htu(uri)?;
         let iat = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let mut claims = serde_json::Map::new();
@@ -78,7 +88,7 @@ impl DpopKey {
         if let Some(token) = access_token {
             claims.insert("ath".into(), B64.encode(digest(&SHA256, token)).into());
         }
-        if let Some(nonce) = self.nonce_for(uri) {
+        if let Some(nonce) = nonce {
             claims.insert("nonce".into(), nonce.into());
         }
         let header = format!(r#"{{"typ":"dpop+jwt","alg":"ES256","jwk":{}}}"#, self.jwk);
