@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
@@ -45,6 +46,9 @@ const (
 func (r *WorkloadReconciler) recordPendingStop(ctx context.Context, workload *runtimev1alpha1.Workload) error {
 	if workload.UID == "" {
 		return fmt.Errorf("cannot record a pending stop without a workload UID")
+	}
+	if r.OperatorNamespace == "" {
+		return fmt.Errorf("cannot record a pending stop without an operator namespace")
 	}
 	if r.RetiredHosts.contains(workload.Status.HostID) {
 		// The host's Pod was removed, so its process and workloads are gone.
@@ -91,10 +95,18 @@ func pendingStopName(hostID, workloadID string) string {
 // clearPendingStop drops the record for workload's stop on its current host
 // before a start is sent there under the same ID: replaying that stop later
 // would stop the new instance. The caller holds the record's stopLocks entry.
+// The read is uncached, so a record written just before is not missed.
 func (r *WorkloadReconciler) clearPendingStop(ctx context.Context, workload *runtimev1alpha1.Workload) error {
+	if r.OperatorNamespace == "" {
+		return nil
+	}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
 	record := &corev1.ConfigMap{}
 	key := client.ObjectKey{Namespace: r.OperatorNamespace, Name: pendingStopName(workload.Status.HostID, string(workload.UID))}
-	if err := r.Get(ctx, key, record); err != nil {
+	if err := reader.Get(ctx, key, record); err != nil {
 		return client.IgnoreNotFound(err)
 	}
 	if record.Data["hostID"] != workload.Status.HostID || record.Data["workloadID"] != string(workload.UID) {
@@ -170,6 +182,13 @@ func (r *WorkloadReconciler) replayStop(ctx context.Context, req reconcile.Reque
 		r.busyWaits.done(key)
 		return reconcile.Result{RequeueAfter: workloadReconcileInterval}, nil
 	}
+	// A host that did not answer a stop, from a deletion or a replay, is left
+	// alone until its stall ends, so replays do not hold the cleanup slots
+	// deletions need while each spends a stop timeout.
+	if wait := r.cleanupStalls.remaining(hostID); wait > 0 {
+		r.busyWaits.done(key)
+		return reconcile.Result{RequeueAfter: jittered(wait)}, nil
+	}
 	// Replay shares the deletion pool's per-host bound and its waiter queue
 	// but has separate workers, so an unresponsive host cannot hold live
 	// placement workers.
@@ -198,7 +217,12 @@ func (r *WorkloadReconciler) replayStop(ctx context.Context, req reconcile.Reque
 	}
 	stopCtx, cancel := context.WithTimeout(ctx, workloadEvictionStopTimeout)
 	defer cancel()
-	_, err = NewWashHostClient(r.Bus, hostID).Stop(stopCtx, &runtimev2.WorkloadStopRequest{WorkloadId: record.Data["workloadID"]})
+	resp, err := NewWashHostClient(r.Bus, hostID).Stop(stopCtx, &runtimev2.WorkloadStopRequest{WorkloadId: record.Data["workloadID"]})
+	if resp != nil {
+		r.cleanupStalls.answered(hostID)
+	} else if err != nil && ctx.Err() == nil {
+		r.cleanupStalls.failed(hostID)
+	}
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -242,7 +266,24 @@ func (r *WorkloadReconciler) pendingStopsForHost(ctx context.Context, obj client
 	return requests
 }
 
+// checkPendingStopCache fails the manager when its cache cannot serve
+// ConfigMaps in the operator namespace: stop replay would never see a record.
+func (r *WorkloadReconciler) checkPendingStopCache(mgr ctrl.Manager) manager.RunnableFunc {
+	return func(ctx context.Context) error {
+		if !mgr.GetCache().WaitForCacheSync(ctx) {
+			return ctx.Err()
+		}
+		if err := mgr.GetCache().List(ctx, &corev1.ConfigMapList{}, client.InNamespace(r.OperatorNamespace), client.Limit(1)); err != nil {
+			return fmt.Errorf("pending stops need ConfigMaps in namespace %q in the manager cache: %w", r.OperatorNamespace, err)
+		}
+		return nil
+	}
+}
+
 func (r *WorkloadReconciler) setupStopReplay(mgr ctrl.Manager) error {
+	if err := mgr.Add(r.checkPendingStopCache(mgr)); err != nil {
+		return err
+	}
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &corev1.ConfigMap{}, pendingStopHostIndex, pendingStopIndexValue); err != nil {
 		return err
 	}

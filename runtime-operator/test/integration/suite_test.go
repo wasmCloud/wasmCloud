@@ -62,8 +62,9 @@ var _ = BeforeSuite(func() {
 	// Runs the Workload controller against fakeHost; testCache lets the finalize
 	// test see what the controller sees.
 	Expect((&runtimectrl.WorkloadReconciler{
-		Client: mgr.GetClient(),
-		Bus:    testHost,
+		Client:            mgr.GetClient(),
+		Bus:               testHost,
+		OperatorNamespace: testNamespace,
 		// Isolation on, the strictest mode: placement and eviction both check
 		// Environments, which is why fakeHost is registered below.
 		AllowSharedHosts: false,

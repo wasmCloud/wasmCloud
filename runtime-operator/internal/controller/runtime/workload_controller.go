@@ -173,9 +173,14 @@ func (s *stalledHosts) answered(hostID string) {
 }
 
 func (s *stalledHosts) stalled(hostID string) bool {
+	return s.remaining(hostID) > 0
+}
+
+// remaining is how long hostID's stall lasts, zero when it is not stalled.
+func (s *stalledHosts) remaining(hostID string) time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return time.Now().Before(s.stalls[hostID].until)
+	return max(0, time.Until(s.stalls[hostID].until))
 }
 
 // NewEvictionLimiter allows ten evictions a second, the rate at which a
@@ -654,7 +659,7 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	// Host selection can finish during a live pass. Only the start controller
 	// may send the RPC; its watch sees the persisted assignment afterward.
 	if r.startWake != nil && ctx.Value(startWorkerKey{}) != true {
-		return condition.ErrNoop()
+		return condition.ErrStatusUnknown(fmt.Errorf("waiting to start on host %s", workload.Status.HostID))
 	}
 
 	// The cache can advance between budget admission and this pipeline's

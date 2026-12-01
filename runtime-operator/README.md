@@ -232,8 +232,11 @@ If that write fails, deletion retries with the finalizer intact.
 A separate controller replays stops for the original Workload UIDs when the host
 becomes available, removing each record only after a successful stop RPC.
 These records survive operator restarts, Host removal, and tenant namespace deletion.
-A record is discarded when its host's Pod was removed, or when its Host has been
-gone for 24 hours.
+A record is discarded when its host's Pod was removed, or when its Host is gone
+and the record is more than 24 hours old (counted from when the record was
+written, not from when the Host went away). Removed Pods are remembered only in
+the operator's memory, so after an operator restart such records wait out the
+24 hours instead.
 Records for a Host that remains registered but never becomes available stay
 until an administrator removes them.
 Suppression alone never authorizes that shortcut for a Ready Host. A cancelled
