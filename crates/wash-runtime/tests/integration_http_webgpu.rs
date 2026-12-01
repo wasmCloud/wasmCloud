@@ -52,7 +52,7 @@ async fn test_http_webgpu_integration() -> Result<()> {
     let host = HostBuilder::new()
         .with_engine(engine.clone())
         .with_http_handler(Arc::new(ingress))
-        .with_plugin(Arc::new(WebGpu::new(WebGpuBackend::Noop)))?
+        .with_plugin(Arc::new(WebGpu::new(WebGpuBackend::Noop)?))?
         .build()?;
 
     println!("Created host with HTTP and webgpu plugins");

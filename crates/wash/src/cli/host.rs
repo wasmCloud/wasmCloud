@@ -1762,8 +1762,9 @@ impl CliCommand for HostCommand {
         ))]
         if self.wasi_webgpu {
             tracing::info!("WASI WebGPU support enabled");
-            cluster_host_builder = cluster_host_builder
-                .with_plugin(Arc::new(plugin::wasi_webgpu::WebGpu::default()))?;
+            cluster_host_builder = cluster_host_builder.with_plugin(Arc::new(
+                plugin::wasi_webgpu::WebGpu::new(plugin::wasi_webgpu::WebGpuBackend::All)?,
+            ))?;
         }
 
         // Host component plugins: fetch each declared plugin's wasm and register
