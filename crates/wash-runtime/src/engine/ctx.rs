@@ -717,6 +717,25 @@ struct CtxHttpHooks {
     warned_host_loopback: bool,
 }
 
+/// `send`, refused at any poll once `released` is set. A request accepted
+/// just before teardown connects later, and by then a new run may hold the
+/// workload id and its SVID.
+fn until_released(
+    send: crate::host::http::SendFuture,
+    released: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> crate::host::http::SendFuture {
+    let Some(released) = released else {
+        return send;
+    };
+    let mut send = Box::into_pin(send);
+    Box::new(std::future::poll_fn(move |cx| {
+        if released.load(std::sync::atomic::Ordering::SeqCst) {
+            return std::task::Poll::Ready(Err(wasmtime_wasi_http::Error::HttpRequestDenied));
+        }
+        send.as_mut().poll(cx)
+    }))
+}
+
 impl WasiHttpHooks for CtxHttpHooks {
     fn send_request(
         &mut self,
@@ -848,17 +867,21 @@ impl WasiHttpHooks for CtxHttpHooks {
             }
         }
         match self.host.handler() {
-            Ok(handler) => handler.outgoing_request_from(
-                crate::host::egress_credential::EgressCaller::new(
-                    &self.workload_id,
-                    &self.workload_namespace,
-                    self.workload_owner.as_ref(),
-                    Some(&*self.component_id).filter(|id| self.caller_attested && !id.is_empty()),
+            Ok(handler) => until_released(
+                handler.outgoing_request_from(
+                    crate::host::egress_credential::EgressCaller::new(
+                        &self.workload_id,
+                        &self.workload_namespace,
+                        self.workload_owner.as_ref(),
+                        Some(&*self.component_id)
+                            .filter(|id| self.caller_attested && !id.is_empty()),
+                    ),
+                    request,
+                    options,
+                    fut,
+                    allowed_hosts,
                 ),
-                request,
-                options,
-                fut,
-                allowed_hosts,
+                self.run_released.clone(),
             ),
             Err(message) => {
                 // The hook cannot trap, so the guest gets a handleable error
@@ -1233,6 +1256,25 @@ mod tests {
             "a released run's request must not reach the handler"
         );
         Ok(())
+    }
+
+    /// A request accepted before teardown is refused at its next poll after
+    /// it, before it can connect with whatever credentials the id holds then.
+    #[test]
+    fn an_accepted_request_is_refused_once_its_run_is_released() {
+        use futures::FutureExt as _;
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut send = Box::into_pin(until_released(
+            Box::new(std::future::pending()),
+            Some(Arc::clone(&released)),
+        ));
+        assert!((&mut send).now_or_never().is_none());
+
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            send.now_or_never(),
+            Some(Err(wasmtime_wasi_http::Error::HttpRequestDenied))
+        ));
     }
 
     #[derive(Default)]
