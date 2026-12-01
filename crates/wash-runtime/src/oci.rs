@@ -336,7 +336,7 @@ fn docker_config_dir(
 /// Note: This implementation does not include retry logic or exponential backoff for
 /// authentication failures. Repeated failures may trigger registry rate limits or
 /// account lockouts. Consider implementing retry logic at a higher level if needed.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct OciConfig {
     /// Optional explicit credentials (username, password)
     pub credentials: Option<(String, String)>,
@@ -364,6 +364,25 @@ pub struct OciConfig {
     /// refused before it is downloaded, and one that sends more than it
     /// declared is cut off.
     pub max_component_size_bytes: Option<u64>,
+}
+
+impl std::fmt::Debug for OciConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OciConfig")
+            .field(
+                "credentials",
+                &self
+                    .credentials
+                    .as_ref()
+                    .map(|(username, _)| (username, "[REDACTED]")),
+            )
+            .field("insecure", &self.insecure)
+            .field("cache_dir", &self.cache_dir)
+            .field("cache", &self.cache)
+            .field("timeout", &self.timeout)
+            .field("max_component_size_bytes", &self.max_component_size_bytes)
+            .finish()
+    }
 }
 
 /// The largest component a pull accepts when [`OciConfig::max_component_size_bytes`]
@@ -569,8 +588,12 @@ pub(crate) async fn pull_component_bytes(
                 // that cannot serve or keep it costs that work, not the pull.
                 if reuse {
                     match cache.oci_get_pull(&key).await {
-                        Ok(Some(pulled)) => return Ok(pulled),
-                        Ok(None) => {}
+                        Ok(Some(pulled))
+                            if pulled.bytes.len() as u64 <= key.max_component_size_bytes =>
+                        {
+                            return Ok(pulled);
+                        }
+                        Ok(_) => {}
                         Err(error) => warn!(
                             error = format!("{error:#}"),
                             "completed pull cache lookup failed; pulling instead"
@@ -708,6 +731,7 @@ async fn pull_uncoalesced(
             .oci_get_artifact_within(key, max_size)
             .await
             .context("OCI artifact cache lookup failed")?
+            .filter(|entry| entry.artifact.bytes.len() as u64 <= max_size)
     {
         if *pull_policy == OciPullPolicy::Never {
             if !entry.credentials_match {
@@ -1076,6 +1100,17 @@ pub async fn cleanup_cache(cache_dir: impl AsRef<Path>, age: Duration) -> Result
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_debug_redacts_the_password() {
+        let config = OciConfig::new_with_credentials("registry-user", "registry-password");
+        for output in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(output.contains("registry-user"));
+            assert!(output.contains("[REDACTED]"));
+            assert!(!output.contains("registry-password"));
+        }
+        assert!(format!("{:?}", OciConfig::default()).contains("credentials: None"));
+    }
 
     /// A registry serving `image`, and a config that pulls from it over HTTP
     /// with the credentials it accepts.

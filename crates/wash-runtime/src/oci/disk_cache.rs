@@ -231,6 +231,15 @@ async fn read_entry(
     max_bytes: u64,
 ) -> Result<Option<(Vec<u8>, String)>> {
     let len = file.metadata().await?.len();
+    read_entry_with_length(&mut file, len, max_bytes).await
+}
+
+/// Read using the observed length, which another writer may have changed since the stat.
+async fn read_entry_with_length(
+    file: &mut tokio::fs::File,
+    len: u64,
+    max_bytes: u64,
+) -> Result<Option<(Vec<u8>, String)>> {
     // Decided from the file's length, before anything is allocated: the
     // component is the entry less its digest line.
     if len > max_bytes.saturating_add(MAX_DIGEST_LINE) {
@@ -239,7 +248,13 @@ async fn read_entry(
     let capacity =
         usize::try_from(len).context("cached artifact is too large for this platform")?;
     let mut entry = Vec::with_capacity(capacity);
-    file.read_to_end(&mut entry).await?;
+    // Bound the read too: another writer can grow the file after the metadata check.
+    file.take(len.saturating_add(1))
+        .read_to_end(&mut entry)
+        .await?;
+    if entry.len() as u64 > len {
+        return Ok(None);
+    }
     let newline = entry
         .iter()
         .position(|b| *b == b'\n')
@@ -574,6 +589,29 @@ mod tests {
         assert!(cache.read_within(reference, 1024).await.unwrap().is_none());
         let (read, _) = cache.read_within(reference, 4096).await.unwrap().unwrap();
         assert_eq!(read, data);
+    }
+
+    #[tokio::test]
+    async fn a_growing_file_is_rejected_after_a_bounded_read() -> Result<()> {
+        use tokio::io::AsyncSeekExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("entry");
+        tokio::fs::write(&path, b"sha256:test\nsmall").await?;
+        let mut file = tokio::fs::File::open(&path).await?;
+        let len = file.metadata().await?.len();
+
+        // Grow the same inode between the metadata check and the read.
+        let mut writer = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await?;
+        writer.write_all(&[7; 4096]).await?;
+        writer.flush().await?;
+
+        assert!(read_entry_with_length(&mut file, len, 64).await?.is_none());
+        assert_eq!(file.stream_position().await?, len + 1);
+        Ok(())
     }
 
     #[tokio::test]

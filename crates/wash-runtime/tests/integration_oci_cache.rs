@@ -224,6 +224,85 @@ async fn a_pinned_disk_hit_still_validates_the_registry() {
 
 type StoredArtifact = (wash_runtime::cache::Pulled, [u8; 32]);
 
+#[tokio::test]
+async fn custom_backends_cannot_bypass_the_component_size_limit() {
+    use std::sync::Arc;
+    use wash_runtime::cache::{ArtifactEntry, ArtifactKey, OciCache, PullKey, Pulled};
+
+    struct Oversized {
+        artifact: Pulled,
+        completed: bool,
+    }
+    #[async_trait::async_trait]
+    impl OciCache for Oversized {
+        async fn oci_get_artifact_within(
+            &self,
+            _: &ArtifactKey,
+            _: u64,
+        ) -> anyhow::Result<Option<ArtifactEntry>> {
+            Ok((!self.completed).then(|| ArtifactEntry {
+                artifact: self.artifact.clone(),
+                credentials_match: true,
+            }))
+        }
+        async fn oci_get_pull(&self, _: &PullKey) -> anyhow::Result<Option<Arc<Pulled>>> {
+            Ok(self.completed.then(|| Arc::new(self.artifact.clone())))
+        }
+    }
+
+    wash_runtime::init_crypto();
+    let registry = Registry::start().await;
+    let wasm = registry.image.read().unwrap().wasm.clone();
+    let reference = registry.reference();
+    let expected_digest = reference.split_once('@').unwrap().1.to_owned();
+    let limit = wasm.len() as u64;
+    for completed in [false, true] {
+        let cache = Arc::new(Oversized {
+            artifact: Pulled {
+                bytes: vec![0; wasm.len() + 1].into(),
+                digest: expected_digest.clone(),
+            },
+            completed,
+        });
+        let config = OciConfig {
+            credentials: Some(("user".into(), "secret".into())),
+            insecure: true,
+            cache: Some(cache),
+            max_component_size_bytes: Some(limit),
+            timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let before = registry.requests.load(Ordering::SeqCst);
+        let error = pull_component(&reference, config.clone(), OciPullPolicy::Never)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("component size limit"),
+            "{error:#}"
+        );
+        assert_eq!(registry.requests.load(Ordering::SeqCst), before);
+
+        let (bytes, digest) =
+            pull_component(&reference, config.clone(), OciPullPolicy::IfNotPresent)
+                .await
+                .unwrap();
+        assert_eq!(bytes, wasm);
+        assert_eq!(digest, expected_digest);
+        assert!(registry.requests.load(Ordering::SeqCst) > before);
+
+        let before = registry.requests.load(Ordering::SeqCst);
+        let (bytes, _) = pull_component(
+            &reference,
+            config.with_max_component_size_bytes(limit + 1),
+            OciPullPolicy::Never,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes.len() as u64, limit + 1);
+        assert_eq!(registry.requests.load(Ordering::SeqCst), before);
+    }
+}
+
 /// An external backend needs no filesystem paths or private runtime types.
 #[derive(Default)]
 struct MemoryArtifacts {
