@@ -70,6 +70,7 @@ use crate::sockets::{self, loopback};
 /// TLS support that the request path has.
 #[derive(Clone)]
 pub(crate) struct ComponentCtxTemplate {
+    shared_store_components: std::collections::HashSet<Arc<str>>,
     component_id: Arc<str>,
     workload_id: Arc<str>,
     workload_namespace: Arc<str>,
@@ -99,6 +100,7 @@ pub(crate) struct ComponentCtxTemplate {
 impl ComponentCtxTemplate {
     fn from_metadata(metadata: &WorkloadMetadata) -> Self {
         Self {
+            shared_store_components: metadata.shared_store_components.clone(),
             component_id: metadata.id.clone(),
             workload_id: metadata.workload_id.clone(),
             workload_namespace: Arc::from(metadata.workload_namespace()),
@@ -243,9 +245,9 @@ pub(crate) fn func_is_ephemeral_safe(func_ty: &ComponentFunc) -> bool {
 /// - carrying only `stream<T>`/`future<T>` handles whose element type is
 ///   relocatable (nested anywhere in aggregates).
 ///
-/// `resource` (`own`/`borrow`) and `error-context` handles are not relocatable
-/// between two ephemeral-call stores, so a type carrying either is not
-/// bridge-safe. (A `resource` crosses only the host-component-plugin bridge,
+/// `resource` (`own`/`borrow`) handles are not relocatable between two
+/// ephemeral-call stores, so a type carrying a resource is not bridge-safe.
+/// (A `resource` crosses only the host-component-plugin bridge,
 /// where a plugin-side registry exists — see
 /// [`crate::engine::store::resource_bridge`].)
 fn type_is_bridge_safe(ty: &Type, payloads: &super::stream_payload::StreamPayloads) -> bool {
@@ -253,7 +255,7 @@ fn type_is_bridge_safe(ty: &Type, payloads: &super::stream_payload::StreamPayloa
         return true;
     }
     match ty {
-        Type::Stream(st) => st.ty().is_some_and(|e| payloads.supports(&e)),
+        Type::Stream(st) => st.ty().is_none_or(|e| payloads.supports(&e)),
         Type::Future(ft) => ft.ty().is_none_or(|e| payloads.supports(&e)),
         Type::List(t) => type_is_bridge_safe(&t.ty(), payloads),
         Type::FixedLengthList(t) => type_is_bridge_safe(&t.ty(), payloads),
@@ -270,7 +272,7 @@ fn type_is_bridge_safe(ty: &Type, payloads: &super::stream_payload::StreamPayloa
         Type::Map(t) => {
             type_is_bridge_safe(&t.key(), payloads) && type_is_bridge_safe(&t.value(), payloads)
         }
-        // resource (own/borrow) / error-context: not relocatable here.
+        // Resource ownership requires a companion or plugin resource registry.
         _ => false,
     }
 }
@@ -405,6 +407,24 @@ async fn build_ctx_from_template(
     Ok(ctx)
 }
 
+pub(crate) fn shared_store_links(
+    active: &ComponentCtxTemplate,
+    linked: &[ComponentCtxTemplate],
+) -> std::collections::HashSet<Arc<str>> {
+    let mut shared = active.shared_store_components.clone();
+    loop {
+        let previous = shared.len();
+        for template in linked {
+            if shared.contains(&template.component_id) {
+                shared.extend(template.shared_store_components.iter().cloned());
+            }
+        }
+        if shared.len() == previous {
+            return shared;
+        }
+    }
+}
+
 pub(crate) async fn new_store_from_templates(
     engine: &wasmtime::Engine,
     stream_payloads: &Arc<super::stream_payload::StreamPayloads>,
@@ -527,7 +547,7 @@ pub(crate) async fn new_ephemeral_store(
     #[cfg(not(feature = "wasi-tls"))]
     let template_of = component_ctx_template_from_metadata;
 
-    let (active, linked, linked_instances) = {
+    let (active, linked, mut linked_instances) = {
         let components = components.read().await;
         let active = template_of(
             &components
@@ -559,6 +579,8 @@ pub(crate) async fn new_ephemeral_store(
         (active, linked, linked_instances)
     };
 
+    let shared = shared_store_links(&active, &linked);
+    linked_instances.retain(|(id, _)| shared.contains(id));
     let store = new_store_from_templates(
         &call.engine,
         &call.stream_payloads,

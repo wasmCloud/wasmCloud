@@ -16,14 +16,7 @@
 //! plugins (see [`resource_bridge`]): the plugin store keeps the real resource,
 //! the caller holds an opaque proxy, and method calls and drops route back.
 //!
-//! `error-context` is rejected here, and cannot be relocated with wasmtime's
-//! current public API: its `Val` carries a store-scoped table index (a `rep`
-//! into the origin store's error-context tables) that is meaningless in another
-//! store, and wasmtime exposes no host-side way to read an error-context's debug
-//! message or mint a fresh one in the destination store (`ErrorContext` offers
-//! only `from_val`/`into_val`, which round-trip the opaque index). Since an
-//! error-context conveys only a debug string, a signature can carry that across
-//! the boundary as a plain `result<_, string>` instead.
+//! Host error-context values own their messages and can be copied between stores.
 
 use wasmtime::component::{
     FutureAny, FutureReader, Lift, Lower, ResourceAny, StreamAny, StreamReader, Type, Val,
@@ -33,6 +26,11 @@ use wasmtime::{AsContextMut as _, StoreContextMut};
 use crate::engine::ctx::SharedCtx;
 use crate::engine::store::resource_bridge::{self, ProxyResource};
 use crate::engine::store::stream_pump::{self, Done};
+
+// Error contexts are copied between stores. Require the patched host ownership
+// API at build time: upstream 51's opaque indices are not portable.
+const _: fn(&wasmtime::component::ErrorContext) -> &str =
+    wasmtime::component::ErrorContext::debug_message;
 
 /// A value prepared to cross the store boundary: a copyable `Val`, or a
 /// `stream<T>` carried as its producer (the source was `pipe`d in the origin
@@ -167,14 +165,15 @@ bridgeable_elements!(
     Bool => bool, S8 => i8, U8 => u8, S16 => i16, U16 => u16,
     S32 => i32, U32 => u32, S64 => i64, U64 => u64,
     Float32 => f32, Float64 => f64, Char => char, String => String,
+    ErrorContext => wasmtime::component::ErrorContext,
 );
 
-/// Whether `val` contains a store-bound handle (`stream`/`future`/`resource`/
-/// `error-context`) anywhere, so we know whether structural relocation is
+/// Whether `val` contains a store-bound handle (`stream`/`future`/`resource`)
+/// anywhere, so we know whether structural relocation is
 /// needed or the value can be copied wholesale.
 fn contains_handle(val: &Val) -> bool {
     match val {
-        Val::Stream(_) | Val::Future(_) | Val::Resource(_) | Val::ErrorContext(_) => true,
+        Val::Stream(_) | Val::Future(_) | Val::Resource(_) => true,
         Val::List(vs) | Val::FixedLengthList(vs) | Val::Tuple(vs) => vs.iter().any(contains_handle),
         Val::Record(fs) => fs.iter().any(|(_, v)| contains_handle(v)),
         Val::Variant(_, Some(v)) | Val::Option(Some(v)) => contains_handle(v),
@@ -268,10 +267,10 @@ pub fn extract(
     }
     match (val, ty) {
         (Val::Stream(any), Type::Stream(st)) => {
-            let payload = st
-                .ty()
-                .ok_or_else(|| wasmtime::format_err!("stream is missing its element type"))?;
-            let (factory, done) = stream_factory(store, any.clone(), &payload)?;
+            let (factory, done) = match st.ty() {
+                Some(payload) => stream_factory(store, any.clone(), &payload)?,
+                None => bridge_stream::<()>(store, any.clone())?,
+            };
             dones.push(done);
             Ok(Relocated::Stream(factory))
         }
@@ -285,16 +284,7 @@ pub fn extract(
         }
         (Val::Resource(any), Type::Own(_)) => extract_resource(store, *any, true),
         (Val::Resource(any), Type::Borrow(_)) => extract_resource(store, *any, false),
-        // An error-context's `Val` is a store-scoped table index with no
-        // host-side API to read its message or rebuild it in another store, so it
-        // cannot cross the boundary; steer callers to a plain error type carrying
-        // the same debug string. See the module docs.
-        (Val::ErrorContext(_), _) => {
-            wasmtime::bail!(
-                "cross-store bridge does not transfer `error-context` values; return a plain \
-                 error type (e.g. `result<_, string>`) across a component-host-plugin boundary"
-            )
-        }
+
         (Val::List(vs), Type::List(lt)) => {
             let et = lt.ty();
             let mut out = Vec::with_capacity(vs.len());

@@ -434,7 +434,13 @@ pub async fn start_host_with_tls(
 pub async fn start_host_with_p3_http_handler(
     addr: &str,
 ) -> Result<(std::net::SocketAddr, impl HostApi)> {
-    let engine = Engine::builder().build()?;
+    start_host_with_p3_http_handler_engine(addr, Engine::builder().build()?).await
+}
+
+pub async fn start_host_with_p3_http_handler_engine(
+    addr: &str,
+    engine: Engine,
+) -> Result<(std::net::SocketAddr, impl HostApi)> {
     let ingress = Ingress::new(DevRouter::default(), addr.parse()?).await?;
     let bound_addr = ingress.addr();
     let host = with_standard_plugins(

@@ -476,7 +476,14 @@ mod external_calls {
         let id = callee.id().to_string();
         let resolved = resolve(Some(service(SERVICE_EXPORTER)), [callee]).await?;
         let claim = resolved.claim_service_dispatch()?;
-        for payload in ["u32", "(stream u8)", "(future string)"] {
+        for payload in [
+            "u32",
+            "(stream u8)",
+            "(future string)",
+            "error-context",
+            "(stream error-context)",
+            "(future error-context)",
+        ] {
             for result in [false, true] {
                 let signature = signature(payload, result);
                 let params = signature.params().map(|(_, ty)| ty).collect::<Vec<_>>();
@@ -497,7 +504,9 @@ mod external_calls {
                     panic!("expected component route")
                 };
                 match &call.mode {
-                    EphemeralCallMode::PlainValue => assert_eq!(payload, "u32"),
+                    EphemeralCallMode::PlainValue => {
+                        assert!(matches!(payload, "u32" | "error-context"))
+                    }
                     EphemeralCallMode::Relocated {
                         param_tys,
                         result_tys,
@@ -511,7 +520,7 @@ mod external_calls {
                 let LinkedTarget::Service(call) = &service_routes["f"].target else {
                     panic!("expected service route")
                 };
-                assert_eq!(call.plain, payload == "u32");
+                assert_eq!(call.plain, matches!(payload, "u32" | "error-context"));
                 assert_eq!(&*call.param_tys, params);
                 assert_eq!(&*call.result_tys, results);
                 assert!(Arc::ptr_eq(&call.calls, claim.calls()));
@@ -526,11 +535,7 @@ mod external_calls {
         let id = callee.id().to_string();
         let resolved = resolve(Some(service(SERVICE_EXPORTER)), [callee]).await?;
         let claim = resolved.claim_service_dispatch()?;
-        for payload in [
-            "(own $resource)",
-            "error-context",
-            "(stream (tuple u32 string))",
-        ] {
+        for payload in ["(own $resource)", "(stream (tuple u32 string))"] {
             for result in [false, true] {
                 let signature = signature(payload, result);
                 let params = signature.params().map(|(_, ty)| ty).collect::<Vec<_>>();

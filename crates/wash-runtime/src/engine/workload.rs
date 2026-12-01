@@ -135,6 +135,7 @@ fn should_link_component_import(
 /// Metadata associated with components and services within a workload.
 #[derive(Clone)]
 pub struct WorkloadMetadata {
+    pub(crate) shared_store_components: HashSet<Arc<str>>,
     /// The unique identifier for this component
     pub(crate) id: Arc<str>,
     /// The unique identifier for the workload this component belongs to
@@ -625,6 +626,7 @@ impl WorkloadService {
     ) -> Self {
         Self {
             metadata: WorkloadMetadata {
+                shared_store_components: HashSet::new(),
                 id: crate::ids::now_v7().to_string().into(),
                 workload_id: workload_id.into(),
                 workload_name: workload_name.into(),
@@ -761,6 +763,7 @@ impl WorkloadComponent {
     ) -> Self {
         Self {
             metadata: WorkloadMetadata {
+                shared_store_components: HashSet::new(),
                 id: crate::ids::now_v7().to_string().into(),
                 workload_id: workload_id.into(),
                 workload_name: workload_name.into(),
@@ -1989,8 +1992,13 @@ impl ResolvedWorkload {
                 }
                 for (_, export_ty) in import_instance_ty.exports(engine) {
                     if let ComponentItem::ComponentFunc(func_ty) = export_ty.ty
-                        && !func_ty.async_()
-                        && !func_is_ephemeral_safe(&func_ty)
+                        && ((!func_ty.async_() && !func_is_ephemeral_safe(&func_ty))
+                            || func_ty
+                                .params()
+                                .any(|(_, ty)| super::value::carries_resource(&ty))
+                            || func_ty
+                                .results()
+                                .any(|ty| super::value::carries_resource(&ty)))
                     {
                         companions.insert(exporter_id.clone());
                         break;
@@ -2035,6 +2043,7 @@ impl ResolvedWorkload {
         companion_components: &HashSet<Arc<str>>,
     ) -> anyhow::Result<HashSet<Arc<str>>> {
         let mut linked_components = HashSet::new();
+        let mut shared_store_components = HashSet::new();
         let ty = component.component_type();
         let imports: Vec<_> = ty.imports(component.engine()).collect();
         // The cross-store stream bridge engages only for a p3-service workload:
@@ -2264,6 +2273,9 @@ impl ResolvedWorkload {
                                     target,
                                 };
 
+                                if matches!(&inv.target, LinkedTarget::SharedStore) {
+                                    shared_store_components.insert(inv.plugin_component_id.clone());
+                                }
                                 linked_components.insert(inv.plugin_component_id.clone());
 
                                 let export_name = inv.export_name.clone();
@@ -2408,6 +2420,7 @@ impl ResolvedWorkload {
             }
         }
 
+        metadata.shared_store_components = shared_store_components;
         Ok(linked_components)
     }
 
@@ -2463,9 +2476,10 @@ impl ResolvedWorkload {
         self.component_count
     }
 
-    /// Cost exactly the components `new_store` instantiates, plus the active
-    /// component its caller instantiates afterwards. Resolve this once when a
-    /// trigger binds, under the same metadata lock used to build stores.
+    /// Reserve room for the active component and its linked call graph.
+    /// Callees that run ephemerally still need headroom while the caller is
+    /// active, even though `new_store` does not instantiate them eagerly.
+    /// Resolve this once when a trigger binds, under the store metadata lock.
     pub(crate) async fn admit_store(
         &self,
         component_id: &str,
@@ -2521,7 +2535,7 @@ impl ResolvedWorkload {
         component_id: &str,
         identity: Option<&crate::observability::WorkloadIdentity>,
     ) -> anyhow::Result<wasmtime::Store<SharedCtx>> {
-        let (engine, active_template, linked_templates, linked_instances) = {
+        let (engine, active_template, linked_templates, mut linked_instances) = {
             let components = self.components.read().await;
             let component = components
                 .get(component_id)
@@ -2544,6 +2558,8 @@ impl ResolvedWorkload {
                 linked_instances,
             )
         };
+        let shared = super::linked_call::shared_store_links(&active_template, &linked_templates);
+        linked_instances.retain(|(id, _)| shared.contains(id));
         let store = new_store_from_templates(
             &engine,
             &self.stream_payloads,
@@ -2841,6 +2857,8 @@ impl ResolvedWorkload {
             ));
         }
 
+        let shared = super::linked_call::shared_store_links(&active_template, &linked_templates);
+        linked_instances.retain(|(id, _)| shared.contains(id));
         Ok(ServiceStoreRecipe {
             engine: metadata.engine().clone(),
             stream_payloads: self.stream_payloads.clone(),
@@ -10266,3 +10284,7 @@ mod contract_tests;
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "workload_runtime_tests.rs"]
 pub(super) mod runtime_tests;
+
+#[cfg(test)]
+#[path = "workload_companion_startup_tests.rs"]
+mod companion_startup_tests;

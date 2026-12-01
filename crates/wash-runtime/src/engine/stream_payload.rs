@@ -2,7 +2,7 @@
 //!
 //! Wasmtime requires `Lift`/`Lower` implementations to read a stream's items.
 //! Embedders can register their generated WIT types here without making the
-//! runtime depend on an application's WIT package. Scalar and string payloads
+//! runtime depend on an application's WIT package. Scalar, string, and error-context payloads
 //! are supported without registration.
 
 use std::sync::RwLock;
