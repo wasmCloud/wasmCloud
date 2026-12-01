@@ -542,6 +542,19 @@ pub struct Ctx {
     /// The cumulative metric totals this guest instance has reported.
     #[cfg(feature = "wasi-otel")]
     pub(crate) cumulative_totals: crate::plugin::wasi_otel::CumulativeTotals,
+    /// The TLS trust a host component plugin's `allowedHosts` declared, read
+    /// by its host-owned TLS dialer. `None` outside a plugin
+    /// store, and for a plugin that declared none.
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) plugin_tls: Option<Arc<crate::plugin::PluginTlsPolicy>>,
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) plugin_network: Option<Arc<crate::plugin::tls::PluginNetwork>>,
 }
 
 impl Ctx {
@@ -983,6 +996,9 @@ pub struct CtxBuilder {
     http_handler: Option<crate::host::HostRef>,
     allowed_hosts: Arc<[AllowedHost]>,
     run_released: Option<Arc<std::sync::atomic::AtomicBool>>,
+    plugin_tls: Option<Arc<crate::plugin::PluginTlsPolicy>>,
+    plugin_network: Option<Arc<crate::plugin::tls::PluginNetwork>>,
+    egress_caller: Option<Arc<str>>,
     /// TLS provider override for `wasi:tls` client connections.
     #[cfg(feature = "wasi-tls")]
     tls_provider: Option<SharedTlsProvider>,
@@ -1004,6 +1020,9 @@ impl CtxBuilder {
             store_plugins: None,
             allowed_hosts: Default::default(),
             run_released: None,
+            plugin_tls: None,
+            plugin_network: None,
+            egress_caller: None,
             #[cfg(feature = "wasi-tls")]
             tls_provider: None,
         }
@@ -1094,6 +1113,41 @@ impl CtxBuilder {
         self.workload_owner = owner;
         self
     }
+    /// The TLS trust a host component plugin's grant declared.
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) fn with_plugin_tls(
+        mut self,
+        plugin_tls: Option<Arc<crate::plugin::PluginTlsPolicy>>,
+    ) -> Self {
+        self.plugin_tls = plugin_tls;
+        self
+    }
+
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) fn with_plugin_network(
+        mut self,
+        network: crate::plugin::tls::PluginNetwork,
+    ) -> Self {
+        self.plugin_network = Some(Arc::new(network));
+        self
+    }
+
+    /// The id outgoing HTTP from this context is sent as, when it is not the
+    /// workload id — a host component plugin's own caller id.
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) fn with_egress_caller(mut self, caller: impl Into<Arc<str>>) -> Self {
+        self.egress_caller = Some(caller.into());
+        self
+    }
 
     pub fn build(self) -> Ctx {
         let plugins = match (self.store_plugins, self.plugins.is_empty()) {
@@ -1113,7 +1167,9 @@ impl CtxBuilder {
         let mut sockets = self.sockets.unwrap_or_default();
         let http_hooks = CtxHttpHooks {
             host: HostLink(self.http_handler),
-            workload_id: self.workload_id.clone(),
+            workload_id: self
+                .egress_caller
+                .unwrap_or_else(|| self.workload_id.clone()),
             component_id: self.component_id.clone(),
             workload_namespace: self.workload_namespace,
             workload_owner: self.workload_owner,
@@ -1160,6 +1216,8 @@ impl CtxBuilder {
             trap_hints: Arc::default(),
             #[cfg(feature = "wasi-otel")]
             cumulative_totals: Default::default(),
+            plugin_tls: self.plugin_tls,
+            plugin_network: self.plugin_network,
         }
     }
 }
