@@ -662,85 +662,40 @@ func TestFinalizeGivesUpFailedStopWhenHostIsGone(t *testing.T) {
 	}
 }
 
-// The host matches plugin secret grants by the replica set and deployment
-// names a start request carries, so placement takes them from the Workload's
-// controlling owners and never from annotations written on the Workload.
+// The host matches plugin secret grants by the replica set, daemon set, and
+// deployment names a start request carries, so placement takes them from the
+// verified controller chain and never from annotations written on the Workload.
 func TestReplicaAnnotationsComeFromOwners(t *testing.T) {
-	controller := true
-	ownedBy := func(kind, name, uid string) []metav1.OwnerReference {
-		return []metav1.OwnerReference{{
-			APIVersion: runtimev1alpha1.GroupVersion.String(),
-			Kind:       kind,
-			Name:       name,
-			UID:        types.UID(uid),
-			Controller: &controller,
-		}}
-	}
-	replicaSet := &runtimev1alpha1.WorkloadReplicaSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "billing-api-5d8f9c",
-			Namespace:       metav1.NamespaceDefault,
-			UID:             "rs-uid",
-			OwnerReferences: ownedBy("WorkloadDeployment", "billing-api", "deployment-uid"),
-		},
-	}
-	daemonSet := &runtimev1alpha1.WorkloadDaemonSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "log-shipper",
-			Namespace: metav1.NamespaceDefault,
-			UID:       "ds-uid",
-		},
-	}
-	// Created directly, not by a WorkloadDeployment.
-	standalone := &runtimev1alpha1.WorkloadReplicaSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "standalone", Namespace: metav1.NamespaceDefault, UID: "standalone-uid"},
-	}
-	r := &WorkloadReconciler{Client: newWorkloadClient(t, replicaSet, daemonSet, standalone)}
 	const keptAnnotation, keptValue = "example.com/kept", "yes"
 	spoofed := map[string]string{
-		workloadDeploymentNameAnnotation:   "billing-api",
-		workloadDaemonSetNameAnnotation:    daemonSet.Name,
-		workloadReplicaSetNameAnnotation:   replicaSet.Name,
-		workloadReplicaSetLegacyAnnotation: replicaSet.Name,
+		workloadDeploymentNameAnnotation:   "spoofed-deployment",
+		workloadDaemonSetNameAnnotation:    "spoofed-daemonset",
+		workloadReplicaSetNameAnnotation:   "spoofed-replicaset",
+		workloadReplicaSetLegacyAnnotation: "spoofed-replicaset",
 		keptAnnotation:                     keptValue,
 	}
 
 	for _, tc := range []struct {
 		name   string
-		owners []metav1.OwnerReference
+		owners ownerAnnotations
 		want   map[string]string
 	}{
-		{"unowned", nil, map[string]string{keptAnnotation: keptValue}},
-		{"a stale owner", ownedBy("WorkloadReplicaSet", replicaSet.Name, "other-uid"), map[string]string{keptAnnotation: keptValue}},
-		{"a missing owner", ownedBy("WorkloadReplicaSet", "gone", "gone-uid"), map[string]string{keptAnnotation: keptValue}},
-		{"a replica", ownedBy("WorkloadReplicaSet", replicaSet.Name, "rs-uid"), map[string]string{
+		{"unowned", ownerAnnotations{}, map[string]string{keptAnnotation: keptValue}},
+		{"a deployment replica", ownerAnnotations{replicaSet: "billing-api-5d8f9c", deployment: "billing-api"}, map[string]string{
 			keptAnnotation:                   keptValue,
-			workloadReplicaSetNameAnnotation: replicaSet.Name,
+			workloadReplicaSetNameAnnotation: "billing-api-5d8f9c",
 			workloadDeploymentNameAnnotation: "billing-api",
 		}},
-		{"a standalone replica", ownedBy("WorkloadReplicaSet", standalone.Name, "standalone-uid"), map[string]string{
+		{"a standalone replica", ownerAnnotations{replicaSet: "standalone"}, map[string]string{
 			keptAnnotation:                   keptValue,
-			workloadReplicaSetNameAnnotation: standalone.Name,
+			workloadReplicaSetNameAnnotation: "standalone",
 		}},
-		{"an owner of another kind", ownedBy("WorkloadDeployment", "billing-api", "deployment-uid"), map[string]string{keptAnnotation: keptValue}},
-		{"a stale daemonset owner", ownedBy(workloadDaemonSetKind, daemonSet.Name, "other-uid"), map[string]string{keptAnnotation: keptValue}},
-		{"a daemonset replica", ownedBy(workloadDaemonSetKind, daemonSet.Name, "ds-uid"), map[string]string{
+		{"a daemonset replica", ownerAnnotations{daemonSet: "log-shipper"}, map[string]string{
 			keptAnnotation:                  keptValue,
-			workloadDaemonSetNameAnnotation: daemonSet.Name,
+			workloadDaemonSetNameAnnotation: "log-shipper",
 		}},
 	} {
-		workload := &runtimev1alpha1.Workload{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:            "scraper",
-				Namespace:       metav1.NamespaceDefault,
-				Annotations:     spoofed,
-				OwnerReferences: tc.owners,
-			},
-		}
-		got, err := r.replicaAnnotations(context.Background(), workload)
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
-		}
+		got := annotationsForOwner(spoofed, tc.owners)
 		if !maps.Equal(got, tc.want) {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}

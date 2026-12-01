@@ -684,8 +684,17 @@ func TestPlacementUsesAPIReaderForReplicaAnnotations(t *testing.T) {
 	if err := r.Create(t.Context(), workload); err != nil {
 		t.Fatal(err)
 	}
-	live := fake.NewClientBuilder().WithScheme(r.Scheme()).
+	liveBase := fake.NewClientBuilder().WithScheme(r.Scheme()).
 		WithObjects(workload.DeepCopy(), set.DeepCopy(), deployment.DeepCopy()).Build()
+	replicaSetReads := 0
+	live := interceptor.NewClient(liveBase, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*runtimev1alpha1.WorkloadReplicaSet); ok {
+				replicaSetReads++
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
 	r.APIReader = live
 	// Remove the ReplicaSet from the cached client to simulate informer lag.
 	if err := r.Delete(t.Context(), set); err != nil {
@@ -695,8 +704,12 @@ func TestPlacementUsesAPIReaderForReplicaAnnotations(t *testing.T) {
 	if err := live.Update(t.Context(), workload); err != nil {
 		t.Fatal(err)
 	}
+	replicaSetReads = 0
 	if err := r.reconcilePlacement(t.Context(), workload); !errors.Is(err, condition.ErrSkipReconciliation()) {
 		t.Fatalf("placement = %v", err)
+	}
+	if replicaSetReads != 1 {
+		t.Fatalf("read ReplicaSet %d times during start, want 1", replicaSetReads)
 	}
 	if len(bus.requests) != 1 {
 		t.Fatalf("sent %d start requests, want 1", len(bus.requests))
