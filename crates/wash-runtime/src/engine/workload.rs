@@ -3868,10 +3868,15 @@ impl UnresolvedWorkload {
                 // it delivers one binding's configuration under both names.
                 // The operator declaring names under the plugin's
                 // `host.plugins` entry says it routes them, whatever it
-                // reports on its own. The unnamed binding is not a name: it is
-                // the plain-import default route.
-                let routes_names =
-                    p.supports_named_instances() || declared.named_binding_names().next().is_some();
+                // reports on its own. That declaration cannot authorize an
+                // undeclared label to share a restricted unnamed backend,
+                // including when Warn permits resolution to proceed.
+                let routes_names = p.supports_named_instances()
+                    || (declared.named_binding_names().next().is_some()
+                        && (!declared.unnamed_binding_restricts(&schema)
+                            || resolved_by_name
+                                .keys()
+                                .all(|name| declared.permits_binding_name(name, &schema))));
                 let mut ns_pkg_bindings: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
                 for iface in &plugin_matched_interfaces {
                     let binding =
@@ -9172,6 +9177,52 @@ mod tests {
             1,
             "the plugin bound before the refusal must be unbound"
         );
+    }
+
+    #[tokio::test]
+    async fn restricted_unnamed_binding_cannot_share_one_backend_with_an_undeclared_label() {
+        use crate::plugin::{PluginBindingSet, PluginBindings, WorkloadConfigPolicy};
+
+        for named_declaration in [false, true] {
+            for policy in [WorkloadConfigPolicy::Deny, WorkloadConfigPolicy::Warn] {
+                let plugin = Arc::new(
+                    MockPlugin::new("keyvalue-plugin", vec![], vec![keyvalue_interface(None)])
+                        .owning(&["prefix"]),
+                );
+                let plugins = HashMap::from([(plugin.id(), plugin.clone() as Arc<dyn HostPlugin>)]);
+                let mut set = PluginBindingSet::new(plugin.id())
+                    .with_binding("", [("prefix", "tenant-a:")].into_iter().collect())
+                    .with_workload_config(policy);
+                if named_declaration {
+                    set = set.with_binding("declared", Default::default());
+                }
+                let importer = component_from_wat(
+                    "importer",
+                    r#"(component (import "wasi:keyvalue/store@0.2.0-draft" (instance)))"#,
+                );
+                let mut workload = UnresolvedWorkload::new(
+                    "test-workload",
+                    "test-workload",
+                    "test",
+                    None,
+                    vec![importer],
+                    vec![keyvalue_interface(None), keyvalue_interface(Some("x"))],
+                );
+                let err = workload
+                    .bind_plugins(&plugins, &PluginBindings::new().with_plugin(set))
+                    .await
+                    .err()
+                    .expect("an undeclared label cannot share a restricted backend");
+                let message = format!("{err:#}");
+                let expected = if policy == WorkloadConfigPolicy::Deny {
+                    "carries restrictions"
+                } else {
+                    "does not support named instances"
+                };
+                assert!(message.contains(expected), "got: {message}");
+                assert_eq!(plugin.get_call_count("on_workload_bind"), 0);
+            }
+        }
     }
 
     /// A lone name is one binding: it selects the operator's declaration for

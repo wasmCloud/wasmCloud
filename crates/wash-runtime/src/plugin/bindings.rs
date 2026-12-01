@@ -875,6 +875,33 @@ impl PluginBindingSet {
         self.bindings.keys().map(String::as_str)
     }
 
+    /// Whether skipping the unnamed layer can skip operator restrictions.
+    /// Pending secrets count conservatively because their values are unknown.
+    pub(crate) fn unnamed_binding_restricts(&self, schema: &BindingSchema) -> bool {
+        self.binding_secrets
+            .get(UNNAMED_BINDING)
+            .is_some_and(|secrets| !secrets.is_empty())
+            || self.bindings.get(UNNAMED_BINDING).is_some_and(|layer| {
+                layer.iter().any(|(key, value)| {
+                    self.ownership_of(key, schema) != KeyOwnership::Workload
+                        || !self.base.iter().any(|(base_key, base_value)| {
+                            (base_key == key
+                                || (schema.identifies(key)
+                                    && schema.canonical(base_key) == schema.canonical(key)))
+                                && base_value == value
+                        })
+                })
+            })
+    }
+
+    /// Whether this name is permitted by the operator's binding declarations.
+    pub(crate) fn permits_binding_name(&self, binding: &str, schema: &BindingSchema) -> bool {
+        binding == UNNAMED_BINDING
+            || self.bindings.contains_key(binding)
+            || (self.named_binding_names().next().is_none()
+                && !self.unnamed_binding_restricts(schema))
+    }
+
     /// The operator's config for `binding`: the base with the named entry
     /// layered over it, in the spellings the operator wrote.
     #[must_use]
@@ -1234,29 +1261,25 @@ impl PluginBindingSet {
     ) -> Vec<String> {
         let mut findings = Vec::new();
 
-        // Falling back to the base config for an undeclared name would start
-        // the workload against the right backend with none of the grants the
-        // operator meant it to have, and every call would be refused one at a
-        // time with nothing pointing at the missing declaration.
-        //
-        // Only once the operator has declared *something*, though: a plugin
-        // with no declared bindings is not an operator saying "these are the
-        // ones I serve", it is an operator who has not spoken. Refusing every
-        // label there would break named routing on every host that never wrote
-        // a `host.plugins` entry, which is what makes `Deny` safe as the
-        // default.
-        //
-        // Only a *named* binding closes the list. The unnamed binding is the
-        // plain-import default route, not one of the labels the operator
-        // serves, so declaring it alone leaves every label as it is with
-        // nothing declared.
-        if binding != UNNAMED_BINDING
-            && self.named_binding_names().next().is_some()
-            && !self.bindings.contains_key(binding)
-        {
+        // Undeclared labels use only the base. Named declarations close the
+        // list, as does an unnamed layer carrying a host-owned key, a ceiling,
+        // or a value different from the base. Otherwise selecting a label
+        // could skip tenant scoping on the plain-import default route.
+        // Empty unnamed layers and repeated workload-owned defaults leave
+        // labels open. Restrictions for every binding belong in the base.
+        if !self.permits_binding_name(binding, schema) {
+            let restrictions = if self.unnamed_binding_restricts(schema) {
+                format!(
+                    "; binding {} carries restrictions, so labels must be declared explicitly \
+                     or restrictions moved to `base` (the entry's `config`)",
+                    describe_binding(UNNAMED_BINDING),
+                )
+            } else {
+                String::new()
+            };
             findings.push(format!(
                 "this plugin declares bindings{} and `{binding}` is not among them; add it under \
-                 `host.plugins` entry `{}`'s `bindings`",
+                 `host.plugins` entry `{}`'s `bindings`{restrictions}",
                 self.describe_available(),
                 self.plugin_id,
             ));
@@ -2325,33 +2348,173 @@ mod tests {
         assert!(err.contains("it serves `orders`"), "got: {err}");
     }
 
-    /// The unnamed binding is the plain-import default route, not a label the
-    /// operator serves: declaring only it leaves an undeclared label exactly
-    /// as it behaves with nothing declared — allowed, on the base.
-    #[test]
-    fn deny_declaring_only_the_unnamed_binding_leaves_labels_open() {
-        let set = PluginBindingSet::new("wasmcloud-nats")
-            .with_base(map(&[("servers", "nats://host:4222")]))
-            .with_binding(UNNAMED_BINDING, map(&[("subject-allow", "plain.>")]))
-            .with_workload_config(WorkloadConfigPolicy::Deny);
+    fn assert_unnamed_restriction(
+        plugin: &str,
+        base: Config,
+        restriction: Config,
+        schema: BindingSchema,
+    ) {
+        for policy in [WorkloadConfigPolicy::Deny, WorkloadConfigPolicy::Warn] {
+            let set = PluginBindingSet::new(plugin)
+                .with_base(base.clone())
+                .with_binding(UNNAMED_BINDING, restriction.clone())
+                .with_workload_config(policy);
+            let host_layer = set.host_layer_with("x", &schema);
+            let findings = set.findings("x", &Config::new(), &host_layer, &schema, never_narrows());
+            assert_eq!(findings.len(), 1, "{plugin}: {findings:?}");
+            assert!(findings[0].contains("<unnamed>"), "{findings:?}");
+            assert!(findings[0].contains("carries restrictions"), "{findings:?}");
+            assert!(!findings[0].contains("``"), "{findings:?}");
+            let result = set.resolve("x", &Config::new(), &schema, never_narrows());
+            assert_eq!(result.is_err(), policy == WorkloadConfigPolicy::Deny);
+            assert!(
+                set.resolve("", &Config::new(), &schema, never_narrows())
+                    .is_ok()
+            );
+            assert!(
+                set.clone()
+                    .with_binding("x", Config::new())
+                    .resolve("x", &Config::new(), &schema, never_narrows())
+                    .is_ok()
+            );
+            assert!(
+                set.with_workload_config(WorkloadConfigPolicy::Allow)
+                    .resolve("x", &Config::new(), &schema, never_narrows())
+                    .is_ok()
+            );
+        }
+    }
 
-        let resolved = set
-            .resolve(
-                "shipping",
-                &crate::wit::Config::new(),
-                &nats_schema(),
-                never_narrows(),
-            )
-            .unwrap();
-        assert_eq!(resolved.get("servers").unwrap(), "nats://host:4222");
-        assert!(
-            resolved.get("subject-allow").is_none(),
-            "an undeclared label takes the base, not the plain-import default"
+    #[test]
+    fn unnamed_keyvalue_prefix_closes_labels() {
+        use crate::plugin::multiplex::{KEYVALUE_HOST_OWNED_KEYS, backend_binding_schema};
+        assert_unnamed_restriction(
+            "wasi-keyvalue-multiplexed",
+            map(&[("backend", "redis"), ("url", "redis://shared:6379")]),
+            map(&[("prefix", "tenant-a:")]),
+            backend_binding_schema(KEYVALUE_HOST_OWNED_KEYS),
         );
     }
 
-    /// Beside named bindings the list is closed by the named ones only, and
-    /// the refusal never lists the unnamed binding as an empty name.
+    #[test]
+    fn unnamed_blobstore_root_closes_labels() {
+        use crate::plugin::multiplex::{BLOBSTORE_HOST_OWNED_KEYS, backend_binding_schema};
+        assert_unnamed_restriction(
+            "wasi-blobstore-multiplexed",
+            map(&[("backend", "filesystem"), ("root", "/data")]),
+            map(&[("root", "/data/tenant-a")]),
+            backend_binding_schema(BLOBSTORE_HOST_OWNED_KEYS),
+        );
+    }
+
+    #[test]
+    fn unnamed_nats_subject_grant_closes_labels() {
+        assert_unnamed_restriction(
+            "wasmcloud-nats",
+            map(&[("servers", "nats://host:4222")]),
+            map(&[("subject-allow", "plain.>")]),
+            nats_schema(),
+        );
+    }
+
+    #[test]
+    fn pending_unnamed_secrets_close_labels() {
+        let set = PluginBindingSet::new("custom")
+            .with_binding("", Config::new())
+            .with_binding_secrets(
+                "",
+                HashMap::from([(
+                    "prefix".to_string(),
+                    PluginSecretRef {
+                        source: "tenant".into(),
+                        plugin: "vault".into(),
+                        key: "prefix".into(),
+                        grant: crate::plugin::WorkloadGrant::All,
+                    },
+                )]),
+            );
+        let err = set
+            .resolve(
+                "x",
+                &Config::new(),
+                &BindingSchema::empty(),
+                never_narrows(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("carries restrictions"), "got: {err}");
+    }
+
+    #[test]
+    fn unnamed_layer_changes_close_labels_even_without_a_schema() {
+        for defaults in [
+            map(&[("timeout", "20")]),
+            map(&[("other", "value")]),
+            map(&[("Timeout", "10")]),
+        ] {
+            let set = PluginBindingSet::new("custom")
+                .with_base(map(&[("timeout", "10")]))
+                .with_binding(UNNAMED_BINDING, defaults);
+            assert!(
+                set.resolve(
+                    "x",
+                    &Config::new(),
+                    &BindingSchema::empty(),
+                    never_narrows()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn unnamed_host_keys_close_labels_even_when_repeating_the_base() {
+        let schema = nats_schema().and_aliases([("servers", "url")]);
+        for key in ["url", "Subject_Allow", "ack-mode"] {
+            let set = PluginBindingSet::new("wasmcloud-nats")
+                .with_base(map(&[
+                    ("servers", "nats://host:4222"),
+                    ("subject-allow", "plain.>"),
+                    ("ack-mode", "explicit"),
+                ]))
+                .with_binding(
+                    UNNAMED_BINDING,
+                    map(&[(
+                        key,
+                        match key {
+                            "url" => "nats://host:4222",
+                            "ack-mode" => "explicit",
+                            _ => "plain.>",
+                        },
+                    )]),
+                )
+                .with_host_owned_keys(["ack-mode"]);
+            assert!(
+                set.resolve("x", &Config::new(), &schema, never_narrows())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn deny_nonrestricting_unnamed_binding_leaves_labels_open() {
+        for defaults in [Config::new(), map(&[("Ack_Mode", "explicit")])] {
+            let set = PluginBindingSet::new("wasmcloud-nats")
+                .with_base(map(&[
+                    ("servers", "nats://host:4222"),
+                    ("ack-mode", "explicit"),
+                ]))
+                .with_binding(UNNAMED_BINDING, defaults)
+                .with_workload_config(WorkloadConfigPolicy::Deny);
+            let resolved = set
+                .resolve("shipping", &Config::new(), &nats_schema(), never_narrows())
+                .unwrap();
+            assert_eq!(resolved["ack-mode"], "explicit");
+        }
+    }
+
+    /// Beside named bindings the refusal lists the declared labels without
+    /// representing the unnamed binding as an empty name.
     #[test]
     fn deny_refusal_beside_the_unnamed_binding_lists_only_named_bindings() {
         let set = PluginBindingSet::new("wasmcloud-nats")
