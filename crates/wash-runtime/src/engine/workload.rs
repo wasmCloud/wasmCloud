@@ -985,6 +985,8 @@ pub struct ResolvedWorkload {
     /// claimed it as a [`DispatchTarget`]. Present whether or not the workload
     /// has a service — an unclaimed one costs a lock and an empty option.
     service_calls: Arc<ServiceCalls>,
+    #[cfg(feature = "host-component-plugins")]
+    callback_group: Arc<std::sync::Mutex<Option<Arc<super::companion::CompanionGroup>>>>,
     /// Set when the workload is being torn down. A [`DispatchTarget`] outlives
     /// the workload it names — a plugin holds one until it is unbound, and is
     /// unbound only after teardown has begun — so a dispatch already on its way
@@ -1649,6 +1651,11 @@ impl ResolvedWorkload {
         // Close the dispatch ingress too, so a plugin mid-delivery to the
         // service is told now rather than waiting on a reply from a driver that
         // is about to be aborted.
+        #[cfg(feature = "host-component-plugins")]
+        self.callback_group
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         self.service_calls.shutdown();
         self.stop_service();
     }
@@ -2237,6 +2244,7 @@ impl ResolvedWorkload {
                                 let target = if is_companion {
                                     LinkedTarget::Companion(Arc::new(
                                         crate::engine::companion::CompanionTarget {
+                                            callback_group: None,
                                             call: make_ephemeral_call(
                                                 EphemeralCallMode::PlainValue,
                                             ),
@@ -2358,22 +2366,9 @@ impl ResolvedWorkload {
                                         .iter()
                                         .any(|id| companion_components.contains(id));
                                 let resource_res = if is_companion_resource {
-                                    linker_instance.resource(
+                                    super::companion::link_resource(
+                                        &mut linker_instance,
                                         export_name,
-                                        ResourceType::host::<
-                                            crate::engine::companion::CompanionResource,
-                                        >(),
-                                        |mut store, rep| {
-                                            let res = wasmtime::component::Resource::<
-                                                crate::engine::companion::CompanionResource,
-                                            >::new_own(
-                                                rep
-                                            );
-                                            if let Ok(proxy) = store.data_mut().table.delete(res) {
-                                                drop(proxy);
-                                            }
-                                            Ok(())
-                                        },
                                     )
                                 } else {
                                     linker_instance.resource(
@@ -2973,15 +2968,9 @@ impl ResolvedWorkload {
     /// or one built for the call — and the workload's service on the instance
     /// it already runs as.
     ///
-    /// A function the callee does not export, or whose signature carries a
-    /// resource that lacks a proxy for this direction, fails the
-    /// workload's deploy. The alternative — installing a partial route and
-    /// letting the omitted function error when called — moves the failure onto
-    /// the plugin's call path, where an error has nowhere to go: a
-    /// workload-exported import has no error result, so the host returning one
-    /// traps the plugin guest and restarts the store every tenant shares. One
-    /// workload failing to deploy over a WIT its plugin disagrees with is the
-    /// contained outcome.
+    /// Binding validates each requested export. Resource-bearing callbacks share
+    /// the workload's companion directory so a plugin can return a handle to
+    /// its owning instance across calls.
     #[cfg(feature = "host-component-plugins")]
     pub(crate) async fn external_export_invocations(
         &self,
@@ -3030,19 +3019,43 @@ impl ResolvedWorkload {
                 && types_are_ephemeral_safe(func.result_tys)
             {
                 EphemeralCallMode::PlainValue
-            } else if types_are_bridge_safe(func.param_tys)
-                && types_are_bridge_safe(func.result_tys)
-            {
+            } else {
                 EphemeralCallMode::Relocated {
                     param_tys: func.param_tys.into(),
                     result_tys: func.result_tys.into(),
                 }
+            };
+            let call = Arc::new(EphemeralLinkedCall {
+                pre: pre.clone(),
+                invocation: self.invocation.clone(),
+                engine: engine.clone(),
+                stream_payloads: self.stream_payloads.clone(),
+                http_handler: self.http_handler.clone(),
+                components: Arc::downgrade(&self.components),
+                active_component_id: Arc::clone(&component_id),
+                linked_component_ids: linked_component_ids.clone(),
+                #[cfg(feature = "wasi-tls")]
+                tls_provider: self.tls_provider.clone(),
+                mode,
+            });
+            let target = if types_are_bridge_safe(func.param_tys)
+                && types_are_bridge_safe(func.result_tys)
+            {
+                LinkedTarget::Ephemeral(call)
             } else {
-                bail!(
-                    "{interface}#{} carries a handle that cannot cross the boundary between a \
-                     plugin's store and a workload's because the resource has no proxy on this route",
-                    func.name
-                );
+                let groups = self
+                    .callback_group
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let group = groups
+                    .as_ref()
+                    .context("workload stopped during callback binding")?;
+                LinkedTarget::Companion(Arc::new(super::companion::CompanionTarget {
+                    call,
+                    callback_group: Some(Arc::downgrade(group)),
+                    param_tys: func.param_tys.into(),
+                    result_tys: func.result_tys.into(),
+                }))
             };
             invocations.insert(
                 Arc::from(func.name),
@@ -3052,19 +3065,7 @@ impl ResolvedWorkload {
                     plugin_component_id: Arc::clone(&component_id),
                     func_idx,
                     param_tys: Arc::default(),
-                    target: LinkedTarget::Ephemeral(Arc::new(EphemeralLinkedCall {
-                        pre: pre.clone(),
-                        invocation: self.invocation.clone(),
-                        engine: engine.clone(),
-                        stream_payloads: self.stream_payloads.clone(),
-                        http_handler: self.http_handler.clone(),
-                        components: Arc::downgrade(&self.components),
-                        active_component_id: Arc::clone(&component_id),
-                        linked_component_ids: linked_component_ids.clone(),
-                        #[cfg(feature = "wasi-tls")]
-                        tls_provider: self.tls_provider.clone(),
-                        mode,
-                    })),
+                    target,
                 },
             );
         }
@@ -3082,10 +3083,8 @@ impl ResolvedWorkload {
     /// resolves these invocations and then discards them — a plugin routing to a
     /// component instead — must be able to take that back.
     ///
-    /// Every argument and result crosses as a relocated value, so the same
-    /// signatures a component may serve are exactly the ones a service may:
-    /// plain values, `stream<T>` and `future<T>`, and nothing carrying a
-    /// `resource` handle.
+    /// Resource proxies keep the service's identity across callbacks. The
+    /// running service processes destructor requests between calls.
     #[cfg(feature = "host-component-plugins")]
     pub(crate) fn service_export_invocations(
         &self,
@@ -3121,12 +3120,6 @@ impl ResolvedWorkload {
                     func.name
                 );
             };
-            ensure!(
-                types_are_bridge_safe(func.param_tys) && types_are_bridge_safe(func.result_tys),
-                "{interface}#{} carries a handle that cannot cross the boundary between a \
-                 plugin's store and a workload's because the resource has no proxy on this route",
-                func.name
-            );
             let plain = types_are_ephemeral_safe(func.param_tys)
                 && types_are_ephemeral_safe(func.result_tys);
             invocations.insert(
@@ -3139,6 +3132,7 @@ impl ResolvedWorkload {
                     param_tys: Arc::default(),
                     target: LinkedTarget::Service(Arc::new(ServiceExportCall {
                         calls: Arc::clone(claim.calls()),
+                        components: Arc::downgrade(&self.components),
                         param_tys: func.param_tys.into(),
                         result_tys: func.result_tys.into(),
                         plain,
@@ -4383,6 +4377,10 @@ impl UnresolvedWorkload {
             components: Arc::new(RwLock::new(self.components)),
             service: self.service.map(Arc::new),
             service_calls: Arc::default(),
+            #[cfg(feature = "host-component-plugins")]
+            callback_group: Arc::new(std::sync::Mutex::new(Some(Arc::new(
+                super::companion::CompanionGroup::new(),
+            )))),
             released,
             host_interfaces: Arc::new(self.host_interfaces),
             teardown_bindings: Arc::default(),

@@ -29,11 +29,11 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use bindings::acme::events::{bulk, handler, metrics};
-use bindings::wasmcloud::host::types::CallError;
 use bindings::exports::acme::events::control::Guest;
 use bindings::exports::wasmcloud::host::workload_lifecycle::{
     Guest as LifecycleGuest, WorkloadInfo,
 };
+use bindings::wasmcloud::host::types::CallError;
 use bindings::wasmcloud::host::workload_call::{self, Target};
 use wit_bindgen::StreamResult;
 
@@ -117,6 +117,27 @@ async fn notify(message: String) -> String {
 }
 
 impl Guest for EventsPlugin {
+    async fn resource_roundtrip(id: String) -> Result<u32, String> {
+        let _target =
+            Target::open(&id, HANDLER).ok_or_else(|| "missing handler target".to_string())?;
+        let first = handler::issue(19).await.map_err(failed)?;
+        let second = handler::issue(23).await.map_err(failed)?;
+        // A target for a different deployment must not resolve this handle.
+        {
+            let _other = Target::open("caller", HANDLER).ok_or("missing other handler")?;
+            if first.read().await.is_ok() {
+                return Err("another workload accepted the session".into());
+            }
+        }
+        let value = first.read().await.map_err(failed)?;
+        drop(first);
+        let (writer, reader) = bindings::wit_future::new(|| None);
+        wit_bindgen::spawn_local(async move {
+            let _ = writer.write(Some(second)).await;
+        });
+        Ok(value + handler::redeem(reader).await.map_err(failed)?)
+    }
+
     /// No target handle is held, so the host sends this to the workload whose
     /// `control` call is running — the plugin calling back into its own caller.
     async fn echo(message: String) -> String {

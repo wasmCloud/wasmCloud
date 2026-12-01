@@ -1,6 +1,7 @@
 package wasmcloud:borrow-test-p3@0.1.0;
 
 interface factory {
+    read-token: async func(input: future<option<token>>) -> string;
     echo-token: async func(input: future<option<token>>) -> stream<token>;
     /// A guest-defined resource. Every other component in the workload sees it
     /// as a host `ResourceAny` once it crosses the dynamic linker.

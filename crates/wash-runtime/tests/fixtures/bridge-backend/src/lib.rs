@@ -15,6 +15,22 @@ static BUMPS: AtomicU64 = AtomicU64::new(0);
 struct Component;
 
 impl Guest for Component {
+    async fn sum_handles(items: FutureReader<Option<StreamReader<FutureReader<u32>>>>) -> u32 {
+        let Some(mut stream) = items.await else {
+            return 0;
+        };
+        let mut total = 0;
+        loop {
+            let (state, values) = stream.read(Vec::with_capacity(8)).await;
+            for value in values {
+                total += value.await;
+            }
+            if matches!(state, StreamResult::Dropped) {
+                return total;
+            }
+        }
+    }
+
     async fn inner(resolve: bool) -> StreamReader<FutureReader<u32>> {
         let (mut stream, reader) = bindings::wit_stream::new();
         let (future, item) = bindings::wit_future::new(|| 0);

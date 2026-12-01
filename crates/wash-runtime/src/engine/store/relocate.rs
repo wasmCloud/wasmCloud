@@ -263,6 +263,11 @@ pub(crate) fn extract(
             Ok(Relocated::Future(factory))
         }
         (Val::Resource(any), Type::Own(_))
+            if any.ty() == resource_bridge::proxy_resource_type() =>
+        {
+            extract_resource(store, *any, true)
+        }
+        (Val::Resource(any), Type::Own(_))
             if store.data().payload_owner.is_some()
                 || any.ty()
                     == wasmtime::component::ResourceType::host::<

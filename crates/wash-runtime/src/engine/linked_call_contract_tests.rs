@@ -1272,6 +1272,7 @@ mod service {
         plain: bool,
     ) -> LinkedTarget {
         LinkedTarget::Service(Arc::new(ServiceExportCall {
+            components: Weak::new(),
             calls: Arc::clone(calls),
             param_tys,
             result_tys,

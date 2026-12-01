@@ -175,7 +175,7 @@ pub(super) fn stream(
         return Ok((Box::new(move |dst| factory(dst).map(Val::Stream)), done));
     }
     let (consumer, producer, done) = channel(ty.clone());
-    any.pipe_values(store, consumer)?;
+    any.pipe_typed_values(store, ty.clone(), consumer)?;
     let ty = ty.clone();
     Ok((
         Box::new(move |dst| Ok(Val::Stream(StreamAny::new_values(dst, ty, producer)?))),
@@ -196,7 +196,7 @@ pub(super) fn future(
         return Ok((Box::new(move |dst| factory(dst).map(Val::Future)), done));
     }
     let (consumer, producer, done) = channel(ty.clone());
-    any.pipe_values(store, consumer)?;
+    any.pipe_typed_values(store, ty.clone(), consumer)?;
     let ty = ty.clone();
     Ok((
         Box::new(move |dst| Ok(Val::Future(FutureAny::new_values(dst, ty, producer)?))),

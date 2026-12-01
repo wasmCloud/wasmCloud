@@ -37,8 +37,36 @@ fn tag() -> String {
     std::env::var("EVENT_TAG").unwrap_or_else(|_| "untagged".to_string())
 }
 
+use bindings::exports::acme::events::handler::{GuestSession, Session};
+pub struct SessionValue(u32);
+static SESSION_DROPS: AtomicU32 = AtomicU32::new(0);
+
+impl Drop for SessionValue {
+    fn drop(&mut self) {
+        SESSION_DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl GuestSession for SessionValue {
+    async fn read(&self) -> Result<u32, CallError> {
+        Ok(self.0)
+    }
+}
+
 impl HandlerGuest for Component {
+    type Session = SessionValue;
+    async fn issue(value: u32) -> Result<Session, CallError> {
+        Ok(Session::new(SessionValue(value)))
+    }
+    async fn redeem(input: wit_bindgen::FutureReader<Option<Session>>) -> Result<u32, CallError> {
+        let session = input.await.ok_or_else(|| CallError::Other(None))?;
+        Ok(session.get::<SessionValue>().0)
+    }
+
     async fn notify(message: String) -> Result<String, CallError> {
+        if message.ends_with(":session-drops") {
+            return Ok(SESSION_DROPS.load(Ordering::SeqCst).to_string());
+        }
         let served = SERVED.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(format!("{}:{message}:{served}", tag()))
     }
@@ -89,6 +117,6 @@ impl RunGuest for Component {
 
 mod export {
     #![allow(unsafe_code)]
-    use super::{Component, bindings};
+    use super::{bindings, Component};
     bindings::export!(Component with_types_in bindings);
 }

@@ -187,4 +187,4 @@ ignored = [
 
 [patch.crates-io]
 # Cross-store async calls use dynamic payload readers and host-owned error contexts.
-wasmtime = { git = "https://github.com/ricochet/wasmtime", rev = "90553621d7a6bd13143fb3ad14d969b9754e10b4" }
+wasmtime = { git = "https://github.com/ricochet/wasmtime", rev = "dfa89f27b3cc036c938d92acab765f5a6d5760cb" }
