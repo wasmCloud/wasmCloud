@@ -11,14 +11,16 @@ use wasmtime_wasi_http::p3::bindings::Service;
 use wasmtime_wasi_http::{Error, WasiBody};
 
 use crate::engine::ctx::SharedCtx;
-use crate::engine::lent_reply::LentReply;
+use crate::engine::lent_reply::{LentReply, StoreEnd};
 use crate::host::http::ResponseBodyCompletion;
 use crate::host::http_p3::DeliveredBody;
 
-/// What a request hears when the store serving it faults, in flight or still
-/// queued. The answer carries the cause.
-pub(crate) fn request_faulted(store: &str, err: &wasmtime::Error) -> anyhow::Error {
-    anyhow::anyhow!("{store}: {err:#}")
+/// What a request hears when the store serving it ends, in flight or still
+/// queued. The answer never carries the cause: with local HTTP routing the
+/// caller can be another workload, and the cause is a trap in a store that
+/// caller does not own. The host log has it.
+pub(crate) fn request_ended(store: &str, end: StoreEnd<'_>) -> anyhow::Error {
+    anyhow::anyhow!(end.summarize(store))
 }
 
 /// Handles one inbound HTTP request on a shared instance: the workload's
@@ -31,6 +33,11 @@ pub(crate) fn request_faulted(store: &str, err: &wasmtime::Error) -> anyhow::Err
 /// restarts (and re-registers) a fresh instance. The task never runs again, so
 /// the driver answers the request with the fault through its lent reply. See
 /// `test_trigger_service_http_restarts_on_fault`.
+///
+/// Should the handler's error reach this task instead, the task answers the
+/// request without the cause, as [`request_ended`] does, and returns the error
+/// so the store faults all the same rather than serving on an instance that
+/// may not be enterable.
 pub(crate) struct HttpTask {
     pub(crate) service: Arc<Service>,
     pub(crate) req: hyper::Request<WasiBody>,
@@ -98,9 +105,11 @@ impl AccessorTask<SharedCtx> for HttpTask {
                         crate::engine::trap_remediation::note_guest_fault(access.data_mut(), &e)
                     });
                     if let Some(tx) = resp_tx.take() {
-                        tx.send(Err(anyhow::anyhow!(e).context("service HTTP handler trap")));
+                        tx.send(Err(anyhow::anyhow!(
+                            "service HTTP handler trapped; the host log has the cause"
+                        )));
                     }
-                    return Ok(());
+                    return Err(e.context("service HTTP handler trapped"));
                 }
             };
 
@@ -129,7 +138,7 @@ impl AccessorTask<SharedCtx> for HttpTask {
                 tx.send(Ok(hyper::Response::from_parts(head, body.boxed_unsync())));
             }
             let _ = finish_tx.send(delivery.ended().await);
-            Ok::<(), anyhow::Error>(())
+            Ok::<(), wasmtime::Error>(())
         };
         let io_fut = async move {
             let _ = req_io.await;
@@ -153,11 +162,8 @@ impl AccessorTask<SharedCtx> for HttpTask {
         )
         .await
         {
-            Ok((handler_result, ())) => {
-                if let Err(e) = handler_result {
-                    tracing::error!(err = ?e, "service HTTP response streaming failed");
-                }
-            }
+            // The handler's error faults the store; see the type's docs.
+            Ok((handler_result, ())) => handler_result?,
             // The guest work behind the timed-out exchange cannot be cancelled
             // from the host. On a pooled instance the remedy is retirement:
             // stop admitting, drain, and let the store's teardown end the

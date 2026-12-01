@@ -121,7 +121,7 @@ use lifecycle::{
     spawn_deferred_unbind,
 };
 use secret_source::{ComponentSecretSource, HOST_SECRET_SOURCE_EXPORT, check_secret_source_export};
-pub(crate) use secret_source::{SecretSourceResolve, secret_source_resolve};
+pub(crate) use secret_source::{ResolveFailed, SecretSourceResolve, secret_source_resolve};
 use workload_call::{WorkloadCalls, add_workload_calls_to_linker, install_host_workload};
 
 /// Capacity of a plugin incarnation's capability-call channel. Bounds queued

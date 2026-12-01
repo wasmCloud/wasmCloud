@@ -15,10 +15,10 @@ use wasmtime::error::Context as _;
 
 use super::InFlightGuard;
 use crate::engine::ctx::{CallerIdentity, SharedCtx, WorkloadCaller};
-use crate::engine::lent_reply::{LentReplies, LentReply};
+use crate::engine::lent_reply::{LentReplies, LentReply, StoreEnd};
 use crate::engine::store::relocate::{self, Relocated};
 use crate::host::job_registry::{JobGuard, JobRegistry};
-use crate::plugin::component_host::SecretSourceResolve;
+use crate::plugin::component_host::{ResolveFailed, SecretSourceResolve};
 use crate::plugin::{SecretRequest, SecretSourceError, SecretValue};
 
 /// One exported capability function the TriggerService should be ready to serve,
@@ -216,7 +216,7 @@ pub(super) fn admit_and_spawn_call(
         caller,
         args,
         result_tys,
-        reply: replies.lend(reply, |_| Err(plugin_faulted())),
+        reply: replies.lend(reply, |end| Err(plugin_ended(end))),
         abandoned,
         in_flight: guard,
         job_guard,
@@ -225,11 +225,11 @@ pub(super) fn admit_and_spawn_call(
     }
 }
 
-/// What a caller hears when the plugin's store faults. One store serves every
-/// workload, and the trap may come from another workload's call, so the cause
-/// stays in the host log rather than reaching each caller.
-pub(super) fn plugin_faulted() -> wasmtime::Error {
-    wasmtime::format_err!("host component plugin faulted; the host log has the cause")
+/// What a caller hears when the plugin's store ends under its call. One store
+/// serves every workload, and a trap may come from another workload's call, so
+/// the cause stays in the host log rather than reaching each caller.
+pub(super) fn plugin_ended(end: StoreEnd<'_>) -> wasmtime::Error {
+    wasmtime::format_err!("{}", end.summarize("host component plugin"))
 }
 
 /// Take one in-flight slot under [`MAX_INFLIGHT_CAPABILITY_CALLS`], without
@@ -280,7 +280,7 @@ pub(super) fn admit_and_spawn_secret_source(
     if let Err(e) = accessor.spawn(SecretSourceTask {
         resolve,
         request,
-        reply: replies.lend(reply, |_| Err(plugin_faulted())),
+        reply: replies.lend(reply, |end| Err(plugin_ended(end))),
         abandoned,
         _in_flight: guard,
         job_guard,
@@ -310,12 +310,27 @@ impl AccessorTask<SharedCtx> for SecretSourceTask {
             _in_flight,
             mut job_guard,
         } = self;
-        reply.send(
-            resolve
-                .call(accessor, request, &mut job_guard, abandoned)
-                .await,
-        );
-        Ok(())
+        match resolve
+            .call(accessor, request, &mut job_guard, abandoned)
+            .await
+        {
+            Ok(answer) => {
+                reply.send(Ok(answer));
+                Ok(())
+            }
+            Err(ResolveFailed::Start(e)) => {
+                reply.send(Err(e));
+                Ok(())
+            }
+            // The resolve may be any workload's, so its caller hears only that
+            // the plugin faulted. The error faults the store, so the plugin is
+            // rebuilt rather than left serving on an instance it may no longer
+            // be able to enter.
+            Err(ResolveFailed::Trapped(e)) => {
+                reply.send(Err(plugin_ended(StoreEnd::Faulted(&e))));
+                Err(e)
+            }
+        }
     }
 }
 
