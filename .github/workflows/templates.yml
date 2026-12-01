@@ -119,6 +119,11 @@ jobs:
         with:
           working-directory: ${{ runner.temp }}/${{ matrix.key }}
 
+      - name: Test S3 upload handling
+        if: matrix.key == 's3-credential-broker'
+        working-directory: ${{ runner.temp }}/${{ matrix.key }}
+        run: cargo test --locked
+
   gate:
     name: gate-templates
     needs:

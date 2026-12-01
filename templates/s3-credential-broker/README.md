@@ -139,6 +139,14 @@ Building does not need S3 credentials or a running S3 server.
 
 `PUT /object` replaces `credential-broker-demo/hello.txt`; `GET /object` reads it.
 Other paths return 404 and other methods return 405.
-Storage failures return 502.
-The template buffers upload bodies and is intended for small demonstration objects.
+Uploads are limited to 1 MiB, including chunked requests, and oversized bodies return 413.
+Malformed request bodies return 400; storage failures return 502.
+The template buffers accepted upload bodies before writing to S3.
 Bucket creation and deletion remain outside the component.
+
+Run the upload handling regression tests after fetching the WIT dependencies:
+
+```shell
+wash wit fetch
+cargo test --locked
+```

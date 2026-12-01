@@ -14,15 +14,20 @@ use bindings::wasi::blobstore::{
     container::Container,
     types::{IncomingValue, OutgoingValue},
 };
+use wstd::http::body::{
+    Bytes,
+    util::{BodyExt, LengthLimitError, Limited},
+};
 use wstd::http::{Body, Method, Request, Response, StatusCode};
 use wstd::io::{AsyncInputStream, AsyncOutputStream};
 
 // Buckets are provisioned outside the component and restricted by S3 policy.
 const BUCKET: &str = "credential-broker-demo";
 const OBJECT: &str = "hello.txt";
+const MAX_UPLOAD_BYTES: usize = 1024 * 1024;
 
 #[wstd::http_server]
-async fn main(mut request: Request<Body>) -> Result<Response<Body>, wstd::http::Error> {
+async fn main(request: Request<Body>) -> Result<Response<Body>, wstd::http::Error> {
     if request.uri().path() != "/object" {
         return respond(StatusCode::NOT_FOUND, "Use GET or PUT /object\n".into());
     }
@@ -50,8 +55,17 @@ async fn main(mut request: Request<Body>) -> Result<Response<Body>, wstd::http::
             Err(error) => storage_error(error),
         },
         Method::PUT => {
-            let data = request.body_mut().contents().await?;
-            match write_object(&container, data).await {
+            let data = match read_upload(request.into_body()).await {
+                Ok(data) => data,
+                Err(StatusCode::PAYLOAD_TOO_LARGE) => {
+                    return respond(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Uploads must be at most 1 MiB\n".into(),
+                    );
+                }
+                Err(status) => return respond(status, "Failed to read request body\n".into()),
+            };
+            match write_object(&container, &data).await {
                 Ok(()) => respond(StatusCode::CREATED, "Stored hello.txt\n".into()),
                 Err(error) => storage_error(error),
             }
@@ -61,6 +75,21 @@ async fn main(mut request: Request<Body>) -> Result<Response<Body>, wstd::http::
             "Method not allowed\n".into(),
         ),
     }
+}
+
+// Enforce the limit while reading, including bodies without Content-Length.
+async fn read_upload(body: Body) -> Result<Bytes, StatusCode> {
+    Limited::new(body.into_boxed_body(), MAX_UPLOAD_BYTES)
+        .collect()
+        .await
+        .map(|collected| collected.to_bytes())
+        .map_err(|error| {
+            if error.is::<LengthLimitError>() {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        })
 }
 
 fn respond(status: StatusCode, body: Body) -> Result<Response<Body>, wstd::http::Error> {
@@ -103,3 +132,6 @@ async fn write_object(container: &Container, data: &[u8]) -> Result<(), String> 
     drop(stream);
     OutgoingValue::finish(outgoing)
 }
+
+#[cfg(test)]
+mod tests;
