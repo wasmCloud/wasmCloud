@@ -209,6 +209,7 @@ gungraun = "0.20.0"
 
 # The scale_density bench pins itself to its CPU limit and reads CPU time.
 [target.'cfg(unix)'.dev-dependencies]
+gungraun = { version = "0.20.0", features = ["act"] }
 rustix = { workspace = true, features = ["thread", "time"] }
 
 # Integration tests that build a host through `tests/common`'s standard

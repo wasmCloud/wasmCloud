@@ -40,6 +40,7 @@ on:
           - gungraun
           - wasmtime_baseline
           - wasmtime_serve
+          - ids
           - gungraun_plugin
       ref_a:
         description: "baseline ref (branch, tag, sha, or #PR)"
@@ -49,8 +50,12 @@ on:
         description: "candidate ref (branch, tag, sha, or #PR) — required"
         type: string
         required: true
+      host:
+        description: "runner label of the bench host (hetzner = the dedicated host)"
+        type: string
+        default: hetzner
 
-# The dedicated runner serializes comparison and trend measurements.
+# Each bench host's runner serializes comparison and trend measurements.
 
 # Workflow-level permissions are the floor; the job below stays at this
 # floor — comparison runs don't write to S3, don't post comments, and
@@ -61,12 +66,14 @@ permissions:
 jobs:
   bench:
     name: ${{ inputs.bench }}
-    runs-on: [self-hosted, bench, hetzner]
+    runs-on: [self-hosted, bench, "${{ inputs.host }}"]
     timeout-minutes: 120
     env:
       CARGO_TARGET_DIR: /var/lib/bench/target
       CARGO_INCREMENTAL: "0"
       WASMCLOUD_BENCH_NAME: ${{ inputs.bench }}
+      # Validated by the pre-flight (bench-host.mjs).
+      WASMCLOUD_BENCH_HOST_LABEL: ${{ inputs.host }}
       WASMCLOUD_BENCH_REF_A: ${{ inputs.ref_a }}
       WASMCLOUD_BENCH_REF_B: ${{ inputs.ref_b }}
       WASMCLOUD_BENCH_COMPARE_DIR: /tmp/bench-compare-${{ github.run_id }}
@@ -81,13 +88,19 @@ jobs:
           # or use the token.
           persist-credentials: false
 
-      - name: pre-flight host checks
+      # Pre-flight runs under the box lock with the bench: another runner's
+      # bench would fail its load check, and the lock must not be released
+      # between the check and the measurement.
+      - name: pre-flight host checks + compare-bench
         env:
-          WASMCLOUD_BENCH_HOSTNAME: ${{ vars.WASMCLOUD_BENCH_HOSTNAME }}
-        run: node .github/scripts/bench-preflight.mjs
-
-      - name: compare-bench
-        run: ./scripts/bench/compare-bench.sh "${WASMCLOUD_BENCH_NAME}" "${WASMCLOUD_BENCH_REF_A}" "${WASMCLOUD_BENCH_REF_B}"
+          # Expected hostnames are repo variables; see bench-run.yml.
+          WASMCLOUD_BENCH_REPO_VARS: ${{ toJSON(vars) }}
+        run: |
+          .github/scripts/bench-box-lock.sh bash -ec '
+            node .github/scripts/bench-preflight.mjs
+            unset WASMCLOUD_BENCH_REPO_VARS
+            exec ./scripts/bench/compare-bench.sh "$@"' _ \
+            "${WASMCLOUD_BENCH_NAME}" "${WASMCLOUD_BENCH_REF_A}" "${WASMCLOUD_BENCH_REF_B}"
 
       - name: append delta to step summary
         if: always()
@@ -97,6 +110,15 @@ jobs:
           else
             echo "_no delta.md produced — see job logs_" >> "${GITHUB_STEP_SUMMARY}"
           fi
+
+      - name: upload comparison profiles
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compare-${{ inputs.bench }}-${{ github.run_id }}
+          path: ${{ env.WASMCLOUD_BENCH_COMPARE_DIR }}
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: clean compare working dir
         if: always()
