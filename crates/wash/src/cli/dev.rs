@@ -99,6 +99,7 @@ impl CliCommand for DevCommand {
 
         // Resolve the environments before opening listeners, fetching sidecars, or running the build.
         let dev_secrets = secrets::mint(&dev_config.secrets, project_dir)?;
+        secrets::ensure_not_mounted(&dev_config.secrets, &dev_config.volumes, project_dir)?;
         let mut resolved_workload = resolve_workload(&config, project_dir, Some(project_dir))
             .context("failed to resolve workload-level configuration")?;
         secrets::deliver(&dev_secrets, &mut resolved_workload.environment)?;

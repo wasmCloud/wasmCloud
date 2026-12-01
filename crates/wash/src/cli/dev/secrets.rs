@@ -2,13 +2,14 @@
 
 use std::collections::HashMap;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use tracing::warn;
-use wash_runtime::config_source::{open_secret_file, warn_if_in_repo};
+use wash_runtime::config_source::{open_secret_file, source_file_path, warn_if_in_repo};
 use wash_runtime::host::egress_credential::{
     CredentialError, EgressCredentialSource, EgressSecret, LeasedSource, MIN_SECRET_LEN,
     SecretBytes,
@@ -16,7 +17,7 @@ use wash_runtime::host::egress_credential::{
 use zeroize::Zeroizing;
 
 use crate::config::{
-    DevSecret,
+    DevSecret, DevVolume,
     dev_secrets::{ParsedSecret, Source, parse},
 };
 
@@ -54,20 +55,70 @@ fn captured(value: SecretBytes) -> anyhow::Result<Captured> {
 /// successful refresh for at most this long.
 const FILE_MAX_AGE: Duration = Duration::from_secs(5);
 
+/// A `fromFile` value, leased from the last successful refresh.
+struct Watched {
+    lease: LeasedSource,
+    path: PathBuf,
+    max_age: Duration,
+    /// The last refresh failed, revoked the value, and said so.
+    revoked: AtomicBool,
+    /// A request found the lease expired and said so.
+    stall_reported: AtomicBool,
+}
+
+impl Watched {
+    fn renew(&self, value: SecretBytes) {
+        self.lease.renew(value, self.max_age);
+        self.revoked.store(false, Ordering::Relaxed);
+        self.stall_reported.store(false, Ordering::Relaxed);
+    }
+
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::Relaxed);
+        self.lease.revoke();
+    }
+}
+
+impl EgressCredentialSource for Watched {
+    fn current(&self) -> Result<SecretBytes, CredentialError> {
+        let current = self.lease.current();
+        // An expired lease that no refresh revoked means the refresh is stuck
+        // in a read, so the watcher cannot say so itself.
+        if current.is_err()
+            && !self.revoked.load(Ordering::Relaxed)
+            && !self.stall_reported.swap(true, Ordering::Relaxed)
+        {
+            warn!(path = %self.path.display(), max_age = ?self.max_age,
+                "dev secret file has not been read within its lease; requests carrying it are refused");
+        }
+        current
+    }
+}
+
 fn watch_file(
     path: &Path,
     project_dir: &Path,
     name: &str,
     every: Duration,
     max_age: Duration,
-) -> anyhow::Result<Arc<LeasedSource>> {
+) -> anyhow::Result<Arc<Watched>> {
     let path = path.to_owned();
     let project_dir = project_dir.to_owned();
     let (file, canonical) = open_secret_file(&path, &project_dir)?;
     warn_if_in_repo(&canonical, Some(&project_dir), name);
-    let source = Arc::new(LeasedSource::default());
-    source.renew(read_value(file, &canonical)?, max_age);
+    let source = Arc::new(Watched {
+        lease: LeasedSource::default(),
+        path: path.clone(),
+        max_age,
+        revoked: AtomicBool::new(false),
+        stall_reported: AtomicBool::new(false),
+    });
+    source.renew(read_value(file, &canonical)?);
     let watched = Arc::downgrade(&source);
+    let read = move || {
+        open_secret_file(&path, &project_dir)
+            .and_then(|(file, canonical)| read_value(file, &canonical))
+    };
     std::thread::Builder::new()
         .name("wash-dev-secret".into())
         .spawn(move || {
@@ -77,17 +128,18 @@ fn watch_file(
                 let Some(source) = watched.upgrade() else {
                     return;
                 };
-                match open_secret_file(&path, &project_dir)
-                    .and_then(|(file, canonical)| read_value(file, &canonical))
-                {
+                // Retry once: a symlink repointed, and its old target removed,
+                // between resolving the path and opening it is a rotation,
+                // not an unreadable file.
+                match read().or_else(|_| read()) {
                     Ok(value) => {
-                        source.renew(value, max_age);
+                        source.renew(value);
                         readable = true;
                     }
                     Err(err) => {
                         source.revoke();
                         if readable {
-                            warn!(path = %path.display(), err = %err,
+                            warn!(path = %source.path.display(), err = %err,
                                 "dev secret file is unreadable; requests carrying it are refused");
                         }
                         readable = false;
@@ -165,6 +217,40 @@ pub(super) fn ensure_inherited(
     Ok(())
 }
 
+/// Refuse a `dev.volumes` entry that would expose a `fromFile` secret. The host
+/// refuses it too, but only once the build is done, and without naming the
+/// secret.
+pub(super) fn ensure_not_mounted(
+    secrets: &[DevSecret],
+    volumes: &[DevVolume],
+    project_dir: &Path,
+) -> anyhow::Result<()> {
+    // Both spellings, so a symlink on either side cannot hide an overlap.
+    let spellings = |path: &Path| {
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let canonical = path.canonicalize().unwrap_or_else(|_| absolute.clone());
+        [absolute, canonical]
+    };
+    for secret in secrets {
+        let Some(file) = &secret.from_file else {
+            continue;
+        };
+        let files = spellings(&source_file_path(file, project_dir));
+        for volume in volumes {
+            let mounted = spellings(&volume.host_path);
+            ensure!(
+                !files
+                    .iter()
+                    .any(|f| mounted.iter().any(|m| f.starts_with(m) || m.starts_with(f))),
+                "`dev.volumes` hostPath '{}' would expose the `dev.secrets` file for `{}`",
+                volume.host_path.display(),
+                secret.env
+            );
+        }
+    }
+    Ok(())
+}
+
 fn secret(entry: ParsedSecret<'_>, project_dir: &Path) -> anyhow::Result<EgressSecret> {
     let source: Arc<dyn EgressCredentialSource> = match entry.source {
         Source::Env(var) => {
@@ -180,7 +266,6 @@ fn secret(entry: ParsedSecret<'_>, project_dir: &Path) -> anyhow::Result<EgressS
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     /// Set only by these tests, so the value is known and long enough.
     const TEST_VAR: &str = "WASH_DEV_SECRETS_TEST_VALUE";
@@ -353,6 +438,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(source.current(), Err(CredentialError::Unavailable));
+        assert!(source.stall_reported.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -407,6 +493,48 @@ mod tests {
             write_secret(&path, "four-0123456789abcdef");
             eventually(Ok(b"four-0123456789abcdef"));
         }
+    }
+
+    #[test]
+    fn a_volume_cannot_expose_a_file_secret() {
+        let project = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let secrets = [DevSecret {
+            env: "TOKEN".into(),
+            from_env: None,
+            from_file: Some("secrets/token".into()),
+            ..entry()
+        }];
+        let volume = |host_path: PathBuf| DevVolume {
+            host_path,
+            guest_path: "/data".into(),
+        };
+        for exposing in [
+            project.path().to_owned(),
+            project.path().join("secrets"),
+            project.path().join("secrets/token"),
+        ] {
+            let err =
+                ensure_not_mounted(&secrets, &[volume(exposing)], project.path()).unwrap_err();
+            assert!(err.to_string().contains("`TOKEN`"), "{err}");
+        }
+        assert!(
+            ensure_not_mounted(
+                &secrets,
+                &[volume(elsewhere.path().to_owned())],
+                project.path()
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_not_mounted(
+                &[entry()],
+                &[volume(project.path().to_owned())],
+                project.path()
+            )
+            .is_ok(),
+            "a `fromEnv` secret has no file to expose"
+        );
     }
 
     #[test]
