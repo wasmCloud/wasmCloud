@@ -349,9 +349,9 @@ struct CacheLock {
 
 /// Locks `path` exclusively, waiting up to `wait` while another wash process holds it.
 async fn lock_exclusively(path: &Path, wait: Duration) -> std::io::Result<std::fs::File> {
-    let file = open_lock_file(path)?;
     let locking = async {
-        let mut file = file;
+        let path_owned = path.to_path_buf();
+        let mut file = blocking(move || open_lock_file(&path_owned)).await??;
         let mut logged = false;
         loop {
             // On some NFS mounts even a non-blocking `flock` blocks, so it runs off the runtime.
@@ -389,11 +389,16 @@ async fn lock_exclusively(path: &Path, wait: Duration) -> std::io::Result<std::f
 
 /// Opens the lock file at `path`, and makes it if it is missing.
 fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
     {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        // A shared cache's lock path may be a symlink or a FIFO planted by another user.
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let file = match options.write(true).create_new(true).open(path) {
         Ok(file) => {
             // Every user of a shared cache must be able to open it, whatever our umask
             #[cfg(unix)]
@@ -404,15 +409,28 @@ fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
             Ok(file)
         }
         // A lock file this user cannot write can still be locked through a read-only handle
-        Err(created) => std::fs::OpenOptions::new()
-            .write(true)
+        Err(created) => options
+            .create_new(false)
             .open(path)
-            .or_else(|error| std::fs::File::open(path).map_err(|_| error))
+            .or_else(|error| {
+                options
+                    .write(false)
+                    .read(true)
+                    .open(path)
+                    .map_err(|_| error)
+            })
             .map_err(|error| match created.kind() {
                 std::io::ErrorKind::AlreadyExists => error,
                 _ => created,
             }),
+    }?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cache lock must be a regular file",
+        ));
     }
+    Ok(file)
 }
 
 /// Whether a failed write probe means this process may not write the cache at all,
@@ -1634,6 +1652,83 @@ pub async fn load_wkg_config(
 mod tests {
     use super::*;
     use std::{collections::HashMap, time::Duration};
+
+    #[tokio::test]
+    async fn cache_lock_is_regular_and_contention_times_out() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(CACHE_LOCK_FILE);
+        let held = lock_exclusively(&path, Duration::from_secs(1)).await?;
+        assert!(held.metadata()?.is_file());
+        let error = lock_exclusively(&path, Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        drop(held);
+        lock_exclusively(&path, Duration::from_secs(1)).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cache_lock_rejects_a_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        assert!(
+            lock_exclusively(temp.path(), Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_lock_can_use_a_read_only_regular_file() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(CACHE_LOCK_FILE);
+        std::fs::write(&path, b"")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))?;
+        lock_exclusively(&path, Duration::from_secs(1)).await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_lock_rejects_symlinks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("target");
+        let path = temp.path().join(CACHE_LOCK_FILE);
+        std::fs::write(&target, b"keep")?;
+        std::os::unix::fs::symlink(&target, &path)?;
+        assert!(
+            lock_exclusively(&path, Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(target)?, b"keep");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_lock_rejects_a_fifo_without_waiting_for_a_peer() -> Result<()> {
+        use rustix::fs::{Mode, OFlags, open};
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(CACHE_LOCK_FILE);
+        let created = std::process::Command::new("mkfifo").arg(&path).status()?;
+        anyhow::ensure!(created.success(), "failed to create FIFO");
+        let locking = tokio::spawn({
+            let path = path.clone();
+            async move { lock_exclusively(&path, Duration::from_millis(100)).await }
+        });
+        let result = tokio::time::timeout(Duration::from_secs(1), locking).await;
+        // Release any blocked FIFO open even if the regression makes this test fail.
+        let _peer = open(&path, OFlags::RDWR | OFlags::NONBLOCK, Mode::empty())?;
+        let error = result??.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        Ok(())
+    }
 
     /// A `WkgFetcher` backed by a cache under `dir` and empty configs, for exercising the
     /// config-application methods.
