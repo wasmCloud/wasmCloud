@@ -5,6 +5,9 @@
 
 use std::{collections::HashSet, sync::Arc};
 
+use anyhow::Context as _;
+use wasi_webgpu_wasmtime::reexports::{wgpu_core, wgpu_types};
+
 pub(crate) const WASI_WEBGPU_ID: &str = "wasi-webgpu";
 
 use crate::{
@@ -17,6 +20,10 @@ use crate::{
 #[derive(Clone)]
 pub struct WebGpu {
     pub gpu: Arc<wasi_webgpu_wasmtime::reexports::wgpu_core::global::Global>,
+    /// Wakes the background thread that polls `gpu` so guest calls waiting on
+    /// wgpu callbacks (e.g. buffer mapping) complete. The thread exits once
+    /// every clone of this notifier is dropped.
+    poll_notifier: wasi_webgpu_wasmtime::MpscPollNotifier,
     options: wasi_webgpu_wasmtime::WasiWebGpuOptions,
 }
 
@@ -30,43 +37,42 @@ pub enum WebGpuBackend {
 }
 
 impl WebGpu {
-    pub fn new(backend: WebGpuBackend) -> Self {
+    pub fn new(backend: WebGpuBackend) -> anyhow::Result<Self> {
         let (backends, backend_options) = match backend {
             WebGpuBackend::All => (
-                wasi_webgpu_wasmtime::reexports::wgpu_types::Backends::all(),
-                wasi_webgpu_wasmtime::reexports::wgpu_types::BackendOptions::default(),
+                wgpu_types::Backends::all(),
+                wgpu_types::BackendOptions::default(),
             ),
             WebGpuBackend::Noop => (
-                wasi_webgpu_wasmtime::reexports::wgpu_types::Backends::NOOP,
-                wasi_webgpu_wasmtime::reexports::wgpu_types::BackendOptions {
-                    noop: wasi_webgpu_wasmtime::reexports::wgpu_types::NoopBackendOptions {
-                        enable: true,
-                    },
+                wgpu_types::Backends::NOOP,
+                wgpu_types::BackendOptions {
+                    noop: wgpu_types::NoopBackendOptions::enabled(),
                     ..Default::default()
                 },
             ),
         };
 
-        Self {
-            gpu: Arc::new(wasi_webgpu_wasmtime::reexports::wgpu_core::global::Global::new(
-                "webgpu",
-                wasi_webgpu_wasmtime::reexports::wgpu_types::InstanceDescriptor {
-                    backends,
-                    backend_options,
-                    flags: wasi_webgpu_wasmtime::reexports::wgpu_types::InstanceFlags::from_build_config(),
-                    memory_budget_thresholds: Default::default(),
-                    display: None,
-                },
-                None,
-            )),
-            options: Default::default(),
-        }
-    }
-}
+        let gpu = Arc::new(wgpu_core::global::Global::new(
+            "webgpu",
+            wgpu_types::InstanceDescriptor {
+                backends,
+                backend_options,
+                flags: wgpu_types::InstanceFlags::from_build_config(),
+                memory_budget_thresholds: Default::default(),
+                display: None,
+            },
+            None,
+        ));
 
-impl Default for WebGpu {
-    fn default() -> Self {
-        Self::new(WebGpuBackend::All)
+        let (poll_notifier, _poll_thread) =
+            wasi_webgpu_wasmtime::spawn_poll_devices_thread(gpu.clone(), Default::default())
+                .context("failed to spawn wasi-webgpu device polling thread")?;
+
+        Ok(Self {
+            gpu,
+            poll_notifier,
+            options: Default::default(),
+        })
     }
 }
 
@@ -75,6 +81,7 @@ impl wasi_webgpu_wasmtime::WasiWebGpuCtxView for SharedCtx {
         let plugin = self.active_ctx.get_plugin_ref::<WebGpu>(WASI_WEBGPU_ID);
         wasi_webgpu_wasmtime::WasiWebGpuCtx {
             instance: &plugin.gpu,
+            poll_notifier: &plugin.poll_notifier,
             table: &mut self.table,
             options: &plugin.options,
         }
