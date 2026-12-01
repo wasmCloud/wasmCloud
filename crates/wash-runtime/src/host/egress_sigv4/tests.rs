@@ -697,3 +697,16 @@ fn canonical_request_and_session_token_are_zeroized() {
     zeroize::Zeroize::zeroize(&mut canonical);
     assert!(canonical.is_empty());
 }
+
+#[test]
+fn canonical_query_buffers_are_zeroized_without_changing_encoding() {
+    let decoded: Zeroizing<Vec<u8>> = query_decode(b"private%2Ftoken+value");
+    assert_eq!(decoded.as_slice(), b"private/token value");
+    let encoded: Zeroizing<String> = encode(&decoded);
+    assert_eq!(encoded.as_str(), "private%2Ftoken%20value");
+    let request = hyper::Request::get("https://example.com/?token=private%2Ftoken+value&a=2&a=1")
+        .body(())
+        .unwrap();
+    let canonical = canonical_request(&request, &["host".into()], EMPTY_SHA256).unwrap();
+    assert!(canonical.contains("\na=1&a=2&token=private%2Ftoken%20value\n"));
+}

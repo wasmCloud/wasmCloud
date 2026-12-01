@@ -1785,14 +1785,16 @@ fn a_future_lease_cannot_pin_subsequent_renewals() {
         credentials
             .renew_lease(
                 "w1",
-                None, SchedulingLease::new(b"future".to_vec(), now + MAX_LEASE_TTL * 2,)
+                None,
+                SchedulingLease::new(b"future".to_vec(), now + MAX_LEASE_TTL * 2,)
             )
             .is_err()
     );
     credentials
         .renew_lease(
             "w1",
-            None, SchedulingLease::new(b"real".to_vec(), now + Duration::from_secs(900)),
+            None,
+            SchedulingLease::new(b"real".to_vec(), now + Duration::from_secs(900)),
         )
         .unwrap();
     let entry = credentials.entry("w1").unwrap();
@@ -1960,7 +1962,8 @@ async fn lease_updates_cannot_bypass_the_renewal_floor() {
     credentials
         .renew_lease(
             "w1",
-            None, SchedulingLease::new(
+            None,
+            SchedulingLease::new(
                 b"new".to_vec(),
                 SystemTime::now() + Duration::from_secs(900),
             ),
