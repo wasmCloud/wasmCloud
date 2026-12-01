@@ -45,6 +45,7 @@ const BROKER_CLIENT_P3_WASM: &[u8] = include_bytes!("wasm/broker_client_p3.wasm"
 const BROKER_SLOW_P3_WASM: &[u8] = include_bytes!("wasm/broker_slow_p3.wasm");
 const BROKER_MANAGED_P2_WASM: &[u8] = include_bytes!("wasm/broker_managed_p2.wasm");
 const WEBHOOK_SECRET: &[u8] = b"whsec_test";
+const SIGNING_CONTEXT: &[u8] = b"test:release";
 
 /// A request URI and one header of it.
 type Sent = (String, Option<String>);
@@ -231,7 +232,11 @@ impl Policy {
         Self {
             bind_github,
             destination: ("api.example.com".to_string(), 443),
-            signer: Arc::new(SignerKey::generate_ecdsa_p256().unwrap()),
+            signer: Arc::new(
+                SignerKey::generate_ecdsa_p256()
+                    .unwrap()
+                    .with_context(SIGNING_CONTEXT),
+            ),
             token: None,
             uses: Mutex::default(),
             callers: Mutex::default(),
@@ -873,15 +878,17 @@ async fn the_guest_signs_and_verifies_with_host_held_keys() -> Result<()> {
     let (algorithm, public) = info.split_once(' ').unwrap();
     assert!(algorithm.contains("EcdsaP256Sha256"), "{algorithm}");
     assert_eq!(unhex(public), running.policy.signer.public_key().unwrap());
-    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, unhex(public))
-        .verify(manifest.as_bytes(), &unhex(&signature))
-        .expect("the signature verifies against the published key");
-
-    let mut forged = b"wasmcloud:crypto/context\0".to_vec();
-    forged.extend_from_slice(b"\0\0\0\0\0\0\0\0rest");
-    let (status, body) = call(running.addr, "/sign", &[], forged).await?;
-    assert_eq!(status, 502, "a plain key refuses the context label: {body}");
-    assert!(body.contains("OperationNotAllowed"), "{body}");
+    let verifier = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, unhex(public));
+    assert!(
+        verifier
+            .verify(manifest.as_bytes(), &unhex(&signature))
+            .is_err()
+    );
+    let mut framed = b"wasmcloud:crypto/context\0".to_vec();
+    framed.extend_from_slice(&(SIGNING_CONTEXT.len() as u64).to_be_bytes());
+    framed.extend_from_slice(SIGNING_CONTEXT);
+    framed.extend_from_slice(manifest.as_bytes());
+    assert!(verifier.verify(&framed, &unhex(&signature)).is_ok());
 
     let payload = r#"{"event":"push"}"#;
     let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, WEBHOOK_SECRET);

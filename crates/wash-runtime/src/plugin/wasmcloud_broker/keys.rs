@@ -34,12 +34,59 @@ pub const ABSORB_IDLE: Duration = Duration::from_secs(30);
 /// contextual one.
 const CONTEXT_LABEL: &[u8] = b"wasmcloud:crypto/context\0";
 
+/// The P-256 subgroup order and its floor-divided half, in big-endian form.
+const P256_ORDER: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+];
+const P256_HALF_ORDER: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8,
+];
+
+fn p256_low_s(signature: &[u8]) -> bool {
+    signature
+        .get(32..)
+        .is_some_and(|scalar| scalar.len() == 32 && scalar <= P256_HALF_ORDER.as_slice())
+}
+
+/// Canonicalize a fixed-width P-256 signature to its low-S form.
+fn p256_normalize_s(signature: &mut [u8]) -> Result<(), aws_lc_rs::error::Unspecified> {
+    let scalar = signature
+        .get_mut(32..)
+        .filter(|scalar| scalar.len() == 32)
+        .ok_or(aws_lc_rs::error::Unspecified)?;
+    if &*scalar > P256_HALF_ORDER.as_slice() {
+        let other = p256_other_s(scalar);
+        scalar.copy_from_slice(&other);
+    }
+    Ok(())
+}
+
+/// The scalar n - S. Both forms verify, but only the low-S form is accepted.
+/// S is public, so the subtraction need not run in constant time.
+fn p256_other_s(scalar: &[u8]) -> [u8; 32] {
+    let mut other = P256_ORDER;
+    let mut borrow = false;
+    for (byte, scalar) in other.iter_mut().rev().zip(scalar.iter().rev()) {
+        let (difference, first_borrow) = byte.overflowing_sub(*scalar);
+        let (difference, second_borrow) = difference.overflowing_sub(u8::from(borrow));
+        *byte = difference;
+        borrow = first_borrow || second_borrow;
+    }
+    other
+}
+
 enum SigningKey {
     Hmac(Box<hmac::Key>),
     Ecdsa(Box<EcdsaKeyPair>),
 }
 
 /// A key a component may sign with and never read.
+///
+/// Dedicate key material to one binding and signing context. Do not reuse it
+/// for JWTs or another protocol. ECDSA signing requires [`Self::with_context`];
+/// the matching verifier must use the same context.
 pub struct SignerKey {
     key: SigningKey,
     limits: LimitConfig,
@@ -120,8 +167,9 @@ macro_rules! key_options {
 
         /// Bind every message to `context`, so a signature or tag made for
         /// one purpose cannot be passed off as one for another with the same
-        /// key. What is hashed is [`CONTEXT_LABEL`], the context's length as a
-        /// big-endian u64, the context, then the message. Signer and verifier
+        /// key. ECDSA signers require an explicit context. What is hashed is
+        /// [`CONTEXT_LABEL`], the context's length as a big-endian u64, the
+        /// context, then the message. Signer and verifier
         /// must agree on it. Never bind the same key material both with and
         /// without a context, or with two contexts: only the plain binding's
         /// refusal of the label keeps them apart.
@@ -191,7 +239,9 @@ impl SignerKey {
     }
 
     /// ECDSA P-256 with SHA-256 from a PKCS#8 document. Signatures are the
-    /// fixed 64-byte `r || s` form.
+    /// fixed 64-byte `r || s` form, with low S.
+    /// Set [`Self::with_context`] before signing; otherwise signing returns
+    /// `operation-not-allowed`.
     pub fn ecdsa_p256(pkcs8: &[u8]) -> anyhow::Result<Self> {
         let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8)
             .map_err(|e| anyhow::anyhow!("not a P-256 PKCS#8 key: {e}"))?;
@@ -199,6 +249,7 @@ impl SignerKey {
     }
 
     /// A fresh ECDSA P-256 key that exists only in this host's memory.
+    /// Set [`Self::with_context`] before signing.
     pub fn generate_ecdsa_p256() -> anyhow::Result<Self> {
         let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
             .map_err(|_| anyhow::anyhow!("could not generate a P-256 key"))?;
@@ -250,14 +301,26 @@ impl SignerKey {
     }
 
     fn finish(&self, hasher: Hasher) -> Result<Vec<u8>, ErrorCode> {
+        self.check_context()?;
         match (&self.key, hasher) {
             (SigningKey::Hmac(_), Hasher::Hmac(ctx)) => Ok(ctx.sign().as_ref().to_vec()),
             (SigningKey::Ecdsa(pair), Hasher::Digest(ctx)) => pair
                 .sign_digest(&ctx.finish())
-                .map(|sig| sig.as_ref().to_vec())
+                .and_then(|sig| {
+                    let mut signature = sig.as_ref().to_vec();
+                    p256_normalize_s(&mut signature)?;
+                    Ok(signature)
+                })
                 .map_err(|_| ErrorCode::Other(Some("signing failed".into()))),
             _ => Err(ErrorCode::Other(None)),
         }
+    }
+
+    fn check_context(&self) -> Result<(), ErrorCode> {
+        if matches!(&self.key, SigningKey::Ecdsa(_)) && self.context.is_none() {
+            return Err(ErrorCode::OperationNotAllowed);
+        }
+        Ok(())
     }
 }
 
@@ -291,7 +354,7 @@ impl VerifierKey {
     }
 
     /// ECDSA P-256 with SHA-256, from a DER `SubjectPublicKeyInfo` or an
-    /// uncompressed point. Signatures are the fixed 64-byte form.
+    /// uncompressed point. Signatures must be the fixed 64-byte form with low S.
     pub fn ecdsa_p256(public_key: &[u8]) -> anyhow::Result<Self> {
         let key = ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, public_key)
             .map_err(|e| anyhow::anyhow!("not a P-256 public key: {e}"))?;
@@ -314,7 +377,7 @@ impl VerifierKey {
                 aws_lc_rs::constant_time::verify_slices_are_equal(ctx.sign().as_ref(), tag).is_ok()
             }
             (CheckingKey::Ecdsa(key), Hasher::Digest(ctx)) => {
-                key.verify_digest_sig(&ctx.finish(), tag).is_ok()
+                p256_low_s(tag) && key.verify_digest_sig(&ctx.finish(), tag).is_ok()
             }
             _ => false,
         }
@@ -351,6 +414,10 @@ pub(super) async fn sign<T: 'static, D: HasData>(
     limits: &Limits,
     mut message: StreamReader<u8>,
 ) -> wasmtime::Result<Result<Vec<u8>, ErrorCode>> {
+    if let Err(error) = key.check_context() {
+        message.close_with(accessor)?;
+        return Ok(Err(error));
+    }
     let _permit = match limits.admit() {
         Ok(permit) => permit,
         Err(e) => {
@@ -578,19 +645,88 @@ mod tests {
     }
 
     #[test]
-    fn ecdsa_signatures_verify_against_the_published_key() {
-        let signer = SignerKey::generate_ecdsa_p256().unwrap();
+    fn ecdsa_signatures_verify_against_the_published_key() -> anyhow::Result<()> {
+        let signer = SignerKey::generate_ecdsa_p256()?.with_context(b"release");
         let sig = run(&signer, b"release manifest");
         assert_eq!(sig.len(), 64);
+        assert!(p256_low_s(&sig));
 
-        let public = signer.public_key().unwrap();
-        let verifier = VerifierKey::ecdsa_p256(&public).unwrap();
+        let public = signer
+            .public_key()
+            .ok_or_else(|| anyhow::anyhow!("no public key"))?;
+        let verifier = VerifierKey::ecdsa_p256(&public)?.with_context(b"release");
         assert!(check(&verifier, b"release manifest", &sig));
         assert!(!check(&verifier, b"release manifesto", &sig));
 
+        let mut framed = CONTEXT_LABEL.to_vec();
+        framed.extend_from_slice(&7u64.to_be_bytes());
+        framed.extend_from_slice(b"release");
+        framed.extend_from_slice(b"release manifest");
         let one_shot =
             aws_lc_rs::signature::UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &public);
-        assert!(one_shot.verify(b"release manifest", &sig).is_ok());
+        assert!(one_shot.verify(&framed, &sig).is_ok());
+        assert!(one_shot.verify(b"release manifest", &sig).is_err());
+
+        let mut high = sig.clone();
+        high[32..].copy_from_slice(&p256_other_s(&sig[32..]));
+        assert!(!p256_low_s(&high));
+        assert!(one_shot.verify(&framed, &high).is_ok());
+        assert!(!check(&verifier, b"release manifest", &high));
+
+        let mut normalized = high;
+        assert!(p256_normalize_s(&mut normalized).is_ok());
+        assert_eq!(normalized, sig);
+        assert!(p256_normalize_s(&mut normalized).is_ok());
+        assert_eq!(normalized, sig);
+        assert!(p256_normalize_s(&mut [0u8; 63]).is_err());
+        assert!(p256_normalize_s(&mut [0u8; 65]).is_err());
+        for invalid in [&sig[..63], &[0u8; 64], &[0u8; 65]] {
+            assert!(!check(&verifier, b"release manifest", invalid));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn p256_low_s_includes_only_the_lower_half_of_the_order() {
+        let mut signature = [0u8; 64];
+        signature[32..].copy_from_slice(&P256_HALF_ORDER);
+        assert!(p256_low_s(&signature));
+        let other = p256_other_s(&signature[32..]);
+        signature[63] += 1;
+        assert_eq!(signature[32..], other);
+        assert!(!p256_low_s(&signature));
+        assert_eq!(p256_other_s(&other), P256_HALF_ORDER);
+        assert!(!p256_low_s(&signature[..63]));
+    }
+
+    #[tokio::test]
+    async fn ecdsa_signing_without_a_context_refuses_and_releases_the_stream() -> anyhow::Result<()>
+    {
+        let signer = SignerKey::generate_ecdsa_p256()?;
+        assert!(matches!(
+            signer.finish(signer.start()),
+            Err(ErrorCode::OperationNotAllowed)
+        ));
+
+        let mut config = wasmtime::Config::new();
+        config.concurrency_support(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let mut store = wasmtime::Store::new(&engine, ());
+        let payload: Arc<[u8]> = Arc::from(b"eyJhbGciOiJFUzI1NiJ9.e30".as_slice());
+        store
+            .run_concurrent(async |accessor| {
+                let reader = accessor.with(|store| {
+                    StreamReader::new(store, bytes::Bytes::from_owner(Arc::clone(&payload)))
+                })?;
+                assert!(matches!(
+                    sign(accessor, &signer, &signer.limits(), reader).await?,
+                    Err(ErrorCode::OperationNotAllowed)
+                ));
+                assert_eq!(Arc::strong_count(&payload), 1);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        Ok(())
     }
 
     #[test]
@@ -679,13 +815,16 @@ mod tests {
                 SignerKey::hmac_sha256(secret),
                 VerifierKey::hmac_sha256(secret),
             );
-            let mut ecdsa_verifier = VerifierKey::ecdsa_p256(&public).unwrap();
-            let mut ecdsa = SignerKey::ecdsa_p256(pkcs8.as_ref()).unwrap();
+            let ecdsa_context = context.unwrap_or(b"release");
+            let ecdsa_verifier = VerifierKey::ecdsa_p256(&public)
+                .unwrap()
+                .with_context(ecdsa_context);
+            let ecdsa = SignerKey::ecdsa_p256(pkcs8.as_ref())
+                .unwrap()
+                .with_context(ecdsa_context);
             if let Some(context) = context {
                 signer = signer.with_context(context);
                 verifier = verifier.with_context(context);
-                ecdsa = ecdsa.with_context(context);
-                ecdsa_verifier = ecdsa_verifier.with_context(context);
             }
             let tag = run(&signer, b"message");
             assert!(check(&verifier, b"message", &tag), "{context:?}");
