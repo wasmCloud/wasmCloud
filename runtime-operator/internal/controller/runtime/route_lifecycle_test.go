@@ -36,7 +36,7 @@ func assertRouteSlice(t *testing.T, slice *discoveryv1.EndpointSlice, svc *corev
 	if slice.AddressType != discoveryv1.AddressTypeIPv4 || !metav1.IsControlledBy(slice, svc) {
 		t.Fatalf("slice address type or owner = %s, %v", slice.AddressType, slice.OwnerReferences)
 	}
-	wantLabels := map[string]string{discoveryv1.LabelServiceName: svc.Name, routeManagerLabel: "true"}
+	wantLabels := map[string]string{discoveryv1.LabelServiceName: svc.Name, routeManagerLabel: routeManagedValue}
 	if !reflect.DeepEqual(slice.Labels, wantLabels) {
 		t.Fatalf("slice labels = %v, want %v", slice.Labels, wantLabels)
 	}

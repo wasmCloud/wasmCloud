@@ -20,7 +20,7 @@ func TestCoalescingDoesNotPostponeAContinuousEventStream(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
 		defer q.ShutDown()
-		key := reconcile.Request{NamespacedName: types.NamespacedName{Name: "parent"}}
+		key := reconcile.Request{NamespacedName: types.NamespacedName{Name: testParentName}}
 		coalesced := coalescingQueue{q}
 		coalesced.Add(key)
 		synctest.Wait()
@@ -51,7 +51,7 @@ func TestCoalescingKeepsPriorityQueuePriorities(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		q := priorityqueue.New[reconcile.Request]("coalesce-test")
 		defer q.ShutDown()
-		key := reconcile.Request{NamespacedName: types.NamespacedName{Name: "parent"}}
+		key := reconcile.Request{NamespacedName: types.NamespacedName{Name: testParentName}}
 		h := coalesce(handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 			return []reconcile.Request{key}
 		}))

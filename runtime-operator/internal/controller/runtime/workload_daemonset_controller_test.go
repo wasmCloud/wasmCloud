@@ -191,7 +191,7 @@ type staleCacheClient struct {
 
 func (c staleCacheClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 	if _, ok := obj.(*runtimev1alpha1.Workload); ok {
-		return apierrors.NewNotFound(schema.GroupResource{Group: "runtime.wasmcloud.dev", Resource: "workloads"}, key.Name)
+		return apierrors.NewNotFound(schema.GroupResource{Group: "runtime.wasmcloud.dev", Resource: workloadResource}, key.Name)
 	}
 	return c.Client.Get(ctx, key, obj, opts...)
 }
@@ -597,7 +597,7 @@ type conflictingPatchClient struct {
 }
 
 func (c conflictingPatchClient) Patch(_ context.Context, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
-	return apierrors.NewConflict(schema.GroupResource{Group: "runtime.wasmcloud.dev", Resource: "workloads"}, obj.GetName(), errors.New("stale"))
+	return apierrors.NewConflict(schema.GroupResource{Group: "runtime.wasmcloud.dev", Resource: workloadResource}, obj.GetName(), errors.New("stale"))
 }
 
 // An orphan that changed since the cached read may have a new owner, so the

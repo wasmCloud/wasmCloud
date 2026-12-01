@@ -391,7 +391,7 @@ func TestManagedSliceServiceRequestFilter(t *testing.T) {
 	other := managed.DeepCopy()
 	other.Labels = map[string]string{
 		discoveryv1.LabelServiceName: testServiceName,
-		discoveryv1.LabelManagedBy:   "endpointslice-controller.k8s.io",
+		discoveryv1.LabelManagedBy:   builtinSliceManager,
 	}
 	want := []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: testNamespace, Name: testServiceName}}}
 	if got := managedSliceServiceRequest(t.Context(), managed); !reflect.DeepEqual(got, want) {
