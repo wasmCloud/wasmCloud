@@ -1,8 +1,11 @@
 //! DPoP proofs (RFC 9449) with a key the host holds for one workload.
 //!
-//! A DPoP-bound token is useless without the key, and the key never leaves the
-//! host, so a token copied out of a request cannot be replayed from elsewhere.
-//! Each proof is signed over the request as it is finally sent.
+//! The key never leaves the host, so a copied token alone cannot be used to
+//! make new proofs. A leaked proof can still be replayed with its token for
+//! the same method and URI during the server's acceptance window unless the
+//! server rejects repeated `jti` values. The URI binding excludes the query
+//! and fragment. Each proof binds the final method, URI and any access
+//! token; it does not bind the request body.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -81,7 +84,7 @@ impl DpopKey {
         let htu = htu(uri)?;
         let iat = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let mut claims = serde_json::Map::new();
-        claims.insert("jti".into(), crate::ids::now_v7().to_string().into());
+        claims.insert("jti".into(), uuid::Uuid::new_v4().to_string().into());
         claims.insert("htm".into(), method.as_str().into());
         claims.insert("htu".into(), htu.into());
         claims.insert("iat".into(), iat.into());
@@ -285,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn a_proof_covers_the_final_method_and_url_and_binds_the_token() {
+    fn a_proof_covers_the_final_method_and_url_and_binds_the_token() -> anyhow::Result<()> {
         let key = DpopKey::generate().unwrap();
         let uri: http::Uri = "https://api.example.com/v1/items?page=2#x".parse().unwrap();
         let proof = key.proof(&http::Method::POST, &uri, Some(b"tok")).unwrap();
@@ -297,6 +300,12 @@ mod tests {
         assert_eq!(header["typ"], "dpop+jwt");
         assert_eq!(header["alg"], "ES256");
         let claims = decode(parts[1]);
+        let jti = uuid::Uuid::parse_str(
+            claims["jti"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("no jti"))?,
+        )?;
+        assert_eq!(jti.get_version(), Some(uuid::Version::Random));
         assert_eq!(claims["htm"], "POST");
         assert_eq!(claims["htu"], "https://api.example.com/v1/items");
         assert_eq!(claims["ath"], B64.encode(digest(&SHA256, b"tok")));
@@ -310,6 +319,7 @@ mod tests {
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &point)
             .verify(signed.as_bytes(), &B64.decode(parts[2]).unwrap())
             .unwrap();
+        Ok(())
     }
 
     #[test]
