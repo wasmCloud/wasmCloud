@@ -856,6 +856,11 @@ func TestWorkloadsForHostEnqueuesThoseItCanTake(t *testing.T) {
 		pending("other-environment", tenant, runtimev1alpha1.WorkloadSpec{HostSelector: matching, Environment: "tenant-b"}),
 		pending("pinned", tenant, runtimev1alpha1.WorkloadSpec{HostID: arrivingID, HostSelector: map[string]string{testHostGroupLabel: otherGroup}}),
 		pending("pinned-elsewhere", tenant, runtimev1alpha1.WorkloadSpec{HostID: otherID, HostSelector: matching}),
+		// Woken only by a Host that enforces its identity.
+		pending("identity", tenant, runtimev1alpha1.WorkloadSpec{
+			HostSelector: matching,
+			IdentityRef:  &corev1.LocalObjectReference{Name: testIdentityRef},
+		}),
 		placed,
 	}
 
@@ -872,6 +877,10 @@ func TestWorkloadsForHostEnqueuesThoseItCanTake(t *testing.T) {
 		return host
 	}
 
+	isolated := []string{"chosen-here", "no-selector", "own-environment", "pinned", "pinned-recorded", "selected"}
+	withIdentity := append(slices.Clone(isolated), "identity")
+	slices.Sort(withIdentity)
+
 	for _, tc := range []struct {
 		name         string
 		allowSharing bool
@@ -881,13 +890,18 @@ func TestWorkloadsForHostEnqueuesThoseItCanTake(t *testing.T) {
 		{
 			name: "isolated, a Host in the Workload's namespace",
 			host: ready(nil),
-			want: []string{"chosen-here", "no-selector", "own-environment", "pinned", "pinned-recorded", "selected"},
+			want: isolated,
 		},
 		{
 			name:         "shared, a Host in any Environment",
 			allowSharing: true,
 			host:         ready(func(h *runtimev1alpha1.Host) { h.Environment = "elsewhere" }),
 			want:         []string{"chosen-here", "no-selector", "other-namespace", "pinned", "pinned-recorded", "selected"},
+		},
+		{
+			name: "isolated, a Host that enforces identity",
+			host: ready(func(h *runtimev1alpha1.Host) { h.Status.WorkloadIdentity = true }),
+			want: withIdentity,
 		},
 		{
 			name: "a Host not Ready yet",
