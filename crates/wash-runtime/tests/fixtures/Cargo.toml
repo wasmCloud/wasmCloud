@@ -99,6 +99,10 @@ members = [
     "dispatch-target",
 ]
 
+# Remove unused guest code across crate boundaries, as the component templates do.
+[profile.release]
+lto = true
+
 [workspace.dependencies]
 anyhow = "1.0"
 bytemuck = "1.24.0"
