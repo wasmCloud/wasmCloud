@@ -3877,12 +3877,8 @@ impl UnresolvedWorkload {
                 // reports on its own. That declaration cannot authorize an
                 // undeclared label to share a restricted unnamed backend,
                 // including when Warn permits resolution to proceed.
-                let routes_names = p.supports_named_instances()
-                    || (declared.named_binding_names().next().is_some()
-                        && (!declared.unnamed_binding_restricts(&schema)
-                            || resolved_by_name
-                                .keys()
-                                .all(|name| declared.permits_binding_name(name, &schema))));
+                let declares_names = declared.named_binding_names().next().is_some();
+                let restricts_unnamed = declared.unnamed_binding_restricts(&schema);
                 let mut ns_pkg_bindings: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
                 for iface in &plugin_matched_interfaces {
                     let binding =
@@ -3893,6 +3889,12 @@ impl UnresolvedWorkload {
                         .insert(binding);
                 }
                 for ((ns, pkg), bindings) in ns_pkg_bindings {
+                    let routes_names = p.supports_named_instances()
+                        || (declares_names
+                            && (!restricts_unnamed
+                                || bindings
+                                    .iter()
+                                    .all(|name| declared.permits_binding_name(name, &schema))));
                     if bindings.len() > 1 && !routes_names {
                         let named: Vec<&str> =
                             bindings.iter().copied().filter(|b| !b.is_empty()).collect();
@@ -9261,6 +9263,52 @@ mod tests {
             1,
             "the plugin bound before the refusal must be unbound"
         );
+    }
+
+    #[tokio::test]
+    async fn an_undeclared_label_does_not_disable_routing_for_another_package() {
+        use crate::plugin::{PluginBindingSet, PluginBindings, WorkloadConfigPolicy};
+
+        let other = WitInterface::from("acme:other/service");
+        let plugin = Arc::new(
+            MockPlugin::new(
+                "keyvalue-plugin",
+                vec![],
+                vec![keyvalue_interface(None), other.clone()],
+            )
+            .owning(&["prefix"]),
+        );
+        let plugins = HashMap::from([(plugin.id(), plugin.clone() as Arc<dyn HostPlugin>)]);
+        let declared = PluginBindings::new().with_plugin(
+            PluginBindingSet::new(plugin.id())
+                .with_binding("", [("prefix", "tenant-a:")].into_iter().collect())
+                .with_binding("cache", Default::default())
+                .with_workload_config(WorkloadConfigPolicy::Warn),
+        );
+        let importer = component_from_wat(
+            "importer",
+            r#"(component (import "wasi:keyvalue/store@0.2.0-draft" (instance)))"#,
+        );
+        let mut workload = UnresolvedWorkload::new(
+            "test-workload",
+            "test-workload",
+            "test",
+            None,
+            vec![importer],
+            vec![
+                keyvalue_interface(None),
+                keyvalue_interface(Some("cache")),
+                WitInterface {
+                    name: Some("other".into()),
+                    ..other
+                },
+            ],
+        );
+        workload
+            .bind_plugins(&plugins, &declared)
+            .await
+            .expect("a lone label in another package needs no routing");
+        assert_eq!(plugin.get_call_count("on_workload_bind"), 1);
     }
 
     #[tokio::test]
