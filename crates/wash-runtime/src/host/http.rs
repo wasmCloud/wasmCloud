@@ -3974,6 +3974,7 @@ async fn run_http_server<T: Router>(
                         // The configuration current at accept time; a reload
                         // applies to connections accepted after it.
                         let tls_acceptor = tls.as_ref().map(|tls| tls.acceptor());
+                        let tls = tls.clone();
                         let handler_clone = handler.clone();
                         let guest_meter = guest_meter.clone();
                         // What a guest is told it was reached over: this
@@ -3992,11 +3993,11 @@ async fn run_http_server<T: Router>(
                             // Built once the peer is known, which for TLS is
                             // after the handshake. Every request carries it, so
                             // a router can tell an authenticated caller apart.
-                            let service = move |peer: IngressPeer| hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                            let service = move |peer: IngressPeer, trusts_workload_id: bool| hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                                 // The gateway names the workload in X-Workload-Id.
-                                // Only a peer the listener verified with a client
-                                // certificate may set it; anyone else could forge it.
-                                if peer.client_certificate().is_none() {
+                                // Authentication alone does not authorize the
+                                // header when gateway identities are configured.
+                                if !trusts_workload_id {
                                     req.headers_mut().remove(WORKLOAD_ID_HEADER);
                                 }
                                 req.extensions_mut().insert(peer.clone());
@@ -4053,8 +4054,9 @@ async fn run_http_server<T: Router>(
                                             client_addr,
                                             tls_stream.get_ref().1.peer_certificates().and_then(|chain| chain.first()),
                                         );
+                                        let trusts_workload_id = tls.as_ref().is_some_and(|tls| tls.trusts_workload_id(&peer));
                                         builder
-                                            .serve_connection_with_upgrades(TokioIo::new(tls_stream), service(peer))
+                                            .serve_connection_with_upgrades(TokioIo::new(tls_stream), service(peer, trusts_workload_id))
                                             .await
                                     }
                                     Ok(Err(e)) => {
@@ -4068,7 +4070,7 @@ async fn run_http_server<T: Router>(
                             } else {
                                 // Handle HTTP/h2c connection
                                 builder
-                                    .serve_connection_with_upgrades(TokioIo::new(client), service(IngressPeer::new(client_addr, None)))
+                                    .serve_connection_with_upgrades(TokioIo::new(client), service(IngressPeer::new(client_addr, None), false))
                                     .await
                             }
                             };
@@ -7218,6 +7220,114 @@ mod tests {
             ["forged-workload", "another-forged-workload"]
         );
         assert_eq!(headers[0]["x-application-header"], "preserved");
+    }
+
+    /// Clients sharing a CA still need a gateway SAN to assert workload IDs.
+    #[tokio::test]
+    async fn gateway_allowlist_authorizes_workload_id_headers() -> anyhow::Result<()> {
+        use crate::host::ingress_tls::test_pki::TestPki;
+        use rcgen::SanType;
+
+        let dir = tempfile::tempdir()?;
+        let pki = TestPki::new(dir.path());
+        let gateway_uri = "spiffe://example.test/gateway";
+        let identities = vec!["gateway".to_string(), gateway_uri.to_string()];
+        let cases = [
+            (
+                Some(identities.clone()),
+                vec![SanType::DnsName("gateway".try_into()?)],
+                true,
+            ),
+            (
+                Some(identities.clone()),
+                vec![SanType::URI(gateway_uri.try_into()?)],
+                true,
+            ),
+            (
+                Some(identities.clone()),
+                vec![SanType::URI("spiffe://example.test/workload".try_into()?)],
+                false,
+            ),
+            (
+                Some(identities.clone()),
+                vec![SanType::URI(
+                    "spiffe://example.test/gateway/other".try_into()?,
+                )],
+                false,
+            ),
+            (
+                Some(identities.clone()),
+                vec![SanType::DnsName("Gateway".try_into()?)],
+                false,
+            ),
+            (
+                Some(identities.clone()),
+                vec![SanType::DnsName("*.gateway".try_into()?)],
+                false,
+            ),
+            (
+                Some(vec!["*.example.test".to_string()]),
+                vec![SanType::DnsName("gateway.example.test".try_into()?)],
+                false,
+            ),
+            (Some(identities.clone()), vec![], false),
+            (
+                Some(identities.clone()),
+                vec![SanType::Rfc822Name("gateway".try_into()?)],
+                false,
+            ),
+            (
+                Some(identities),
+                vec![
+                    SanType::DnsName("workload".try_into()?),
+                    SanType::URI(gateway_uri.try_into()?),
+                ],
+                true,
+            ),
+            (
+                Some(vec![]),
+                vec![SanType::DnsName("gateway".try_into()?)],
+                false,
+            ),
+            (
+                None,
+                vec![SanType::URI("spiffe://example.test/workload".try_into()?)],
+                true,
+            ),
+        ];
+        for (identities, sans, trusted) in cases {
+            let router = PeerSpyRouter::default();
+            let mut tls = TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path);
+            if let Some(identities) = identities {
+                tls = tls.with_gateway_identities(identities);
+            }
+            let ingress = Ingress::builder(router.clone(), "127.0.0.1:0".parse()?)
+                .tls(tls)
+                .build()
+                .await?;
+            ingress.start().await?;
+            let client = pki.client_with_sans(sans)?;
+            send_get(ingress.addr(), Some(client)).await?;
+
+            let headers = router
+                .headers
+                .lock()
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            assert_eq!(headers.len(), 1);
+            assert_eq!(
+                headers[0].get_all(WORKLOAD_ID_HEADER).iter().count(),
+                if trusted { 2 } else { 0 }
+            );
+            assert_eq!(headers[0]["x-application-header"], "preserved");
+            let peers = router.seen.lock().map_err(|err| anyhow::anyhow!("{err}"))?;
+            assert!(
+                peers[0]
+                    .as_ref()
+                    .and_then(IngressPeer::client_certificate)
+                    .is_some()
+            );
+        }
+        Ok(())
     }
 
     /// A co-located workload cannot name the workload through local dispatch.

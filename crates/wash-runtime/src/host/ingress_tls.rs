@@ -31,6 +31,7 @@ pub struct TlsConfig {
     cert_path: PathBuf,
     key_path: PathBuf,
     ca_path: Option<PathBuf>,
+    gateway_identities: Option<Vec<String>>,
     reload_interval: Option<Duration>,
 }
 
@@ -42,6 +43,7 @@ impl TlsConfig {
             cert_path: cert_path.into(),
             key_path: key_path.into(),
             ca_path: None,
+            gateway_identities: None,
             reload_interval: None,
         }
     }
@@ -53,6 +55,20 @@ impl TlsConfig {
     /// certificate is available to routers through [`IngressPeer`].
     pub fn with_ca(mut self, ca_path: impl Into<PathBuf>) -> Self {
         self.ca_path = Some(ca_path.into());
+        self
+    }
+
+    /// Restrict which verified clients may supply `X-Workload-Id`.
+    ///
+    /// An identity must exactly match a DNS or URI subject alternative name
+    /// in the verified leaf certificate, including a SPIFFE ID for URI SANs.
+    /// Matching is case-sensitive, with no wildcard or prefix expansion and
+    /// no common-name fallback. Requires [`Self::with_ca`] at listener startup.
+    /// An empty list trusts no client's header. If unset, every CA-verified
+    /// client may supply the header. Other clients can still send requests,
+    /// but their `X-Workload-Id` headers are removed before routing.
+    pub fn with_gateway_identities(mut self, identities: Vec<String>) -> Self {
+        self.gateway_identities = Some(identities);
         self
     }
 
@@ -97,8 +113,9 @@ impl TlsConfig {
 /// The ingress inserts one into every incoming request's extensions before
 /// the [`Router`](crate::host::http::Router) sees it, so a router can decide
 /// whether to honor routing information the caller supplied, such as a
-/// gateway-set header. When a CA issues certificates to several identities,
-/// authorize the gateway identity before accepting its headers:
+/// gateway-set header. Use [`TlsConfig::with_gateway_identities`] to restrict
+/// `X-Workload-Id` to gateway SANs when a CA issues certificates to several
+/// identities. Custom routers can also check the certificate directly:
 ///
 /// ```rust,ignore
 /// let trusted = req
@@ -200,6 +217,10 @@ impl IngressTls {
     /// Dropping the last ingress handle cancels its reload task, including
     /// when it is sleeping between polls.
     pub(crate) async fn load(config: TlsConfig) -> Result<Arc<Self>> {
+        ensure!(
+            config.gateway_identities.is_none() || config.ca_path.is_some(),
+            "ingress gateway identities require a client CA"
+        );
         let interval = config.reload_interval;
         crate::init_crypto();
         // At startup a missing or empty CA file is a configuration error, not
@@ -229,6 +250,32 @@ impl IngressTls {
     /// The acceptor new connections should use.
     pub(crate) fn acceptor(&self) -> TlsAcceptor {
         self.state.current.load().acceptor.clone()
+    }
+
+    /// Authorize routing headers separately from TLS client authentication.
+    pub(crate) fn trusts_workload_id(&self, peer: &IngressPeer) -> bool {
+        let Some(der) = peer.client_certificate() else {
+            return false;
+        };
+        let Some(identities) = &self.state.config.gateway_identities else {
+            return true;
+        };
+        let Ok((remaining, cert)) = x509_parser::parse_x509_certificate(der) else {
+            return false;
+        };
+        if !remaining.is_empty() {
+            return false;
+        }
+        let Ok(Some(san)) = cert.subject_alternative_name() else {
+            return false;
+        };
+        san.value.general_names.iter().any(|name| {
+            use x509_parser::extensions::GeneralName;
+            let (GeneralName::DNSName(name) | GeneralName::URI(name)) = name else {
+                return false;
+            };
+            !name.is_empty() && identities.iter().any(|identity| identity == name)
+        })
     }
 }
 
@@ -631,6 +678,31 @@ pub(crate) mod test_pki {
         pub(crate) fn server_name() -> ServerName<'static> {
             ServerName::try_from("127.0.0.1").unwrap()
         }
+
+        /// Another client identity issued by the same ingress CA.
+        pub(crate) fn client_with_sans(
+            &self,
+            names: Vec<rcgen::SanType>,
+        ) -> anyhow::Result<Arc<rustls::ClientConfig>> {
+            let key = KeyPair::generate()?;
+            let mut params = CertificateParams::new(Vec::<String>::new())?;
+            params.subject_alt_names = names;
+            // A matching common name must never substitute for a SAN.
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "gateway");
+            let cert = params.signed_by(&key, &self.ca)?;
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(self.ca.der().clone())?;
+            Ok(Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_client_auth_cert(
+                        vec![cert.der().clone()],
+                        PrivateKeyDer::try_from(key.serialize_der()).map_err(anyhow::Error::msg)?,
+                    )?,
+            ))
+        }
     }
 }
 
@@ -638,6 +710,41 @@ pub(crate) mod test_pki {
 mod tests {
     use super::test_pki::TestPki;
     use super::*;
+
+    #[tokio::test]
+    async fn gateway_identities_require_a_client_ca() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pki = TestPki::new(dir.path());
+        for identities in [vec![], vec!["gateway".into()]] {
+            let result = IngressTls::load(
+                TlsConfig::new(&pki.cert_path, &pki.key_path).with_gateway_identities(identities),
+            )
+            .await;
+            assert!(result.is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gateway_identity_parsing_fails_closed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pki = TestPki::new(dir.path());
+        let tls = IngressTls::load(
+            TlsConfig::new(&pki.cert_path, &pki.key_path)
+                .with_ca(&pki.ca_path)
+                .with_gateway_identities(vec!["gateway".into()]),
+        )
+        .await?;
+        let addr = "127.0.0.1:1234".parse()?;
+        assert!(!tls.trusts_workload_id(&IngressPeer::new(addr, None)));
+        let malformed = CertificateDer::from(vec![0, 1, 2]);
+        assert!(!tls.trusts_workload_id(&IngressPeer::new(addr, Some(&malformed))));
+        let mut trailing = pki.client_cert.as_ref().to_vec();
+        trailing.push(0);
+        let trailing = CertificateDer::from(trailing);
+        assert!(!tls.trusts_workload_id(&IngressPeer::new(addr, Some(&trailing))));
+        Ok(())
+    }
 
     /// Run a handshake between `tls` and a client using `client`. Returns the
     /// certificate the server saw from the client and the one the client saw

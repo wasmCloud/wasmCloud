@@ -204,6 +204,12 @@ pub struct HostCommand {
     #[arg(long = "tls-ca-path", requires = "tls_cert_path")]
     pub tls_ca_path: Option<PathBuf>,
 
+    /// DNS or URI SAN allowed to supply X-Workload-Id (exact, case-sensitive
+    /// match, including SPIFFE IDs). Repeat for multiple gateways. If omitted,
+    /// every CA-verified client may supply the header.
+    #[arg(long = "tls-gateway-identity", requires = "tls_ca_path")]
+    pub tls_gateway_identities: Vec<String>,
+
     /// Re-read the HTTP server's certificate, key and CA on this interval,
     /// such as `30s` or `5m` (minimum `1s`).
     ///
@@ -1747,6 +1753,9 @@ impl CliCommand for HostCommand {
                 if let Some(ca) = self.tls_ca_path.as_deref() {
                     tls = tls.with_ca(ca);
                 }
+                if !self.tls_gateway_identities.is_empty() {
+                    tls = tls.with_gateway_identities(self.tls_gateway_identities.clone());
+                }
                 if let Some(interval) = self.tls_reload_interval {
                     tls = tls.with_reload_interval(interval)?;
                 }
@@ -2418,6 +2427,34 @@ mod nats_tests {
                 Some(std::time::Duration::from_secs(1))
             );
         }
+    }
+
+    #[test]
+    fn ingress_gateway_identities_require_mtls() -> anyhow::Result<()> {
+        for args in [
+            vec!["wash-host", "--tls-gateway-identity=gateway"],
+            vec![
+                "wash-host",
+                "--tls-cert-path=tls.crt",
+                "--tls-key-path=tls.key",
+                "--tls-gateway-identity=gateway",
+            ],
+        ] {
+            assert!(TestCli::try_parse_from(args).is_err());
+        }
+        let cli = TestCli::try_parse_from([
+            "wash-host",
+            "--tls-cert-path=tls.crt",
+            "--tls-key-path=tls.key",
+            "--tls-ca-path=ca.crt",
+            "--tls-gateway-identity=gateway",
+            "--tls-gateway-identity=spiffe://example.test/gateway",
+        ])?;
+        assert_eq!(
+            cli.host.tls_gateway_identities,
+            ["gateway", "spiffe://example.test/gateway"]
+        );
+        Ok(())
     }
 
     /// Only a credentials file carries a JWT to repeat.

@@ -1377,6 +1377,11 @@ pub struct DevConfig {
     pub tls_key_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_ca_path: Option<PathBuf>,
+    /// Exact, case-sensitive DNS or URI SANs allowed to supply X-Workload-Id.
+    /// Requires `tls_ca_path`. Unset trusts every CA-verified client; an empty
+    /// list trusts none. URI SANs can be SPIFFE IDs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_gateway_identities: Option<Vec<String>>,
     /// Re-read `tls_cert_path`, `tls_key_path` and `tls_ca_path` on this
     /// interval (minimum `1s`), such as `30s` or `5m`, so a rotated certificate
     /// is served without restarting. Unset reads them once. A deleted or
@@ -1625,6 +1630,10 @@ impl DevConfig {
 
     /// Resolve the ingress configuration used by both validation and startup.
     pub(crate) fn ingress_tls(&self) -> Result<Option<TlsConfig>> {
+        anyhow::ensure!(
+            self.tls_gateway_identities.is_none() || self.tls_ca_path.is_some(),
+            "dev.tls_gateway_identities requires dev.tls_ca_path"
+        );
         let (cert, key) = match (&self.tls_cert_path, &self.tls_key_path) {
             (Some(cert), Some(key)) => (cert, key),
             (Some(_), None) => bail!("dev.tls_cert_path is set but dev.tls_key_path is missing"),
@@ -1644,6 +1653,9 @@ impl DevConfig {
         let mut tls = TlsConfig::new(cert, key);
         if let Some(ca) = &self.tls_ca_path {
             tls = tls.with_ca(ca);
+        }
+        if let Some(identities) = &self.tls_gateway_identities {
+            tls = tls.with_gateway_identities(identities.clone());
         }
         if let Some(raw) = &self.tls_reload_interval {
             let interval = wash_runtime::duration::parse_duration(raw).with_context(|| {
@@ -2487,6 +2499,29 @@ workload:
         };
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("dev.tls_ca_path"), "{err}");
+    }
+
+    #[test]
+    fn dev_gateway_identities_require_mtls() -> anyhow::Result<()> {
+        for identities in [vec![], vec!["spiffe://example.test/gateway".to_string()]] {
+            let mut cfg = DevConfig {
+                tls_gateway_identities: Some(identities),
+                ..Default::default()
+            };
+            assert!(cfg.ingress_tls().is_err());
+            cfg.tls_cert_path = Some("cert.pem".into());
+            cfg.tls_key_path = Some("key.pem".into());
+            assert!(cfg.ingress_tls().is_err());
+            cfg.tls_ca_path = Some("ca.pem".into());
+            assert!(cfg.ingress_tls()?.is_some());
+
+            let encoded = toml::to_string(&cfg)?;
+            let decoded: DevConfig = toml::from_str(&encoded)?;
+            assert_eq!(decoded.tls_gateway_identities, cfg.tls_gateway_identities);
+        }
+        let unset: DevConfig = toml::from_str("")?;
+        assert_eq!(unset.tls_gateway_identities, None);
+        Ok(())
     }
 
     #[test]

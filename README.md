@@ -221,7 +221,17 @@ At startup, a missing or empty CA file stops the host.
 
 The host removes the `X-Workload-Id` header from requests whose peer did not present a client certificate the listener verified.
 Requests between co-located workloads (local routing) always lose it.
-With a client CA configured, a caller holding a verified certificate keeps it.
+With a client CA configured, every caller holding a verified certificate keeps it by default.
+If the CA also issues workload certificates, restrict this trust to gateway identities:
+use `wash host --tls-gateway-identity=gateway.example.test --tls-gateway-identity=spiffe://example.test/gateway`
+alongside `--tls-cert-path`, `--tls-key-path`, and `--tls-ca-path`.
+For `wash dev`, set `dev.tls_gateway_identities = ["spiffe://example.test/gateway"]` alongside the TLS paths.
+The runtime API exposes `TlsConfig::with_gateway_identities`.
+Each entry must exactly match a DNS or URI SAN in the verified leaf certificate;
+matching is case-sensitive and does not expand wildcards, match prefixes, or fall back to the common name.
+Other verified clients can still send requests, but all their `X-Workload-Id` headers are removed before routing.
+An explicitly empty allowlist in dev configuration or the runtime API trusts no client's header.
+Omitting the allowlist preserves trust in every CA-verified client, so use a dedicated gateway CA or configure the allowlist when sharing a CA with workloads.
 The runtime gateway connects to hosts over plain HTTP, so workloads behind it do not receive the header today.
 
 ### Shell completion

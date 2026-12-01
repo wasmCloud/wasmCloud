@@ -54,6 +54,13 @@ to authorize a gateway before using headers such as `X-Workload-Id`.
 The host removes `X-Workload-Id` from requests without a verified client certificate
 and from local-routing requests between workloads,
 so it reaches a router only from a peer the listener authenticated.
+When the ingress CA also issues workload certificates, use `TlsConfig::with_gateway_identities`
+to restrict this header to exact DNS or URI SANs in the verified leaf certificate, including SPIFFE IDs.
+Matching is case-sensitive, with no wildcard expansion, prefix matching, or common-name fallback.
+Other verified clients can still send requests, but their `X-Workload-Id` headers are removed before routing.
+An empty allowlist trusts no client's header; omitting it preserves trust in every CA-verified client.
+For the CLI, repeat `--tls-gateway-identity` alongside `--tls-ca-path`;
+for `wash dev`, set `dev.tls_gateway_identities` alongside `dev.tls_ca_path`.
 `TlsConfig::with_reload_interval` returns an error for intervals below `TlsConfig::MIN_RELOAD_INTERVAL` (1s).
 Set `--tls-reload-interval=30s` (or `dev.tls_reload_interval` for `wash dev`) to pick up rotated files.
 Publish the certificate, key and CA together using an atomic update, such as a Kubernetes Secret volume.
