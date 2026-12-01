@@ -136,6 +136,13 @@ fn canonical_host(host: &str) -> Option<String> {
     super::egress_credential::valid_dns_host(host).then(|| host.to_ascii_lowercase())
 }
 
+/// An exact ingress DNS name may be configured as fully qualified.
+fn ingress_dns_name(host: &str) -> Option<String> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    (super::egress_credential::valid_dns_host(host) && host.parse::<std::net::Ipv4Addr>().is_err())
+        .then(|| host.to_ascii_lowercase())
+}
+
 /// What the control plane granted one workload.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -694,8 +701,7 @@ impl WorkloadCredentials {
             .ingress_hosts
             .iter()
             .map(|host| {
-                canonical_host(host)
-                    .filter(|h| !h.starts_with('[') && h.parse::<std::net::Ipv4Addr>().is_err())
+                ingress_dns_name(host)
                     .ok_or_else(|| anyhow::anyhow!("ingress host {host:?} is not an exact name"))
             })
             .collect::<anyhow::Result<_>>()?;
@@ -990,7 +996,7 @@ impl WorkloadCredentials {
         &self,
         server_name: &str,
     ) -> Option<(String, Arc<rustls::sign::CertifiedKey>)> {
-        let name = canonical_host(server_name)?;
+        let name = ingress_dns_name(server_name)?;
         self.entries().values().find_map(|entry| {
             if !entry.ingress_hosts.contains(&name) {
                 return None;

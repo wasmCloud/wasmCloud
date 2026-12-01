@@ -226,6 +226,10 @@ impl IngressTls {
         }))
     }
 
+    pub(crate) fn requires_client_certificate(&self) -> bool {
+        self.state.config.ca_path.is_some()
+    }
+
     /// The acceptor new connections should use.
     pub(crate) fn acceptor(&self) -> TlsAcceptor {
         self.state.current.load().acceptor.clone()

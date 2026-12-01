@@ -1483,6 +1483,67 @@ mod federation {
         assert!(!credentials.serves_as("unknown", &served));
     }
 
+    #[tokio::test]
+    async fn a_workload_serving_its_svid_preserves_the_listeners_client_ca() {
+        use crate::host::ingress_tls::{IngressTls, TlsConfig, test_pki::TestPki};
+
+        let issuer = FakeIssuer::new(Duration::from_secs(3600));
+        let credentials = store(Arc::clone(&issuer));
+        credentials
+            .bind(
+                "w1",
+                grant(vec![], &[]).with_ingress_hosts(vec!["svc.test".into()]),
+            )
+            .unwrap();
+        credentials.admit("w1", &app()).unwrap();
+        eventually(|| credentials.ingress_svid("svc.test").is_some()).await;
+        credentials
+            .trust_bundles()
+            .replace([bundle("acme.test", &issuer.ca_der, None)], later())
+            .unwrap();
+        let verifier = credentials
+            .trust_bundles()
+            .server_verifier(SpiffePeer::parse(SPIFFE_ID).unwrap());
+        let slot = Arc::new(std::sync::OnceLock::from(credentials));
+
+        let dir = tempfile::tempdir().unwrap();
+        let pki = TestPki::new(dir.path());
+        let tls =
+            IngressTls::load(TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path))
+                .await
+                .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for identity in [None, Some(&pki)] {
+            let mut config = (*pki.client_config(identity)).clone();
+            config
+                .dangerous()
+                .set_certificate_verifier(verifier.clone());
+            let client = async {
+                let tcp = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                tokio_rustls::TlsConnector::from(Arc::new(config))
+                    .connect("svc.test".try_into().unwrap(), tcp)
+                    .await
+            };
+            let server = async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                crate::host::ingress_identity::accept(
+                    &tls.acceptor(),
+                    tls.requires_client_certificate(),
+                    &slot,
+                    tcp,
+                )
+                .await
+            };
+            let (connected, accepted) = tokio::join!(client, server);
+            assert_eq!(accepted.is_ok(), identity.is_some());
+            if identity.is_some() {
+                assert!(connected.is_ok(), "the workload presented its SVID");
+            }
+        }
+    }
+
     /// The ingress side of a federated call: the workload's SVID is served by
     /// SNI, a client SVID is verified, and a request routed elsewhere is
     /// refused.
@@ -1536,7 +1597,7 @@ mod federation {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let (acceptor, slot, accepted) = (acceptor.clone(), slot.clone(), accepted.clone());
                 tokio::spawn(async move {
-                    let outcome = accept(&acceptor, &slot, tcp).await;
+                    let outcome = accept(&acceptor, false, &slot, tcp).await;
                     let ok = outcome.is_ok();
                     let (tls, connection) = match outcome {
                         Ok((tls, connection)) => (Some(tls), connection),
