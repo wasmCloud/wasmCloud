@@ -1368,11 +1368,7 @@ impl Engine {
                         }
                     };
                     // Kept on disk: the workload's scratch directory owns it.
-                    let volume_dir = tempfile::Builder::new()
-                        .prefix("volume-")
-                        .tempdir_in(workload_scratch.path())
-                        .context("failed to create an emptyDir volume")?
-                        .keep();
+                    let volume_dir = workload_scratch.volume_dir()?;
                     tracing::debug!(path = ?volume_dir, "created emptyDir volume");
                     volumes::ReservedHostPaths::default().open(&volume_dir)?
                 }
@@ -2915,7 +2911,14 @@ impl EngineBuilder {
             Err(error) => (None, Err(error)),
         };
         let scratch = scratch.map_err(|error| {
-            tracing::warn!(root = ?scratch_root, err = %error, "cannot claim the scratch root; emptyDir volumes will be refused");
+            match &scratch_root {
+                Some(root) => {
+                    tracing::warn!(root = %root.display(), err = %error, "cannot claim the scratch root; emptyDir volumes will be refused");
+                }
+                None => {
+                    tracing::warn!(err = %error, "cannot claim the scratch root; emptyDir volumes will be refused");
+                }
+            }
             Arc::from(format!("{error:#}"))
         });
         let cache_engine_id = uuid::Uuid::new_v4();

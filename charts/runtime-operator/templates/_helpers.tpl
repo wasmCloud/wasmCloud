@@ -260,8 +260,8 @@ any plugin has volumes, a `scratchRoot` that overlaps one of them.
        lies inside its emptyDir scratch root, and would fail to start. Refused
        here, for each directory the chart mounts, so the error names the
        setting. A relative `scratchRoot`, a `--scratch-root` in `extraArgs` and
-       the default under TMPDIR all depend on what only the host sees, so the
-       host's own check covers those. */}}
+       the default under the user's cache directory all depend on what only
+       the host sees, so the host's own check covers those. */}}
 {{- if and .scratchRoot (hasPrefix "/" (toString .scratchRoot)) }}
 {{- $scratch := clean (toString .scratchRoot) }}
 {{- range $pluginVolumes }}
