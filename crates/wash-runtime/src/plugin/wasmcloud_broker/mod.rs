@@ -18,8 +18,7 @@
 //!
 //! This is per component: a sibling in the same workload keeps its own
 //! network, so a managed component that imports a sibling's export can reach
-//! out through it. A plugin that overrides WASI binds after the broker and
-//! would replace these definitions.
+//! out through it. Conflicting WASI egress overrides are refused on managed items.
 
 mod client;
 mod keys;
@@ -271,6 +270,23 @@ fn refuse_bypasses(world: &WitWorld) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An override binds after the broker and must preserve the item's denied egress.
+pub(crate) fn check_overrides(overrides: &WitWorld) -> anyhow::Result<()> {
+    for iface in &overrides.imports {
+        let conflicts = iface.namespace == "wasi"
+            && (iface.package == "sockets"
+                || (iface.package == "http"
+                    && (iface.interfaces.is_empty()
+                        || iface.interfaces.contains("client")
+                        || iface.interfaces.contains("outgoing-handler"))));
+        anyhow::ensure!(
+            !conflicts,
+            "WASI override {iface} conflicts with broker-managed egress"
+        );
+    }
+    Ok(())
+}
+
 /// Serves the brokered `wasmcloud:secrets` imports with credentials a [`BrokerPolicy`]
 /// binds per label.
 pub struct WasmcloudBroker {
@@ -506,6 +522,26 @@ mod tests {
             *seen.lock().unwrap(),
             [r#"Indeterminate("canceled")"#, "Completed"]
         );
+    }
+
+    #[test]
+    fn managed_items_reject_socket_and_outgoing_http_overrides() {
+        let check = |name: &str| {
+            check_overrides(&WitWorld {
+                imports: HashSet::from([WitInterface::from(name)]),
+                ..Default::default()
+            })
+        };
+        for name in [
+            "wasi:sockets/types@0.3.0",
+            "wasi:http/client@0.3.0",
+            "wasi:http/outgoing-handler@0.2.0",
+            "wasi:http@0.3.0",
+        ] {
+            assert!(check(name).is_err(), "{name}");
+        }
+        assert!(check("wasi:http/types@0.3.0").is_ok());
+        assert!(check("wasi:filesystem/types@0.2.0").is_ok());
     }
 
     #[test]

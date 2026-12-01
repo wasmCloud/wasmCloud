@@ -427,32 +427,15 @@ pub fn extract_sockets(ctx: &mut SharedCtx) -> crate::sockets::WasiSocketsCtxVie
 /// A network that reaches nothing: every `wasi:http` request is refused, and
 /// sockets have a policy of their own that allows nothing, not even the
 /// workload's virtual network, on a private one.
+#[derive(Default)]
 struct DeniedEgress {
     http: WasiHttpCtx,
     hooks: DenyAllHttp,
+    // The default address check refuses socket creation before allocating an FD.
     sockets: crate::sockets::WasiSocketsCtx,
 }
 
-impl Default for DeniedEgress {
-    fn default() -> Self {
-        let policy = crate::sockets::policy::SocketPolicy {
-            egress_mode: crate::sockets::policy::EgressMode::Enforce,
-            no_virtual_connect: true,
-            quotas: None,
-            ..Default::default()
-        };
-        Self {
-            http: WasiHttpCtx::new(),
-            hooks: DenyAllHttp,
-            sockets: crate::sockets::WasiSocketsCtx::for_store(
-                Arc::new(policy),
-                Arc::default(),
-                Arc::from([]),
-            ),
-        }
-    }
-}
-
+#[derive(Default)]
 struct DenyAllHttp;
 
 impl WasiHttpHooks for DenyAllHttp {
@@ -1423,6 +1406,21 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn denied_egress_refuses_creation_before_a_socket_is_allocated() {
+        use crate::sockets::SocketAddrUse::{TcpCreate, UdpCreate};
+        let egress = DeniedEgress::default();
+        for reason in [TcpCreate, UdpCreate] {
+            assert!(
+                egress
+                    .sockets
+                    .socket_addr_check
+                    .check("0.0.0.0:0".parse().unwrap(), reason)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

@@ -349,11 +349,14 @@ pub(super) async fn sign<T: 'static, D: HasData>(
     accessor: &Accessor<T, D>,
     key: &SignerKey,
     limits: &Limits,
-    message: StreamReader<u8>,
+    mut message: StreamReader<u8>,
 ) -> wasmtime::Result<Result<Vec<u8>, ErrorCode>> {
     let _permit = match limits.admit() {
         Ok(permit) => permit,
-        Err(e) => return Ok(Err(e)),
+        Err(e) => {
+            message.close_with(accessor)?;
+            return Ok(Err(e));
+        }
     };
     Ok(
         match absorb(
@@ -374,12 +377,15 @@ pub(super) async fn verify<T: 'static, D: HasData>(
     accessor: &Accessor<T, D>,
     key: &VerifierKey,
     limits: &Limits,
-    message: StreamReader<u8>,
+    mut message: StreamReader<u8>,
     tag: &[u8],
 ) -> wasmtime::Result<Result<bool, ErrorCode>> {
     let _permit = match limits.admit() {
         Ok(permit) => permit,
-        Err(e) => return Ok(Err(e)),
+        Err(e) => {
+            message.close_with(accessor)?;
+            return Ok(Err(e));
+        }
     };
     Ok(absorb(
         accessor,
@@ -509,6 +515,41 @@ fn labelled(matched: usize, bytes: &[u8]) -> Option<usize> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refusing_a_key_call_releases_its_stream_producer() -> wasmtime::Result<()> {
+        let mut config = wasmtime::Config::new();
+        config.concurrency_support(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let mut store = wasmtime::Store::new(&engine, ());
+        let payload: Arc<[u8]> = Arc::from([1u8]);
+        let signer = SignerKey::hmac_sha256(b"key").with_concurrency(0);
+        let verifier = VerifierKey::hmac_sha256(b"key").with_concurrency(0);
+        store
+            .run_concurrent(async |accessor| {
+                for signing in [true, false] {
+                    let reader = accessor.with(|store| {
+                        StreamReader::new(store, bytes::Bytes::from_owner(Arc::clone(&payload)))
+                    })?;
+                    let denied = if signing {
+                        sign(accessor, &signer, &signer.limits(), reader)
+                            .await?
+                            .unwrap_err()
+                    } else {
+                        verify(accessor, &verifier, &verifier.limits(), reader, &[])
+                            .await?
+                            .unwrap_err()
+                    };
+                    assert!(matches!(
+                        denied,
+                        ErrorCode::Denied(DeniedReason::BudgetExceeded)
+                    ));
+                    assert_eq!(Arc::strong_count(&payload), 1);
+                }
+                Ok(())
+            })
+            .await?
+    }
 
     fn run(signer: &SignerKey, message: &[u8]) -> Vec<u8> {
         let mut hasher = signer.start();
