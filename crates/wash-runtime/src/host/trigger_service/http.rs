@@ -11,22 +11,30 @@ use wasmtime_wasi_http::p3::bindings::Service;
 use wasmtime_wasi_http::{Error, WasiBody};
 
 use crate::engine::ctx::SharedCtx;
+use crate::engine::lent_reply::LentReply;
 use crate::host::http::ResponseBodyCompletion;
 use crate::host::http_p3::DeliveredBody;
+
+/// What a request hears when the store serving it faults, in flight or still
+/// queued. The answer carries the cause.
+pub(crate) fn request_faulted(store: &str, err: &wasmtime::Error) -> anyhow::Error {
+    anyhow::anyhow!("{store}: {err:#}")
+}
 
 /// Handles one inbound HTTP request on a shared instance: the workload's
 /// service, or one warm instance of a pooled component (see
 /// [`crate::engine::instance_driver`]).
 ///
 /// A handler `Err(error-code)` is an ordinary application outcome: this request
-/// gets a 500 and the instance keeps serving. A guest *trap* is answered the
-/// same way here, but it also faults the store, so the driver's
-/// `run_concurrent` returns an error and the service supervisor restarts (and
-/// re-registers) a fresh instance. See `test_trigger_service_http_restarts_on_fault`.
+/// gets a 500 and the instance keeps serving. A guest *trap* faults the store,
+/// so the driver's `run_concurrent` returns an error and the service supervisor
+/// restarts (and re-registers) a fresh instance. The task never runs again, so
+/// the driver answers the request with the fault through its lent reply. See
+/// `test_trigger_service_http_restarts_on_fault`.
 pub(crate) struct HttpTask {
     pub(crate) service: Arc<Service>,
     pub(crate) req: hyper::Request<WasiBody>,
-    pub(crate) resp_tx: tokio::sync::oneshot::Sender<anyhow::Result<hyper::Response<WasiBody>>>,
+    pub(crate) resp_tx: LentReply<anyhow::Result<hyper::Response<WasiBody>>>,
     /// Armed by the dispatcher once it has stopped waiting for this response.
     /// It is registered on the store for the life of the call so the epoch
     /// callback can see it — the only way to end a guest that never yields.
@@ -81,7 +89,7 @@ impl AccessorTask<SharedCtx> for HttpTask {
                             .status(500)
                             .body(WasiBody::default())
                             .map_err(anyhow::Error::from);
-                        let _ = tx.send(resp);
+                        tx.send(resp);
                     }
                     return Ok(());
                 }
@@ -90,8 +98,7 @@ impl AccessorTask<SharedCtx> for HttpTask {
                         crate::engine::trap_remediation::note_guest_fault(access.data_mut(), &e)
                     });
                     if let Some(tx) = resp_tx.take() {
-                        let _ =
-                            tx.send(Err(anyhow::anyhow!(e).context("service HTTP handler trap")));
+                        tx.send(Err(anyhow::anyhow!(e).context("service HTTP handler trap")));
                     }
                     return Ok(());
                 }
@@ -106,7 +113,7 @@ impl AccessorTask<SharedCtx> for HttpTask {
                 Ok(http_response) => http_response,
                 Err(e) => {
                     if let Some(tx) = resp_tx.take() {
-                        let _ = tx.send(Err(anyhow::anyhow!(e)
+                        tx.send(Err(anyhow::anyhow!(e)
                             .context("failed to convert service response to http")));
                     }
                     return Ok(());
@@ -119,7 +126,7 @@ impl AccessorTask<SharedCtx> for HttpTask {
             // the body only once it is the server's: a caller that dropped the
             // receiver dropped the body too.
             if let Some(tx) = resp_tx.take() {
-                let _ = tx.send(Ok(hyper::Response::from_parts(head, body.boxed_unsync())));
+                tx.send(Ok(hyper::Response::from_parts(head, body.boxed_unsync())));
             }
             let _ = finish_tx.send(delivery.ended().await);
             Ok::<(), anyhow::Error>(())
