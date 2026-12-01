@@ -79,6 +79,8 @@ jobs:
     env:
       CARGO_TARGET_DIR: /var/lib/bench/target
       CARGO_INCREMENTAL: "0"
+      GUNGRAUN_FILTER: "*::service::service_to_component::*"
+      WASMCLOUD_BENCH_COMPARE_ITERS: "3"
       WASMCLOUD_BENCH_NAME: ${{ inputs.bench }}
       # Validated by the pre-flight (bench-host.mjs).
       WASMCLOUD_BENCH_HOST_LABEL: ${{ inputs.host }}
