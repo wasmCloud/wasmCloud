@@ -180,6 +180,26 @@ fn secret_text(body: bytes::Bytes) -> Zeroizing<String> {
     text
 }
 
+/// Close the lease even if the executor drops the refresh before its first poll.
+struct RefreshLease(Arc<LeasedAwsCredentials>);
+
+impl Drop for RefreshLease {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+impl RefreshLease {
+    fn renew(
+        &self,
+        credentials: AwsCredentials,
+        left: Duration,
+        revoked: &tokio_util::sync::CancellationToken,
+    ) {
+        self.0.renew_from(credentials, left, Some(revoked.clone()));
+    }
+}
+
 /// Keep `into` holding credentials for `sts`'s role, exchanging the token
 /// `identity` holds, until the returned task is aborted or `identity` is
 /// revoked.
@@ -194,6 +214,7 @@ pub fn spawn_web_identity_refresh(
     identity: Arc<dyn EgressCredentialSource>,
     into: Arc<LeasedAwsCredentials>,
 ) -> tokio::task::JoinHandle<()> {
+    let lease = RefreshLease(into);
     tokio::spawn(async move {
         let revoked = identity.revocation().unwrap_or_default();
         while !revoked.is_cancelled() {
@@ -211,7 +232,7 @@ pub fn spawn_web_identity_refresh(
                                 .expires_at
                                 .and_then(|at| at.duration_since(SystemTime::now()).ok())
                                 .unwrap_or_default();
-                            into.renew(credentials, left);
+                            lease.renew(credentials, left, &revoked);
                             (left / 2).max(RETRY)
                         }
                         Err(err) => {
@@ -226,7 +247,6 @@ pub fn spawn_web_identity_refresh(
                 () = tokio::time::sleep(wait) => {}
             }
         }
-        into.close();
     })
 }
 
@@ -460,7 +480,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_refresh_leases_credentials_only_while_they_last() {
+    async fn aborting_refresh_closes_credentials_before_they_expire() {
         struct Token;
         impl EgressCredentialSource for Token {
             fn current(
@@ -474,7 +494,7 @@ mod tests {
         }
         let (sts, seen) = sts(
             200,
-            credentials_xml(time::OffsetDateTime::now_utc() + time::Duration::seconds(2)),
+            credentials_xml(time::OffsetDateTime::now_utc() + time::Duration::minutes(10)),
         )
         .await;
         let leased = Arc::new(LeasedAwsCredentials::default());
@@ -488,10 +508,10 @@ mod tests {
         use crate::host::egress_sigv4::AwsCredentialSource as _;
         assert_eq!(leased.current().unwrap().access_key_id, "ASIAX");
         task.abort();
-        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert!(task.await.unwrap_err().is_cancelled());
         assert!(
             leased.current().is_err(),
-            "the lease ends with the credentials"
+            "aborting refresh closes the lease"
         );
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
@@ -534,6 +554,10 @@ mod tests {
         assert!(leased.current().is_ok());
 
         token.0.cancel();
+        assert!(
+            leased.current().is_err(),
+            "revocation is visible before the task runs"
+        );
         tokio::time::timeout(Duration::from_millis(500), task)
             .await
             .expect("the refresh ends at once")

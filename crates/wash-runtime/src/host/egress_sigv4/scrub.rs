@@ -52,7 +52,7 @@ where
     B: Body<Data = Bytes> + Send + Unpin + 'static,
     B::Error: Send + 'static,
 {
-    if !done.scrubs_body() {
+    if !done.scrubs_body(response.status()) {
         return response.map(BodyExt::boxed_unsync);
     }
     if matches!(
@@ -81,10 +81,12 @@ where
 {
     let mut read = Zeroizing::new(Vec::new());
     while let Some(frame) = body.frame().await {
-        if let Ok(data) = frame?.into_data()
-            && read.len() < ERROR_BODY_LIMIT
-        {
+        if let Ok(mut data) = frame?.into_data() {
+            data.truncate(ERROR_BODY_LIMIT - read.len());
             read.extend_from_slice(&data);
+            if read.len() == ERROR_BODY_LIMIT {
+                break;
+            }
         }
     }
     if read.is_empty() {
@@ -404,6 +406,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn error_replacement_stops_at_the_byte_limit() {
+        use futures::StreamExt as _;
+        let mut data = vec![b' '; ERROR_BODY_LIMIT];
+        data.extend_from_slice(b"<Code>PastLimit</Code>");
+        let frames = futures::stream::iter([Ok::<_, std::convert::Infallible>(Frame::data(
+            Bytes::from(data),
+        ))])
+        .chain(futures::stream::pending());
+        let body = replace_error(http_body_util::StreamBody::new(frames), done(&[b"SECRET"]));
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), body)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert!(!std::str::from_utf8(&frame).unwrap().contains("PastLimit"));
+    }
+
+    #[tokio::test]
     async fn other_errors_are_masked_not_replaced() {
         let (framed, body) = error(
             404,
@@ -426,9 +447,13 @@ mod tests {
 
         let mut kept = Substituted::default();
         kept.note_signed(&Arc::from("wash_ph_7Qm2xYk9Lr4Tz8Vb1Nc6"), b"ASIAREAL1234");
-        kept.keep_body();
-        let (framed, body) = error(403, b"ASIAREAL1234 from a Lambda", Arc::new(kept)).await;
+        kept.keep_success_body();
+        let kept = Arc::new(kept);
+        let (framed, body) = error(200, b"ASIAREAL1234 from a Lambda", Arc::clone(&kept)).await;
         assert!(framed);
         assert_eq!(body, "ASIAREAL1234 from a Lambda");
+        let (framed, body) = error(403, b"ASIAREAL1234 from S3", kept).await;
+        assert!(!framed);
+        assert!(body.contains(REPLACED) && !body.contains("ASIAREAL1234"));
     }
 }
