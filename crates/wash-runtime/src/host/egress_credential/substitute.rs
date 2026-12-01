@@ -34,8 +34,6 @@ pub(crate) struct Substituted {
     /// Each spelling of a secret that went out, and the placeholder spelling
     /// it replaced, longest first.
     sent: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
-    /// Each secret's own value.
-    values: Vec<Zeroizing<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for Substituted {
@@ -48,9 +46,6 @@ impl std::fmt::Debug for Substituted {
 
 impl Substituted {
     fn note_value(&mut self, secret: &EgressSecret, value: &[u8]) {
-        if !self.values.iter().any(|v| **v == *value) {
-            self.values.push(Zeroizing::new(value.to_vec()));
-        }
         self.note(secret, value, secret.placeholder.as_bytes());
     }
 
@@ -75,8 +70,18 @@ impl Substituted {
             return;
         }
         let mut dropped = Vec::new();
-        let contains_secret = |bytes: &[u8]| self.values.iter().any(|v| contains(bytes, v));
+        let contains_secret =
+            |bytes: &[u8]| self.sent.iter().any(|(sent, _)| contains(bytes, sent));
+        let exposes_secret = |bytes: &[u8]| {
+            any_spelling(bytes, |spelling| {
+                contains_secret(spelling) || contains_basic_credential(spelling, contains_secret)
+            })
+        };
         for (name, value) in headers.iter_mut() {
+            if exposes_secret(name.as_str().as_bytes()) {
+                dropped.push(name.clone());
+                continue;
+            }
             let mut text = Zeroizing::new(value.as_bytes().to_vec());
             let mut changed = false;
             for (sent, placeholder) in &self.sent {
@@ -85,9 +90,7 @@ impl Substituted {
                     changed = true;
                 }
             }
-            if any_spelling(&text, |spelling| {
-                contains_secret(spelling) || contains_basic_credential(spelling, contains_secret)
-            }) {
+            if exposes_secret(&text) {
                 dropped.push(name.clone());
             } else if changed {
                 match HeaderValue::from_bytes(&text) {
@@ -160,9 +163,10 @@ fn placeholder_in_uri(uri: &hyper::Uri) -> bool {
 }
 
 fn placeholder_in_headers(headers: &HeaderMap) -> bool {
-    headers
-        .iter()
-        .any(|(name, value)| placeholder_in_header(name, value))
+    headers.iter().any(|(name, value)| {
+        any_spelling(name.as_str().as_bytes(), has_placeholder)
+            || placeholder_in_header(name, value)
+    })
 }
 
 fn placeholder_in_header(name: &HeaderName, value: &HeaderValue) -> bool {
@@ -306,6 +310,7 @@ fn substitute_headers<B>(
 ) -> Result<Vec<(usize, HeaderValue)>, Refused> {
     let mut rewrites = Vec::new();
     for (index, (name, value)) in request.headers().iter().enumerate() {
+        refuse_any_placeholder(name.as_str().as_bytes(), secrets)?;
         if !placeholder_in_header(name, value) {
             continue;
         }
@@ -328,8 +333,16 @@ fn substitute_headers<B>(
         let current = secret.value()?;
         done.note_value(secret, &current);
         let bytes = match &placed {
-            Placed::Whole => current,
+            Placed::Whole => {
+                if current.trim_ascii() != current.as_slice() {
+                    return Err(secret.refuse(CredentialError::InvalidValue));
+                }
+                current
+            }
             Placed::Bearer => {
+                if !valid_bearer_token(&current) {
+                    return Err(secret.refuse(CredentialError::InvalidValue));
+                }
                 let mut out = Zeroizing::new(b"Bearer ".to_vec());
                 out.extend_from_slice(&current);
                 out
@@ -361,7 +374,22 @@ fn substitute_headers<B>(
 /// The token of a `Bearer` credential.
 fn bearer_token(value: &[u8]) -> Option<&[u8]> {
     let (scheme, token) = value.split_at_checked(7)?;
-    scheme.eq_ignore_ascii_case(b"bearer ").then_some(token)
+    if !scheme.eq_ignore_ascii_case(b"bearer ") {
+        return None;
+    }
+    let start = token.iter().position(|&b| b != b' ')?;
+    token.get(start..)
+}
+
+/// RFC 6750 b64token permits padding only after the token characters.
+fn valid_bearer_token(value: &[u8]) -> bool {
+    let end = value.iter().position(|&b| b == b'=').unwrap_or(value.len());
+    let (token, padding) = value.split_at(end);
+    !token.is_empty()
+        && token.iter().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
+        && padding.iter().all(|&b| b == b'=')
 }
 
 /// Refuse if `text` holds any placeholder in any spelling: misplaced if the

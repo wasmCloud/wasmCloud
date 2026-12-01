@@ -913,8 +913,15 @@ fn a_bare_marker_is_not_a_placeholder() {
 fn a_secret_echoed_in_any_reading_is_dropped() {
     const VALUE: &str = "ab+cd/ef=gh-0123456789";
     let escape = |s: &str| -> String { s.bytes().map(|b| format!("%{b:02X}")).collect() };
-    let mut req = request("https://api.example.com/", &[bearer()]);
-    let done = substitute(&mut req, &[api_secret(Some(VALUE.as_bytes()))]).unwrap();
+    let secret = secret_in(
+        SecretForm::Header(HeaderName::from_static("x-key")),
+        Some(VALUE.as_bytes()),
+    );
+    let mut req = request(
+        "https://api.example.com/",
+        &[("x-key", PLACEHOLDER.to_string())],
+    );
+    let done = substitute(&mut req, &[secret]).unwrap();
     let echoes = [
         "ab+cd%2Fef%3Dgh-0123456789".to_string(),
         "ab%2Bcd%2Fef%3Dgh-0123456789".to_string(),
@@ -975,4 +982,87 @@ fn debug_never_shows_the_value() {
 
     let raw = format!("{:?}", SecretBytes::new(b"host-secret-0123456789"));
     assert_eq!(raw, "SecretBytes(<redacted>)");
+}
+
+#[test]
+fn credential_header_syntax() {
+    let form = SecretForm::Header(HeaderName::from_static("x-key"));
+    for value in [b" fixture-credential".as_slice(), b"fixture-credential\t"] {
+        let mut req = request("https://api.example.com/", &[("x-key", PLACEHOLDER.into())]);
+        assert_eq!(
+            run(&mut req, &[secret_in(form.clone(), Some(value))]),
+            Err(CredentialError::InvalidValue)
+        );
+    }
+    for value in [
+        b"fixture credential".as_slice(),
+        b"fixture=credential",
+        b"================",
+    ] {
+        let mut req = request("https://api.example.com/", &[bearer()]);
+        assert_eq!(
+            run(&mut req, &[api_secret(Some(value))]),
+            Err(CredentialError::InvalidValue)
+        );
+    }
+    let mut req = request(
+        "https://api.example.com/",
+        &[("authorization", format!("Bearer   {PLACEHOLDER}"))],
+    );
+    assert_eq!(
+        run(&mut req, &[api_secret(Some(b"fixture-._~+/token=="))]),
+        Ok(1)
+    );
+    assert_eq!(
+        req.headers()[header::AUTHORIZATION],
+        "Bearer fixture-._~+/token=="
+    );
+}
+
+#[test]
+fn credential_checks_cover_field_names() {
+    let mut req = request("https://api.example.com/", &[bearer()]);
+    req.headers_mut().insert(
+        HeaderName::try_from(PLACEHOLDER).unwrap(),
+        HeaderValue::from_static("metadata"),
+    );
+    assert!(carries_placeholder(&req));
+    let secret = api_secret(Some(b"fixture-credential"));
+    assert!(substitute(&mut req, std::slice::from_ref(&secret)).is_err());
+    let mut req = request("https://api.example.com/", &[bearer()]);
+    let done = substitute(&mut req, &[secret]).unwrap();
+    let mut fields = HeaderMap::new();
+    fields.insert("x-fixture-credential", HeaderValue::from_static("metadata"));
+    done.revert(&mut fields);
+    assert!(fields.is_empty());
+}
+
+#[test]
+fn decoded_response_metadata_is_checked_against_the_sent_basic_token() {
+    let basic = STANDARD.encode(format!("user:{PLACEHOLDER}"));
+    let mut req = request(
+        "https://api.example.com/",
+        &[("authorization", format!("Basic {basic}"))],
+    );
+    let done = substitute(
+        &mut req,
+        &[secret_in(
+            SecretForm::BasicPassword,
+            Some(b"fixture-credential"),
+        )],
+    )
+    .unwrap();
+    let sent = req.headers()[header::AUTHORIZATION]
+        .to_str()
+        .unwrap()
+        .strip_prefix("Basic ")
+        .unwrap();
+    let encoded: String = sent.bytes().map(|b| format!("%{b:02X}")).collect();
+    let mut fields = HeaderMap::new();
+    fields.insert(
+        header::LOCATION,
+        HeaderValue::try_from(format!("/next?credential={encoded}")).unwrap(),
+    );
+    done.revert(&mut fields);
+    assert!(fields.is_empty());
 }
