@@ -36,7 +36,8 @@ use crate::engine::ctx::SharedCtx;
 use crate::host::dpop::{DPOP, wants_nonce};
 use crate::host::egress_credential::{
     CarriesSecret, EgressCaller, EgressCredentialSource, OVERRIDE_HEADERS, PLACEHOLDER_MARKER,
-    SecretRoute, Substituted, can_carry_secret, has_method_override_param, https_host_port, is_ambiguous,
+    SecretRoute, Substituted, can_carry_secret, has_method_override_param, https_host_port,
+    is_ambiguous,
 };
 use crate::host::http::{BrokeredRequest, HostHandler, RequestIoFuture, SendFuture};
 use crate::host::token_exchange::{TokenExchange, TokenType};

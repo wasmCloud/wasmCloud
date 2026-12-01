@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 
 use crate::host::dpop::{DPOP, DPOP_NONCE, DpopKey};
 use crate::host::egress_credential::{
-    CredentialError, EgressCredentialSource, LeasedSource, SecretBytes,
+    CredentialError, CredentialRevocation, EgressCredentialSource, LeasedSource, SecretBytes,
 };
 use crate::host::http_client::{Alpn, https_connector};
 
@@ -500,7 +500,7 @@ impl EgressCredentialSource for TokenExchange {
         self.held.current()
     }
 
-    fn revocation(&self) -> Option<tokio_util::sync::CancellationToken> {
+    fn revocation(&self) -> Option<CredentialRevocation> {
         self.held.revocation()
     }
 

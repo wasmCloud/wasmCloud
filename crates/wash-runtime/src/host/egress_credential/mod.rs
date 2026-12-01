@@ -325,9 +325,11 @@ pub struct LeasedSource {
 }
 
 impl LeasedSource {
-    pub(super) fn with_revocation(parent: Option<tokio_util::sync::CancellationToken>) -> Self {
+    pub(super) fn with_revocation(parent: Option<CredentialRevocation>) -> Self {
         Self {
-            closed: parent.map(|token| token.child_token()).unwrap_or_default(),
+            closed: parent
+                .map(|token| token.0.child_token())
+                .unwrap_or_default(),
             held: Mutex::default(),
         }
     }
@@ -368,8 +370,8 @@ impl EgressCredentialSource for LeasedSource {
         }
     }
 
-    fn revocation(&self) -> Option<tokio_util::sync::CancellationToken> {
-        Some(self.closed.child_token())
+    fn revocation(&self) -> Option<CredentialRevocation> {
+        Some(CredentialRevocation(self.closed.child_token()))
     }
 
     fn is_revoked(&self) -> bool {
