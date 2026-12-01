@@ -541,6 +541,43 @@ func TestPlacementRecordsOwnerOnce(t *testing.T) {
 	}
 }
 
+func TestPlacementUsesCurrentWorkloadAndControllerRecords(t *testing.T) {
+	for _, change := range []string{"controller reference removed", "replica set retired"} {
+		t.Run(change, func(t *testing.T) {
+			r, workload, bus := placementFixture(t)
+			deployment, set := ownedFixture(t, r, workload)
+			recordOwner(t, r, workload)
+			if err := r.Create(t.Context(), workload); err != nil {
+				t.Fatal(err)
+			}
+			live := fake.NewClientBuilder().WithScheme(r.Scheme()).
+				WithObjects(workload.DeepCopy(), set.DeepCopy(), deployment.DeepCopy()).Build()
+			r.APIReader = live
+			var want string
+			if change == "controller reference removed" {
+				changed := workload.DeepCopy()
+				changed.OwnerReferences = nil
+				if err := live.Update(t.Context(), changed); err != nil {
+					t.Fatal(err)
+				}
+				want = "workload changed before start"
+			} else {
+				deployment.Status.CurrentReplicaSet = nil
+				if err := live.Update(t.Context(), deployment); err != nil {
+					t.Fatal(err)
+				}
+				want = "does not name WorkloadReplicaSet"
+			}
+			if err := r.reconcilePlacement(t.Context(), workload); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("placement returned %v, want %q", err, want)
+			}
+			if len(bus.requests) != 0 {
+				t.Fatalf("sent %d host requests using stale ownership", len(bus.requests))
+			}
+		})
+	}
+}
+
 // A failed read of the owner chain is retried as it is, not reported as an
 // owner that could not be verified.
 func TestPlacementOwnerReadErrorIsNotUnverified(t *testing.T) {
@@ -608,9 +645,11 @@ func TestARecordedSetWakesItsUnplacedReplicas(t *testing.T) {
 	}
 	unassigned := replica("unassigned", testReplicaSetName, false)
 	unassigned.Status.HostID = ""
+	waiting := replica("waiting", testReplicaSetName, false)
+	waiting.OwnerReferences[0].APIVersion = gvk.Group + "/v1beta1"
 	c := fake.NewClientBuilder().WithScheme(newScaleTestScheme(t)).
 		WithIndex(&runtimev1alpha1.Workload{}, workloadReplicaSetOwnerIndex, replicaSetOwnerIndexValue(gvk)).
-		WithObjects(unassigned, replica("waiting", testReplicaSetName, false), replica("running", testReplicaSetName, true), replica("previous-waiting", "previous", false), replica("other", "unrelated", false)).
+		WithObjects(unassigned, waiting, replica("running", testReplicaSetName, true), replica("previous-waiting", "previous", false), replica("other", "unrelated", false)).
 		WithStatusSubresource(&runtimev1alpha1.Workload{}).Build()
 	r := &WorkloadReconciler{Client: c}
 

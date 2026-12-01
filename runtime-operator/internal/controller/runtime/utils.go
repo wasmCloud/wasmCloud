@@ -124,17 +124,16 @@ func ownerLabelValue(name string) string {
 	return name[:maxLabelValue-len(hash)-1] + "-" + hash
 }
 
-// controllerUID returns the UID of rawObj's controller if it is a gvk.
+// controllerUID returns the UID of rawObj's controller if its group and kind match.
 // Owner indexes key on the UID because a delete and re-apply reuses the name:
 // what the old object controlled is still there until the garbage collector
 // reaches it, and none of it belongs to the new one.
 func controllerUID(rawObj client.Object, gvk schema.GroupVersionKind) (string, bool) {
 	for _, ref := range rawObj.GetOwnerReferences() {
-		if ref.Controller != nil && *ref.Controller {
-			if ref.APIVersion == gvk.GroupVersion().String() {
-				if ref.Kind == gvk.Kind {
-					return string(ref.UID), true
-				}
+		if ref.Controller != nil && *ref.Controller && ref.Kind == gvk.Kind {
+			gv, err := schema.ParseGroupVersion(ref.APIVersion)
+			if err == nil && gv.Group == gvk.Group {
+				return string(ref.UID), true
 			}
 		}
 	}

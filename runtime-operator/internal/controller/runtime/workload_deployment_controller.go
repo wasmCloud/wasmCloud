@@ -2,8 +2,6 @@ package runtime
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -108,20 +106,17 @@ func (r *WorkloadDeploymentReconciler) reconcileSync(ctx context.Context, deploy
 		templateCopy.Spec.Kubernetes = deployment.Spec.Kubernetes.DeepCopy()
 	}
 
-	if want, got := deploymentTemplateHash(&currentReplica.Spec.Template), deploymentTemplateHash(templateCopy); want != got {
-		return fmt.Errorf("template hash mismatch: want %s, got %s", want, got)
+	digest := currentReplica.Spec.Template.Digest()
+	if want := templateCopy.Digest(); want != digest {
+		return fmt.Errorf("template hash mismatch: want %s, got %s", want, digest)
 	}
 
-	// A set recorded by name alone is completed once it is shown to hold the
-	// deployment's own template.
 	current := deployment.Status.CurrentReplicaSet
 	if current.UID == "" {
-		if digest := templateCopy.Digest(); currentReplica.Spec.Template.Digest() == digest {
-			current.UID = currentReplica.UID
-			current.TemplateDigest = digest
-			condition.ForceStatusUpdate(ctx)
-		}
-	} else if current.UID != currentReplica.UID || current.TemplateDigest != currentReplica.Spec.Template.Digest() {
+		current.UID = currentReplica.UID
+		current.TemplateDigest = digest
+		condition.ForceStatusUpdate(ctx)
+	} else if current.UID != currentReplica.UID || current.TemplateDigest != digest {
 		return fmt.Errorf("WorkloadReplicaSet %s is not the set this deployment recorded, or its template changed since; its replicas are refused placement", currentReplica.Name)
 	}
 
@@ -160,7 +155,7 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 	// One name per template, so the second of two passes on the same template,
 	// such as one that read status before the first's write reached the cache,
 	// finds the first's ReplicaSet rather than creating another.
-	templateHash := deploymentTemplateHash(&replicaSetTemplate.Template)
+	templateHash := replicaSetTemplate.Template.Digest()
 	replicaSetName := deploymentReplicaSetName(deployment, templateHash)
 
 	// Copy the deployment's labels and stamp the managed selector label so the
@@ -197,12 +192,6 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 		}
 		return fmt.Errorf("creating WorkloadReplicaSet: %w", err)
 	}
-	// Owner checks compare with the set as the API server stored it. A set
-	// that already existed may hold fields this deployment did not give it.
-	digest := created.Spec.Template.Digest()
-	if created != newReplicaSet {
-		digest = replicaSetTemplate.Template.Digest()
-	}
 
 	if current := deployment.Status.CurrentReplicaSet; (current == nil || current.Name != replicaSetName) &&
 		deployment.Spec.DeployPolicy != runtimev1alpha1.WorkloadDeployPolicyRecreate {
@@ -212,7 +201,7 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 	deployment.Status.CurrentReplicaSet = &runtimev1alpha1.WorkloadReplicaSetReference{
 		Name:           created.Name,
 		UID:            created.UID,
-		TemplateDigest: digest,
+		TemplateDigest: created.Spec.Template.Digest(),
 	}
 	// reconcileScale deletes the previous ReplicaSet, so it must never be the
 	// current one, as it would be on going back to its template under Recreate.
@@ -225,14 +214,6 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 	return condition.ErrSkipReconciliation()
 }
 
-// deploymentTemplateHash includes the labels and annotations copied onto each
-// Workload. WorkloadReplicaTemplate.Hash retains its historical spec-only hash
-// for the ReplicaSet controller's revision tracking.
-func deploymentTemplateHash(template *runtimev1alpha1.WorkloadReplicaTemplate) string {
-	raw, _ := json.Marshal(template)
-	return fmt.Sprintf("%x", sha256.Sum256(raw))
-}
-
 // deploymentReplicaSetName names deployment's ReplicaSet for a template. The UID
 // keeps it from colliding with a ReplicaSet orphaned by an earlier Deployment of
 // the same name.
@@ -240,8 +221,7 @@ func deploymentReplicaSetName(deployment *runtimev1alpha1.WorkloadDeployment, te
 	return rolloutChildName(deployment.Name, string(deployment.UID)+"/"+templateHash)
 }
 
-// checkExistingReplicaSet returns nil if the ReplicaSet that a create found
-// under name is one deployment can roll out to.
+// checkExistingReplicaSet verifies the set found on a create retry or rollback.
 func (r *WorkloadDeploymentReconciler) checkExistingReplicaSet(
 	ctx context.Context,
 	deployment *runtimev1alpha1.WorkloadDeployment,
@@ -264,7 +244,14 @@ func (r *WorkloadDeploymentReconciler) checkExistingReplicaSet(
 	if !metav1.IsControlledBy(existing, deployment) {
 		return nil, fmt.Errorf("WorkloadReplicaSet %s exists and is not controlled by this deployment", name)
 	}
-	if deploymentTemplateHash(&existing.Spec.Template) != deploymentTemplateHash(template) ||
+	digest := existing.Spec.Template.Digest()
+	for _, recorded := range []*runtimev1alpha1.WorkloadReplicaSetReference{deployment.Status.CurrentReplicaSet, deployment.Status.PreviousReplicaSet} {
+		if recorded != nil && recorded.Name == name && recorded.UID != "" &&
+			(recorded.UID != existing.UID || recorded.TemplateDigest != digest) {
+			return nil, fmt.Errorf("WorkloadReplicaSet %s differs from the set this deployment recorded", name)
+		}
+	}
+	if digest != template.Digest() ||
 		!apiequality.Semantic.DeepDerivative(template.Spec, existing.Spec.Template.Spec) {
 		return nil, fmt.Errorf("WorkloadReplicaSet %s exists with a different template", name)
 	}
@@ -550,7 +537,7 @@ func (r *WorkloadDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		Complete(r)
 }
 
-func resolveArtifacts(ctx context.Context, kubeClient client.Client, namespace string, tpl *runtimev1alpha1.WorkloadReplicaTemplate, artifactsFrom []runtimev1alpha1.WorkloadDeploymentArtifact) error {
+func resolveArtifacts(ctx context.Context, kubeClient client.Reader, namespace string, tpl *runtimev1alpha1.WorkloadReplicaTemplate, artifactsFrom []runtimev1alpha1.WorkloadDeploymentArtifact) error {
 	artifactMap := make(map[string]runtimev1alpha1.Artifact)
 	for _, a := range artifactsFrom {
 		artifact := &runtimev1alpha1.Artifact{}

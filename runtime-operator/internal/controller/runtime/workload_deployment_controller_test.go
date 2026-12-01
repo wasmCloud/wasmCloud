@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -679,6 +680,42 @@ func TestDeploymentRecordsItsSetByUIDAndDigest(t *testing.T) {
 		got := wd.Status.CurrentReplicaSet
 		if got.Name != set.Name || got.UID != "made-set-uid" || got.TemplateDigest != set.Spec.Template.Digest() {
 			t.Fatalf("recorded %+v for set %s", got, set.Name)
+		}
+	}
+}
+
+func TestDeployPreservesRecordedReplicaSetIdentity(t *testing.T) {
+	for _, previous := range []bool{false, true} {
+		for _, changed := range []string{"UID", "template digest"} {
+			t.Run(fmt.Sprintf("previous=%t/%s", previous, changed), func(t *testing.T) {
+				wd := readyDeployment("")
+				wd.Status.SetConditions(
+					condition.ReadyCondition(runtimev1alpha1.WorkloadDeploymentConditionArtifact),
+					condition.UnknownCondition(runtimev1alpha1.WorkloadDeploymentConditionSync, "Pending", "deploying"),
+				)
+				set := baseReplicaSet(deploymentReplicaSetName(wd, wd.Spec.Template.Digest()))
+				set.UID = "existing-set-uid"
+				ref := recorded(set)
+				if changed == "UID" {
+					ref.UID = "recorded-set-uid"
+				} else {
+					ref.TemplateDigest = "recorded-digest"
+				}
+				if previous {
+					wd.Status.PreviousReplicaSet = ref
+				} else {
+					wd.Status.CurrentReplicaSet = ref
+				}
+				before := wd.DeepCopy()
+				r := newScaleReconciler(t, set)
+				err := r.reconcileDeploy(t.Context(), wd)
+				if err == nil || !strings.Contains(err.Error(), "differs from the set this deployment recorded") {
+					t.Fatalf("deploy returned %v", err)
+				}
+				if diff := cmp.Diff(before.Status, wd.Status); diff != "" {
+					t.Fatalf("deploy rewrote the recorded set (-before +after): %s", diff)
+				}
+			})
 		}
 	}
 }
