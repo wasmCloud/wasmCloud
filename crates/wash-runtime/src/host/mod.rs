@@ -1141,6 +1141,7 @@ impl Host {
             return Ok(());
         };
         if !credentials.is_bound(&request.workload_id) {
+            // `release_all` empties the store at stop, so unbound may mean released.
             anyhow::ensure!(
                 !self.stopped.load(std::sync::atomic::Ordering::SeqCst),
                 "host is stopped"

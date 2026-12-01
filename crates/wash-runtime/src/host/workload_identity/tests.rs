@@ -615,12 +615,20 @@ async fn revocation_interrupts_a_pending_tls_handshake() {
         _ = &mut send => panic!("the handshake completed without a server"),
         () = tokio::time::sleep(Duration::from_secs(5)) => panic!("the client never connected"),
     };
-    credentials.revoke("w1");
-    assert!(
+    let signer = || {
         tls.config
             .client_auth_cert_resolver
             .resolve(&[], &[])
-            .is_none()
+            .expect("the SVID is always presented, never an empty certificate")
+            .key
+            .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
+            .expect("the SVID's key signs ECDSA P-256")
+    };
+    assert!(signer().sign(b"handshake").is_ok());
+    credentials.revoke("w1");
+    assert!(
+        signer().sign(b"handshake").is_err(),
+        "a revoked SVID fails the handshake at signing"
     );
     assert!(
         tokio::time::timeout(Duration::from_secs(2), send)
