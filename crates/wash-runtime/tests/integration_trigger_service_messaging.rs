@@ -235,10 +235,11 @@ async fn test_trigger_service_stop_drops_messaging_subscription() -> Result<()> 
 /// it within `max_restarts` and re-registers the messaging handler, so delivery
 /// resumes on a FRESH instance (its per-instance count reset to 1, not 2).
 ///
-/// A trap leaves the shared instance unenterable for every later message, so
-/// [`MessagingTask`] reports it and then faults the driver out of
-/// `run_concurrent`, letting the workload supervisor re-instantiate and
-/// re-register. An ordinary handler `Err(string)` outcome does NOT fault the
+/// A trap leaves the shared instance unenterable for every later message. It
+/// faults the driver out of `run_concurrent`, and the driver answers the
+/// delivery in flight with the fault through its lent reply, since
+/// [`MessagingTask`] never runs again. The workload supervisor then
+/// re-instantiates and re-registers. An ordinary handler `Err(string)` outcome does NOT fault the
 /// driver — the co-drive test above proves consecutive deliveries keep the
 /// instance.
 ///

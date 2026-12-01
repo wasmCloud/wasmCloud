@@ -252,7 +252,7 @@ impl HostSecretSource for ComponentSecretSource {
         let reply: SecretSourceReply = match call.await_reply(reply_rx).await {
             Some(Ok(reply)) => reply.map_err(|e| {
                 SecretSourceError::Call(
-                    anyhow::Error::from(e).context(format!("host component plugin '{}'", state.id)),
+                    anyhow::Error::from(e).context(format!("plugin '{}'", state.id)),
                 )
             })?,
             Some(Err(_)) => {

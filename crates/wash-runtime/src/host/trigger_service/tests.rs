@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::instance_driver::{InstanceDriver, InstanceJob};
+use crate::engine::instance_driver::{InstanceDriver, InstanceJob, LinkedCall, LinkedJob};
 use crate::engine::instance_pool::ComponentInstance;
 
 #[tokio::test]
@@ -26,6 +26,15 @@ async fn a_trigger_service_without_cli_run_is_valid() -> anyhow::Result<()> {
 /// The workload supervision fixture with its HTTP and messaging handlers
 /// exported, both of which trap, and its `cli/run` returning at once.
 fn trapping_service(engine: &wasmtime::Engine) -> anyhow::Result<InstancePre<SharedCtx>> {
+    supervision_service(engine, false)
+}
+
+/// The supervision fixture, whose `cli/run` awaits the host's `probe`. With
+/// `stall_probe` the probe never answers, so a call to `run` stays in flight.
+fn supervision_service(
+    engine: &wasmtime::Engine,
+    stall_probe: bool,
+) -> anyhow::Result<InstancePre<SharedCtx>> {
     let wat = include_str!("../../engine/workload_supervision_fixture.wat")
         .replace(
             "HTTP_EXPORT",
@@ -44,7 +53,14 @@ fn trapping_service(engine: &wasmtime::Engine) -> anyhow::Result<InstancePre<Sha
         .func_wrap("next", |_, ()| Ok((0_u32,)))?;
     linker
         .instance("test:supervision/probe@0.1.0")?
-        .func_wrap_concurrent("probe", |_, _: (u32, u32)| Box::pin(async { Ok((0_u32,)) }))?;
+        .func_wrap_concurrent("probe", move |_, _: (u32, u32)| {
+            Box::pin(async move {
+                if stall_probe {
+                    std::future::pending::<()>().await;
+                }
+                Ok((0_u32,))
+            })
+        })?;
     Ok(linker.instantiate_pre(&component)?)
 }
 
@@ -66,7 +82,8 @@ async fn serve_until_trap(ingress: Ingress) -> anyhow::Result<()> {
 }
 
 /// A trap ends the store with the request's task still on it, so the request
-/// is answered with the fault rather than its reply being dropped.
+/// is answered with the fault rather than its reply being dropped. The answer
+/// leaves the cause out: the caller may be another workload.
 #[tokio::test]
 async fn a_service_fault_answers_its_in_flight_http_request() -> anyhow::Result<()> {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -91,8 +108,8 @@ async fn a_service_fault_answers_its_in_flight_http_request() -> anyhow::Result<
         Ok(Err(error)) => format!("{error:#}"),
         Err(_) => anyhow::bail!("the in-flight request's reply was dropped"),
     };
-    assert!(error.contains(SERVICE_FAULTED), "{error}");
-    assert!(error.contains("unreachable"), "{error}");
+    assert!(error.contains("the workload's service faulted"), "{error}");
+    assert!(!error.contains("unreachable"), "{error}");
     drop(tx);
     Ok(())
 }
@@ -124,7 +141,7 @@ async fn a_service_fault_answers_its_in_flight_message_delivery() -> anyhow::Res
         .await
         .map_err(|_| anyhow::anyhow!("the in-flight delivery's reply was dropped"))?
         .expect_err("a trapping handler must not succeed");
-    assert!(error.contains(SERVICE_FAULTED), "{error}");
+    assert!(error.contains("the workload's service faulted"), "{error}");
     assert!(error.contains("unreachable"), "{error}");
     drop(tx);
     Ok(())
@@ -175,7 +192,7 @@ async fn a_pooled_fault_answers_its_in_flight_http_request() -> anyhow::Result<(
         Err(_) => anyhow::bail!("the in-flight request's reply was dropped"),
     };
     assert!(error.contains("pooled instance faulted"), "{error}");
-    assert!(error.contains("unreachable"), "{error}");
+    assert!(!error.contains("unreachable"), "{error}");
     assert!(driver.is_gone(), "the trapped instance must be gone");
     Ok(())
 }
@@ -285,5 +302,61 @@ async fn a_plugin_fault_keeps_its_cause_from_other_workloads() -> anyhow::Result
     assert!(error.contains("host component plugin faulted"), "{error}");
     assert!(!error.contains("unreachable"), "{error}");
     drop(tx);
+    Ok(())
+}
+
+/// A pooled instance whose handle the pool drops stops serving with a call
+/// still on its store. The call is answered with the stop rather than its
+/// reply dropping with the store.
+#[tokio::test]
+async fn a_stopped_pooled_instance_answers_its_in_flight_call() -> anyhow::Result<()> {
+    let runtime = crate::engine::Engine::builder()
+        .with_pooling_allocator(false)
+        .build()?;
+    let engine = runtime.inner();
+    let pre = supervision_service(engine, true)?;
+    let data = SharedCtx::new(crate::engine::ctx::Ctx::builder("pooled", "pooled").build());
+    let mut store = Store::new(engine, data);
+    let instance = pre.instantiate_async(&mut store).await?;
+    let cli = instance
+        .get_export_index(&mut store, None, "wasi:cli/run@0.3.0")
+        .context("the fixture exports wasi:cli/run")?;
+    let run = instance
+        .get_export_index(&mut store, Some(&cli), "run")
+        .context("the fixture exports run")?;
+
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let call = crate::engine::abandon::DispatchedCall::new(
+        "stalled pooled call",
+        std::time::Duration::from_secs(30),
+    );
+    let job = InstanceJob::Linked(Box::new(LinkedJob {
+        call: LinkedCall {
+            func_idx: run,
+            params: vec![],
+            results_len: 1,
+            import_name: "wasi:cli/run@0.3.0".into(),
+            export_name: "run".into(),
+            abandoned: call.flag(),
+            attributes: Arc::from([]),
+        },
+        reply,
+    }));
+    let driver = InstanceDriver::spawn(ComponentInstance { store, instance }, &job, 1, None)
+        .map_err(|_| anyhow::anyhow!("the instance must take the job"))?;
+    driver
+        .try_send(job)
+        .map_err(|_| anyhow::anyhow!("the instance must admit the job"))?;
+    drop(driver);
+
+    let error = tokio::time::timeout(std::time::Duration::from_secs(10), answer)
+        .await?
+        .map_err(|_| anyhow::anyhow!("the in-flight call's reply was dropped"))?
+        .expect_err("a stalled call must not succeed");
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("pooled instance stopped with the call in flight"),
+        "{error}"
+    );
     Ok(())
 }
