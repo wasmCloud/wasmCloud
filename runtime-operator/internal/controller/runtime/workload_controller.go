@@ -731,24 +731,8 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	if err != nil {
 		return err
 	}
-	name := stableName(spec.Annotations, spec.Name)
-	// Commit the name before the first RPC. A successful start with a lost
-	// reply can only be retried with the name already recorded in status.
-	if workload.Status.StableName == "" {
-		workload.Status.StableName = name
-		condition.ForceStatusUpdate(ctx)
-		condition.RequireOptimisticLock(ctx)
-		return condition.ErrStatusUnknown(fmt.Errorf("recording stable name before starting workload"))
-	}
-	if placed := workload.Status.StableName; placed != name {
-		if r.Recorder != nil {
-			r.Recorder.Eventf(workload, nil, corev1.EventTypeWarning, reasonStableNameChanged, "Place",
-				"The host would name this workload %q, but its reserved name is %q; recreate the Workload to run it under the new name",
-				name, placed)
-		}
-		return condition.ErrWithReason(reasonStableNameChanged, fmt.Errorf(
-			"the host would name this workload %q, but its reserved name is %q; recreate the Workload to run it under the new name",
-			name, placed))
+	if err := r.reserveStableName(ctx, workload, stableName(spec.Annotations, spec.Name)); err != nil {
+		return err
 	}
 	req := &runtimev2.WorkloadStartRequest{WorkloadId: string(workload.GetUID()), Workload: spec}
 
@@ -1037,6 +1021,28 @@ func (r *WorkloadReconciler) replicaAnnotations(ctx context.Context, workload *r
 		}
 	}
 	return annotations, nil
+}
+
+func (r *WorkloadReconciler) reserveStableName(ctx context.Context, workload *runtimev1alpha1.Workload, name string) error {
+	// Commit the name before the first RPC. A successful start with a lost
+	// reply can only be retried with the name already recorded in status.
+	if workload.Status.StableName == "" {
+		workload.Status.StableName = name
+		condition.ForceStatusUpdate(ctx)
+		condition.RequireOptimisticLock(ctx)
+		return condition.ErrStatusUnknown(fmt.Errorf("recording stable name before starting workload"))
+	}
+	if placed := workload.Status.StableName; placed != name {
+		if r.Recorder != nil {
+			r.Recorder.Eventf(workload, nil, corev1.EventTypeWarning, reasonStableNameChanged, "Place",
+				"The host would name this workload %q, but its reserved name is %q; recreate the Workload to run it under the new name",
+				name, placed)
+		}
+		return condition.ErrWithReason(reasonStableNameChanged, fmt.Errorf(
+			"the host would name this workload %q, but its reserved name is %q; recreate the Workload to run it under the new name",
+			name, placed))
+	}
+	return nil
 }
 
 // stableName is the name the host gives a workload's replicas from the
