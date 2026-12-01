@@ -315,6 +315,7 @@ const RESPONSE_DROPPED: &str = "the response was dropped";
 const BODY_OPEN: u8 = 0;
 const BODY_CLEAN: u8 = 1;
 const BODY_TRAILERS: u8 = 2;
+const BODY_FAILED: u8 = 3;
 
 /// What [`Upload`] saw of the request body, read after the response head.
 #[derive(Default)]
@@ -324,6 +325,12 @@ struct BodyState {
 }
 
 impl BodyState {
+    fn finish(&self) {
+        let _ =
+            self.ended
+                .compare_exchange(BODY_OPEN, BODY_CLEAN, Ordering::AcqRel, Ordering::Acquire);
+    }
+
     /// Ended with no data and no trailers, so the request can be sent again
     /// as it stands.
     fn replayable(&self) -> bool {
@@ -363,6 +370,7 @@ impl hyper::body::Body for Upload {
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let this = &mut *self;
         let dropped = || {
+            this.state.ended.store(BODY_FAILED, Ordering::Release);
             Poll::Ready(Some(Err(HttpError::InternalError(Some(
                 RESPONSE_DROPPED.into(),
             )))))
@@ -376,15 +384,11 @@ impl hyper::body::Body for Upload {
         }
         let frame = match ready!(Pin::new(&mut this.body).poll_frame(cx)) {
             None => {
-                let _ = this.state.ended.compare_exchange(
-                    BODY_OPEN,
-                    BODY_CLEAN,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
+                this.state.finish();
                 return Poll::Ready(None);
             }
             Some(Err(_)) => {
+                this.state.ended.store(BODY_FAILED, Ordering::Release);
                 return Poll::Ready(Some(Err(HttpError::InternalError(Some(
                     GUEST_BODY_FAILED.into(),
                 )))));
@@ -416,7 +420,11 @@ impl hyper::body::Body for Upload {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        let ended = self.body.is_end_stream();
+        if ended {
+            self.state.finish();
+        }
+        ended
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -551,6 +559,14 @@ fn denied(reason: DeniedReason) -> SendError {
     SendError::Denied(reason)
 }
 
+/// A rejected request may still carry userinfo in its authority.
+fn audit_authority(uri: &http::Uri) -> &str {
+    let authority = uri.authority().map_or("", |a| a.as_str());
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_port)| host_port)
+}
+
 /// The URI a guest request names, for audit before it is converted.
 fn named_uri(request: &Request) -> http::Uri {
     let mut builder = http::Uri::builder();
@@ -584,7 +600,7 @@ pub(super) async fn send(
             let (method, uri) = &*op.lock().unwrap_or_else(|e| e.into_inner());
             let operation = BrokerOperation::Send {
                 method,
-                authority: uri.authority().map_or("", |a| a.as_str()),
+                authority: audit_authority(uri),
                 path: uri.path(),
             };
             bound.audit(&audit_id, operation, outcome);
@@ -851,6 +867,14 @@ mod tests {
     }
 
     #[test]
+    fn the_audit_authority_contains_only_the_host_and_port() {
+        for authority in ["user:password@[::1]:9443", "[::1]:9443"] {
+            let uri = format!("https://{authority}/v1").parse().unwrap();
+            assert_eq!(audit_authority(&uri), "[::1]:9443");
+        }
+    }
+
+    #[test]
     fn only_the_bound_destination_and_routes_are_allowed() {
         let b = binding();
         assert_eq!(
@@ -994,13 +1018,25 @@ mod tests {
     }
 
     #[test]
+    fn a_transport_can_finish_an_empty_upload_without_polling_a_frame() {
+        use hyper::body::Body as _;
+        let (_sender, receiver) = oneshot::channel();
+        let body = http_body_util::Empty::<Bytes>::new()
+            .map_err(|never| match never {})
+            .boxed_unsync();
+        let upload = Upload::new(body, Arc::new(binding()), receiver);
+        assert!(upload.is_end_stream());
+        assert!(upload.state.replayable());
+    }
+
+    #[test]
     fn dropping_the_response_fails_the_upload() {
         let (upload, response) = guest_body(vec![Ok(Frame::data(Bytes::from_static(b"hi")))]);
         let state = Arc::clone(&upload.state);
         drop(response);
         let err = futures::executor::block_on(upload.collect()).unwrap_err();
         assert!(matches!(&err, HttpError::InternalError(Some(m)) if m == RESPONSE_DROPPED));
-        assert_eq!(state.ended.load(Ordering::Acquire), BODY_OPEN);
+        assert_eq!(state.ended.load(Ordering::Acquire), BODY_FAILED);
 
         let (upload, _response) = guest_body(vec![Ok(Frame::data(Bytes::from_static(b"hi")))]);
         let state = Arc::clone(&upload.state);

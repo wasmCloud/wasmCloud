@@ -318,7 +318,10 @@ async fn dpop_retries_once_with_the_servers_nonce_and_refuses_a_bearer_downgrade
     .await;
     let key = Arc::new(DpopKey::generate().unwrap());
     let mut resource_headers = http::HeaderMap::new();
-    resource_headers.insert(DPOP_NONCE, "resource-nonce".parse().unwrap());
+    resource_headers.insert(
+        crate::host::dpop::DPOP_NONCE,
+        "resource-nonce".parse().unwrap(),
+    );
     assert!(key.observe(&uri, &resource_headers));
     let issued = TokenExchange::new(
         "https://idp.example/token",

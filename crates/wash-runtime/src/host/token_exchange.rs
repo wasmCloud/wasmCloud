@@ -20,7 +20,7 @@ use serde::Deserialize;
 use tracing::warn;
 use zeroize::Zeroizing;
 
-use crate::host::dpop::{DPOP, DPOP_NONCE, DpopKey};
+use crate::host::dpop::{DPOP, DpopKey, response_nonce};
 use crate::host::egress_credential::{
     CredentialError, CredentialRevocation, EgressCredentialSource, LeasedSource, SecretBytes,
 };
@@ -317,10 +317,7 @@ impl TokenExchange {
                 .build(https_connector(&self.tls, Alpn::Http1));
         let response = client.request(request).await?;
         let (parts, body) = response.into_parts();
-        let nonce = parts
-            .headers
-            .get(DPOP_NONCE)
-            .and_then(|value| value.to_str().ok());
+        let nonce = response_nonce(&parts.headers);
         let nonce_received = if let (Some(_), Some(nonce)) = (&self.dpop, nonce) {
             *self
                 .endpoint_nonce
