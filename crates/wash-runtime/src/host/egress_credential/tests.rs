@@ -978,10 +978,16 @@ fn a_lease_never_overflows() {
 #[test]
 fn debug_never_shows_the_value() {
     let shown = format!("{:?}", api_secret(Some(b"host-secret-0123456789")));
-    assert!(!shown.contains("host-secret"), "{shown}");
+    assert!(
+        !shown.contains("host-secret"),
+        "EgressSecret debug output exposed the credential"
+    );
 
     let raw = format!("{:?}", SecretBytes::new(b"host-secret-0123456789"));
-    assert_eq!(raw, "SecretBytes(<redacted>)");
+    assert!(
+        raw == "SecretBytes(<redacted>)",
+        "SecretBytes debug output did not match the redacted form"
+    );
 }
 
 #[test]
