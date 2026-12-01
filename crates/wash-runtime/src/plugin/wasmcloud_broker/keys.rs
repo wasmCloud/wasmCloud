@@ -538,7 +538,7 @@ impl<D> StreamConsumer<D> for Absorb {
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
         let mut src = src.as_direct(store);
-        let bytes = src.remaining();
+        let bytes = src.remaining()?;
         if bytes.is_empty() {
             return Poll::Ready(Ok(if finish {
                 StreamResult::Cancelled
