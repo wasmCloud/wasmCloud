@@ -1508,12 +1508,16 @@ mod federation {
 
         let dir = tempfile::tempdir().unwrap();
         let pki = TestPki::new(dir.path());
-        let tls =
-            IngressTls::load(TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path))
-                .await
-                .unwrap();
+        let tls = IngressTls::load(
+            TlsConfig::new(&pki.cert_path, &pki.key_path)
+                .with_ca(&pki.ca_path)
+                .with_reload_interval(Duration::from_secs(1))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        for identity in [None, Some(&pki)] {
+        let handshake = async |identity: Option<&TestPki>| {
             let mut config = (*pki.client_config(identity)).clone();
             config
                 .dangerous()
@@ -1536,12 +1540,23 @@ mod federation {
                 )
                 .await
             };
-            let (connected, accepted) = tokio::join!(client, server);
-            assert_eq!(accepted.is_ok(), identity.is_some());
-            if identity.is_some() {
-                assert!(connected.is_ok(), "the workload presented its SVID");
+            tokio::join!(client, server)
+        };
+        assert!(handshake(None).await.1.is_err());
+        let (connected, accepted) = handshake(Some(&pki)).await;
+        assert!(connected.is_ok(), "the workload presented its SVID");
+        assert!(accepted.is_ok(), "the listener authenticated its client");
+
+        let initial = tls.acceptor();
+        std::fs::remove_file(&pki.ca_path).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::ptr_eq(initial.config(), tls.acceptor().config()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }
+        })
+        .await
+        .expect("the listener applied the CA removal");
+        assert!(handshake(Some(&pki)).await.1.is_err());
     }
 
     /// The ingress side of a federated call: the workload's SVID is served by
