@@ -631,6 +631,8 @@ fn access_changes_in_the_query_are_refused_unless_granted() {
         "renameObject",
         "abac",
         "requestPayment",
+        "metadataConfiguration",
+        "metadataTable",
         "uploads;acl",
     ] {
         let uri = format!("{URI}?{query}");
