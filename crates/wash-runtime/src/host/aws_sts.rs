@@ -215,8 +215,14 @@ pub fn spawn_web_identity_refresh(
     into: Arc<LeasedAwsCredentials>,
 ) -> tokio::task::JoinHandle<()> {
     let lease = RefreshLease(into);
+    let revocation = identity.revocation();
+    if revocation.is_none() {
+        warn!(
+            "the web identity source cannot report revocation; STS credentials stay usable until they expire"
+        );
+    }
     tokio::spawn(async move {
-        let revoked = identity.revocation().unwrap_or_default();
+        let revoked = revocation.unwrap_or_default();
         while !revoked.is_cancelled() {
             let wait = match identity.current() {
                 Err(_) => RETRY,
