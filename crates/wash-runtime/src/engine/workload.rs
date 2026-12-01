@@ -3631,8 +3631,8 @@ impl UnresolvedWorkload {
         let mut plugins_in_order: Vec<(&&'static str, &Arc<dyn HostPlugin>)> =
             plugins.iter().collect();
         plugins_in_order.sort_by_key(|(id, p)| (!p.wasi_overrides().imports.is_empty(), **id));
-        // Where a plain import has a default route, decided once per package
-        // before any plugin binds: see [`plain_default_routes`].
+        // Resolve plain-import routes before any plugin binds, keeping
+        // compatible entries together: see [`plain_default_routes`].
         let plain_routes = plain_default_routes(plugins, plugin_bindings, &host_interfaces);
         for (plugin_id, p) in plugins_in_order {
             let plugin_interfaces = p.world();
@@ -3685,11 +3685,7 @@ impl UnresolvedWorkload {
                         }
                     }
                 } else {
-                    let package = (
-                        wit_interface.namespace.as_str(),
-                        wit_interface.package.as_str(),
-                    );
-                    match plain_routes.get(&package) {
+                    match plain_routes.get(wit_interface) {
                         Some(owner) => *owner != *plugin_id,
                         None => {
                             p.defers_unnamed_instances()
@@ -4688,17 +4684,17 @@ fn declaring_plugin(
 /// plugin's [`HostPlugin::defers_unnamed_instances`]. See
 /// [`HostPlugin::routes_unnamed_instance`].
 ///
-/// Decided per package, not per entry. A plugin links a package's plain
+/// Shared by compatible entries of a package. A plugin links a package's plain
 /// instances as one set (`store`, `atomics` and `batch` together), so two plain
 /// entries of one package bound to two plugins would define the same instances
 /// twice. If any plain entry of a package routes to a plugin, every plain entry
-/// of that package goes there. Plugins are tried lowest id first, so the answer
-/// is stable.
+/// of that package that it can serve goes there. Incompatible versions retain
+/// their own routing. Plugins are tried lowest id first, so the answer is stable.
 fn plain_default_routes<'e>(
     plugins: &HashMap<&'static str, Arc<dyn HostPlugin + 'static>>,
     plugin_bindings: &crate::plugin::PluginBindings,
     entries: &'e [WitInterface],
-) -> HashMap<(&'e str, &'e str), &'static str> {
+) -> HashMap<&'e WitInterface, &'static str> {
     let plain: Vec<&WitInterface> = entries.iter().filter(|e| e.name.is_none()).collect();
     if plain.is_empty() {
         return HashMap::new();
@@ -4707,25 +4703,21 @@ fn plain_default_routes<'e>(
     candidates.sort_unstable_by_key(|(id, _)| **id);
     let mut routes = HashMap::new();
     for entry in &plain {
-        let package = (entry.namespace.as_str(), entry.package.as_str());
-        if routes.contains_key(&package) {
-            continue;
-        }
-        let siblings = || {
-            plain
-                .iter()
-                .filter(|s| s.namespace == entry.namespace && s.package == entry.package)
-        };
+        let siblings = || plain.iter().filter(|s| s.same_package(entry));
         let owner = candidates.iter().find(|(id, q)| {
+            let world = q.world();
+            if !world.includes_bidirectional(entry) || !q.claims(entry) {
+                return false;
+            }
             let declared = plugin_bindings.for_plugin(id);
             siblings().any(|s| {
-                q.world().includes_bidirectional(s)
+                world.includes_bidirectional(s)
                     && q.claims(s)
                     && q.routes_unnamed_instance(s, &declared)
             })
         });
         if let Some((id, _)) = owner {
-            routes.insert(package, **id);
+            routes.insert(*entry, **id);
         }
     }
     routes
@@ -7843,6 +7835,41 @@ mod tests {
             let ids: Vec<&str> = bound.iter().map(|(p, _)| p.id()).collect();
             assert_eq!(ids, vec!["wasi-blobstore-multiplexed"]);
         }
+    }
+
+    #[tokio::test]
+    async fn test_plain_default_routes_preserve_incompatible_versions() {
+        let draft = WitInterface::from("wasi:blobstore/container@0.2.0-draft");
+        let newer = WitInterface::from("wasi:blobstore/container@0.3.0");
+        let mux = Arc::new(
+            MockPlugin::new("draft-multiplexed", vec![draft.clone()], vec![])
+                .with_named_instance_support()
+                .routing_declared_unnamed(),
+        );
+        let standalone = Arc::new(MockPlugin::new(
+            "newer-standalone",
+            vec![newer.clone()],
+            vec![],
+        ));
+        let plugins: PluginMap = HashMap::from([
+            (mux.id(), mux.clone() as Arc<dyn HostPlugin>),
+            (standalone.id(), standalone.clone() as Arc<dyn HostPlugin>),
+        ]);
+        let declared = crate::plugin::PluginBindings::new().with_plugin(
+            crate::plugin::PluginBindingSet::new(mux.id())
+                .with_binding(crate::plugin::bindings::UNNAMED_BINDING, Default::default()),
+        );
+
+        for entries in [
+            vec![draft.clone(), newer.clone()],
+            vec![newer.clone(), draft.clone()],
+        ] {
+            let mut workload = workload_with(entries);
+            let bound = workload.bind_plugins(&plugins, &declared).await.unwrap();
+            assert_eq!(bound.len(), 2);
+        }
+        assert_eq!(mux.get_call_count("on_workload_bind"), 2);
+        assert_eq!(standalone.get_call_count("on_workload_bind"), 2);
     }
 
     /// An `(implements ..)` label declared under a plugin's `host.plugins`
