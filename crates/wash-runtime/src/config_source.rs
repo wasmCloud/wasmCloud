@@ -700,18 +700,6 @@ fn open_contained(path: &Path, project_dir: &Path, pipe: bool) -> Result<(File, 
     Ok((file, canonical))
 }
 
-/// Whether `cap_primitives` opens directories with `O_PATH`, which needs no
-/// read access. Mirrors its `target_o_path`.
-#[cfg(unix)]
-const HAS_O_PATH: bool = cfg!(any(
-    target_os = "android",
-    target_os = "emscripten",
-    target_os = "freebsd",
-    target_os = "fuchsia",
-    target_os = "linux",
-    target_os = "redox",
-));
-
 /// Open `canonical` without following links, walking its ancestors by handle.
 #[cfg(unix)]
 fn open_nofollow(canonical: &Path, nonblocking: bool) -> std::io::Result<File> {
@@ -732,19 +720,14 @@ fn open_nofollow(canonical: &Path, nonblocking: bool) -> std::io::Result<File> {
             options.custom_flags(flags.bits() as i32);
             cap_primitives::fs::open(&dir, Path::new(name), &options)
         }
-        // Without `O_PATH` (macOS and most BSDs), the walk needs read
-        // access to every ancestor. Fall back to refusing a link at the last
-        // component only. Where `O_PATH` exists the walk needs search access
-        // alone, so a refusal there stands.
-        Err(err) if !HAS_O_PATH && err.kind() == std::io::ErrorKind::PermissionDenied => {
-            tracing::debug!(
-                path = %canonical.display(),
-                "an ancestor of the secret file is not readable; checking the last component only"
-            );
+        // macOS can search a directory without opening it for reading.
+        // Ask the kernel to reject links throughout the path during this open.
+        #[cfg(target_os = "macos")]
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
             use std::os::unix::fs::OpenOptionsExt as _;
             std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags((flags | OFlags::NOFOLLOW).bits() as i32)
+                .custom_flags(flags.bits() as i32 | libc::O_NOFOLLOW_ANY)
                 .open(canonical)
         }
         Err(err) => Err(err),
@@ -1264,7 +1247,17 @@ mod tests {
         assert_eq!(resolved["TOKEN"], "synthetic");
     }
 
-    #[cfg(unix)]
+    // macOS supports O_NOFOLLOW_ANY. On the other targets cap-primitives
+    // uses O_PATH to walk directories without requesting read access.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "android",
+        target_os = "emscripten",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "redox",
+    ))]
     #[test]
     fn secret_file_opens_under_a_search_only_directory() {
         use std::os::unix::fs::PermissionsExt;
