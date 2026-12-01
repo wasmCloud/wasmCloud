@@ -2887,17 +2887,18 @@ enum LocalTarget {
     Component(Arc<ComponentHandle>),
 }
 
-/// Dispatch a locally routed request to `workload_id` through the destination
-/// [`Ingress::resolve_local_target`] already picked for it.
-async fn dispatch_local(
-    workload_id: &str,
-    mut request: hyper::Request<WasiBody>,
-    target: LocalTarget,
-    guest_meter: GuestMeter,
-) -> anyhow::Result<hyper::Response<WasiBody>> {
+/// The gateway's name for the workload a request is for. Only a peer the
+/// listener verified with a client certificate may set it.
+const WORKLOAD_ID_HEADER: &str = "x-workload-id";
+
+/// Shape a guest's outgoing request as the callee would see it off the wire.
+fn prepare_local_request(request: &mut hyper::Request<WasiBody>) {
     request
         .extensions_mut()
         .insert(ResponseBodyCompletion::Stream);
+    // The calling workload is not a verified peer, so it cannot name the
+    // workload, as on an unverified network connection.
+    request.headers_mut().remove(WORKLOAD_ID_HEADER);
     // Mirror the wire: a network send would carry the request authority as its
     // `Host` header, and handlers routinely read it.
     if !request.headers().contains_key(hyper::header::HOST)
@@ -2906,6 +2907,17 @@ async fn dispatch_local(
     {
         request.headers_mut().insert(hyper::header::HOST, value);
     }
+}
+
+/// Dispatch a locally routed request to `workload_id` through the destination
+/// [`Ingress::resolve_local_target`] already picked for it.
+async fn dispatch_local(
+    workload_id: &str,
+    mut request: hyper::Request<WasiBody>,
+    target: LocalTarget,
+    guest_meter: GuestMeter,
+) -> anyhow::Result<hyper::Response<WasiBody>> {
+    prepare_local_request(&mut request);
 
     let handle = match target {
         LocalTarget::Service(sender) => {
@@ -3750,7 +3762,7 @@ async fn run_http_server<T: Router>(
                                 // Only a peer the listener verified with a client
                                 // certificate may set it; anyone else could forge it.
                                 if peer.client_certificate().is_none() {
-                                    req.headers_mut().remove("x-workload-id");
+                                    req.headers_mut().remove(WORKLOAD_ID_HEADER);
                                 }
                                 req.extensions_mut().insert(peer.clone());
                                 first_request.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -6838,6 +6850,20 @@ mod tests {
             ["forged-workload", "another-forged-workload"]
         );
         assert_eq!(headers[0]["x-application-header"], "preserved");
+    }
+
+    /// A co-located workload cannot name the workload through local dispatch.
+    #[test]
+    fn local_dispatch_removes_the_workload_id_header() {
+        let mut request = hyper::Request::get("http://callee.local/")
+            .header("X-Workload-Id", "forged-workload")
+            .header("x-application-header", "preserved")
+            .body(WasiBody::default())
+            .unwrap();
+        prepare_local_request(&mut request);
+        assert!(!request.headers().contains_key(WORKLOAD_ID_HEADER));
+        assert_eq!(request.headers()["x-application-header"], "preserved");
+        assert_eq!(request.headers()[hyper::header::HOST], "callee.local");
     }
 
     /// A plain HTTP request still carries its peer, with no certificate.
