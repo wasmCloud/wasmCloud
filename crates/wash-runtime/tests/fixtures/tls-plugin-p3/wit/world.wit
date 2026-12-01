@@ -4,6 +4,8 @@ package acme:tlsplugin@0.1.0;
 /// connection, through the standard wasi:tls interface.
 world tls-plugin {
     import wasi:sockets/types@0.3.2;
+    import wasmcloud:tls/dialer@0.1.0;
+    import wasi:http/client@0.3.2;
     import wasi:tls/client@0.3.0-draft;
     export acme:tlsprobe/probe@0.1.0;
 }

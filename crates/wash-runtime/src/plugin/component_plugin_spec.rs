@@ -68,7 +68,8 @@ pub struct ComponentPluginSpec {
     pub volume_mounts: Arc<[crate::types::VolumeMount]>,
     /// The TLS trust the `tls` blocks on `allowed_hosts` declared, already
     /// loaded. `None` (the default) declares none; a plugin declaring some must
-    /// import `wasi:tls/client` to load.
+    /// import a supported HTTP or TLS client to load. Required TLS disables
+    /// raw sockets and requires HTTPS or the host-owned TLS dialer.
     pub tls_policy: Option<Arc<crate::plugin::PluginTlsPolicy>>,
 }
 
