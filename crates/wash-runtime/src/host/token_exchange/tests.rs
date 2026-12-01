@@ -404,9 +404,13 @@ fn refresh_lands_before_expiry_and_failures_back_off_with_jitter() {
         Duration::from_secs(5)
     );
     assert_eq!(
-        refresh_after(Duration::from_millis(500)),
-        Duration::from_millis(250)
+        refresh_after(Duration::from_secs(3)),
+        Duration::from_millis(1500)
     );
+    // A token that arrives nearly expired does not renew in a tight loop.
+    for lifetime in [Duration::from_millis(500), Duration::from_millis(1)] {
+        assert_eq!(refresh_after(lifetime), MIN_REFRESH);
+    }
     for failures in 1..40 {
         let ceiling = (RETRY * 2u32.pow((failures - 1).min(16))).min(MAX_BACKOFF);
         let wait = backoff(failures);

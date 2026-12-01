@@ -36,6 +36,10 @@ const MAX_RESPONSE: usize = 64 * 1024;
 const RETRY: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const MIN_SKEW: Duration = Duration::from_secs(30);
+/// The shortest wait between renewals. A token that arrives nearly expired,
+/// from a skewed issuer clock say, would otherwise renew in a tight loop that
+/// no failure backs off. The lease still ends at the token's own deadline.
+const MIN_REFRESH: Duration = Duration::from_secs(1);
 const CLOCK_SKEW: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -559,10 +563,11 @@ fn wipe(chunk: bytes::Bytes) {
 }
 
 /// When to renew a token: a fifth of its life early, at least [`MIN_SKEW`],
-/// but never in the first half of a short token's life.
+/// but never in the first half of a short token's life, and never sooner than
+/// [`MIN_REFRESH`].
 fn refresh_after(lifetime: Duration) -> Duration {
     let skew = (lifetime / 5).max(MIN_SKEW).min(lifetime / 2);
-    lifetime.saturating_sub(skew)
+    lifetime.saturating_sub(skew).max(MIN_REFRESH)
 }
 
 /// Equal jitter, half to all of an exponential ceiling, so many workloads failing

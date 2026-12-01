@@ -6205,6 +6205,64 @@ mod tests {
         assert!(bound.is_empty(), "no entry, no binding");
     }
 
+    /// The broker denies a managed component's egress on its linker, so a WASI
+    /// override binding after it must not redefine `wasi:http` egress or
+    /// `wasi:sockets` there. Other overrides still bind.
+    #[cfg(feature = "wasm_component_model_implements")]
+    #[tokio::test]
+    async fn a_broker_managed_component_refuses_conflicting_wasi_overrides() {
+        const BROKER_MARKER: &str = "test:probe/broker@0.1.0";
+        async fn bind(overrides: &str) -> anyhow::Result<()> {
+            let component = component_from_wat(
+                "managed",
+                r#"(component
+                     (import "test:probe/broker@0.1.0" (instance))
+                     (import "wasi:http/client@0.3.0" (instance))
+                     (import "wasi:filesystem/types@0.2.12" (instance))
+                   )"#,
+            );
+            let broker = Arc::new(MockPlugin::new(
+                crate::plugin::wasmcloud_broker::WASMCLOUD_BROKER_ID,
+                vec![WitInterface::from(BROKER_MARKER)],
+                vec![],
+            ));
+            let view = Arc::new(
+                MockPlugin::new("view-plugin", vec![WitInterface::from(MARKER)], vec![])
+                    .overriding(overrides),
+            );
+            let plugins: HashMap<&'static str, Arc<dyn HostPlugin>> = HashMap::from([
+                (broker.id(), broker as Arc<dyn HostPlugin>),
+                (view.id(), view as Arc<dyn HostPlugin>),
+            ]);
+            let mut workload = UnresolvedWorkload::new(
+                "local-first".to_string(),
+                "local-first".to_string(),
+                "test-namespace".to_string(),
+                None,
+                vec![component],
+                vec![
+                    WitInterface::from(MARKER),
+                    WitInterface::from(BROKER_MARKER),
+                ],
+            );
+            workload
+                .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
+                .await
+                .map(drop)
+        }
+
+        let refused = bind("wasi:http/client@0.3.0")
+            .await
+            .expect_err("an egress override on a managed component binds");
+        assert!(
+            format!("{refused:#}").contains("conflicts with broker-managed egress"),
+            "{refused:#}"
+        );
+        bind("wasi:filesystem/preopens,types@0.2.0")
+            .await
+            .expect("an override outside egress binds");
+    }
+
     #[tokio::test]
     async fn a_sealed_linker_failure_rolls_back_the_override_plugin() -> anyhow::Result<()> {
         let mut component = component_from_wat(
