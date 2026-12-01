@@ -186,5 +186,5 @@ ignored = [
 ]
 
 [patch.crates-io]
-# Host-owned error contexts permit cross-store async calls on Wasmtime 51.
-wasmtime = { git = "https://github.com/ricochet/wasmtime", rev = "cb0e711ac8014faf98b9e0a9e0af8a60c360a5c1" }
+# Cross-store async calls use dynamic payload readers and host-owned error contexts.
+wasmtime = { git = "https://github.com/ricochet/wasmtime", rev = "90553621d7a6bd13143fb3ad14d969b9754e10b4" }

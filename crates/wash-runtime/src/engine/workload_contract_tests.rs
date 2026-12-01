@@ -530,12 +530,13 @@ mod external_calls {
     }
 
     #[tokio::test]
-    async fn store_bound_handles_and_unregistered_payloads_fail_deployment() -> anyhow::Result<()> {
+    async fn unproxied_external_resources_fail_deployment() -> anyhow::Result<()> {
         let callee = component("callee", EXPORTER);
         let id = callee.id().to_string();
         let resolved = resolve(Some(service(SERVICE_EXPORTER)), [callee]).await?;
         let claim = resolved.claim_service_dispatch()?;
-        for payload in ["(own $resource)", "(stream (tuple u32 string))"] {
+        {
+            let payload = "(own $resource)";
             for result in [false, true] {
                 let signature = signature(payload, result);
                 let params = signature.params().map(|(_, ty)| ty).collect::<Vec<_>>();
@@ -560,10 +561,7 @@ mod external_calls {
                         message.contains(&format!("{API}#f carries a handle")),
                         "{message}"
                     );
-                    assert!(
-                        message.contains("Engine::stream_payloads().register"),
-                        "{message}"
-                    );
+                    assert!(message.contains("no proxy"), "{message}");
                 }
             }
         }

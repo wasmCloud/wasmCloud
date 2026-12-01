@@ -1,20 +1,11 @@
 //! Relocating `Val` trees across the store boundary for cross-store linked
 //! calls.
 //!
-//! A linked call whose signature carries only **bridgeable** handles (p3
-//! `stream<T>` of a supported element type, nested anywhere in aggregates) can
-//! run in an ephemeral store even though a handle crosses the boundary: instead
-//! of co-locating caller and callee in one store, we [`extract`] each argument
-//! in the caller store into a [`Relocated`] tree and [`inject`] it into the
-//! callee store. Handle-free values/subtrees are copied wholesale; each
-//! `stream<T>` becomes a live, no-buffering channel pump (see [`stream_pump`])
-//! so the body streams incrementally with backpressure rather than being
-//! buffered at the boundary.
-//!
-//! `future<T>` relocates the same way as a stream (a one-shot pump). A
-//! `resource` handle relocates as a cross-store **proxy** for host component
-//! plugins (see [`resource_bridge`]): the plugin store keeps the real resource,
-//! the caller holds an opaque proxy, and method calls and drops route back.
+//! [`extract`] lifts an argument or result into a [`Relocated`] tree.
+//! [`inject`] reconstructs that value in the receiving store. Plain subtrees
+//! are copied. Streams and futures use bounded channels, recursively relocating
+//! values when each item becomes available. Resource proxies retain the
+//! owning instance and route drops to its table.
 //!
 //! Host error-context values own their messages and can be copied between stores.
 
@@ -43,6 +34,8 @@ pub enum Relocated {
     /// A `future<T>`, carried the same way as a stream — a closure that builds
     /// the destination future from the paired receiver.
     Future(ValFactory),
+    /// An owned resource kept alive in its companion until delivery or cancellation.
+    CompanionResource(ValFactory),
     /// A `resource` handle, carried as a `proxy_id` into the plugin store's
     /// [`resource_bridge::ResourceRegistry`]. `owned` records whether it crossed
     /// as `own` (ownership transferred) or `borrow` (lent for the call).
@@ -99,9 +92,11 @@ where
 {
     let reader = FutureReader::<T>::try_from_future_any(any)?;
     let (sink, rx, done) = stream_pump::future_channel::<T>();
+    let completion = sink.completion();
     reader.pipe(src.as_context_mut(), sink)?;
     let factory: ValFactory = Box::new(move |mut dst: StoreContextMut<SharedCtx>| {
         let reader = FutureReader::new(dst.as_context_mut(), async move {
+            let _completion = completion;
             rx.await
                 .map_err(|_| wasmtime::format_err!("future bridge: source dropped before value"))
         })?;
@@ -111,18 +106,9 @@ where
     Ok((factory, done))
 }
 
-/// Defines the pump-supported `stream<T>`/`future<T>` element types — the
-/// scalar types and `string` — in one place, generating the classification
-/// ([`bridgeable_element_type`]) and both typed dispatches ([`stream_factory`],
-/// [`future_factory`]) from the same list.
+/// Dispatch frequently used payloads directly to their typed pumps.
 macro_rules! bridgeable_elements {
     ($($variant:ident => $t:ty),* $(,)?) => {
-        /// Whether a `stream<T>`/`future<T>` of this element type can be
-        /// relocated across stores.
-        pub fn bridgeable_element_type(ty: &Type) -> bool {
-            matches!(ty, $(Type::$variant)|*)
-        }
-
         /// Dispatch a `stream<T>` to a typed pump by its element type.
         fn stream_factory(
             src: StoreContextMut<SharedCtx>,
@@ -133,10 +119,7 @@ macro_rules! bridgeable_elements {
                 $(Type::$variant => bridge_stream::<$t>(src, any),)*
                 other => match src.data().stream_payloads.stream(other) {
                     Some(factory) => factory(src, any),
-                    None => wasmtime::bail!(
-                        "cross-store bridge: unregistered stream payload {other:?}; \
-                         register it with `Engine::stream_payloads().register`"
-                    ),
+                    None => super::dynamic_payload::stream(src, any, other),
                 },
             }
         }
@@ -151,10 +134,7 @@ macro_rules! bridgeable_elements {
                 $(Type::$variant => bridge_future::<$t>(src, any),)*
                 other => match src.data().stream_payloads.future(other) {
                     Some(factory) => factory(src, any),
-                    None => wasmtime::bail!(
-                        "cross-store bridge: unregistered future payload {other:?}; \
-                         register it with `Engine::stream_payloads().register`"
-                    ),
+                    None => super::dynamic_payload::future(src, any, other),
                 },
             }
         }
@@ -256,7 +236,7 @@ fn inject_resource(
 /// Extract a value from `store` (its origin), setting up a live channel pump for
 /// each `stream<T>` (`reader.pipe` → no buffering) and pushing the pump's drain
 /// signal into `dones`. Handle-free values/subtrees are copied wholesale.
-pub fn extract(
+pub(crate) fn extract(
     mut store: StoreContextMut<SharedCtx>,
     val: &Val,
     ty: &Type,
@@ -281,6 +261,17 @@ pub fn extract(
             };
             dones.push(done);
             Ok(Relocated::Future(factory))
+        }
+        (Val::Resource(any), Type::Own(_))
+            if store.data().payload_owner.is_some()
+                || any.ty()
+                    == wasmtime::component::ResourceType::host::<
+                        crate::engine::companion::CompanionResource,
+                    >() =>
+        {
+            Ok(Relocated::CompanionResource(
+                crate::engine::companion::take_payload_resource(store, *any, ty)?,
+            ))
         }
         (Val::Resource(any), Type::Own(_)) => extract_resource(store, *any, true),
         (Val::Resource(any), Type::Borrow(_)) => extract_resource(store, *any, false),
@@ -376,9 +367,10 @@ pub fn extract(
 
 /// Inject a relocated value into `store` (its destination), creating a fresh
 /// `stream<T>` from each producer.
-pub fn inject(mut store: StoreContextMut<SharedCtx>, r: Relocated) -> wasmtime::Result<Val> {
+pub(crate) fn inject(mut store: StoreContextMut<SharedCtx>, r: Relocated) -> wasmtime::Result<Val> {
     match r {
         Relocated::Val(v) => Ok(v),
+        Relocated::CompanionResource(factory) => factory(store),
         Relocated::Stream(factory) | Relocated::Future(factory) => factory(store),
         Relocated::Resource { proxy_id, owned } => inject_resource(store, proxy_id, owned),
         Relocated::List(rs) => {

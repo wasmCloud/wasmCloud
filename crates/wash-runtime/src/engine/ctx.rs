@@ -94,7 +94,8 @@ pub struct SharedCtx {
     /// Store-owned linked-component instances, keyed by component id.
     /// Dropping the store reclaims the instances without external cleanup.
     pub exporter_instances: HashMap<Arc<str>, Instance>,
-    /// Lazily started companion stores for handle-bearing sync linked calls.
+    /// Owner of guest resources emitted while an async payload is being pumped.
+    pub(crate) payload_owner: Option<crate::engine::companion::PayloadOwner>,
     /// Dropping the root store tears down every companion in this group.
     pub(crate) companion_group: Option<crate::engine::companion::CompanionGroupHandle>,
     /// Present only on a *host component plugin* store: the registry of real
@@ -262,6 +263,7 @@ impl SharedCtx {
             table: ResourceTable::new(),
             contexts: Default::default(),
             exporter_instances: Default::default(),
+            payload_owner: None,
             companion_group: None,
             resource_registry: None,
             abandoned: Arc::default(),

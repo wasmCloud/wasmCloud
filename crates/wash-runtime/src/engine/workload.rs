@@ -2046,15 +2046,9 @@ impl ResolvedWorkload {
         let mut shared_store_components = HashSet::new();
         let ty = component.component_type();
         let imports: Vec<_> = ty.imports(component.engine()).collect();
-        // The cross-store stream bridge engages only for a p3-service workload:
-        // there a long-lived service store must never be pinned/frozen by a
-        // stream-carrying backend call, so such calls run ephemerally (relocated)
-        // instead of on the shared store. In service-less / per-request workloads
-        // stream-carrying calls stay on the shared store.
-        let is_service_workload = self
-            .service
-            .as_ref()
-            .is_some_and(|s| s.metadata.targets_p3());
+        // While linking its own imports the service is temporarily taken out of
+        // self.service. Both its direct and transitive async calls need the bridge.
+        let is_service_workload = importer_id.is_none() || self.service.is_some();
 
         for (import_name, import_item) in imports.into_iter() {
             match import_item.ty {
@@ -2211,7 +2205,7 @@ impl ResolvedWorkload {
                                 // Without a companion, plain-value calls (sync and
                                 // async alike) run ephemerally, so stateless
                                 // components scale to zero even when called from
-                                // a long-lived service. In a p3-service workload,
+                                // a long-lived service. In a service workload,
                                 // an async call carrying only relocatable
                                 // `stream<T>`/`future<T>` handles also runs
                                 // ephemerally — its args/results are relocated
@@ -2224,7 +2218,7 @@ impl ResolvedWorkload {
                                 let relocate = !plain_safe
                                     && export_is_async
                                     && is_service_workload
-                                    && func_is_bridge_safe(&func_ty, &self.stream_payloads);
+                                    && func_is_bridge_safe(&func_ty);
                                 let make_ephemeral_call = |mode| {
                                     Arc::new(EphemeralLinkedCall {
                                         pre: pre.clone(),
@@ -2283,8 +2277,8 @@ impl ResolvedWorkload {
                                     linker_instance
                                         .func_new_concurrent(
                                             export_name.as_ref(),
-                                            move |accessor, _func_ty, params, results| {
-                                                let inv = inv.clone();
+                                            move |accessor, func_ty, params, results| {
+                                                let inv = inv.for_caller(&func_ty);
                                                 Box::pin(async move {
                                                     invoke_linked_async_export(
                                                         accessor, params, results, &inv,
@@ -2300,8 +2294,8 @@ impl ResolvedWorkload {
                                     linker_instance
                                         .func_new_async(
                                             export_name.as_ref(),
-                                            move |store, _func_ty, params, results| {
-                                                let inv = inv.clone();
+                                            move |store, func_ty, params, results| {
+                                                let inv = inv.for_caller(&func_ty);
                                                 Box::new(async move {
                                                     invoke_linked_sync_export(
                                                         store, params, results, &inv,
@@ -2980,7 +2974,7 @@ impl ResolvedWorkload {
     /// it already runs as.
     ///
     /// A function the callee does not export, or whose signature carries a
-    /// `resource` or `error-context` handle that cannot cross, fails the
+    /// resource that lacks a proxy for this direction, fails the
     /// workload's deploy. The alternative — installing a partial route and
     /// letting the omitted function error when called — moves the failure onto
     /// the plugin's call path, where an error has nowhere to go: a
@@ -3036,8 +3030,8 @@ impl ResolvedWorkload {
                 && types_are_ephemeral_safe(func.result_tys)
             {
                 EphemeralCallMode::PlainValue
-            } else if types_are_bridge_safe(func.param_tys, &self.stream_payloads)
-                && types_are_bridge_safe(func.result_tys, &self.stream_payloads)
+            } else if types_are_bridge_safe(func.param_tys)
+                && types_are_bridge_safe(func.result_tys)
             {
                 EphemeralCallMode::Relocated {
                     param_tys: func.param_tys.into(),
@@ -3046,9 +3040,7 @@ impl ResolvedWorkload {
             } else {
                 bail!(
                     "{interface}#{} carries a handle that cannot cross the boundary between a \
-                     plugin's store and a workload's; only plain values, `stream<T>`, and \
-                     `future<T>` can; a `stream<T>`/`future<T>` of an \
-                     application-defined payload needs `Engine::stream_payloads().register`",
+                     plugin's store and a workload's because the resource has no proxy on this route",
                     func.name
                 );
             };
@@ -3108,7 +3100,6 @@ impl ResolvedWorkload {
             .as_ref()
             .context("workload has no service to call into")?;
         let component = &service.metadata.component;
-        let payloads = &self.stream_payloads;
         let Some((ComponentItem::ComponentInstance(_), instance_idx)) =
             component.get_export(None, interface)
         else {
@@ -3131,12 +3122,9 @@ impl ResolvedWorkload {
                 );
             };
             ensure!(
-                types_are_bridge_safe(func.param_tys, payloads)
-                    && types_are_bridge_safe(func.result_tys, payloads),
+                types_are_bridge_safe(func.param_tys) && types_are_bridge_safe(func.result_tys),
                 "{interface}#{} carries a handle that cannot cross the boundary between a \
-                 plugin's store and a workload's; only plain values, `stream<T>`, and \
-                 `future<T>` can; a `stream<T>`/`future<T>` of an \
-                 application-defined payload needs `Engine::stream_payloads().register`",
+                 plugin's store and a workload's because the resource has no proxy on this route",
                 func.name
             );
             let plain = types_are_ephemeral_safe(func.param_tys)

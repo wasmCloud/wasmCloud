@@ -21,13 +21,28 @@ pub(super) fn extract_params(
     Ok(out)
 }
 
-fn extract_val(
+pub(super) fn extract_val(
     store: &mut StoreContextMut<'_, SharedCtx>,
     val: &Val,
     ty: &Type,
 ) -> wasmtime::Result<CompanionVal> {
     if !carries_cross_store_handle(ty) {
         return Ok(CompanionVal::Plain(val.clone()));
+    }
+    if matches!(ty, Type::Own(_) | Type::Stream(_) | Type::Future(_))
+        && let Some(owner) = store.data().payload_owner.clone()
+    {
+        // A companion can produce arguments for another callee as well as
+        // results for its caller. Both need the same ownership and drain leases.
+        return extract_callee_result(
+            store,
+            &owner.id,
+            &owner.endpoint,
+            &owner.resources,
+            &owner.sequence,
+            val.clone(),
+            ty,
+        );
     }
     if matches!(ty, Type::Stream(_) | Type::Future(_)) {
         // Both stores remain driven by their owning event loops, so the pump
@@ -425,7 +440,7 @@ pub(super) fn extract_callee_results(
         .collect()
 }
 
-fn extract_callee_result(
+pub(super) fn extract_callee_result(
     store: &mut StoreContextMut<'_, SharedCtx>,
     callee_id: &Arc<str>,
     owner: &Weak<CompanionEndpoint>,
@@ -692,7 +707,7 @@ pub(super) fn inject_results(
     Ok(())
 }
 
-fn inject_result_val(
+pub(super) fn inject_result_val(
     store: &mut StoreContextMut<'_, SharedCtx>,
     val: CompanionVal,
 ) -> wasmtime::Result<Val> {

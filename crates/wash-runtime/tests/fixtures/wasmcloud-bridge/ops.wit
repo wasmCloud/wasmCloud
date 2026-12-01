@@ -44,4 +44,12 @@ interface ops {
     /// resolves to a value, exercising the one-shot future pump (result
     /// direction — the ephemeral store must outlive the call until it resolves).
     delayed: async func(value: u64) -> future<u64>;
+
+    record entry {
+        label: string,
+        values: list<u32>,
+    }
+    inner: async func(resolve: bool) -> stream<future<u32>>;
+    roundtrip: async func(items: stream<entry>) -> future<stream<entry>>;
+
 }

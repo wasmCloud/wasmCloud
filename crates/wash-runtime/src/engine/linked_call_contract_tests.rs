@@ -97,7 +97,6 @@ fn optional_stream_element(function: &ComponentFunc) -> Type {
 
 #[test]
 fn linked_signature_routing_checks_nested_streams_and_store_bound_handles() {
-    let payloads = StreamPayloads::default();
     for aggregate in [
         "(list $payload)",
         "(list $payload 2)",
@@ -124,7 +123,7 @@ fn linked_signature_routing_checks_nested_streams_and_store_bound_handles() {
                     "{payload} in {aggregate} as {position:?}"
                 );
                 assert_eq!(
-                    func_is_bridge_safe(&function, &payloads),
+                    func_is_bridge_safe(&function),
                     bridge,
                     "{payload} in {aggregate} as {position:?}"
                 );
@@ -138,8 +137,7 @@ fn linked_signature_routing_checks_nested_streams_and_store_bound_handles() {
                         "{payload} in {aggregate} as {position:?}"
                     );
                     assert_eq!(
-                        types_are_bridge_safe(&params, &payloads)
-                            && types_are_bridge_safe(&results, &payloads),
+                        types_are_bridge_safe(&params) && types_are_bridge_safe(&results),
                         bridge,
                         "{payload} in {aggregate} as {position:?}"
                     );
@@ -152,17 +150,16 @@ fn linked_signature_routing_checks_nested_streams_and_store_bound_handles() {
     for position in POSITIONS {
         let function = signature("u32", "(map string $payload)", position);
         assert!(func_is_ephemeral_safe(&function));
-        assert!(func_is_bridge_safe(&function, &payloads));
+        assert!(func_is_bridge_safe(&function));
     }
 }
 
 #[test]
 fn bare_streams_and_futures_bridge() {
-    let payloads = StreamPayloads::default();
     for (payload, bridge) in [
         ("(stream)", true),
         ("(future)", true),
-        ("(stream $bytes)", false),
+        ("(stream $bytes)", true),
         ("(future (own $resource))", false),
         ("(borrow $resource)", false),
     ] {
@@ -172,7 +169,7 @@ fn bare_streams_and_futures_bridge() {
             "{payload} in (option $payload)"
         );
         assert_eq!(
-            func_is_bridge_safe(&function, &payloads),
+            func_is_bridge_safe(&function),
             bridge,
             "{payload} in (option $payload)"
         );
@@ -180,7 +177,7 @@ fn bare_streams_and_futures_bridge() {
 }
 
 #[test]
-fn typed_payload_registration_enables_only_the_registered_stream_shape() -> anyhow::Result<()> {
+fn typed_payload_registration_is_optional_for_structured_streams() -> anyhow::Result<()> {
     let function = signature(
         "(stream (tuple u32 string))",
         "(option $payload)",
@@ -188,9 +185,9 @@ fn typed_payload_registration_enables_only_the_registered_stream_shape() -> anyh
     );
     let element = optional_stream_element(&function);
     let payloads = StreamPayloads::default();
-    assert!(!func_is_bridge_safe(&function, &payloads));
+    assert!(func_is_bridge_safe(&function));
     payloads.register::<(u32, String)>(element.clone())?;
-    assert!(func_is_bridge_safe(&function, &payloads));
+    assert!(func_is_bridge_safe(&function));
     assert!(payloads.register::<(u32, String)>(element).is_err());
     assert!(!func_is_ephemeral_safe(&function));
     Ok(())
@@ -213,7 +210,7 @@ fn payload_registration_refuses_store_bound_elements() {
             .contains("stream/future payload adapters cannot carry store-bound handles"),
         "{error:#}"
     );
-    assert!(!func_is_bridge_safe(&function, &payloads));
+    assert!(!func_is_bridge_safe(&function));
 }
 
 fn plain_store() -> wasmtime::Store<SharedCtx> {

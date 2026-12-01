@@ -16,6 +16,19 @@ struct Component;
 
 impl Guest for Component {
     type Token = TokenState;
+    async fn echo_token(
+        input: wit_bindgen::FutureReader<
+            Option<bindings::exports::wasmcloud::borrow_test_p3::factory::Token>,
+        >,
+    ) -> wit_bindgen::StreamReader<bindings::exports::wasmcloud::borrow_test_p3::factory::Token>
+    {
+        let token = input.await.unwrap();
+        let (mut writer, reader) = bindings::wit_stream::new();
+        wit_bindgen::spawn_local(async move {
+            writer.write_all(vec![token]).await;
+        });
+        reader
+    }
 }
 
 pub struct TokenState {
