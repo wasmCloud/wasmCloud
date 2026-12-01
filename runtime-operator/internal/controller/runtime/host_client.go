@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -60,10 +61,21 @@ func (w *WashHostClient) Status(ctx context.Context, req *runtimev2.WorkloadStat
 	return &resp, nil
 }
 
+// Stop requires confirmation for the requested workload. An explicit rejection
+// returns both its response and an error; transport failures return no response.
 func (w *WashHostClient) Stop(ctx context.Context, req *runtimev2.WorkloadStopRequest) (*runtimev2.WorkloadStopResponse, error) {
 	var resp runtimev2.WorkloadStopResponse
 	if err := RoundTrip(ctx, w.Bus, w.subject("workload.stop"), req, &resp); err != nil {
 		return nil, err
+	}
+	status := resp.GetWorkloadStatus()
+	if status.GetWorkloadId() != req.GetWorkloadId() ||
+		(status.GetWorkloadState() != runtimev2.WorkloadState_WORKLOAD_STATE_STOPPING &&
+			status.GetWorkloadState() != runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND) {
+		// Keep the response so callers can distinguish an explicit rejection
+		// from a host that did not answer the RPC.
+		return &resp, fmt.Errorf("host %s did not confirm stop for workload %s: %s",
+			w.HostID, req.GetWorkloadId(), describeStatus(status))
 	}
 	return &resp, nil
 }

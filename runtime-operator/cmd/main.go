@@ -168,7 +168,8 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 			"environment is rejected.",
 	)
 
-	fs.IntVar(&workloadConcurrency, "workload-concurrency", 8, "Maximum concurrent live Workload reconciliations.")
+	fs.IntVar(&workloadConcurrency, "workload-concurrency", 8,
+		"Maximum concurrent Workload reconciliations in each of the live and start pools.")
 	fs.IntVar(&cleanupConcurrency, "workload-cleanup-concurrency", 16, "Maximum concurrent Workload finalizations.")
 	fs.IntVar(&hostConcurrency, "workload-host-concurrency", 2,
 		"Maximum concurrent reconciliations per host for each of live passes, starts and cleanup.")
@@ -323,6 +324,12 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 	cacheOpts.ByObject = map[client.Object]cache.ByObject{
 		&runtimev1alpha1.Host{}: {Namespaces: hostCacheNamespaces},
 		&corev1.Pod{}:           {Namespaces: podCacheNamespaces},
+	}
+	// Pending deletion stops outlive tenant namespaces. Their ConfigMaps live
+	// beside the operator, including when only tenant namespaces are watched.
+	if namespaces := parseNamespaceSet(watchNamespaces); len(namespaces) != 0 {
+		namespaces[operatorCfg.Namespace] = cache.Config{}
+		cacheOpts.ByObject[&corev1.ConfigMap{}] = cache.ByObject{Namespaces: namespaces}
 	}
 
 	restConfig, err := getConfig()

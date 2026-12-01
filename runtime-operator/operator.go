@@ -37,6 +37,7 @@ type EmbeddedOperatorConfig struct {
 	// Deployments, ReplicaSets, and Workloads. Zero uses their defaults.
 	ReadyRequeueInterval time.Duration
 	// Scaling bounds concurrent controller and host work. Zero uses defaults.
+	// WorkloadConcurrency applies independently to the live and start pools.
 	WorkloadConcurrency int
 	CleanupConcurrency  int
 	HostConcurrency     int

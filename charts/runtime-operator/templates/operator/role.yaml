@@ -17,6 +17,10 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "patch", "watch"]
+  # Durable stop records survive deletion of the tenant's Workload and namespace.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "delete"]
   # Host CRDs always live in the operator's own namespace, so Host
   # CRUD is granted via this namespaced Role rather than a ClusterRole.
   - apiGroups: ["runtime.wasmcloud.dev"]

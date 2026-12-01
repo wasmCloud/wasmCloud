@@ -76,6 +76,7 @@ type WorkloadReconciler struct {
 	startSlots           hostSlots
 	liveWake             chan event.GenericEvent
 	cleanupWake          chan event.GenericEvent
+	startWake            chan event.GenericEvent
 	cleanupStalls        stalledHosts
 	Bus                  wasmbus.Bus
 	Recorder             events.EventRecorder
@@ -633,6 +634,18 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	if workload.Status.WorkloadID != "" {
 		return nil
 	}
+	// Host selection can finish during a live pass. Only the start controller
+	// may send the RPC; its watch sees the persisted assignment afterward.
+	if r.startWake != nil && ctx.Value(startWorkerKey{}) != true {
+		return condition.ErrNoop()
+	}
+
+	// The cache can advance between budget admission and this pipeline's
+	// read. A reassignment needs its own host's slot before any start is sent.
+	if hostID, ok := ctx.Value(startBudgetKey{}).(string); ok && hostID != workload.Status.HostID {
+		condition.ForceRequeue(ctx)
+		return condition.ErrStatusUnknown(fmt.Errorf("host assignment changed after start admission; retrying"))
+	}
 
 	// The host may have gone, or started deleting, after it was chosen. Its
 	// finalizer has listed its Workloads already, so one started there now is
@@ -1048,9 +1061,10 @@ func (r *WorkloadReconciler) finalize(ctx context.Context, workload *runtimev1al
 	// A failed stop has already established that this host is unreachable.
 	// withHostBudget, the only way cleanup reaches here, applies the give-up
 	// policy the stop below would (hostUnavailable) without paying that
-	// timeout once for every remaining replica.
+	// timeout once for every remaining replica. Persist each unconfirmed stop
+	// before allowing the Workload to disappear.
 	if dropped, _ := ctx.Value(stalledVerdictKey{}).(bool); dropped {
-		return nil
+		return r.recordPendingStop(ctx, workload)
 	}
 	// Deletion gives up sooner than eviction, on any host not heartbeating:
 	// waiting for its Host to be reaped could block the deletion for good.
@@ -1059,6 +1073,9 @@ func (r *WorkloadReconciler) finalize(ctx context.Context, workload *runtimev1al
 		r.cleanupStalls.answered(workload.Status.HostID)
 	} else if stopShowsHostStalled(ctx, err) {
 		r.cleanupStalls.failed(workload.Status.HostID)
+	}
+	if !answered && err == nil {
+		return r.recordPendingStop(ctx, workload)
 	}
 	return err
 }
@@ -1108,9 +1125,9 @@ func stopShowsHostStalled(ctx context.Context, err error) bool {
 	return !errors.As(err, &lookup)
 }
 
-// stopOnHost stops the workload on the host it was placed on. A stop that
-// fails is returned for a retry unless giveUp says the host is past waiting
-// for; answered is false when it gave up on the host that way.
+// stopOnHost stops the workload on the host it was placed on. A transport
+// failure retries unless giveUp says the host is past waiting for. Explicit
+// rejections always retry and count as answers rather than host stalls.
 func (r *WorkloadReconciler) stopOnHost(ctx context.Context, workload *runtimev1alpha1.Workload, timeout time.Duration, giveUp func(*runtimev1alpha1.Host) bool) (answered bool, err error) {
 	workloadID := string(workload.GetUID())
 
@@ -1122,8 +1139,11 @@ func (r *WorkloadReconciler) stopOnHost(ctx context.Context, workload *runtimev1
 	stopCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	if _, err = client.Stop(stopCtx, req); err == nil {
-		return true, nil
+	response, err := client.Stop(stopCtx, req)
+	if response != nil {
+		// An explicit rejection is an answer, so it must retain the finalizer
+		// for retry without suppressing the rest of this host's stop calls.
+		return true, err
 	}
 	// A host that may be running the workload is asked again.
 	host, lookupErr := r.lookupHostByID(ctx, workload.Status.HostID)
@@ -1159,7 +1179,7 @@ func (r *WorkloadReconciler) newReconciler() *condition.ConditionedReconciler[*r
 // +kubebuilder:rbac:groups=runtime.wasmcloud.dev,resources=workloads,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=runtime.wasmcloud.dev,resources=workloads/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=runtime.wasmcloud.dev,resources=workloads/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;get;list;patch;update;watch
 
@@ -1174,12 +1194,13 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.statusBatches = &statusBatches{}
 	r.liveWake = make(chan event.GenericEvent, slotWakeBuffer)
 	r.cleanupWake = make(chan event.GenericEvent, slotWakeBuffer)
+	r.startWake = make(chan event.GenericEvent, slotWakeBuffer)
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &runtimev1alpha1.Workload{}, statusBucketIndex, statusBucketValue); err != nil {
 		return err
 	}
 	reconciler := r.newReconciler()
 	cleanup := reconciler.SeparateFinalizer()
-	r.reconciler = r.withHostBudget(reconciler, false)
+	r.reconciler = r.routeStarts(r.withHostBudget(reconciler, false), false)
 
 	// Index Hosts by HostID for lookupHostByID. WorkloadRouteReconciler reads
 	// it too.
@@ -1241,12 +1262,26 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r); err != nil {
 		return err
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	if err := ctrl.NewControllerManagedBy(mgr).
 		For(&runtimev1alpha1.Workload{}, builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
 			return !obj.GetDeletionTimestamp().IsZero()
 		}))).
 		WatchesRawSource(source.Channel(r.cleanupWake, &handler.EnqueueRequestForObject{})).
 		Named("workload-cleanup").
 		WithOptions(controller.Options{MaxConcurrentReconciles: r.CleanupConcurrency}).
-		Complete(r.withHostBudget(cleanup, true))
+		Complete(r.withHostBudget(cleanup, true)); err != nil {
+		return err
+	}
+	if err := ctrl.NewControllerManagedBy(mgr).
+		For(&runtimev1alpha1.Workload{}, builder.WithPredicates(predicate.NewPredicateFuncs(needsStart))).
+		Watches(&runtimev1alpha1.Host{},
+			enqueueSpread(r.workloadsForHost, hostArrivalSpread),
+			builder.WithPredicates(hostPlacementChanged, ignoreDeletes)).
+		WatchesRawSource(source.Channel(r.startWake, &handler.EnqueueRequestForObject{})).
+		Named("workload-start").
+		WithOptions(controller.Options{MaxConcurrentReconciles: r.Concurrency, NewQueue: newStartQueue}).
+		Complete(r.routeStarts(r.withHostBudget(reconciler, false), true)); err != nil {
+		return err
+	}
+	return r.setupStopReplay(mgr)
 }
