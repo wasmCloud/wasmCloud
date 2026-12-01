@@ -962,7 +962,10 @@ impl WorkloadCredentials {
     /// before it has one, the ID a replica of the same identity presents.
     pub(crate) fn serves_as(&self, workload_id: &str, served: &str) -> bool {
         let entries = self.entries();
-        let Some(entry) = entries.get(workload_id).filter(|e| !e.released()) else {
+        let Some(entry) = entries
+            .get(workload_id)
+            .filter(|e| !e.released() && e.lease_expires_at() > SystemTime::now())
+        else {
             return false;
         };
         if let Some(svid) = entry.presentable() {

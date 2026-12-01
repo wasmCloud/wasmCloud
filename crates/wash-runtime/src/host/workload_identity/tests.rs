@@ -1481,6 +1481,17 @@ mod federation {
         );
         assert!(!credentials.serves_as("w2", "spiffe://acme.test/other"));
         assert!(!credentials.serves_as("unknown", &served));
+        *credentials
+            .entry("r2")
+            .unwrap()
+            .lease_expiry
+            .lock()
+            .unwrap() = SystemTime::UNIX_EPOCH;
+        assert!(
+            !credentials.serves_as("r2", &served),
+            "the replica's own lease expired"
+        );
+        assert!(credentials.serves_as("r1", &served));
     }
 
     #[tokio::test]
