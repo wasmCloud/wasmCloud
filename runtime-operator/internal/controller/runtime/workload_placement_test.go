@@ -600,14 +600,17 @@ func TestARecordedSetWakesItsUnplacedReplicas(t *testing.T) {
 		w := &runtimev1alpha1.Workload{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testTenant, OwnerReferences: []metav1.OwnerReference{{
 			APIVersion: runtimev1alpha1.GroupVersion.String(), Kind: workloadReplicaSetKind, Name: string(set), UID: set, Controller: ptr.To(true),
 		}}}}
+		w.Status.HostID = testHeartbeatHostID
 		if placed {
 			w.Status.WorkloadID = "running"
 		}
 		return w
 	}
+	unassigned := replica("unassigned", testReplicaSetName, false)
+	unassigned.Status.HostID = ""
 	c := fake.NewClientBuilder().WithScheme(newScaleTestScheme(t)).
 		WithIndex(&runtimev1alpha1.Workload{}, workloadReplicaSetOwnerIndex, replicaSetOwnerIndexValue(gvk)).
-		WithObjects(replica("waiting", testReplicaSetName, false), replica("running", testReplicaSetName, true), replica("previous-waiting", "previous", false), replica("other", "unrelated", false)).
+		WithObjects(unassigned, replica("waiting", testReplicaSetName, false), replica("running", testReplicaSetName, true), replica("previous-waiting", "previous", false), replica("other", "unrelated", false)).
 		WithStatusSubresource(&runtimev1alpha1.Workload{}).Build()
 	r := &WorkloadReconciler{Client: c}
 

@@ -123,8 +123,8 @@ func TestLivePassPersistsHostSelectionWithoutSendingStart(t *testing.T) {
 	if err := r.Get(t.Context(), req.NamespacedName, workload); err != nil {
 		t.Fatal(err)
 	}
-	if workload.Status.StableName != workload.Name || len(bus.requests) != 0 {
-		t.Fatalf("start worker must persist the stable name before sending an RPC: name=%q RPCs=%d", workload.Status.StableName, len(bus.requests))
+	if owner := workload.Status.Owner; owner == nil || owner.UID != workload.UID || len(bus.requests) != 0 {
+		t.Fatalf("start worker must persist the owner before sending an RPC: owner=%+v RPCs=%d", owner, len(bus.requests))
 	}
 	if _, err := start.Reconcile(t.Context(), req); err != nil {
 		t.Fatal(err)
@@ -173,6 +173,7 @@ func testStartAdmissionWakesNextWaiter(t *testing.T, shared bool) {
 func TestStartCannotUseAnotherHostsBudgetAfterCacheAdvances(t *testing.T) {
 	r, workload, bus := placementFixture(t)
 	workload.Spec.HostID = workload.Status.HostID
+	recordOwner(t, r, workload)
 	workload.Finalizers = []string{workloadFinalizerName}
 	if err := r.Create(t.Context(), workload); err != nil {
 		t.Fatal(err)
