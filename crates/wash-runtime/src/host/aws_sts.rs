@@ -126,8 +126,26 @@ impl StsWebIdentity {
             .await
             .map_err(|_| anyhow::anyhow!("STS did not answer in time"))??;
         if !status.is_success() {
-            let code = element(&body, "Code").unwrap_or_default();
-            anyhow::bail!("STS refused the web identity ({status}, {})", code.as_str());
+            let code = element(&body, "Code");
+            let reason = code
+                .as_deref()
+                .map(String::as_str)
+                .filter(|code| {
+                    matches!(
+                        *code,
+                        "AccessDenied"
+                            | "ExpiredToken"
+                            | "IDPCommunicationError"
+                            | "IDPRejectedClaim"
+                            | "InvalidIdentityToken"
+                            | "MalformedPolicyDocument"
+                            | "PackedPolicyTooLarge"
+                            | "RegionDisabled"
+                            | "Throttling"
+                    )
+                })
+                .unwrap_or("unrecognized STS error");
+            anyhow::bail!("STS refused the web identity ({status}, {reason})");
         }
         let field = |name| {
             element(&body, name).ok_or_else(|| anyhow::anyhow!("the STS response has no {name}"))
@@ -466,6 +484,15 @@ mod tests {
         .await;
         let err = sts.assume(b"h.p.s").await.unwrap_err().to_string();
         assert!(err.contains("403") && err.contains("AccessDenied"), "{err}");
+
+        let (unknown, _) = self::sts(
+            403,
+            "<Error><Code>custom-response-text</Code></Error>".into(),
+        )
+        .await;
+        let err = unknown.assume(b"h.p.s").await.unwrap_err().to_string();
+        assert!(err.contains("unrecognized STS error"));
+        assert!(!err.contains("custom-response-text"));
     }
 
     #[tokio::test]
