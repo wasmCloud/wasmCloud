@@ -21,7 +21,9 @@ use tracing::warn;
 use zeroize::Zeroizing;
 
 use crate::host::dpop::{DPOP, DpopKey};
-use crate::host::egress_credential::{CredentialError, EgressCredentialSource, LeasedSource};
+use crate::host::egress_credential::{
+    CredentialError, EgressCredentialSource, LeasedSource, SecretBytes,
+};
 use crate::host::http_client::{Alpn, https_connector};
 
 const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -142,7 +144,7 @@ impl TokenExchange {
     #[cfg(test)]
     pub(crate) fn with_test_token(self, token: &[u8], token_type: TokenType) -> Self {
         self.held
-            .renew(Zeroizing::new(token.to_vec()), Duration::from_secs(60));
+            .renew(SecretBytes::new(token), Duration::from_secs(60));
         *self.token_type.lock().unwrap_or_else(|e| e.into_inner()) = Some(token_type);
         self
     }
@@ -253,7 +255,7 @@ impl TokenExchange {
             .subject
             .current()
             .map_err(|e| anyhow::anyhow!("no workload identity to exchange: {e}"))?;
-        let svid = std::str::from_utf8(&svid)?;
+        let svid = std::str::from_utf8(svid.as_bytes())?;
         let body = self.form(svid);
         tokio::time::timeout(TIMEOUT, self.post(&body))
             .await
@@ -455,7 +457,7 @@ impl TokenExchange {
 }
 
 impl EgressCredentialSource for TokenExchange {
-    fn current(&self) -> Result<Zeroizing<Vec<u8>>, CredentialError> {
+    fn current(&self) -> Result<SecretBytes, CredentialError> {
         self.held.current()
     }
 
@@ -508,7 +510,7 @@ pub fn spawn_token_refresh(exchange: Arc<TokenExchange>) -> anyhow::Result<Token
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = Some(issued.token_type);
                     exchange.held.renew(
-                        Zeroizing::new(issued.access_token.as_bytes().to_vec()),
+                        SecretBytes::new(issued.access_token.as_bytes()),
                         issued.lifetime,
                     );
                     refresh_after(issued.lifetime)
