@@ -1975,3 +1975,20 @@ async fn lease_updates_cannot_bypass_the_renewal_floor() {
     assert_eq!(issuer.jwt_calls.load(Ordering::SeqCst), 1);
     credentials.release_all();
 }
+
+#[test]
+fn lease_ttl_allows_bounded_clock_skew_without_extending_expiry() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    for ahead in [Duration::ZERO, Duration::from_secs(1), LEASE_CLOCK_SKEW] {
+        let expires = now + MAX_LEASE_TTL + ahead;
+        let lease = SchedulingLease::new(b"lease".to_vec(), expires);
+        assert!(validate_lease_expiry(&lease, now).is_ok());
+        assert_eq!(lease.expires_at(), expires);
+        assert!(!lease.is_current(expires));
+    }
+    let too_far = SchedulingLease::new(
+        b"future".to_vec(),
+        now + MAX_LEASE_TTL + LEASE_CLOCK_SKEW + Duration::from_secs(1),
+    );
+    assert!(validate_lease_expiry(&too_far, now).is_err());
+}

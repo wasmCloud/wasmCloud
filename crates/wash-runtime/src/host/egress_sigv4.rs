@@ -12,6 +12,9 @@
 //! (presigned) signing, which would let the host mint URLs anyone can use.
 //! Only S3 SDKs send that header, which is why other services are refused:
 //! signing them would mean buffering the body to hash it.
+//!
+//! Zeroizing temporary buffers is best effort: it does not erase copies left
+//! by allocation growth or the security token retained in the request headers.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};

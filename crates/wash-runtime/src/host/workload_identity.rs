@@ -42,10 +42,14 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 const ISSUE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Renewal never comes sooner than this after an issuance, nor later than
-/// half of [`MAX_LIFETIME`], whatever lifetime the issuer claims.
+/// half of [`MAX_LIFETIME`], whatever lifetime the issuer claims. Credentials
+/// living at most this long may expire before renewal; issuers need a margin
+/// above this floor to maintain uninterrupted identity.
 const MIN_RENEWAL: Duration = Duration::from_secs(30);
 const MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_LEASE_TTL: Duration = Duration::from_secs(60 * 60);
+/// Validation allowance only: this never extends the lease's actual expiry.
+const LEASE_CLOCK_SKEW: Duration = Duration::from_secs(60);
 const MAX_JWT_AUDIENCES: usize = 16;
 
 /// Longest a connection to a SPIFFE-verified server is reused, so a peer
@@ -55,6 +59,8 @@ pub const SPIFFE_CONNECTION_REUSE: Duration = Duration::from_secs(5 * 60);
 
 /// Proof from the control plane that this host may run a workload, presented
 /// to the issuer with every request. Opaque to the host apart from its expiry.
+/// The held token is zeroized on drop; earlier transport and protobuf copies
+/// are outside this type's control.
 pub struct SchedulingLease {
     token: Zeroizing<Vec<u8>>,
     expires_at: SystemTime,
@@ -654,6 +660,8 @@ impl WorkloadCredentials {
 
     /// Verify issued X.509-SVIDs against this trust domain and CA bundle.
     /// Configure before cloning the store. Issuance fails closed without it.
+    /// Trust is fixed for the store's lifetime; rotating this bundle requires
+    /// a new store and host restart. Preload overlapping CAs before a rollover.
     pub fn with_x509_trust(
         mut self,
         trust_domain: &str,
@@ -840,7 +848,7 @@ impl WorkloadCredentials {
     /// cannot shorten or roll back the current one. Refused too unless
     /// `identity_ref` is the one the workload was bound with, so a renewal
     /// meant for another identity under the same id is never installed.
-    /// Expiry must be within one hour of the host's current time.
+    /// Expiry must be within one hour plus 60 seconds of host clock skew.
     pub fn renew_lease(
         &self,
         workload_id: &str,
@@ -1241,8 +1249,9 @@ use renewal::{jwt_claims, renew_in};
 
 fn validate_lease_expiry(lease: &SchedulingLease, now: SystemTime) -> anyhow::Result<()> {
     anyhow::ensure!(
-        lease.expires_at.duration_since(now).unwrap_or_default() <= MAX_LEASE_TTL,
-        "the scheduling lease exceeds the maximum TTL of {MAX_LEASE_TTL:?}"
+        lease.expires_at.duration_since(now).unwrap_or_default()
+            <= MAX_LEASE_TTL + LEASE_CLOCK_SKEW,
+        "the scheduling lease exceeds the maximum TTL of {MAX_LEASE_TTL:?} plus {LEASE_CLOCK_SKEW:?} clock skew"
     );
     Ok(())
 }

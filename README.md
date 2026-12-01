@@ -212,9 +212,11 @@ A failed serving certificate or key reload logs a warning and keeps the running 
 **To revoke a client CA, replace the bundle with one that excludes that CA.**
 Deleting the CA file, or replacing it with one that holds no certificates, rejects every client once two reloads in a row see it, until a bundle with certificates loads.
 A malformed CA file is logged as an error and leaves the previous CA trusted until a valid replacement loads or the host stops.
-CA changes apply independently of serving certificate and key reloads.
+Client CA and serving certificate/key reloads are independent; each keeps its last valid configuration on failure.
 An unreadable key or invalid replacement certificate chain does not block CA revocation.
-CA changes close existing connections, including HTTP/1.1 keep-alive connections and HTTP/2 streams.
+A malformed or unreadable CA bundle does not block serving certificate rotation.
+Removing a trust anchor immediately closes existing connections, including in-flight HTTP/1.1 requests and HTTP/2 streams.
+Adding trust anchors, reordering a bundle, or refreshing the same anchors preserves existing connections.
 Serving certificate rotation alone affects new connections.
 At startup, a missing or empty CA file stops the host.
 
