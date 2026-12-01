@@ -281,17 +281,40 @@ pub trait IdentityIssuer: Send + Sync + 'static {
     ) -> Result<JwtSvid, IssuerError>;
 }
 
-/// A JWT-SVID the host renews, usable as a bearer egress credential.
-#[derive(Default)]
+/// When the workload's scheduling lease expires, shared by its entry and
+/// every credential source it hands out, so each stops at the same time.
+type LeaseExpiry = Arc<Mutex<SystemTime>>;
+
+fn read_expiry(expiry: &LeaseExpiry) -> SystemTime {
+    *expiry.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A JWT-SVID the host renews, usable as a bearer egress credential while
+/// both it and the scheduling lease are current.
 struct JwtSvidSource {
     current: ArcSwapOption<(SecretBytes, SystemTime)>,
     revoked: tokio_util::sync::CancellationToken,
+    lease_expiry: LeaseExpiry,
+}
+
+impl JwtSvidSource {
+    fn new(lease_expiry: LeaseExpiry) -> Self {
+        Self {
+            current: ArcSwapOption::empty(),
+            revoked: tokio_util::sync::CancellationToken::new(),
+            lease_expiry,
+        }
+    }
 }
 
 impl EgressCredentialSource for JwtSvidSource {
     fn current(&self) -> Result<SecretBytes, CredentialError> {
+        let now = SystemTime::now();
+        if read_expiry(&self.lease_expiry) <= now {
+            return Err(CredentialError::Unavailable);
+        }
         match self.current.load().as_deref() {
-            Some((token, expires)) if *expires > SystemTime::now() => Ok(token.clone()),
+            Some((token, expires)) if *expires > now => Ok(token.clone()),
             _ => Err(CredentialError::Unavailable),
         }
     }
@@ -427,6 +450,8 @@ struct Entry {
     /// `Some` once admitted: one task per credential.
     renewal: Mutex<Option<Vec<tokio::task::JoinHandle<()>>>>,
     lease_changed: Arc<tokio::sync::Notify>,
+    /// The scheduling lease's expiry, kept in step with `grant`.
+    lease_expiry: LeaseExpiry,
 }
 
 impl Entry {
@@ -453,11 +478,7 @@ impl Entry {
     }
 
     fn lease_expires_at(&self) -> SystemTime {
-        self.grant
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .scheduling_lease
-            .expires_at
+        read_expiry(&self.lease_expiry)
     }
 
     fn admitted(&self) -> bool {
@@ -626,10 +647,14 @@ impl WorkloadCredentials {
             );
         }
         let svid = RotatingClientIdentity::empty();
+        let lease_expiry: LeaseExpiry = Arc::new(Mutex::new(grant.scheduling_lease.expires_at));
         let jwts = grant
             .jwt_audiences
             .iter()
-            .map(|audience| (audience.clone(), Arc::default()))
+            .map(|audience| {
+                let source = JwtSvidSource::new(Arc::clone(&lease_expiry));
+                (audience.clone(), Arc::new(source))
+            })
             .collect();
         entries.insert(
             workload_id.to_string(),
@@ -643,6 +668,7 @@ impl WorkloadCredentials {
                 released: Mutex::new(false),
                 renewal: Mutex::new(None),
                 lease_changed: Arc::default(),
+                lease_expiry,
             }),
         );
         Ok(())
@@ -698,6 +724,7 @@ impl WorkloadCredentials {
                 lease.expires_at >= grant.scheduling_lease.expires_at,
                 "the scheduling lease expires before the one it would replace"
             );
+            *entry.lease_expiry.lock().unwrap_or_else(|e| e.into_inner()) = lease.expires_at;
             grant.scheduling_lease = lease;
             entry.lease_changed.notify_waiters();
             Ok(())
