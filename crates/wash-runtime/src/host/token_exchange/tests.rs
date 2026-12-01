@@ -561,3 +561,24 @@ fn configuration_refuses_what_the_rfcs_forbid() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn exchange_errors_report_the_status_without_echoing_unrecognized_codes() {
+    let (uri, _) = endpoint(|_, _| {
+        (
+            http::StatusCode::BAD_REQUEST,
+            Vec::new(),
+            serde_json::json!({"error": "custom-response-text"}),
+        )
+    })
+    .await;
+    let error = exchange(Grant::TokenExchange, uri)
+        .exchange()
+        .await
+        .err()
+        .expect("the exchange was refused");
+    let detail = error.to_string();
+    assert!(detail.contains("400"));
+    assert!(detail.contains("unrecognized OAuth error"));
+    assert!(!detail.contains("custom-response-text"));
+}

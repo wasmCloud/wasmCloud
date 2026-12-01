@@ -235,8 +235,7 @@ impl ClientBinding {
         value.set_sensitive(true);
         let headers = request.headers_mut();
         headers.insert(name, value);
-        if let Some(mut proof) = proof {
-            proof.set_sensitive(true);
+        if let Some(proof) = proof {
             headers.insert(DPOP, proof);
         }
         request.extensions_mut().insert(CarriesSecret);
