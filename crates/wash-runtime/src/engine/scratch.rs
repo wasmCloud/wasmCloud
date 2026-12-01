@@ -25,9 +25,89 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Context as _;
+use etcetera::BaseStrategy as _;
 
 const LOCK_FILE: &str = ".lock";
 const HOST_DIR_PREFIX: &str = "host-";
+
+/// A stable root for this user, so a restarted host can reclaim old scratch.
+pub(super) fn default_root() -> anyhow::Result<PathBuf> {
+    Ok(etcetera::choose_base_strategy()
+        .context("failed to locate the user cache directory for scratch")?
+        .cache_dir()
+        .join("wasmcloud")
+        .join("scratch"))
+}
+
+/// Create private directories without changing the permissions of existing ones.
+fn prepare_root(root: &Path) -> anyhow::Result<PathBuf> {
+    // Trailing separators or `.` would make symlink_metadata follow the root.
+    let root = root.components().collect::<PathBuf>();
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&root)
+        .with_context(|| format!("failed to create scratch root {}", root.display()))?;
+    anyhow::ensure!(
+        std::fs::symlink_metadata(&root)
+            .with_context(|| format!("failed to inspect scratch root {}", root.display()))?
+            .is_dir(),
+        "scratch root {} must be a directory, not a symlink",
+        root.display()
+    );
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("failed to resolve scratch root {}", root.display()))?;
+    #[cfg(unix)]
+    validate_root(&root)?;
+    // On Windows, directory access is governed by the user's inherited ACLs.
+    Ok(root)
+}
+
+/// An existing root must belong to this user and keep other users out.
+#[cfg(unix)]
+fn validate_root(root: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = std::fs::metadata(root)
+        .with_context(|| format!("failed to inspect scratch root {}", root.display()))?;
+    let uid = rustix::process::geteuid().as_raw();
+    let owner = metadata.uid();
+    anyhow::ensure!(
+        owner == uid,
+        "scratch root {} is owned by uid {owner}, expected {uid}",
+        root.display()
+    );
+    anyhow::ensure!(
+        metadata.mode() & 0o077 == 0,
+        "scratch root {} must have private permissions (0700)",
+        root.display()
+    );
+    Ok(())
+}
+
+/// `tempfile` directories otherwise inherit the process umask.
+fn private_tempdir(prefix: &str, parent: &Path) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(parent)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(super) fn test_root() -> std::io::Result<tempfile::TempDir> {
+    private_tempdir("scratch-test-", &std::env::temp_dir())
+}
 
 /// This host's directory under the scratch root, held for the host's lifetime.
 #[derive(Debug)]
@@ -40,12 +120,9 @@ pub(crate) struct ScratchRoot {
 impl ScratchRoot {
     /// Claim a directory under `root`, after sweeping what crashed hosts left.
     pub(crate) fn open(root: &Path) -> anyhow::Result<Arc<Self>> {
-        std::fs::create_dir_all(root)
-            .with_context(|| format!("failed to create scratch root {}", root.display()))?;
-        sweep(root);
-        let dir = tempfile::Builder::new()
-            .prefix(HOST_DIR_PREFIX)
-            .tempdir_in(root)
+        let root = prepare_root(root)?;
+        sweep(&root);
+        let dir = private_tempdir(HOST_DIR_PREFIX, &root)
             .with_context(|| format!("failed to create a host directory in {}", root.display()))?
             .keep();
         let lock = tempfile::Builder::new()
@@ -63,9 +140,7 @@ impl ScratchRoot {
 
     /// A new directory for one workload's `emptyDir` volumes.
     pub(crate) fn workload_dir(self: &Arc<Self>) -> anyhow::Result<Arc<ScratchDir>> {
-        let path = tempfile::Builder::new()
-            .prefix("workload-")
-            .tempdir_in(&self.dir)
+        let path = private_tempdir("workload-", &self.dir)
             .with_context(|| format!("failed to create scratch in {}", self.dir.display()))?
             .keep();
         Ok(Arc::new(ScratchDir {
@@ -227,8 +302,101 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_default_root_is_in_the_user_cache() -> anyhow::Result<()> {
+        let cache = etcetera::choose_base_strategy()?.cache_dir();
+        assert_eq!(default_root()?, cache.join("wasmcloud/scratch"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_root_and_its_directories_are_private() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let parent = test_root()?;
+        let root = parent.path().join("new/scratch");
+        let scratch = ScratchRoot::open(&root)?;
+        let workload = scratch.workload_dir()?;
+        for path in [
+            parent.path().join("new"),
+            root,
+            scratch.dir.clone(),
+            workload.path().to_path_buf(),
+        ] {
+            let metadata = std::fs::metadata(path)?;
+            assert_eq!(metadata.uid(), rustix::process::geteuid().as_raw());
+            assert_eq!(metadata.mode() & 0o077, 0);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_setgid_volume_parent_keeps_scratch_private() -> anyhow::Result<()> {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let volume = test_root()?;
+        std::fs::set_permissions(volume.path(), std::fs::Permissions::from_mode(0o2777))?;
+        let root = volume.path().join("private/scratch");
+        let scratch = ScratchRoot::open(&root)?;
+        let workload = scratch.workload_dir()?;
+        let gid = std::fs::metadata(volume.path())?.gid();
+        for path in [root, scratch.dir.clone(), workload.path().to_path_buf()] {
+            let metadata = std::fs::metadata(path)?;
+            assert_eq!(metadata.gid(), gid);
+            assert_eq!(metadata.mode() & 0o077, 0);
+        }
+        assert_eq!(std::fs::metadata(volume.path())?.mode() & 0o7777, 0o2777);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_roots_are_refused_before_sweeping() -> anyhow::Result<()> {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let parent = test_root()?;
+        let root = parent.path().join("scratch");
+        let crashed = root.join("host-crashed");
+        std::fs::create_dir_all(&crashed)?;
+        File::create(crashed.join(LOCK_FILE))?;
+        let data = crashed.join("data");
+        std::fs::write(&data, b"keep")?;
+
+        for mode in [0o755, 0o770, 0o777] {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode))?;
+            assert!(ScratchRoot::open(&root).is_err());
+            assert_eq!(std::fs::metadata(&root)?.permissions().mode() & 0o777, mode);
+            assert_eq!(std::fs::read(&data)?, b"keep");
+        }
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        let link = parent.path().join("link");
+        symlink(&root, &link)?;
+        for path in [link.join("."), link.join(""), link] {
+            assert!(ScratchRoot::open(&path).is_err());
+            assert!(data.exists());
+        }
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_owned_by_another_user_is_refused() -> anyhow::Result<()> {
+        if rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let error = validate_root(Path::new("/"))
+            .err()
+            .context("a foreign-owned root was accepted")?;
+        assert!(error.to_string().contains("owned by uid 0"));
+        Ok(())
+    }
+
+    #[test]
     fn a_workload_dir_is_gone_once_released_or_dropped() {
-        let root = tempfile::tempdir().unwrap();
+        let root = test_root().unwrap();
         let scratch = ScratchRoot::open(root.path()).unwrap();
 
         let released = scratch.workload_dir().unwrap();
@@ -247,7 +415,7 @@ mod tests {
     /// second removal, such as a teardown retry, nor a later drop removes it again.
     #[test]
     fn a_removed_dir_never_deletes_what_later_takes_its_name() {
-        let root = tempfile::tempdir().unwrap();
+        let root = test_root().unwrap();
         let scratch = ScratchRoot::open(root.path()).unwrap();
         let released = scratch.workload_dir().unwrap();
         let stale = Arc::clone(&released);
@@ -273,7 +441,7 @@ mod tests {
     #[test]
     fn a_failed_removal_is_tried_again() {
         use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap();
+        let root = test_root().unwrap();
         let scratch = ScratchRoot::open(root.path()).unwrap();
         let dir = scratch.workload_dir().unwrap();
         let path = dir.path().to_path_buf();
@@ -293,7 +461,7 @@ mod tests {
 
     #[test]
     fn a_clean_shutdown_leaves_nothing() {
-        let root = tempfile::tempdir().unwrap();
+        let root = test_root().unwrap();
         let scratch = ScratchRoot::open(root.path()).unwrap();
         let workload = scratch.workload_dir().unwrap();
         drop(scratch);
@@ -305,7 +473,7 @@ mod tests {
     /// its lock is free, so the next host removes it. A live host's is kept.
     #[test]
     fn the_sweep_removes_only_dead_hosts() {
-        let root = tempfile::tempdir().unwrap();
+        let root = test_root().unwrap();
         let live = ScratchRoot::open(root.path()).unwrap();
         let live_workload = live.workload_dir().unwrap();
 
@@ -327,7 +495,7 @@ mod tests {
     /// directory and locking it, and an unrelated directory is not ours.
     #[test]
     fn the_sweep_keeps_what_it_cannot_prove_dead() {
-        let root = tempfile::tempdir().unwrap();
+        let root = test_root().unwrap();
         let unlocked = root.path().join("host-starting");
         std::fs::create_dir_all(&unlocked).unwrap();
         let foreign = root.path().join("not-a-host");
@@ -343,7 +511,7 @@ mod tests {
     #[test]
     fn hosts_starting_together_never_sweep_each_other() {
         const HOSTS: usize = 8;
-        let root = tempfile::tempdir().unwrap();
+        let root = test_root().unwrap();
         let barrier = std::sync::Barrier::new(HOSTS);
         let failures = std::sync::Mutex::new(Vec::new());
         // A failure is recorded, never panicked on: every thread must keep
@@ -377,7 +545,7 @@ mod tests {
     #[test]
     fn an_unreadable_root_sweeps_nothing() {
         use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap();
+        let root = test_root().unwrap();
         let crashed = root.path().join("host-crashed");
         std::fs::create_dir_all(&crashed).unwrap();
         File::create(crashed.join(LOCK_FILE)).unwrap();

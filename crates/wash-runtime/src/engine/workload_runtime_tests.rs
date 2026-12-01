@@ -473,7 +473,7 @@ async fn every_failed_plugin_callback_releases_component_and_service_bindings() 
 /// plugin still holds the workload.
 #[tokio::test]
 async fn release_removes_scratch_while_the_workload_is_held() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::scratch::test_root()?;
     let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
     let dir = scratch.path().to_path_buf();
     let resources = WorkloadResources::default();
@@ -503,7 +503,7 @@ async fn release_removes_scratch_while_the_workload_is_held() -> anyhow::Result<
 #[tokio::test]
 async fn release_removes_scratch_after_unbinding_even_on_failure() -> anyhow::Result<()> {
     for fail in [false, true] {
-        let tmp = tempfile::tempdir()?;
+        let tmp = crate::engine::scratch::test_root()?;
         let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
         let dir = scratch.path().to_path_buf();
         let events = Arc::default();
@@ -545,7 +545,7 @@ async fn release_removes_scratch_after_unbinding_even_on_failure() -> anyhow::Re
 /// that, the kept copy reads as released and its scratch is gone.
 #[tokio::test]
 async fn failed_resolve_releases_the_workload_a_plugin_kept() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::scratch::test_root()?;
     let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
     let dir = scratch.path().to_path_buf();
     let events = Arc::default();
@@ -634,7 +634,7 @@ async fn concurrent_cleanup_retries_only_the_failed_plugin_in_reverse_bind_order
 /// among it: the retry removes the scratch while a clone of the workload is held.
 #[tokio::test]
 async fn cancelled_cleanup_retains_the_unfinished_binding_and_scratch() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::scratch::test_root()?;
     let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
     let dir = scratch.path().to_path_buf();
     let events = Arc::default();
@@ -710,7 +710,7 @@ pub(crate) async fn gone(dir: &std::path::Path) -> bool {
 #[tokio::test]
 async fn a_stop_removes_scratch_off_the_worker_and_a_cancelled_removal_finishes()
 -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::scratch::test_root()?;
     let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
     let dir = scratch.path().to_path_buf();
     let (_held, resources) = journaled_workload(&[], Some(Arc::clone(&scratch))).await?;
@@ -742,7 +742,7 @@ async fn a_stop_removes_scratch_off_the_worker_and_a_cancelled_removal_finishes(
 /// pool, which holds the host directory until the removal finishes.
 #[tokio::test]
 async fn dropping_the_last_handle_removes_scratch_off_the_worker() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::scratch::test_root()?;
     let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
     let dir = scratch.path().to_path_buf();
     let host = dir.parent().expect("the host directory").to_path_buf();
@@ -768,7 +768,7 @@ async fn dropping_the_last_handle_removes_scratch_off_the_worker() -> anyhow::Re
 #[tokio::test]
 async fn a_failed_scratch_removal_stays_pending_for_the_retry() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::scratch::test_root()?;
     let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
     let dir = scratch.path().to_path_buf();
     std::fs::create_dir(dir.join("sub"))?;
@@ -879,7 +879,7 @@ impl HostPlugin for HoldsScratchOpen {
 #[tokio::test]
 async fn a_stop_removes_scratch_its_own_handles_held_open() -> anyhow::Result<()> {
     use crate::host::HostApi as _;
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::scratch::test_root()?;
     let plugin = Arc::new(HoldsScratchOpen::default());
     let host = crate::host::HostBuilder::new()
         .with_engine(
@@ -941,7 +941,7 @@ async fn a_stop_removes_scratch_its_own_handles_held_open() -> anyhow::Result<()
 #[tokio::test]
 async fn a_rollback_removes_scratch_off_the_worker_and_a_cancelled_removal_finishes()
 -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::scratch::test_root()?;
     let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
     let dir = scratch.path().to_path_buf();
     let events = Arc::default();
@@ -1561,7 +1561,7 @@ async fn http_registration_uses_manifest_order_and_failed_registration_rolls_bac
 /// serves requests from it; the retried stop removes it once the route is gone.
 #[tokio::test]
 async fn a_failed_http_unbind_keeps_the_scratch_for_the_retry() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::engine::scratch::test_root()?;
     let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
     let dir = scratch.path().to_path_buf();
     let recording = Arc::new(RecordingHttp::default());

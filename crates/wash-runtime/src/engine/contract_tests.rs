@@ -169,7 +169,7 @@ async fn a_host_path_naming_a_file_is_refused_before_the_policy() {
 
 #[tokio::test]
 async fn a_start_that_fails_after_scratch_was_created_removes_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = super::scratch::test_root().unwrap();
     let engine = Engine::builder()
         .with_pooling_allocator(false)
         .with_scratch_root(dir.path())
@@ -201,7 +201,7 @@ async fn a_start_that_fails_after_scratch_was_created_removes_it() {
 
 #[tokio::test]
 async fn a_start_whose_service_is_refused_after_compiling_removes_its_scratch() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = super::scratch::test_root().unwrap();
     let engine = Engine::builder()
         .with_pooling_allocator(false)
         .with_scratch_root(dir.path())
@@ -232,7 +232,7 @@ async fn a_start_whose_service_is_refused_after_compiling_removes_its_scratch() 
 
 #[tokio::test]
 async fn a_volume_that_fails_after_scratch_was_created_removes_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = super::scratch::test_root().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
     let engine = Engine::builder()
         .with_pooling_allocator(false)
@@ -358,7 +358,7 @@ async fn a_component_mounts_known_volumes_and_skips_unknown_ones() {
 /// Through the start of a workload, where a bad mount path must fail.
 #[tokio::test]
 async fn a_workload_with_a_relative_mount_path_is_refused_at_start() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = super::scratch::test_root().unwrap();
     let engine = Engine::builder()
         .with_pooling_allocator(false)
         .with_scratch_root(dir.path())
