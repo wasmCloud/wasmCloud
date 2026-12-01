@@ -9,8 +9,8 @@ use std::time::Duration;
 use anyhow::{Context as _, bail, ensure};
 use tracing::warn;
 use wash_runtime::host::egress_credential::{
-    CredentialError, EgressCredentialSource, EgressSecret, MIN_SECRET_LEN, SecretForm, SecretRoute,
-    mint_placeholder,
+    CredentialError, EgressCredentialSource, EgressSecret, MIN_SECRET_LEN, SecretBytes, SecretForm,
+    SecretRoute, mint_placeholder,
 };
 use zeroize::Zeroizing;
 
@@ -30,15 +30,15 @@ pub(super) struct Minted {
 }
 
 /// The value is read once, when the session starts.
-struct Captured(Zeroizing<Vec<u8>>);
+struct Captured(SecretBytes);
 
 impl EgressCredentialSource for Captured {
-    fn current(&self) -> Result<Zeroizing<Vec<u8>>, CredentialError> {
+    fn current(&self) -> Result<SecretBytes, CredentialError> {
         Ok(self.0.clone())
     }
 }
 
-fn captured(value: Zeroizing<Vec<u8>>) -> anyhow::Result<Captured> {
+fn captured(value: SecretBytes) -> anyhow::Result<Captured> {
     ensure!(
         value.len() >= MIN_SECRET_LEN,
         "the value is shorter than {MIN_SECRET_LEN} bytes"
@@ -46,7 +46,7 @@ fn captured(value: Zeroizing<Vec<u8>>) -> anyhow::Result<Captured> {
     Ok(Captured(value))
 }
 
-type Latest = RwLock<Result<Zeroizing<Vec<u8>>, CredentialError>>;
+type Latest = RwLock<Result<SecretBytes, CredentialError>>;
 
 /// Read when the session starts, then refreshed in the background, so a
 /// developer can rotate the value in place without a request ever waiting on
@@ -83,13 +83,13 @@ impl FromFile {
 }
 
 impl EgressCredentialSource for FromFile {
-    fn current(&self) -> Result<Zeroizing<Vec<u8>>, CredentialError> {
+    fn current(&self) -> Result<SecretBytes, CredentialError> {
         self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
 /// The file's value, without trailing whitespace. Errors never show it.
-fn read_value(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+fn read_value(path: &Path) -> anyhow::Result<SecretBytes> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("could not read `{}`", path.display()))?;
     let mut value = Zeroizing::new(Vec::new());
@@ -101,7 +101,7 @@ fn read_value(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
         "`{}` is larger than {MAX_FILE_LEN} bytes",
         path.display()
     );
-    let value = Zeroizing::new(value.trim_ascii_end().to_vec());
+    let value = SecretBytes::new(value.trim_ascii_end());
     ensure!(
         value.len() >= MIN_SECRET_LEN,
         "`{}` holds a value shorter than {MIN_SECRET_LEN} bytes",
@@ -171,7 +171,7 @@ fn secret(entry: &DevSecret, project_dir: &Path) -> anyhow::Result<EgressSecret>
         (Some(var), None) => {
             let value = std::env::var_os(var)
                 .with_context(|| format!("`{var}` is not set in this shell"))?;
-            Arc::new(captured(Zeroizing::new(value.into_encoded_bytes()))?)
+            Arc::new(captured(SecretBytes::new(value.into_encoded_bytes()))?)
         }
         (None, Some(path)) => {
             let path = project_dir.join(path);
@@ -383,8 +383,8 @@ mod tests {
 
     #[test]
     fn a_short_value_is_refused_when_the_session_starts() {
-        assert!(captured(Zeroizing::new(b"short".to_vec())).is_err());
-        assert!(captured(Zeroizing::new(vec![b'x'; MIN_SECRET_LEN])).is_ok());
+        assert!(captured(SecretBytes::new(b"short".to_vec())).is_err());
+        assert!(captured(SecretBytes::new(vec![b'x'; MIN_SECRET_LEN])).is_ok());
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("short"), "short\n").unwrap();
@@ -418,14 +418,19 @@ mod tests {
         std::fs::write(&path, "one-0123456789abcdef\n").unwrap();
         let source = FromFile::watch(path.clone(), Duration::from_millis(10)).unwrap();
         assert_eq!(
-            source.current().unwrap().as_slice(),
+            source.current().unwrap().as_bytes(),
             b"one-0123456789abcdef"
         );
 
         let eventually = |want: Result<&[u8], CredentialError>| {
             for _ in 0..500 {
                 let got = source.current();
-                if got.as_ref().map(|v| v.as_slice()).map_err(Clone::clone) == want {
+                if got
+                    .as_ref()
+                    .map(SecretBytes::as_bytes)
+                    .map_err(Clone::clone)
+                    == want
+                {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
