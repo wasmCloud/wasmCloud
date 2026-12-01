@@ -65,3 +65,11 @@ for (const [scratchRoot, mountPath] of [
     }), /hostGroup default: `scratchRoot` .* equals volumeMounts mountPath .*choose a private child directory/);
   });
 }
+
+for (const scratchRoot of ['/tmp', '/tmp/.', '/oci-cache', '/oci-cache/']) {
+  it(`refuses scratchRoot ${scratchRoot} at a built-in writable volume mount root`, () => {
+    assert.throws(() => render({
+      hostGroups: [{ name: 'default', scratchRoot }],
+    }), /hostGroup default: `scratchRoot` .* equals volumeMounts mountPath .*choose a private child directory/);
+  });
+}

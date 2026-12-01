@@ -266,7 +266,8 @@ at a volume mount root, and, when any plugin has volumes, one that overlaps them
 {{- $scratch := clean (toString .scratchRoot) }}
 {{- /* Kubernetes may grant group access at mount roots. Scratch needs a
        private child directory whose permissions survive remounts. */}}
-{{- range .volumeMounts }}
+{{- $mounts := concat (list (dict "mountPath" "/tmp") (dict "mountPath" "/oci-cache")) (default list .volumeMounts) }}
+{{- range $mounts }}
 {{- if eq $scratch (clean (toString .mountPath)) }}
 {{- fail (printf "hostGroup %s: `scratchRoot` %s equals volumeMounts mountPath %s; choose a private child directory under the mounted volume" $group.name $scratch .mountPath) }}
 {{- end }}
