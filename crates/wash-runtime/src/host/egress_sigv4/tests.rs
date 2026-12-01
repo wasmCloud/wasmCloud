@@ -590,6 +590,7 @@ fn access_change_headers_are_refused_unless_granted() {
         ("x-amz-tagging", "public=true"),
         ("x-amz-bypass-governance-retention", "true"),
         ("x-amz-object-lock-mode", "COMPLIANCE"),
+        ("x-amz-rename-source", "/bucket/payroll/q3.csv"),
     ] {
         let mut req = request(URI, PLACEHOLDER, Some(EMPTY_SHA256));
         req.headers_mut().insert(
@@ -627,6 +628,10 @@ fn access_changes_in_the_query_are_refused_unless_granted() {
         "x-amz-acl=public-read",
         "X-Amz-Copy-Source=%2Fother-bucket%2Fsecret.csv",
         "%61cl",
+        "renameObject",
+        "abac",
+        "requestPayment",
+        "uploads;acl",
     ] {
         let uri = format!("{URI}?{query}");
         let mut req = request(&uri, PLACEHOLDER, Some(EMPTY_SHA256));
