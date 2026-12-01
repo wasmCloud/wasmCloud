@@ -98,7 +98,7 @@ impl CliCommand for DevCommand {
         let ingress_tls = dev_config.ingress_tls()?;
 
         // Before opening listeners or running the build.
-        let dev_secrets = secrets::mint(&dev_config.secrets, project_dir)?;
+        let dev_secrets = Arc::new(secrets::mint(&dev_config.secrets, project_dir)?);
         secrets::ensure_not_mounted(&dev_config.secrets, &dev_config.volumes, project_dir)?;
 
         // Shared by every image source a dev session can name: the dev
@@ -472,9 +472,34 @@ impl CliCommand for DevCommand {
         let wasm_bytes = tokio::fs::read(&build_result.component_path)
             .await
             .context("failed to read component file")?;
-        // After the build, which may write a `file:` source these read.
-        let (resolved_workload, sidecars) =
-            resolve_environments(&config, &dev_config, project_dir, &dev_secrets)?;
+        // After the build, which may write a `file:` source these read. Off the
+        // runtime: a `file:` may be a named pipe that blocks until its writer
+        // appears, and the host is already serving.
+        let (resolved_workload, resolved_sidecars) = {
+            let config = config.clone();
+            let dev_config = dev_config.clone();
+            let project_dir = project_dir.to_path_buf();
+            let dev_secrets = Arc::clone(&dev_secrets);
+            tokio::task::spawn_blocking(move || {
+                let (workload, sidecars) =
+                    resolve_environments(&config, &dev_config, &project_dir, &dev_secrets)?;
+                anyhow::Ok((
+                    workload,
+                    sidecars
+                        .into_iter()
+                        .map(|(_, resolved)| resolved)
+                        .collect::<Vec<_>>(),
+                ))
+            })
+            .await
+            .context("failed to resolve the dev environments")??
+        };
+        // `resolve_sidecars` keeps `dev.components` order.
+        let sidecars = dev_config
+            .components
+            .iter()
+            .zip(resolved_sidecars)
+            .collect();
         if resolved_workload
             .allowed_hosts
             .contains(&wash_runtime::host::allowed_hosts::AllowedHost::Any)

@@ -677,6 +677,13 @@ fn open_secret_file_or_pipe(path: &Path, project_dir: &Path) -> Result<(File, Pa
 
 fn open_contained(path: &Path, project_dir: &Path, pipe: bool) -> Result<(File, PathBuf)> {
     let canonical = resolve_contained_path(path, project_dir)?;
+    #[cfg(unix)]
+    if pipe
+        && std::fs::metadata(&canonical)
+            .is_ok_and(|meta| std::os::unix::fs::FileTypeExt::is_fifo(&meta.file_type()))
+    {
+        tracing::info!(path = %canonical.display(), "waiting for a writer on secret file pipe");
+    }
     let file = open_nofollow(&canonical, !pipe)
         .with_context(|| format!("could not open `{}`", canonical.display()))?;
     let kind = file.metadata()?.file_type();
@@ -692,6 +699,18 @@ fn open_contained(path: &Path, project_dir: &Path, pipe: bool) -> Result<(File, 
     check_secret_file_perms(&file, &canonical)?;
     Ok((file, canonical))
 }
+
+/// Whether `cap_primitives` opens directories with `O_PATH`, which needs no
+/// read access. Mirrors its `target_o_path`.
+#[cfg(unix)]
+const HAS_O_PATH: bool = cfg!(any(
+    target_os = "android",
+    target_os = "emscripten",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "linux",
+    target_os = "redox",
+));
 
 /// Open `canonical` without following links, walking its ancestors by handle.
 #[cfg(unix)]
@@ -713,9 +732,15 @@ fn open_nofollow(canonical: &Path, nonblocking: bool) -> std::io::Result<File> {
             options.custom_flags(flags.bits() as i32);
             cap_primitives::fs::open(&dir, Path::new(name), &options)
         }
-        // Without `O_PATH` (macOS), the walk needs read access to every
-        // ancestor. Fall back to refusing a link at the last component only.
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+        // Without `O_PATH` (macOS and most BSDs), the walk needs read
+        // access to every ancestor. Fall back to refusing a link at the last
+        // component only. Where `O_PATH` exists the walk needs search access
+        // alone, so a refusal there stands.
+        Err(err) if !HAS_O_PATH && err.kind() == std::io::ErrorKind::PermissionDenied => {
+            tracing::debug!(
+                path = %canonical.display(),
+                "an ancestor of the secret file is not readable; checking the last component only"
+            );
             use std::os::unix::fs::OpenOptionsExt as _;
             std::fs::OpenOptions::new()
                 .read(true)
@@ -1250,6 +1275,11 @@ mod tests {
         std::fs::write(&token, "TOKEN=synthetic\n").unwrap();
         std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o100)).unwrap();
+        // Root reads the directory anyway, so the case under test never arises.
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
         let result = open_secret_file(Path::new("locked/token"), dir.path());
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         result.unwrap();
