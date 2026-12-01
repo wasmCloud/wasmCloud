@@ -91,6 +91,8 @@ pub(crate) struct ComponentCtxTemplate {
     store_settings: crate::engine::store_settings::StoreSettings,
     /// The workload deploy's trap hints.
     trap_hints: Arc<crate::engine::trap_remediation::TrapHints>,
+    /// The run's teardown flag.
+    run_released: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "wasi-tls")]
     tls_provider: Option<SharedTlsProvider>,
 }
@@ -110,6 +112,7 @@ impl ComponentCtxTemplate {
             guest_memory: metadata.guest_memory.clone(),
             store_settings: metadata.store_settings,
             trap_hints: metadata.trap_hints.clone(),
+            run_released: metadata.run_released.clone(),
             #[cfg(feature = "wasi-tls")]
             tls_provider: None,
         }
@@ -382,6 +385,7 @@ async fn build_ctx_from_template(
         .with_wasi_ctx(wasi_ctx_builder.build())
         .with_sockets(sockets_ctx)
         .with_allowed_hosts(template.local_resources.allowed_hosts.clone())
+        .with_run_released(Arc::clone(&template.run_released))
         .with_workload_names(
             Arc::clone(&template.workload_namespace),
             Arc::clone(&template.workload_name),
