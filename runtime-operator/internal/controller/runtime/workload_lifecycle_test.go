@@ -454,9 +454,7 @@ func TestWorkloadStatusResponses(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, workload, bus := placedFixture(t)
-			bus.reply = rpcReply(t, &runtimev2.WorkloadStatusResponse{WorkloadStatus: &runtimev2.WorkloadStatus{
-				WorkloadId: fixtureRuntimeID, WorkloadState: tc.state, Message: tc.message,
-			}})
+			bus.reply = statusReply(t, fixtureRuntimeID, tc.state, tc.message)
 			before := workload.DeepCopy()
 			err := r.reconcileSync(t.Context(), workload)
 			if tc.wantError == "" {

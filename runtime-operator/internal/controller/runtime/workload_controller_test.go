@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/encoding/protojson"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -110,7 +111,7 @@ const testWorkloadUID = "workload-uid"
 // A Workload deleted mid-start has a host but no recorded workload id; it must still be stopped.
 func TestFinalizeStopsWorkloadWithoutRecordedPlacement(t *testing.T) {
 	reply, err := protojson.Marshal(&runtimev2.WorkloadStopResponse{
-		WorkloadStatus: &runtimev2.WorkloadStatus{WorkloadId: testWorkloadUID},
+		WorkloadStatus: &runtimev2.WorkloadStatus{WorkloadId: testWorkloadUID, WorkloadState: runtimev2.WorkloadState_WORKLOAD_STATE_STOPPING},
 	})
 	if err != nil {
 		t.Fatalf("marshal stop response: %v", err)
@@ -164,6 +165,7 @@ func newWorkloadClient(t *testing.T, objs ...client.Object) client.WithWatch {
 		WithScheme(newScaleTestScheme(t)).
 		WithObjects(objs...).
 		WithStatusSubresource(&runtimev1alpha1.Workload{}).
+		WithIndex(&corev1.ConfigMap{}, pendingStopHostIndex, pendingStopIndexValue).
 		WithIndex(&runtimev1alpha1.Host{}, hostIDIndex,
 			func(obj client.Object) []string {
 				host, ok := obj.(*runtimev1alpha1.Host)
@@ -177,7 +179,7 @@ func newWorkloadClient(t *testing.T, objs ...client.Object) client.WithWatch {
 
 func placedWorkload() *runtimev1alpha1.Workload {
 	w := &runtimev1alpha1.Workload{
-		ObjectMeta: metav1.ObjectMeta{Name: placedName},
+		ObjectMeta: metav1.ObjectMeta{Name: placedName, UID: testWorkloadUID},
 	}
 	w.Status.HostID = testHeartbeatHostID
 	w.Status.WorkloadID = "workload-id"
@@ -360,7 +362,7 @@ func TestHostSelectionHoldsPinnedHostToEnvironment(t *testing.T) {
 // allowSharedHosts was turned off, is stopped there and selected again.
 func TestHostSelectionEvictsPlacedWorkloadOutsideEnvironment(t *testing.T) {
 	stopped, err := protojson.Marshal(&runtimev2.WorkloadStopResponse{
-		WorkloadStatus: &runtimev2.WorkloadStatus{WorkloadId: testWorkloadUID},
+		WorkloadStatus: &runtimev2.WorkloadStatus{WorkloadId: testWorkloadUID, WorkloadState: runtimev2.WorkloadState_WORKLOAD_STATE_STOPPING},
 	})
 	if err != nil {
 		t.Fatalf("marshal stop response: %v", err)

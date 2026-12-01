@@ -186,9 +186,14 @@ overwrite a replacement Host's status.
 
 ## Scaling and cleanup
 
-Workload cleanup runs in its own controller, so slow stops do not occupy the
-workers that place and monitor live workloads. Both queues yield when a host
-has reached its concurrency limit. A shared per-object guard prevents a start
+Workload starts and cleanup each run in their own controller, so slow pulls and
+stops do not occupy the workers that select hosts and monitor live workloads.
+The live and start pools each have `--workload-concurrency` workers.
+Starts rotate between namespaces, with per-namespace FIFO ordering.
+On shared hosts, admission to each host's start slots also rotates namespaces;
+retries cannot bypass another namespace's queued turn.
+All queues yield when a host has reached its concurrency limit.
+A shared per-object guard prevents a start
 and finalization from overlapping, and placement checks current API state before
 sending Start. Host selection remains a durable status checkpoint before that RPC.
 
@@ -197,7 +202,7 @@ can set the corresponding fields on `EmbeddedOperatorConfig`:
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `--workload-concurrency` | 8 | Live Workload workers |
+| `--workload-concurrency` | 8 | Workers in each of the live and start Workload pools |
 | `--workload-cleanup-concurrency` | 16 | Workload cleanup workers |
 | `--workload-host-concurrency` | 2 | Concurrent reconciliations per host, separately for live passes, starts and cleanup |
 | `--replica-batch-size` | 64 | Creates or deletes per ReplicaSet scaling or cleanup batch |
@@ -214,10 +219,19 @@ children as already selected, so retries do not choose extra victims. Each
 cleanup pass deletes at most one batch: unhealthy-child cleanup waits while
 previous revisions still need more than one batch. Operator-created
 Workloads carry their cleanup finalizer from creation. Failed stops on Ready
-hosts retain the finalizer and back off together. After a failed stop, queued
+hosts retain the finalizer and back off together.
+An explicit stop rejection retains the finalizer regardless of Host readiness.
+After a failed stop, queued
 cleanup on a Host that is missing or not available (failed, or Unknown after
 missed heartbeats) uses the existing unavailable-host cleanup policy without
-repeating the timeout, so those Workloads are dropped without another stop.
+repeating the timeout.
+Before releasing a finalizer after any unconfirmed deletion stop, the operator
+persists a pending-stop ConfigMap in its own namespace.
+If that write fails, deletion retries with the finalizer intact.
+A separate controller replays stops for the original Workload UIDs when the host
+becomes available, removing each record only after a successful stop RPC.
+These records survive operator restarts, Host removal, and tenant namespace deletion.
+Records for hosts that never return remain until an administrator removes them.
 Suppression alone never authorizes that shortcut for a Ready Host. A cancelled
 reconcile or a failed Host lookup does not count as a failed stop.
 

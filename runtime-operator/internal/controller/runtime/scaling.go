@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,9 +34,10 @@ const (
 // delay grows with how many requests wait on the same host, not with how long
 // one request has waited, so newly queued requests do not outrun old ones.
 type busyBackoff struct {
-	mu      sync.Mutex
-	waiting map[string]map[string]waiter
-	hostOf  map[string]string
+	mu            sync.Mutex
+	waiting       map[string]map[string]waiter
+	hostOf        map[string]string
+	lastNamespace map[string]string
 }
 
 type waiter struct {
@@ -75,11 +77,16 @@ func jittered(delay time.Duration) time.Duration {
 	return wait.Jitter(delay, 0.5)
 }
 
-// next removes and returns the longest-waiting request on host, so a released
-// slot goes to it rather than to whichever retry happens to fire first.
+// next selects a request to wake when a slot is released. Start waiters stay
+// registered until admission; the other pools remove their oldest waiter.
 func (b *busyBackoff) next(host string) (string, waiter, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if strings.HasPrefix(host, "start/") {
+		// Starts retain their place until admission, so another retry cannot
+		// take the released slot before the selected namespace wakes up.
+		return b.firstStart(host)
+	}
 	var (
 		oldest string
 		found  waiter
@@ -94,6 +101,52 @@ func (b *busyBackoff) next(host string) (string, waiter, bool) {
 	}
 	b.forget(oldest)
 	return oldest, found, true
+}
+
+// firstStart chooses the next namespace in lexical rotation, then its oldest
+// request. The caller holds mu. Rotation is independent for every shared host.
+func (b *busyBackoff) firstStart(host string) (string, waiter, bool) {
+	last := b.lastNamespace[host]
+	var key string
+	var first waiter
+	for candidate, w := range b.waiting[host] {
+		ns, chosen := w.req.Namespace, first.req.Namespace
+		after, chosenAfter := ns > last, chosen > last
+		if key == "" || (after && !chosenAfter) ||
+			(after == chosenAfter && ns < chosen) ||
+			(ns == chosen && (w.since.Before(first.since) || (w.since.Equal(first.since) && candidate < key))) {
+			key, first = candidate, w
+		}
+	}
+	return key, first, key != ""
+}
+
+func (r *WorkloadReconciler) acquireStart(host, pool, key string, req reconcile.Request) (func(), reconcile.Result, bool) {
+	result := r.busyWaits.retry(pool, key, req, r.hostConcurrency())
+	b := &r.busyWaits
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	first, _, _ := b.firstStart(pool)
+	if first != key {
+		return nil, result, false
+	}
+	release, ok := r.startSlots.acquire(host, r.hostConcurrency())
+	if !ok {
+		return nil, result, false
+	}
+	b.forget(key)
+	if b.lastNamespace == nil {
+		b.lastNamespace = make(map[string]string)
+	}
+	b.lastNamespace[pool] = req.Namespace
+	return func() {
+		release()
+		b.mu.Lock()
+		if len(b.waiting[pool]) == 0 {
+			delete(b.lastNamespace, pool)
+		}
+		b.mu.Unlock()
+	}, reconcile.Result{}, true
 }
 
 // restore puts back a waiter next removed but could not wake, keeping when it
@@ -137,6 +190,7 @@ func (b *busyBackoff) forget(key string) {
 	delete(b.waiting[host], key)
 	if len(b.waiting[host]) == 0 {
 		delete(b.waiting, host)
+		delete(b.lastNamespace, host)
 	}
 }
 
@@ -183,6 +237,8 @@ func (r *WorkloadReconciler) withHostBudget(next reconcile.Reconciler, cleanup b
 		queue := "live/"
 		if cleanup {
 			queue = "cleanup/"
+		} else if ctx.Value(startWorkerKey{}) == true {
+			queue = "start/"
 		}
 		key := queue + req.String()
 		// Read the object before taking its slot: a request this queue would
@@ -196,10 +252,13 @@ func (r *WorkloadReconciler) withHostBudget(next reconcile.Reconciler, cleanup b
 			r.busyWaits.done(key)
 			return reconcile.Result{}, nil
 		}
+		if !cleanup && r.startWake != nil && needsStart(workload) != (ctx.Value(startWorkerKey{}) == true) {
+			r.busyWaits.done(key)
+			return reconcile.Result{}, nil
+		}
 		releaseObject, ok := r.objectSlots.acquire(req.String(), 1)
 		if !ok {
-			// The other queue holds this object only briefly; no backlog to
-			// spread, so a short jittered retry is enough.
+			// There is only one holder and no queue of object waiters to spread.
 			return reconcile.Result{RequeueAfter: jittered(busyRetry)}, nil
 		}
 		defer releaseObject()
@@ -212,25 +271,39 @@ func (r *WorkloadReconciler) withHostBudget(next reconcile.Reconciler, cleanup b
 		switch {
 		case cleanup:
 			slots, pool = &r.cleanupSlots, "cleanup/"+host
-		case !workload.Status.AllTrue(runtimev1alpha1.WorkloadConditionPlacement):
+		case workload.Status.WorkloadID == "" &&
+			(r.startWake == nil || ctx.Value(startWorkerKey{}) == true):
 			// A pass that may send a Start can hold its slot for the whole
 			// start timeout. Starts get their own slots so they cannot keep
 			// Sync polling and eviction for the host's other Workloads waiting.
 			slots, pool = &r.startSlots, "start/"+host
 		}
-		release, ok := slots.acquire(host, r.hostConcurrency())
+		var release func()
+		var retry reconcile.Result
+		if slots == &r.startSlots && r.AllowSharedHosts {
+			release, retry, ok = r.acquireStart(host, pool, key, req)
+		} else {
+			release, ok = slots.acquire(host, r.hostConcurrency())
+			if !ok {
+				retry = r.busyWaits.retry(pool, key, req, r.hostConcurrency())
+			}
+		}
 		if !ok {
-			return r.busyWaits.retry(pool, key, req, r.hostConcurrency()), nil
+			return retry, nil
 		}
 		defer func() {
 			release()
 			r.wakeWaiter(pool, cleanup)
 		}()
 		r.busyWaits.done(key)
+		if slots == &r.startSlots && r.AllowSharedHosts {
+			// Several releases can coalesce into one wake for the same waiter.
+			// Chain admissions so any other free slots can also be filled.
+			r.wakeWaiter(pool, false)
+		}
 		if cleanup && r.cleanupStalls.stalled(host) {
-			// A gone or non-heartbeating host is dropped by finalize under the
-			// existing hostUnavailable policy, without another stop timeout. A
-			// Ready host that failed a stop keeps its finalizers and backs off.
+			// An unavailable host's stops transfer to durable replay records
+			// without another timeout. A Ready host retains its finalizers.
 			giveUp, err := r.stalledCleanupGivesUp(ctx, workload)
 			if err != nil {
 				return reconcile.Result{}, err
@@ -240,16 +313,20 @@ func (r *WorkloadReconciler) withHostBudget(next reconcile.Reconciler, cleanup b
 			}
 			ctx = context.WithValue(ctx, stalledVerdictKey{}, true)
 		}
+		if slots == &r.startSlots {
+			ctx = context.WithValue(ctx, startBudgetKey{}, host)
+		}
 		return next.Reconcile(ctx, req)
 	})
 }
 
-// wakeWaiter hands a slot just released in pool to its longest waiter by
-// queueing that request now, instead of leaving it to its backoff.
+// wakeWaiter queues the selected waiter now instead of waiting for its backoff.
 func (r *WorkloadReconciler) wakeWaiter(pool string, cleanup bool) {
 	wake := r.liveWake
 	if cleanup {
 		wake = r.cleanupWake
+	} else if strings.HasPrefix(pool, "start/") && r.startWake != nil {
+		wake = r.startWake
 	}
 	if wake == nil {
 		return
@@ -264,7 +341,10 @@ func (r *WorkloadReconciler) wakeWaiter(pool string, cleanup bool) {
 	case wake <- event.GenericEvent{Object: w}:
 	default:
 		// The wake buffer is full; the waiter falls back to its requeue and
-		// keeps its place for the next released slot.
-		r.busyWaits.restore(pool, key, waiting)
+		// keeps its place for the next released slot. Start waiters were not
+		// removed; restoring one could resurrect an already admitted request.
+		if !strings.HasPrefix(pool, "start/") {
+			r.busyWaits.restore(pool, key, waiting)
+		}
 	}
 }

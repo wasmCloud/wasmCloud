@@ -8,9 +8,9 @@ rules:
   - ""
   resources:
   - configmaps
-  - secrets
-  - services
   verbs:
+  - create
+  - delete
   - get
   - list
   - watch
@@ -33,6 +33,15 @@ rules:
   - get
   - list
   - patch
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  - services
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - ""

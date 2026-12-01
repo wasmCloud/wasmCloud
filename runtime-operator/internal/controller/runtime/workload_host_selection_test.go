@@ -272,7 +272,7 @@ func placedOutside(environment string) *runtimev1alpha1.Workload {
 // stopped and unplaced, and the reason names its refused Environment.
 func TestEvictionForRefusedSpecEnvironment(t *testing.T) {
 	stopped, err := protojson.Marshal(&runtimev2.WorkloadStopResponse{
-		WorkloadStatus: &runtimev2.WorkloadStatus{WorkloadId: testWorkloadUID},
+		WorkloadStatus: &runtimev2.WorkloadStatus{WorkloadId: testWorkloadUID, WorkloadState: runtimev2.WorkloadState_WORKLOAD_STATE_STOPPING},
 	})
 	if err != nil {
 		t.Fatalf("marshal stop response: %v", err)
