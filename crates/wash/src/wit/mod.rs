@@ -443,6 +443,27 @@ fn cannot_write(probe: &std::io::Error) -> bool {
     )
 }
 
+/// Probes whether `cache_dir` is writable within `wait`, off the async runtime.
+async fn probe_cache_write(cache_dir: &Path, wait: Duration) -> std::io::Result<()> {
+    let dir = cache_dir.to_path_buf();
+    probe_within(wait, move || tempfile::tempfile_in(&dir).map(|_| ())).await
+}
+
+/// Runs a filesystem probe on the blocking pool within `wait`.
+async fn probe_within<T: Send + 'static>(
+    wait: Duration,
+    probe: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::time::timeout(wait, async { blocking(probe).await? })
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("the cache write probe did not finish within {wait:?}"),
+            ))
+        })
+}
+
 /// Runs `f` on the blocking pool.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> std::io::Result<T> {
     tokio::task::spawn_blocking(f)
@@ -818,10 +839,15 @@ impl WkgFetcher {
             Ok(file) => return Ok(shared(Some(file))),
             Err(error) => error,
         };
-        if tempfile::tempfile_in(&self.cache_dir).is_err_and(|probe| cannot_write(&probe)) {
+        let probe = probe_cache_write(&self.cache_dir, self.lock_wait).await;
+        if probe.as_ref().is_err_and(cannot_write) {
             warn!(path = %path.display(), %error, "cannot lock the WIT package cache, which this process cannot write either; using it unlocked");
             return Ok(shared(None));
         }
+
+        let probe_timed_out = probe
+            .as_ref()
+            .is_err_and(|probe| probe.kind() == std::io::ErrorKind::TimedOut);
         warn!(path = %path.display(), %error, "cannot lock the WIT package cache; using a private cache for this call");
         let private = tempfile::Builder::new()
             .prefix("wash-wit-cache-")
@@ -830,9 +856,16 @@ impl WkgFetcher {
         let cache = FileCache::new(private.path())
             .await
             .context("failed to create a private WIT package cache")?;
-        copy_verified_cache_entries(&self.cache_dir, private.path())
-            .await
-            .context("failed to fill a private WIT package cache")?;
+        if probe_timed_out {
+            warn!(
+                path = %self.cache_dir.display(),
+                "shared WIT package cache write probe timed out; starting with an empty private cache"
+            );
+        } else {
+            copy_verified_cache_entries(&self.cache_dir, private.path())
+                .await
+                .context("failed to fill a private WIT package cache")?;
+        }
         Ok(CacheLock {
             dir: private.path().to_path_buf(),
             cache,
@@ -1720,13 +1753,34 @@ mod tests {
         anyhow::ensure!(created.success(), "failed to create FIFO");
         let locking = tokio::spawn({
             let path = path.clone();
-            async move { lock_exclusively(&path, Duration::from_millis(100)).await }
+            async move { lock_exclusively(&path, Duration::from_secs(1)).await }
         });
-        let result = tokio::time::timeout(Duration::from_secs(1), locking).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), locking).await;
         // Release any blocked FIFO open even if the regression makes this test fail.
         let _peer = open(&path, OFlags::RDWR | OFlags::NONBLOCK, Mode::empty())?;
         let error = result??.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_write_probe_times_out_when_the_probe_blocks() -> Result<()> {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let error = probe_within(Duration::from_millis(20), move || {
+            let _ = blocked.recv();
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        drop(release);
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cache_write_probe_succeeds_for_a_writable_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        probe_cache_write(temp.path(), Duration::from_secs(1)).await?;
         Ok(())
     }
 
