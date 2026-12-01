@@ -235,7 +235,7 @@ async fn the_jwt_svid_is_a_bearer_source_until_release() {
     assert_eq!(source.current(), Err(CredentialError::Unavailable));
     credentials.admit("w1", &app()).unwrap();
     eventually(|| source.current().is_ok()).await;
-    let token = String::from_utf8(source.current().unwrap().to_vec()).unwrap();
+    let token = String::from_utf8(source.current().unwrap().as_bytes().to_vec()).unwrap();
     assert_eq!(jwt_claims(&token).unwrap().aud, ["sts.amazonaws.com"]);
     assert_eq!(
         issuer.x509_calls.load(Ordering::SeqCst),

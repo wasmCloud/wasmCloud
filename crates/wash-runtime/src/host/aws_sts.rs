@@ -202,7 +202,7 @@ pub fn spawn_web_identity_refresh(
                 Ok(token) => {
                     let assumed = tokio::select! {
                         () = revoked.cancelled() => break,
-                        assumed = sts.assume(&token) => assumed,
+                        assumed = sts.assume(token.as_bytes()) => assumed,
                     };
                     match assumed {
                         Ok(_) if revoked.is_cancelled() => break,
@@ -465,9 +465,11 @@ mod tests {
         impl EgressCredentialSource for Token {
             fn current(
                 &self,
-            ) -> Result<Zeroizing<Vec<u8>>, crate::host::egress_credential::CredentialError>
-            {
-                Ok(Zeroizing::new(b"h.p.s".to_vec()))
+            ) -> Result<
+                crate::host::egress_credential::SecretBytes,
+                crate::host::egress_credential::CredentialError,
+            > {
+                Ok(b"h.p.s".to_vec().into())
             }
         }
         let (sts, seen) = sts(
@@ -500,8 +502,11 @@ mod tests {
     impl EgressCredentialSource for RevocableToken {
         fn current(
             &self,
-        ) -> Result<Zeroizing<Vec<u8>>, crate::host::egress_credential::CredentialError> {
-            Ok(Zeroizing::new(b"h.p.s".to_vec()))
+        ) -> Result<
+            crate::host::egress_credential::SecretBytes,
+            crate::host::egress_credential::CredentialError,
+        > {
+            Ok(b"h.p.s".to_vec().into())
         }
 
         fn revocation(&self) -> Option<tokio_util::sync::CancellationToken> {
