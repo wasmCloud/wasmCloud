@@ -8,7 +8,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, ensure};
@@ -16,8 +16,11 @@ use arc_swap::ArcSwap;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig};
+use sha2::{Digest as _, Sha256};
 use tokio_rustls::TlsAcceptor;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
+use zeroize::Zeroizing;
 
 /// TLS configuration for [`IngressBuilder::tls`] / [`Ingress::new_with_tls`].
 ///
@@ -111,29 +114,50 @@ impl IngressPeer {
     }
 }
 
-/// The file contents a configuration was built from, kept to detect changes.
+/// A single read of the configured files.
 #[derive(PartialEq, Eq)]
 struct TlsFiles {
     cert: Vec<u8>,
-    key: Vec<u8>,
+    key: Zeroizing<Vec<u8>>,
     ca: Option<Vec<u8>>,
 }
 
+impl TlsFiles {
+    // Include file boundaries so changing the split between PEM bundles also
+    // changes the digest. Only the digest outlives the reload attempt.
+    fn digest(&self) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        for bytes in [self.cert.as_slice(), self.key.as_slice()]
+            .into_iter()
+            .chain(self.ca.as_deref())
+        {
+            digest.update(bytes.len().to_le_bytes());
+            digest.update(bytes);
+        }
+        digest.finalize().into()
+    }
+}
+
 struct Loaded {
-    files: TlsFiles,
+    digest: [u8; 32],
     acceptor: TlsAcceptor,
 }
 
-/// The ingress listener's current TLS configuration.
-pub(crate) struct IngressTls {
+struct TlsState {
     config: TlsConfig,
     current: ArcSwap<Loaded>,
+}
+
+/// The ingress listener's current TLS configuration and its reload task.
+pub(crate) struct IngressTls {
+    state: Arc<TlsState>,
+    _reload_task: Option<AbortOnDropHandle<()>>,
 }
 
 impl std::fmt::Debug for IngressTls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IngressTls")
-            .field("config", &self.config)
+            .field("config", &self.state.config)
             .finish_non_exhaustive()
     }
 }
@@ -141,33 +165,41 @@ impl std::fmt::Debug for IngressTls {
 impl IngressTls {
     /// Load `config`, and start reloading it if it names an interval.
     ///
-    /// The reload task holds only a weak reference, so it ends once every
-    /// clone of the returned handle is dropped. Acceptors handed out by
-    /// [`Self::acceptor`] do not keep it alive.
+    /// Dropping the last ingress handle cancels its reload task, including
+    /// when it is sleeping between polls.
     pub(crate) async fn load(config: TlsConfig) -> Result<Arc<Self>> {
+        let interval = config.reload_interval;
+        ensure!(
+            interval != Some(Duration::ZERO),
+            "the ingress TLS reload interval must be greater than zero"
+        );
         crate::init_crypto();
         let files = read_files(&config).await?;
         let chain = parse_certs(&files.cert, &config.cert_path, "certificate")?;
         let acceptor = acceptor(&files, &config, chain)?;
-        let tls = Arc::new(Self {
-            current: ArcSwap::from_pointee(Loaded { files, acceptor }),
+        let state = Arc::new(TlsState {
+            current: ArcSwap::from_pointee(Loaded {
+                digest: files.digest(),
+                acceptor,
+            }),
             config,
         });
-        if let Some(interval) = tls.config.reload_interval {
-            ensure!(
-                !interval.is_zero(),
-                "the ingress TLS reload interval must be greater than zero"
-            );
-            spawn_reload(Arc::downgrade(&tls), interval);
-        }
-        Ok(tls)
+        let reload_task = interval.map(|interval| {
+            AbortOnDropHandle::new(tokio::spawn(reload_loop(Arc::clone(&state), interval)))
+        });
+        Ok(Arc::new(Self {
+            state,
+            _reload_task: reload_task,
+        }))
     }
 
     /// The acceptor new connections should use.
     pub(crate) fn acceptor(&self) -> TlsAcceptor {
-        self.current.load().acceptor.clone()
+        self.state.current.load().acceptor.clone()
     }
+}
 
+impl TlsState {
     /// Re-read the files, replacing the configuration if they changed.
     ///
     /// Returns whether it changed. A failed read or build keeps the current
@@ -175,7 +207,12 @@ impl IngressTls {
     /// is applied only once a second read, [`SETTLE`] later, matches it.
     async fn reload(&self) -> Result<bool> {
         let files = read_files(&self.config).await?;
-        if files == self.current.load().files {
+        self.reload_if_stable(files).await
+    }
+
+    async fn reload_if_stable(&self, files: TlsFiles) -> Result<bool> {
+        let digest = files.digest();
+        if digest == self.current.load().digest {
             return Ok(false);
         }
         // Kubernetes swaps a Secret volume atomically, but a file rewritten in
@@ -194,7 +231,7 @@ impl IngressTls {
         );
         ensure!(now < not_after, "replacement certificate chain has expired");
         let acceptor = acceptor(&files, &self.config, chain)?;
-        self.current.store(Arc::new(Loaded { files, acceptor }));
+        self.current.store(Arc::new(Loaded { digest, acceptor }));
         Ok(true)
     }
 }
@@ -202,54 +239,49 @@ impl IngressTls {
 /// How long a changed file set must stay unchanged before it is applied.
 const SETTLE: Duration = Duration::from_millis(250);
 
-fn spawn_reload(tls: Weak<IngressTls>, interval: Duration) {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+async fn reload_loop(tls: Arc<TlsState>, interval: Duration) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    // The last failure warned about, so a file set that stays broken is
+    // reported once rather than on every tick.
+    let mut last_failure: Option<String> = None;
+    loop {
         ticker.tick().await;
-        // The last failure warned about, so a file set that stays broken is
-        // reported once rather than on every tick.
-        let mut last_failure: Option<String> = None;
-        loop {
-            ticker.tick().await;
-            let Some(tls) = tls.upgrade() else {
-                return;
-            };
-            match tls.reload().await {
-                Ok(changed) => {
-                    if changed {
-                        debug!(
-                            cert = %tls.config.cert_path.display(),
-                            "ingress TLS configuration reloaded; new connections will use it"
-                        );
-                    }
-                    last_failure = None;
+        match tls.reload().await {
+            Ok(changed) => {
+                if changed {
+                    debug!(
+                        cert = %tls.config.cert_path.display(),
+                        "ingress TLS configuration reloaded; new connections will use it"
+                    );
                 }
-                Err(err) => {
-                    let failure = format!("{err:#}");
-                    if last_failure.as_deref() == Some(failure.as_str()) {
-                        debug!(
-                            err = ?err,
-                            cert = %tls.config.cert_path.display(),
-                            "ingress TLS configuration still fails to reload"
-                        );
-                    } else {
-                        warn!(
-                            err = ?err,
-                            cert = %tls.config.cert_path.display(),
-                            "failed to reload the ingress TLS configuration; keeping the running one"
-                        );
-                        last_failure = Some(failure);
-                    }
+                last_failure = None;
+            }
+            Err(err) => {
+                let failure = format!("{err:#}");
+                if last_failure.as_deref() == Some(failure.as_str()) {
+                    debug!(
+                        err = ?err,
+                        cert = %tls.config.cert_path.display(),
+                        "ingress TLS configuration still fails to reload"
+                    );
+                } else {
+                    warn!(
+                        err = ?err,
+                        cert = %tls.config.cert_path.display(),
+                        "failed to reload the ingress TLS configuration; keeping the running one"
+                    );
+                    last_failure = Some(failure);
                 }
             }
         }
-    });
+    }
 }
 
 async fn read_files(config: &TlsConfig) -> Result<TlsFiles> {
     let cert = read(&config.cert_path, "certificate").await?;
-    let key = read(&config.key_path, "private key").await?;
+    let key = Zeroizing::new(read(&config.key_path, "private key").await?);
     let ca = match &config.ca_path {
         Some(path) => Some(read(path, "CA").await?),
         None => None,
@@ -489,18 +521,18 @@ mod tests {
         let (_, first) = handshake(&tls, pki.client_config(None)).await.unwrap();
 
         assert!(
-            !tls.reload().await.unwrap(),
+            !tls.state.reload().await.unwrap(),
             "unchanged files are not a change"
         );
 
         let rotated = pki.issue_server_cert();
-        assert!(tls.reload().await.unwrap());
+        assert!(tls.state.reload().await.unwrap());
         let (_, served) = handshake(&tls, pki.client_config(None)).await.unwrap();
         assert_ne!(served, first);
         assert_eq!(served, rotated.to_vec());
 
         std::fs::write(&pki.key_path, "not a key").unwrap();
-        assert!(tls.reload().await.is_err());
+        assert!(tls.state.reload().await.is_err());
         let (_, kept) = handshake(&tls, pki.client_config(None)).await.unwrap();
         assert_eq!(
             kept,
@@ -524,7 +556,7 @@ mod tests {
             params.not_after = end.into();
             pki.write_server_cert(params);
 
-            assert!(tls.reload().await.is_err());
+            assert!(tls.state.reload().await.is_err());
             let (_, served) = handshake(&tls, pki.client_config(None)).await?;
             assert_eq!(served, original);
         }
@@ -548,25 +580,61 @@ mod tests {
             std::fs::read(&pki.key_path).unwrap(),
         );
         pki.issue_server_cert();
-        let writer = {
-            let (cert_path, key_path) = (pki.cert_path.clone(), pki.key_path.clone());
-            tokio::spawn(async move {
-                tokio::time::sleep(SETTLE / 2).await;
-                std::fs::write(key_path, last_key).unwrap();
-                std::fs::write(cert_path, last_cert).unwrap();
-            })
-        };
+        let first_read = read_files(&tls.state.config).await.unwrap();
+        std::fs::write(&pki.key_path, last_key).unwrap();
+        std::fs::write(&pki.cert_path, last_cert).unwrap();
         assert!(
-            !tls.reload().await.unwrap(),
-            "a file set that moved during the settle wait is not applied"
+            !tls.state.reload_if_stable(first_read).await.unwrap(),
+            "a file set that moved between reads is not applied"
         );
-        writer.await.unwrap();
         let (_, kept) = handshake(&tls, pki.client_config(None)).await.unwrap();
         assert_eq!(kept, first);
 
-        assert!(tls.reload().await.unwrap(), "the next tick applies it");
+        assert!(
+            tls.state.reload().await.unwrap(),
+            "the next tick applies it"
+        );
         let (_, served) = handshake(&tls, pki.client_config(None)).await.unwrap();
         assert_eq!(served, last.to_vec());
+    }
+
+    #[tokio::test]
+    async fn polling_rotates_client_trust_and_stops_with_the_listener() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pki = TestPki::new(dir.path());
+        let other_dir = tempfile::tempdir()?;
+        let other = TestPki::new(other_dir.path());
+        let tls = IngressTls::load(
+            TlsConfig::new(&pki.cert_path, &pki.key_path)
+                .with_ca(&pki.ca_path)
+                .with_reload_interval(Duration::from_millis(20)),
+        )
+        .await?;
+        let initial = tls.state.current.load_full();
+        std::fs::copy(&other.ca_path, &pki.ca_path)?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::ptr_eq(&initial, &tls.state.current.load_full()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        let (seen, _) = handshake(&tls, pki.client_config(Some(&other))).await?;
+        assert_eq!(seen.as_deref(), Some(other.client_cert.as_ref()));
+        assert!(
+            handshake(&tls, pki.client_config(Some(&pki)))
+                .await
+                .is_err()
+        );
+
+        let state = Arc::downgrade(&tls.state);
+        drop(tls);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        Ok(())
     }
 
     #[tokio::test]
