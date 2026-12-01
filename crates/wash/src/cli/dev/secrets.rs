@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
 use tracing::warn;
+use wash_runtime::config_source::{open_secret_file, warn_if_in_repo};
 use wash_runtime::host::egress_credential::{
     CredentialError, EgressCredentialSource, EgressSecret, MIN_SECRET_LEN, SecretBytes, SecretForm,
     SecretRoute, mint_placeholder,
@@ -54,8 +55,12 @@ type Latest = RwLock<Result<SecretBytes, CredentialError>>;
 struct FromFile(Arc<Latest>);
 
 impl FromFile {
-    fn watch(path: PathBuf, every: Duration) -> anyhow::Result<Self> {
-        let latest = Arc::new(RwLock::new(Ok(read_value(&path)?)));
+    fn watch(path: &Path, project_dir: &Path, name: &str, every: Duration) -> anyhow::Result<Self> {
+        let path = path.to_owned();
+        let project_dir = project_dir.to_owned();
+        let (file, canonical) = open_secret_file(&path, &project_dir)?;
+        warn_if_in_repo(&canonical, Some(&project_dir), name);
+        let latest = Arc::new(RwLock::new(Ok(read_value(file, &canonical)?)));
         let watched = Arc::downgrade(&latest);
         std::thread::Builder::new()
             .name("wash-dev-secret".into())
@@ -65,7 +70,8 @@ impl FromFile {
                     let Some(latest) = watched.upgrade() else {
                         return;
                     };
-                    let next = read_value(&path);
+                    let next = open_secret_file(&path, &project_dir)
+                        .and_then(|(file, canonical)| read_value(file, &canonical));
                     let mut current = latest.write().unwrap_or_else(|e| e.into_inner());
                     if let (Ok(_), Err(err)) = (&*current, &next) {
                         warn!(
@@ -89,9 +95,7 @@ impl EgressCredentialSource for FromFile {
 }
 
 /// The file's value, without trailing whitespace. Errors never show it.
-fn read_value(path: &Path) -> anyhow::Result<SecretBytes> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("could not read `{}`", path.display()))?;
+fn read_value(file: std::fs::File, path: &Path) -> anyhow::Result<SecretBytes> {
     let mut value = Zeroizing::new(Vec::new());
     file.take(MAX_FILE_LEN + 1)
         .read_to_end(&mut value)
@@ -173,18 +177,12 @@ fn secret(entry: &DevSecret, project_dir: &Path) -> anyhow::Result<EgressSecret>
                 .with_context(|| format!("`{var}` is not set in this shell"))?;
             Arc::new(captured(SecretBytes::new(value.into_encoded_bytes()))?)
         }
-        (None, Some(path)) => {
-            let path = project_dir.join(path);
-            ensure!(path.is_file(), "`{}` is not a file", path.display());
-            if let Ok(canonical) = path.canonicalize() {
-                wash_runtime::config_source::warn_if_in_repo(
-                    &canonical,
-                    Some(project_dir),
-                    &entry.env,
-                );
-            }
-            Arc::new(FromFile::watch(path, FILE_REFRESH)?)
-        }
+        (None, Some(path)) => Arc::new(FromFile::watch(
+            path,
+            project_dir,
+            &entry.env,
+            FILE_REFRESH,
+        )?),
         _ => bail!("set exactly one of `fromEnv` and `fromFile`"),
     };
     let placeholder = mint_placeholder(entry.placeholder_prefix.as_deref().unwrap_or(""), 0)?;
@@ -250,6 +248,7 @@ fn route(route: &str) -> anyhow::Result<SecretRoute> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn entry() -> DevSecret {
         DevSecret {
@@ -381,17 +380,24 @@ mod tests {
         assert_eq!(form_of(None, Some("key")), SecretForm::Query("key".into()));
     }
 
+    fn write_secret(path: &Path, value: impl AsRef<[u8]>) {
+        use std::io::Write as _;
+        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+        temp.write_all(value.as_ref()).unwrap();
+        temp.persist(path).unwrap();
+    }
+
     #[test]
     fn a_short_value_is_refused_when_the_session_starts() {
         assert!(captured(SecretBytes::new(b"short".to_vec())).is_err());
         assert!(captured(SecretBytes::new(vec![b'x'; MIN_SECRET_LEN])).is_ok());
 
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("short"), "short\n").unwrap();
-        assert!(FromFile::watch(dir.path().join("short"), FILE_REFRESH).is_err());
+        write_secret(&dir.path().join("short"), "short\n");
+        assert!(FromFile::watch(Path::new("short"), dir.path(), "TOKEN", FILE_REFRESH).is_err());
         let large = vec![b'x'; usize::try_from(MAX_FILE_LEN).unwrap() + 1];
-        std::fs::write(dir.path().join("large"), large).unwrap();
-        assert!(FromFile::watch(dir.path().join("large"), FILE_REFRESH).is_err());
+        write_secret(&dir.path().join("large"), large);
+        assert!(FromFile::watch(Path::new("large"), dir.path(), "TOKEN", FILE_REFRESH).is_err());
     }
 
     #[test]
@@ -415,8 +421,14 @@ mod tests {
     fn a_file_source_is_refreshed_off_the_request_path() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
-        std::fs::write(&path, "one-0123456789abcdef\n").unwrap();
-        let source = FromFile::watch(path.clone(), Duration::from_millis(10)).unwrap();
+        write_secret(&path, "one-0123456789abcdef\n");
+        let source = FromFile::watch(
+            Path::new("token"),
+            dir.path(),
+            "TOKEN",
+            Duration::from_millis(10),
+        )
+        .unwrap();
         assert_eq!(
             source.current().unwrap().as_bytes(),
             b"one-0123456789abcdef"
@@ -437,10 +449,25 @@ mod tests {
             }
             panic!("the file source never showed {want:?}");
         };
-        std::fs::write(&path, "two-0123456789abcdef").unwrap();
+        write_secret(&path, "two-0123456789abcdef");
         eventually(Ok(b"two-0123456789abcdef"));
         std::fs::remove_file(&path).unwrap();
         eventually(Err(CredentialError::Unavailable));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            let outside = tempfile::tempdir().unwrap();
+            let other = outside.path().join("token");
+            write_secret(&other, "outside-0123456789abcdef");
+            symlink(other, &path).unwrap();
+            assert!(open_secret_file(Path::new("token"), dir.path()).is_err());
+            write_secret(&path, "three-0123456789abcdef");
+            eventually(Ok(b"three-0123456789abcdef"));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            eventually(Err(CredentialError::Unavailable));
+            write_secret(&path, "four-0123456789abcdef");
+            eventually(Ok(b"four-0123456789abcdef"));
+        }
     }
 
     #[test]

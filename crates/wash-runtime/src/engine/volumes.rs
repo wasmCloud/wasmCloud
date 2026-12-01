@@ -637,7 +637,7 @@ fn unescape_mountinfo(field: &str) -> String {
 }
 
 /// Walk from the root by handle, rejecting links at every component.
-fn open_canonical_dir(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_canonical_dir(path: &Path) -> std::io::Result<std::fs::File> {
     use cap_primitives::fs::{open_ambient_dir, open_dir_nofollow};
     use std::path::Component;
 
