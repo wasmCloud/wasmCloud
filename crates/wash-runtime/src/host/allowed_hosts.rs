@@ -156,7 +156,7 @@ impl AllowedHost {
 
     /// Match the URL's scheme, normalized host, and effective port exactly.
     /// Used by both loopback routes, including request-scoped handler grants.
-    fn matches_http_url(&self, request: &Uri) -> bool {
+    pub(crate) fn matches_http_url(&self, request: &Uri) -> bool {
         let Self::Url(url) = self else {
             return false;
         };

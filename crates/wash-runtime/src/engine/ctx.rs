@@ -732,17 +732,26 @@ impl WasiHttpHooks for CtxHttpHooks {
                 }
                 return crate::host::http::deny_request(request);
             }
-            let Some(scheme @ ("http" | "https")) = request.uri().scheme_str() else {
-                return crate::host::http::deny_request(request);
-            };
-            let Ok(granted) = format!("{scheme}://{host}:{}", target.port()).parse::<AllowedHost>()
-            else {
-                return crate::host::http::deny_request(request);
-            };
             // Custom handlers receive only the URL authorized for this call,
             // with no authority to change its scheme, host, or effective port.
-            granted_hosts = [granted];
-            allowed_hosts = &granted_hosts;
+            if let Some(granted) = self
+                .allowed_hosts
+                .iter()
+                .find(|entry| entry.matches_http_url(request.uri()))
+            {
+                allowed_hosts = std::slice::from_ref(granted);
+            } else {
+                let Some(scheme @ ("http" | "https")) = request.uri().scheme_str() else {
+                    return crate::host::http::deny_request(request);
+                };
+                let Ok(granted) =
+                    format!("{scheme}://{host}:{}", target.port()).parse::<AllowedHost>()
+                else {
+                    return crate::host::http::deny_request(request);
+                };
+                granted_hosts = [granted];
+                allowed_hosts = &granted_hosts;
+            }
         }
         match self.host.handler() {
             Ok(handler) => handler.outgoing_request_from(
@@ -1173,13 +1182,20 @@ mod tests {
                 true,
             ),
             (Some("*"), "http://host.wasmcloud.internal:3000/", true),
+            (
+                Some(
+                    "*,http://host.wasmcloud.internal:3001,https://host.wasmcloud.internal:3000,http://host.wasmcloud.internal:3000",
+                ),
+                "http://host.wasmcloud.internal:3000/",
+                true,
+            ),
             (None, "http://host.wasmcloud.internal:3000/", false),
         ] {
             let allowed_hosts = entry
-                .map(str::parse::<AllowedHost>)
-                .transpose()?
                 .into_iter()
-                .collect();
+                .flat_map(|entry| entry.split(','))
+                .map(str::parse::<AllowedHost>)
+                .collect::<Result<_, _>>()?;
             let sockets = crate::sockets::WasiSocketsCtx::for_store(
                 Arc::clone(&policy),
                 Arc::default(),
