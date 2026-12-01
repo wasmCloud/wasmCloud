@@ -713,7 +713,7 @@ fn canonical_request<B>(
     request: &hyper::Request<B>,
     names: &[String],
     payload_hash: &str,
-) -> Result<String, CredentialError> {
+) -> Result<Zeroizing<String>, CredentialError> {
     let uri = request.uri();
     let path = match uri.path() {
         "" => "/",
@@ -739,9 +739,9 @@ fn canonical_request<B>(
         .collect::<Vec<_>>()
         .join("&");
 
-    let mut headers = String::new();
+    let mut headers = Zeroizing::new(String::new());
     for name in names {
-        let value = if name == "host" {
+        let value = Zeroizing::new(if name == "host" {
             match request.headers().get(http::header::HOST) {
                 Some(host) => host
                     .to_str()
@@ -750,28 +750,33 @@ fn canonical_request<B>(
                 None => sent_host(uri).ok_or(CredentialError::Destination)?,
             }
         } else {
-            let values: Vec<String> = request
+            let values: Vec<Zeroizing<String>> = request
                 .headers()
                 .get_all(name.as_str())
                 .iter()
-                .map(|v| v.to_str().map(collapse))
+                .map(|v| v.to_str().map(|value| Zeroizing::new(collapse(value))))
                 .collect::<Result<_, _>>()
                 .map_err(|_| CredentialError::InvalidValue)?;
             if values.is_empty() {
                 return Err(CredentialError::Misplaced);
             }
-            values.join(",")
-        };
+            values
+                .iter()
+                .map(|value| value.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        });
         headers.push_str(name);
         headers.push(':');
         headers.push_str(&value);
         headers.push('\n');
     }
-    Ok(format!(
-        "{}\n{path}\n{query}\n{headers}\n{}\n{payload_hash}",
+    Ok(Zeroizing::new(format!(
+        "{}\n{path}\n{query}\n{}\n{}\n{payload_hash}",
         request.method().as_str(),
+        headers.as_str(),
         names.join(";")
-    ))
+    )))
 }
 
 /// Trim and collapse runs of spaces (0x20 only, as S3 does), as canonical

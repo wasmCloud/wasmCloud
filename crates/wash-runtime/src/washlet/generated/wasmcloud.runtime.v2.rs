@@ -427,6 +427,7 @@ pub struct Workload {
 /// lease; nothing here is a credential the workload can use. The identity is
 /// resolved in the workload's namespace.
 #[derive(Clone, PartialEq, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct WorkloadIdentity {
     /// The named WorkloadIdentity the workload runs as, if it names one.
     #[prost(string, tag = "1")]
@@ -795,6 +796,7 @@ pub struct WorkloadStopResponse {
 /// WorkloadStop to the host may send this; the issuer is what checks the lease
 /// itself.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct WorkloadIdentityRenewRequest {
     #[prost(string, tag = "1")]
     pub workload_id: ::prost::alloc::string::String,

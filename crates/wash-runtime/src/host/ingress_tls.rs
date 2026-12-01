@@ -4,7 +4,7 @@
 //! verifies client certificates when a CA is configured, and optionally
 //! re-reads the files on an interval so a rotated certificate, key or CA is
 //! picked up without restarting the host. New connections use the latest
-//! valid configuration; established connections keep the one they negotiated.
+//! valid configuration. Client CA changes close connections using the old trust.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -77,11 +77,8 @@ impl TlsConfig {
     /// that is deleted, empty or holds no certificates on two reloads in a row
     /// rejects every client until a bundle with certificates loads. A malformed
     /// CA file keeps the previous CA trusted and is logged as an error.
-    /// CA changes also require readable, valid serving files: an unreadable
-    /// key or invalid replacement chain blocks revocation, even by CA deletion.
-    /// Restore valid serving files or stop the host in that case. An unchanged
-    /// serving chain that has expired does not block CA changes. Existing
-    /// connections retain their negotiated trust until closed.
+    /// CA changes apply independently of serving certificate and key reloads,
+    /// and close existing connections, including keep-alive and HTTP/2 streams.
     pub fn with_reload_interval(mut self, interval: Duration) -> Result<Self> {
         ensure!(
             interval >= Self::MIN_RELOAD_INTERVAL,
@@ -169,12 +166,15 @@ struct Loaded {
     /// Whether this configuration rejects every client certificate.
     denies_all: bool,
     acceptor: TlsAcceptor,
+    resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+    ca_digest: [u8; 32],
+    revoked: tokio_util::sync::CancellationToken,
 }
 
 struct TlsState {
     config: TlsConfig,
     current: ArcSwap<Loaded>,
-    /// The file set whose missing or empty CA bundle was seen on the previous
+    /// The missing or empty CA bundle seen on the previous
     /// tick. Rejecting every client takes two ticks in a row, so a CA file
     /// rewritten in place is not mistaken for a revocation.
     pending_deny: std::sync::Mutex<Option<[u8; 32]>>,
@@ -206,13 +206,22 @@ impl IngressTls {
         // a revocation, so the host refuses to start.
         let files = read_files(&config, CaAbsence::Fail).await?;
         let chain = parse_certs(&files.cert, &config.cert_path, "certificate")?;
-        let acceptor = acceptor(&files, &config, chain, CaAbsence::Fail)?;
+        let resolver = serving_resolver(&files, &config, chain)?;
+        let acceptor = acceptor(
+            files.ca.as_deref(),
+            &config,
+            resolver.clone(),
+            CaAbsence::Fail,
+        )?;
         let state = Arc::new(TlsState {
             current: ArcSwap::from_pointee(Loaded {
                 digest: files.digest(),
                 cert_digest: Sha256::digest(&files.cert).into(),
                 denies_all: false,
                 acceptor,
+                resolver,
+                ca_digest: ca_digest(files.ca.as_deref()),
+                revoked: tokio_util::sync::CancellationToken::new(),
             }),
             config,
             pending_deny: std::sync::Mutex::new(None),
@@ -231,20 +240,82 @@ impl IngressTls {
     }
 
     /// The acceptor new connections should use.
+    #[cfg(test)]
     pub(crate) fn acceptor(&self) -> TlsAcceptor {
         self.state.current.load().acceptor.clone()
+    }
+
+    /// Capture trust and its cancellation together, including in-flight handshakes.
+    pub(crate) fn connection(&self) -> (TlsAcceptor, tokio_util::sync::CancellationToken) {
+        let current = self.state.current.load();
+        (current.acceptor.clone(), current.revoked.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn reload(&self) -> Result<bool> {
+        self.state.reload().await
     }
 }
 
 impl TlsState {
     /// Re-read the files, replacing the configuration if they changed.
     ///
-    /// Returns whether it changed. A failed read or build keeps the current
-    /// configuration, and so does a file set still being written: a change
-    /// is applied only once a second read, [`SETTLE`] later, matches it.
+    /// Client trust is applied independently, so a serving file failure cannot
+    /// block revocation. Changes must survive a second read [`SETTLE`] later.
     async fn reload(&self) -> Result<bool> {
+        let trust_changed = self.reload_ca().await?;
         let files = read_files(&self.config, CaAbsence::DenyAll).await?;
-        self.reload_if_stable(files).await
+        Ok(self.reload_if_stable(files).await? || trust_changed)
+    }
+
+    async fn reload_ca(&self) -> Result<bool> {
+        let ca = read_ca(&self.config, CaAbsence::DenyAll).await?;
+        let digest = ca_digest(ca.as_deref());
+        let current = self.current.load_full();
+        if digest == current.ca_digest {
+            *self
+                .pending_deny
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            return Ok(false);
+        }
+        tokio::time::sleep(SETTLE).await;
+        if read_ca(&self.config, CaAbsence::DenyAll).await? != ca {
+            return Ok(false);
+        }
+        let denies_all = ca
+            .as_deref()
+            .is_some_and(|ca| CertificateDer::pem_slice_iter(ca).next().is_none());
+        {
+            let mut pending = self
+                .pending_deny
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if denies_all && !current.denies_all && *pending != Some(digest) {
+                *pending = Some(digest);
+                warn!(ca = ?self.config.ca_path,
+                    "the ingress client CA file is missing or holds no certificates; every client will be rejected if it still is on the next reload");
+                return Ok(false);
+            }
+            *pending = None;
+        }
+        let acceptor = acceptor(
+            ca.as_deref(),
+            &self.config,
+            current.resolver.clone(),
+            CaAbsence::DenyAll,
+        )?;
+        self.current.store(Arc::new(Loaded {
+            digest: current.digest,
+            cert_digest: current.cert_digest,
+            denies_all,
+            acceptor,
+            resolver: current.resolver.clone(),
+            ca_digest: digest,
+            revoked: tokio_util::sync::CancellationToken::new(),
+        }));
+        current.revoked.cancel();
+        Ok(true)
     }
 
     async fn reload_if_stable(&self, files: TlsFiles) -> Result<bool> {
@@ -260,22 +331,9 @@ impl TlsState {
             return Ok(false);
         }
         let current = self.current.load_full();
-        let denies_all = has_no_ca_certs(&files);
-        {
-            let mut pending = self
-                .pending_deny
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if denies_all && !current.denies_all && *pending != Some(digest) {
-                *pending = Some(digest);
-                warn!(
-                    ca = ?self.config.ca_path,
-                    "the ingress client CA file is missing or holds no certificates; \
-                     every client will be rejected if it still is on the next reload"
-                );
-                return Ok(false);
-            }
-            *pending = None;
+        // A CA change must pass its independent stability and removal checks.
+        if ca_digest(files.ca.as_deref()) != current.ca_digest {
+            return Ok(false);
         }
         let chain = parse_certs(&files.cert, &self.config.cert_path, "certificate")?;
         let cert_digest: [u8; 32] = Sha256::digest(&files.cert).into();
@@ -290,24 +348,28 @@ impl TlsState {
             );
             ensure!(now < not_after, "replacement certificate chain has expired");
         }
-        let acceptor = acceptor(&files, &self.config, chain, CaAbsence::DenyAll)?;
+        let resolver = serving_resolver(&files, &self.config, chain)?;
+        let acceptor = acceptor(
+            files.ca.as_deref(),
+            &self.config,
+            resolver.clone(),
+            CaAbsence::DenyAll,
+        )?;
         self.current.store(Arc::new(Loaded {
             digest,
             cert_digest,
-            denies_all,
+            denies_all: current.denies_all,
             acceptor,
+            resolver,
+            ca_digest: current.ca_digest,
+            revoked: current.revoked.clone(),
         }));
         Ok(true)
     }
 }
 
-/// Whether `files` names a CA bundle with no certificates in it, which on
-/// reload means rejecting every client. A malformed bundle is not one.
-fn has_no_ca_certs(files: &TlsFiles) -> bool {
-    files
-        .ca
-        .as_deref()
-        .is_some_and(|ca| CertificateDer::pem_slice_iter(ca).next().is_none())
+fn ca_digest(ca: Option<&[u8]>) -> [u8; 32] {
+    Sha256::digest(ca.unwrap_or_default()).into()
 }
 
 /// How long a changed file set must stay unchanged before it is applied.
@@ -352,7 +414,7 @@ async fn reload_loop(tls: Arc<TlsState>, interval: Duration) {
                     warn!(
                         err = ?err,
                         cert = %tls.config.cert_path.display(),
-                        "failed to reload the ingress TLS configuration; keeping the running one"
+                        "failed to reload the ingress serving files; keeping the running certificate and key"
                     );
                     last_failure = Some(failure);
                 }
@@ -374,6 +436,11 @@ enum CaAbsence {
 async fn read_files(config: &TlsConfig, absence: CaAbsence) -> Result<TlsFiles> {
     let cert = read(&config.cert_path, "certificate").await?;
     let key = Zeroizing::new(read(&config.key_path, "private key").await?);
+    let ca = read_ca(config, absence).await?;
+    Ok(TlsFiles { cert, key, ca })
+}
+
+async fn read_ca(config: &TlsConfig, absence: CaAbsence) -> Result<Option<Vec<u8>>> {
     let ca = match &config.ca_path {
         Some(path) => match tokio::fs::read(path).await {
             Err(err)
@@ -389,7 +456,7 @@ async fn read_files(config: &TlsConfig, absence: CaAbsence) -> Result<TlsFiles> 
         },
         None => None,
     };
-    Ok(TlsFiles { cert, key, ca })
+    Ok(ca)
 }
 
 async fn read(path: &Path, label: &str) -> Result<Vec<u8>> {
@@ -398,12 +465,11 @@ async fn read(path: &Path, label: &str) -> Result<Vec<u8>> {
         .with_context(|| format!("failed to read {label} file: {}", path.display()))
 }
 
-fn acceptor(
+fn serving_resolver(
     files: &TlsFiles,
     config: &TlsConfig,
     cert_chain: Vec<CertificateDer<'static>>,
-    absence: CaAbsence,
-) -> Result<TlsAcceptor> {
+) -> Result<Arc<dyn rustls::server::ResolvesServerCert>> {
     let key = PrivateKeyDer::from_pem_slice(&files.key).with_context(|| {
         format!(
             "failed to parse private key file: {}",
@@ -411,8 +477,23 @@ fn acceptor(
         )
     })?;
 
+    let certified = rustls::sign::CertifiedKey::from_der(
+        cert_chain,
+        key,
+        &rustls::crypto::aws_lc_rs::default_provider(),
+    )
+    .context("failed to create TLS serving key")?;
+    Ok(Arc::new(rustls::sign::SingleCertAndKey::from(certified)))
+}
+
+fn acceptor(
+    ca: Option<&[u8]>,
+    config: &TlsConfig,
+    resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+    absence: CaAbsence,
+) -> Result<TlsAcceptor> {
     let builder = ServerConfig::builder();
-    let builder = match (&files.ca, &config.ca_path) {
+    let builder = match (ca, &config.ca_path) {
         (Some(ca), Some(ca_path)) => {
             let certs = CertificateDer::pem_slice_iter(ca)
                 .collect::<Result<Vec<_>, _>>()
@@ -446,9 +527,7 @@ fn acceptor(
         _ => builder.with_no_client_auth(),
     };
 
-    let mut server_config = builder
-        .with_single_cert(cert_chain, key)
-        .context("failed to create TLS configuration")?;
+    let mut server_config = builder.with_cert_resolver(resolver);
     server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(server_config)))
 }
@@ -794,6 +873,82 @@ mod tests {
         assert!(!tls.state.reload().await?);
         assert!(tls.state.reload().await?);
         assert!(tls.state.current.load().denies_all);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ca_revocation_survives_broken_serving_files() -> Result<()> {
+        for failure in [
+            "missing-key",
+            "invalid-key",
+            "missing-cert",
+            "invalid-cert",
+            "expired-cert",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let pki = TestPki::new(dir.path());
+            let other_dir = tempfile::tempdir()?;
+            let other = TestPki::new(other_dir.path());
+            let tls = IngressTls::load(
+                TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path),
+            )
+            .await?;
+            let (_, revoked) = tls.connection();
+            match failure {
+                "missing-key" => std::fs::remove_file(&pki.key_path)?,
+                "invalid-key" => std::fs::write(&pki.key_path, "invalid")?,
+                "missing-cert" => std::fs::remove_file(&pki.cert_path)?,
+                "invalid-cert" => std::fs::write(&pki.cert_path, "invalid")?,
+                _ => {
+                    let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])?;
+                    params.not_before = (SystemTime::now() - Duration::from_secs(172_800)).into();
+                    params.not_after = (SystemTime::now() - Duration::from_secs(86_400)).into();
+                    pki.write_server_cert(params);
+                }
+            }
+            std::fs::copy(&other.ca_path, &pki.ca_path)?;
+            assert!(tls.state.reload().await.is_err(), "{failure}");
+            assert!(revoked.is_cancelled(), "{failure}");
+            assert!(
+                handshake(&tls, pki.client_config(Some(&pki)))
+                    .await
+                    .is_err(),
+                "{failure}"
+            );
+            handshake(&tls, pki.client_config(Some(&other))).await?;
+            let (_, revoked) = tls.connection();
+            std::fs::remove_file(&pki.ca_path)?;
+            let _ = tls.state.reload().await;
+            assert!(!revoked.is_cancelled());
+            assert!(tls.state.reload().await.is_err());
+            assert!(revoked.is_cancelled());
+            assert!(tls.state.current.load().denies_all);
+            assert!(
+                handshake(&tls, pki.client_config(Some(&other)))
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn serving_rotation_preserves_existing_connection_trust() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pki = TestPki::new(dir.path());
+        let tls =
+            IngressTls::load(TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path))
+                .await?;
+        let (_, revoked) = tls.connection();
+        pki.issue_server_cert();
+        assert!(tls.state.reload().await?);
+        assert!(!revoked.is_cancelled());
+        std::fs::write(
+            &pki.ca_path,
+            "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----",
+        )?;
+        assert!(tls.state.reload().await.is_err());
+        assert!(!revoked.is_cancelled());
         Ok(())
     }
 
