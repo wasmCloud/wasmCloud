@@ -565,6 +565,20 @@ impl WorkloadCredentials {
         self.entries().contains_key(workload_id)
     }
 
+    /// Whether `host:port` is one of `workload_id`'s granted mTLS
+    /// destinations, whether or not an SVID is currently presentable.
+    pub(crate) fn grants_mtls_destination(&self, workload_id: &str, host: &str, port: u16) -> bool {
+        self.entry(workload_id).is_some_and(|entry| {
+            entry
+                .grant
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mtls_destinations
+                .iter()
+                .any(|destination| destination.matches(host, port))
+        })
+    }
+
     /// Replace `workload_id`'s scheduling lease with one that expires later.
     ///
     /// Refused for an empty or already expired lease, and for one that
