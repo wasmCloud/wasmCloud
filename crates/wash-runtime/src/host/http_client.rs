@@ -1015,8 +1015,15 @@ pub trait ClientTlsConfigResolver: Send + Sync + 'static {
     ///
     /// A resolver that wraps another must forward this, `closes` included, or
     /// the identity the inner one presents is either lost or kept open past
-    /// its expiry and revocation.
-    fn destination_tls(&self, workload_id: &str, host: &str, port: u16) -> Option<DestinationTls>;
+    /// its expiry and revocation. Default: `None`, no per-destination overrides.
+    fn destination_tls(
+        &self,
+        _workload_id: &str,
+        _host: &str,
+        _port: u16,
+    ) -> Option<DestinationTls> {
+        None
+    }
 
     /// Whether every per-destination override uses trust roots approved for
     /// host credentials. A resolver with workload-selected roots must leave
