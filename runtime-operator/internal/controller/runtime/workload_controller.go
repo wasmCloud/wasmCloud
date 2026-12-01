@@ -732,14 +732,22 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 		return err
 	}
 	name := stableName(spec.Annotations, spec.Name)
-	if placed := workload.Status.StableName; placed != "" && placed != name {
+	// Commit the name before the first RPC. A successful start with a lost
+	// reply can only be retried with the name already recorded in status.
+	if workload.Status.StableName == "" {
+		workload.Status.StableName = name
+		condition.ForceStatusUpdate(ctx)
+		condition.RequireOptimisticLock(ctx)
+		return condition.ErrStatusUnknown(fmt.Errorf("recording stable name before starting workload"))
+	}
+	if placed := workload.Status.StableName; placed != name {
 		if r.Recorder != nil {
 			r.Recorder.Eventf(workload, nil, corev1.EventTypeWarning, reasonStableNameChanged, "Place",
-				"The host would name this workload %q, but it was first placed as %q; recreate the Workload to run it under the new name",
+				"The host would name this workload %q, but its reserved name is %q; recreate the Workload to run it under the new name",
 				name, placed)
 		}
 		return condition.ErrWithReason(reasonStableNameChanged, fmt.Errorf(
-			"the host would name this workload %q, but it was first placed as %q; recreate the Workload to run it under the new name",
+			"the host would name this workload %q, but its reserved name is %q; recreate the Workload to run it under the new name",
 			name, placed))
 	}
 	req := &runtimev2.WorkloadStartRequest{WorkloadId: string(workload.GetUID()), Workload: spec}
@@ -767,7 +775,6 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	r.startWaits.Delete(workload.UID)
 
 	workload.Status.WorkloadID = workloadID
-	workload.Status.StableName = name
 	condition.ForceStatusUpdate(ctx)
 	return condition.ErrSkipReconciliation()
 }

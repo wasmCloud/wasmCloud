@@ -211,7 +211,7 @@ func placementFixture(t *testing.T) (*WorkloadReconciler, *runtimev1alpha1.Workl
 			}},
 			Kubernetes: &runtimev1alpha1.KubernetesSpec{Service: &runtimev1alpha1.KubernetesServiceRef{Name: "api"}},
 		},
-		Status: runtimev1alpha1.WorkloadStatus{HostID: testHeartbeatHostID, Environment: testTenant},
+		Status: runtimev1alpha1.WorkloadStatus{HostID: testHeartbeatHostID, Environment: testTenant, StableName: "placement"},
 	}
 	return &WorkloadReconciler{Client: c, Bus: bus, OperatorNamespace: testNamespace}, workload, bus
 }

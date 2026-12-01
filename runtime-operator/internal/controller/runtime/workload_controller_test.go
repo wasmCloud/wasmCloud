@@ -71,7 +71,7 @@ func TestPlacementCarriesComponentInstanceLimits(t *testing.T) {
 				ReclaimMinInstances:  2,
 			}},
 		},
-		Status: runtimev1alpha1.WorkloadStatus{HostID: testHeartbeatHostID},
+		Status: runtimev1alpha1.WorkloadStatus{HostID: testHeartbeatHostID, StableName: "limits"},
 	}
 
 	// Placement ends by skipping the rest of the reconciliation, having sent
@@ -141,7 +141,7 @@ func TestPlacementCarriesIdentityRef(t *testing.T) {
 					Components:  []runtimev1alpha1.WorkloadComponent{{Name: "web", Image: "example.com/web:1"}},
 					IdentityRef: tt.ref,
 				},
-				Status: runtimev1alpha1.WorkloadStatus{HostID: testHeartbeatHostID},
+				Status: runtimev1alpha1.WorkloadStatus{HostID: testHeartbeatHostID, StableName: "identity"},
 			}
 			if err := r.reconcilePlacement(context.Background(), workload); !errors.Is(err, condition.ErrSkipReconciliation()) {
 				t.Fatalf("reconcilePlacement: %v", err)
@@ -550,6 +550,7 @@ func TestPlacementSkipsHostThatIsGone(t *testing.T) {
 		r := &WorkloadReconciler{Client: newWorkloadClient(t), Bus: bus, OperatorNamespace: testNamespace}
 		workload := &runtimev1alpha1.Workload{ObjectMeta: metav1.ObjectMeta{Name: "chosen"}}
 		workload.Status.HostID = testHeartbeatHostID
+		workload.Status.StableName = workload.Name
 		if pinned {
 			workload.Spec.HostID = testHeartbeatHostID
 		}

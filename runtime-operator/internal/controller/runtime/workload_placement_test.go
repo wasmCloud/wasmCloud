@@ -261,7 +261,14 @@ func TestPlacementRecordsStableNameOnce(t *testing.T) {
 	r, workload, bus := placementFixture(t)
 	recorder := events.NewFakeRecorder(4)
 	r.Recorder = recorder
+	workload.Status.StableName = ""
 	workload.Annotations = map[string]string{appNameAnnotation: testStableBilling}
+	if err := r.reconcilePlacement(t.Context(), workload); !condition.IsStatusUnknown(err) {
+		t.Fatal(err)
+	}
+	if workload.Status.StableName != testStableBilling || len(bus.requests) != 0 {
+		t.Fatal("first start must wait for the stable name to be persisted")
+	}
 	if err := r.reconcilePlacement(t.Context(), workload); !errors.Is(err, condition.ErrSkipReconciliation()) {
 		t.Fatal(err)
 	}
@@ -277,9 +284,10 @@ func TestPlacementRecordsStableNameOnce(t *testing.T) {
 		t.Fatalf("a placed workload's stable name changed to %q", workload.Status.StableName)
 	}
 
+	// The start response or the placement status write was lost.
 	workload.Status.WorkloadID = ""
 	err := r.reconcilePlacement(t.Context(), workload)
-	if err == nil || !strings.Contains(err.Error(), `first placed as "billing"`) {
+	if err == nil || !strings.Contains(err.Error(), `reserved name is "billing"`) {
 		t.Fatalf("re-placing under a new name returned %v", err)
 	}
 	if got := condition.ErrorConditionFor(runtimev1alpha1.WorkloadConditionPlacement, err); got.Reason != reasonStableNameChanged {
