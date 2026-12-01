@@ -154,9 +154,23 @@ impl AllowedHost {
         request.host().is_some_and(is_http_loopback_host) && self.matches_http_url(request)
     }
 
+    /// An endpoint grant that can be handed to a handler without carrying
+    /// unrelated URL metadata from the policy entry.
+    pub(crate) fn is_scoped_http_grant(&self, request: &Uri) -> bool {
+        let Self::Url(url) = self else {
+            return false;
+        };
+        url.username().is_empty()
+            && url.password().is_none()
+            && matches!(url.path(), "" | "/")
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && self.matches_http_url(request)
+    }
+
     /// Match the URL's scheme, normalized host, and effective port exactly.
     /// Used by both loopback routes, including request-scoped handler grants.
-    pub(crate) fn matches_http_url(&self, request: &Uri) -> bool {
+    fn matches_http_url(&self, request: &Uri) -> bool {
         let Self::Url(url) = self else {
             return false;
         };
@@ -798,6 +812,24 @@ mod tests {
                 permitted,
                 "{entry}: {request}"
             );
+        }
+    }
+
+    #[test]
+    fn reusable_http_grants_carry_only_an_endpoint() {
+        let request = uri("http://host.wasmcloud.internal:3000/");
+        assert!(parse("http://host.wasmcloud.internal:3000").is_scoped_http_grant(&request));
+        for entry in [
+            "http://user@host.wasmcloud.internal:3000/",
+            "http://:password@host.wasmcloud.internal:3000/",
+            "http://host.wasmcloud.internal:3000/path",
+            "http://host.wasmcloud.internal:3000/?query=value",
+            "http://host.wasmcloud.internal:3000/#fragment",
+        ] {
+            // The public variant can be constructed without the policy parser.
+            let policy = AllowedHost::Url(Url::parse(entry).unwrap());
+            assert!(policy.matches(&request));
+            assert!(!policy.is_scoped_http_grant(&request));
         }
     }
 
