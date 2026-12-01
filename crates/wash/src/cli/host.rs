@@ -205,12 +205,15 @@ pub struct HostCommand {
     pub tls_ca_path: Option<PathBuf>,
 
     /// Re-read the HTTP server's certificate, key and CA on this interval,
-    /// such as `30s` or `5m`.
+    /// such as `30s` or `5m` (minimum `1s`).
     ///
     /// New connections use the files once they change, and existing
     /// connections keep the configuration they started with. A file set that
     /// fails to load is logged and the current configuration is kept. Without
-    /// it, the files are read once at startup.
+    /// it, the files are read once at startup. To revoke a CA, provide a valid
+    /// replacement bundle excluding it: empty, deleted or malformed CA files
+    /// keep the previous CA trusted. Close existing connections to revoke
+    /// their negotiated trust.
     #[arg(
         long = "tls-reload-interval",
         env = "WASH_TLS_RELOAD_INTERVAL",
@@ -2381,13 +2384,16 @@ mod nats_tests {
             let argv = ["wash-host", lone];
             assert!(TestCli::try_parse_from(argv).is_err(), "{argv:?}");
         }
-        let zero = [
-            "wash-host",
-            "--tls-cert-path=tls.crt",
-            "--tls-key-path=tls.key",
-            "--tls-reload-interval=0s",
-        ];
-        assert!(TestCli::try_parse_from(zero).is_err());
+        for interval in ["0s", "1ns", "999ms"] {
+            let argv = [
+                "wash-host",
+                "--tls-cert-path=tls.crt",
+                "--tls-key-path=tls.key",
+                &format!("--tls-reload-interval={interval}"),
+            ];
+            let err = TestCli::try_parse_from(argv).unwrap_err();
+            assert!(err.to_string().contains("must be at least 1s"));
+        }
         let host = parse(&[
             "--tls-cert-path=tls.crt",
             "--tls-key-path=tls.key",
@@ -2397,6 +2403,17 @@ mod nats_tests {
             host.tls_reload_interval,
             Some(std::time::Duration::from_secs(30))
         );
+        for interval in ["1s", "1000ms"] {
+            let host = parse(&[
+                "--tls-cert-path=tls.crt",
+                "--tls-key-path=tls.key",
+                &format!("--tls-reload-interval={interval}"),
+            ]);
+            assert_eq!(
+                host.tls_reload_interval,
+                Some(std::time::Duration::from_secs(1))
+            );
+        }
     }
 
     /// Only a credentials file carries a JWT to repeat.
@@ -2910,7 +2927,7 @@ mod tests {
 
 fn parse_tls_reload_interval(raw: &str) -> Result<Duration, String> {
     match wash_runtime::duration::parse_duration(raw) {
-        Ok(interval) if interval.is_zero() => Err("must be greater than zero".to_string()),
+        Ok(interval) if interval < Duration::from_secs(1) => Err("must be at least 1s".to_string()),
         Ok(interval) => Ok(interval),
         Err(err) => Err(format!("{err:#}")),
     }

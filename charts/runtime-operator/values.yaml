@@ -1240,7 +1240,9 @@ runtime:
           enabled: false
           # -- Re-read the serving certificate on this interval, such as `30s`
           # or `5m`, so a rotated Secret is served without restarting the host.
-          # Empty reads it once. Zero is invalid. Defaults to `30s` when the
+          # Use ordered w/d/h/m/s/ms/us/ns shorthand with a minimum of `1s`.
+          # Only the last clock unit may have a fraction.
+          # Empty reads it once. Defaults to `30s` when the
           # key is absent. Older host images ignore this environment setting
           # and read their certificate once at startup.
           #

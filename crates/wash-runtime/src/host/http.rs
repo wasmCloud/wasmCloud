@@ -3746,6 +3746,9 @@ async fn run_http_server<T: Router>(
                             // after the handshake. Every request carries it, so
                             // a router can tell an authenticated caller apart.
                             let service = move |peer: IngressPeer| hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                                // This legacy identity header is caller-controlled,
+                                // including on direct connections to the host.
+                                req.headers_mut().remove("x-workload-id");
                                 req.extensions_mut().insert(peer.clone());
                                 first_request.store(true, std::sync::atomic::Ordering::Relaxed);
                                 let handles = handles_clone.clone();
@@ -6711,6 +6714,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct PeerSpyRouter {
         seen: Arc<std::sync::Mutex<Vec<Option<IngressPeer>>>>,
+        headers: Arc<std::sync::Mutex<Vec<hyper::HeaderMap>>>,
     }
 
     #[async_trait::async_trait]
@@ -6741,6 +6745,7 @@ mod tests {
             &self,
             req: &hyper::Request<hyper::body::Incoming>,
         ) -> Result<String, RouteError> {
+            self.headers.lock().unwrap().push(req.headers().clone());
             self.seen
                 .lock()
                 .unwrap()
@@ -6757,6 +6762,9 @@ mod tests {
         let request = || {
             hyper::Request::get("/")
                 .header(hyper::header::HOST, "example.test")
+                .header("X-Workload-Id", "forged-workload")
+                .header("x-workload-id", "another-forged-workload")
+                .header("x-application-header", "preserved")
                 .body(http_body_util::Empty::<bytes::Bytes>::new())
                 .unwrap()
         };
@@ -6816,6 +6824,10 @@ mod tests {
         };
         assert_eq!(peer.client_certificate(), Some(pki.client_cert.as_ref()));
         assert!(peer.addr().ip().is_loopback());
+        let headers = router.headers.lock().unwrap();
+        assert_eq!(headers.len(), 1);
+        assert!(!headers[0].contains_key("x-workload-id"));
+        assert_eq!(headers[0]["x-application-header"], "preserved");
     }
 
     /// A plain HTTP request still carries its peer, with no certificate.
@@ -6836,6 +6848,10 @@ mod tests {
         };
         assert_eq!(peer.client_certificate(), None);
         assert!(peer.addr().ip().is_loopback());
+        let headers = router.headers.lock().unwrap();
+        assert_eq!(headers.len(), 1);
+        assert!(!headers[0].contains_key("x-workload-id"));
+        assert_eq!(headers[0]["x-application-header"], "preserved");
     }
 
     /// Records the workloads whose egress state it was told to drop.

@@ -201,6 +201,21 @@ For persistent volumes, retain `runtime.podSecurityContext.fsGroupChangePolicy: 
 to avoid recursively adding group permissions to private directories on remount.
 Storage drivers that apply ownership themselves must preserve the scratch root's ownership and private permissions.
 
+### Ingress TLS rotation and client trust
+
+`wash host --tls-reload-interval=30s` reloads the configured serving certificate, key, and optional client CA bundle.
+The minimum interval is `1s`; omitting it reads the files once at startup.
+`wash dev` uses `dev.tls_reload_interval`, and the runtime chart uses `http.tls.reloadInterval` (default `30s`, empty to disable).
+
+A failed reload logs a warning and keeps the running configuration.
+**To revoke a client CA, replace the bundle with a valid, nonempty bundle that excludes that CA.**
+Deleting, emptying, or corrupting the CA file leaves the previous CA trusted until a valid replacement loads or the host stops.
+Reloading affects new connections; close existing connections or restart the host to end their negotiated trust.
+To deny every client when no replacement CA is available, stop the listener or block access to it.
+
+The host removes the caller-controlled `X-Workload-Id` header from incoming network requests before routing them to workloads.
+It must not be used as proof of identity.
+
 ### Shell completion
 
 <details>
