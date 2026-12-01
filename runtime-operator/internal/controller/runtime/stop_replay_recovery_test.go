@@ -146,7 +146,7 @@ func TestReplacementStartWaitsForEvictionStop(t *testing.T) {
 	if _, err := r.replayStop(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.reconcilePlacement(t.Context(), w); !errors.Is(err, condition.ErrSkipReconciliation()) {
+	if err := place(t.Context(), r, w); !errors.Is(err, condition.ErrSkipReconciliation()) {
 		t.Fatalf("placement after confirmed stop: %v", err)
 	}
 	if _, err := r.replayStop(t.Context(), req); err != nil {

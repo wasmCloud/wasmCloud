@@ -764,12 +764,9 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	if err != nil {
 		return err
 	}
-	owner, err := r.recordPlacementOwner(ctx, workload)
+	spec.Owner, err = r.placementOwnerForHost(ctx, workload, host)
 	if err != nil {
 		return err
-	}
-	if host != nil && host.Labels[hostAcceptsOwnerLabel] == "true" {
-		spec.Owner = &runtimev2.WorkloadOwner{Kind: owner.Kind, Name: owner.Name, Uid: string(owner.UID)}
 	}
 	req := &runtimev2.WorkloadStartRequest{WorkloadId: string(workload.GetUID()), Workload: spec}
 
@@ -800,8 +797,9 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	return condition.ErrSkipReconciliation()
 }
 
-// recordPlacementOwner verifies and persists the owner before the first start.
-func (r *WorkloadReconciler) recordPlacementOwner(ctx context.Context, workload *runtimev1alpha1.Workload) (*runtimev1alpha1.WorkloadOwner, error) {
+// placementOwnerForHost records the verified owner before the first start and
+// returns its wire representation for hosts that advertise support.
+func (r *WorkloadReconciler) placementOwnerForHost(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) (*runtimev2.WorkloadOwner, error) {
 	owner, err := r.workloadOwner(ctx, workload)
 	if errors.Is(err, errOwnerUnverified) {
 		if !errors.Is(err, errSetNotRecorded) {
@@ -828,7 +826,10 @@ func (r *WorkloadReconciler) recordPlacementOwner(ctx context.Context, workload 
 		condition.ForceRequeue(ctx)
 		return nil, condition.ErrNoop()
 	}
-	return owner, nil
+	if host == nil || host.Labels[hostAcceptsOwnerLabel] != "true" {
+		return nil, nil
+	}
+	return &runtimev2.WorkloadOwner{Kind: owner.Kind, Name: owner.Name, Uid: string(owner.UID)}, nil
 }
 
 // placedID is the id under which host's answer to a start places the workload.
@@ -1479,9 +1480,6 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			enqueueSpread(r.workloadsForHost, hostArrivalSpread),
 			builder.WithPredicates(hostPlacementChanged, ignoreDeletes)).
 		WatchesRawSource(source.Channel(r.liveWake, &handler.EnqueueRequestForObject{})).
-		Watches(&runtimev1alpha1.WorkloadDeployment{},
-			handler.EnqueueRequestsFromMapFunc(r.unplacedReplicasOf),
-			builder.WithPredicates(recordedSetsChanged)).
 		Named("workload-replica").
 		WithOptions(controller.Options{MaxConcurrentReconciles: r.Concurrency}).
 		Complete(r); err != nil {
@@ -1502,6 +1500,9 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&runtimev1alpha1.Host{},
 			enqueueSpread(r.workloadsForHost, hostArrivalSpread),
 			builder.WithPredicates(hostPlacementChanged, ignoreDeletes)).
+		Watches(&runtimev1alpha1.WorkloadDeployment{},
+			handler.EnqueueRequestsFromMapFunc(r.unplacedReplicasOf),
+			builder.WithPredicates(recordedSetsChanged)).
 		WatchesRawSource(source.Channel(r.startWake, &handler.EnqueueRequestForObject{})).
 		Named("workload-start").
 		WithOptions(controller.Options{MaxConcurrentReconciles: r.Concurrency, NewQueue: newStartQueue}).
@@ -1544,7 +1545,7 @@ func (r *WorkloadReconciler) unplacedReplicasOf(ctx context.Context, obj client.
 			continue
 		}
 		for i := range workloads.Items {
-			if w := &workloads.Items[i]; w.Status.WorkloadID == "" {
+			if w := &workloads.Items[i]; needsStart(w) {
 				requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: w.Namespace, Name: w.Name}})
 			}
 		}
