@@ -40,7 +40,8 @@ pub struct DevSecret {
     /// Exact https hosts the secret may be sent to, e.g. `https://api.github.com`.
     pub destinations: Vec<String>,
     /// The header whose whole value is the placeholder. Without `header` or
-    /// `query`, the placeholder is a bearer token in `authorization`.
+    /// `query`, or with `header: authorization` in any case, the placeholder
+    /// is a bearer token in `authorization`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
     /// The query parameter whose whole value is the placeholder. Exclusive

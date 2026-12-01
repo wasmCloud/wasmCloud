@@ -856,7 +856,8 @@ pub fn warn_if_in_repo(path: &Path, repo_root: Option<&Path>, name: &str) {
     }
     warn!(
         secret = name,
-        "secret source `file:` resolves inside the repo working tree and is not gitignored; add it to .gitignore"
+        path = %path.display(),
+        "secret file resolves inside the repo working tree and is not gitignored; add it to .gitignore"
     );
 }
 

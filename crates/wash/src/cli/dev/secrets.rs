@@ -182,10 +182,18 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// Set only by these tests, so the value is known and long enough.
+    const TEST_VAR: &str = "WASH_DEV_SECRETS_TEST_VALUE";
+    const TEST_VALUE: &str = "synthetic-credential-0123456789";
+
+    #[allow(unsafe_code)]
     fn entry() -> DevSecret {
+        static SET: std::sync::Once = std::sync::Once::new();
+        // SAFETY: nothing else reads or writes this variable.
+        SET.call_once(|| unsafe { std::env::set_var(TEST_VAR, TEST_VALUE) });
         DevSecret {
             env: "API_TOKEN".into(),
-            from_env: Some("PATH".into()),
+            from_env: Some(TEST_VAR.into()),
             destinations: vec!["https://api.github.com".into()],
             ..Default::default()
         }
@@ -199,7 +207,7 @@ mod tests {
 
         let placeholder = &environment["API_TOKEN"];
         assert_eq!(placeholder, minted[0].secret.placeholder());
-        assert_ne!(placeholder, &std::env::var("PATH").unwrap());
+        assert_ne!(placeholder, TEST_VALUE);
     }
 
     #[test]
@@ -235,6 +243,7 @@ mod tests {
                 ..entry()
             },
             DevSecret {
+                from_env: None,
                 from_file: Some("missing".into()),
                 ..entry()
             },
