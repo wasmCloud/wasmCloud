@@ -7257,16 +7257,22 @@ mod tests {
         assert_eq!(headers[0]["x-application-header"], "preserved");
     }
 
-    /// A co-located workload cannot name the workload through local dispatch.
+    /// Local dispatch strips identity headers reserved for authenticated peers.
     #[test]
-    fn local_dispatch_removes_the_workload_id_header() {
+    fn local_dispatch_removes_gateway_and_peer_identity_headers() {
+        use crate::host::ingress_identity::{PEER_ID_HEADER, PEER_SVID_HEADER};
+
         let mut request = hyper::Request::get("http://callee.local/")
             .header("X-Workload-Id", "forged-workload")
+            .header(PEER_ID_HEADER, "spiffe://example.test/caller")
+            .header(PEER_SVID_HEADER, "x509")
             .header("x-application-header", "preserved")
             .body(WasiBody::default())
             .unwrap();
         prepare_local_request(&mut request);
         assert!(!request.headers().contains_key(WORKLOAD_ID_HEADER));
+        assert!(!request.headers().contains_key(PEER_ID_HEADER));
+        assert!(!request.headers().contains_key(PEER_SVID_HEADER));
         assert_eq!(request.headers()["x-application-header"], "preserved");
         assert_eq!(request.headers()[hyper::header::HOST], "callee.local");
     }
