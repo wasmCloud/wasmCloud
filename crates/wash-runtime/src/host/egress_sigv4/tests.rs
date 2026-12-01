@@ -487,7 +487,8 @@ fn the_guest_token_is_held_back_and_the_host_values_reverted() {
 fn signing_refuses_method_and_authority_overrides() {
     let secrets = [secret(credentials(None))];
     for method in [
-        "TRACE", "CONNECT", "trace", "connect", "TRACK", "track", "DEBUG", "debug",
+        "TRACE", "CONNECT", "trace", "connect", "TRACK", "track", "DEBUG", "debug", "PROPFIND",
+        "CUSTOM", "get", "post", "Get",
     ] {
         let mut req = request(URI, PLACEHOLDER, Some(EMPTY_SHA256));
         *req.method_mut() = method.parse().unwrap();
