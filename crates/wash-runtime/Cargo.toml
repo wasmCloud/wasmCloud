@@ -117,7 +117,6 @@ wasmtime-wasi-http = { workspace = true, features = ["default-send-request", "p2
 wasmtime-wasi-tls = { workspace = true, optional = true, features = ["p3", "rustls"] }
 io-lifetimes = { workspace = true }
 cap-primitives = { workspace = true }
-cap-fs-ext = { workspace = true }
 rustix = { workspace = true, features = ["param", "process"] }
 rustls = { workspace = true, features = ["std", "tls12"] }
 rustls-native-certs = { workspace = true }
@@ -174,6 +173,10 @@ webpki-roots = { workspace = true }
 
 # Bench-only global allocators; see the `bench-mimalloc` and `bench-jemalloc` features.
 mimalloc = { workspace = true, optional = true }
+
+# Secret files are opened without following links only on Unix.
+[target.'cfg(unix)'.dependencies]
+cap-fs-ext = { workspace = true }
 
 # `proc_pid_rusage`, for the process footprint `max-process-memory` is held
 # against: RSS understates a macOS process whose pages were compressed.
