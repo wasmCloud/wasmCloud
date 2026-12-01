@@ -219,7 +219,11 @@ async fn a_grant_needs_a_lease_and_well_formed_digests() {
     assert!(!credentials.is_bound("w1"));
     assert!(
         credentials
-            .renew_lease("w1", SchedulingLease::new(b"x".to_vec(), SystemTime::now()))
+            .renew_lease(
+                "w1",
+                None,
+                SchedulingLease::new(b"x".to_vec(), SystemTime::now())
+            )
             .is_err(),
         "not bound"
     );
@@ -353,6 +357,7 @@ async fn an_expired_scheduling_lease_asks_the_issuer_nothing() {
     credentials
         .renew_lease(
             "w1",
+            None,
             SchedulingLease::new(b"new".to_vec(), SystemTime::now() + Duration::from_secs(60)),
         )
         .unwrap();
@@ -557,6 +562,78 @@ async fn an_expired_x509_svid_is_never_presented() {
     assert!(send().await.is_err(), "neither reused nor reissued");
 }
 
+/// A host whose scheduling lease lapses stops presenting the SVID it holds,
+/// however long that SVID has left, and closes connections that presented it.
+#[tokio::test]
+async fn an_svid_is_not_presented_past_its_scheduling_lease() {
+    let issuer = FakeIssuer::new(Duration::from_secs(60));
+    let credentials = store(Arc::clone(&issuer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut observed = serve(listener, issuer.server_config());
+    let mut short = grant(vec![MtlsDestination::new("127.0.0.1", port).unwrap()], &[]);
+    short.scheduling_lease = SchedulingLease::new(
+        b"short".to_vec(),
+        SystemTime::now() + Duration::from_millis(1500),
+    );
+    credentials.bind("w1", short).unwrap();
+    credentials.admit("w1", &app()).unwrap();
+    eventually(|| credentials.spiffe_id("w1").is_some()).await;
+
+    let resolver = credentials.tls_resolver(Arc::new(issuer.host_tls()));
+    let clients = crate::host::http_client::WorkloadClients::with_tls_config_resolver(
+        Arc::clone(&resolver),
+        crate::host::quota::QuotaRegistry::new(Default::default(), None),
+    );
+    let send = || {
+        let request = hyper::Request::builder()
+            .uri(format!("https://127.0.0.1:{port}/"))
+            .body(wasmtime_wasi_http::WasiBody::default())
+            .unwrap();
+        let client = clients.client("w1");
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), client.send_request(request, None))
+                .await
+                .unwrap()
+        }
+    };
+    let (response, _io) = send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(observed.recv().await.unwrap(), SPIFFE_ID);
+
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    assert!(credentials.spiffe_id("w1").is_none());
+    assert!(send().await.is_err(), "neither reused nor presented again");
+}
+
+/// Renewing the lease keeps the SVID presentable past the lease it replaced.
+#[tokio::test]
+async fn a_renewed_lease_keeps_the_svid_presentable() {
+    let issuer = FakeIssuer::new(Duration::from_secs(60));
+    let credentials = store(Arc::clone(&issuer));
+    let mut short = grant(vec![MtlsDestination::new("127.0.0.1", 8443).unwrap()], &[]);
+    short.scheduling_lease = SchedulingLease::new(
+        b"short".to_vec(),
+        SystemTime::now() + Duration::from_millis(1500),
+    );
+    credentials.bind("w1", short).unwrap();
+    credentials.admit("w1", &app()).unwrap();
+    eventually(|| credentials.spiffe_id("w1").is_some()).await;
+    credentials
+        .renew_lease(
+            "w1",
+            None,
+            SchedulingLease::new(
+                b"long".to_vec(),
+                SystemTime::now() + Duration::from_secs(600),
+            ),
+        )
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    assert!(credentials.spiffe_id("w1").is_some());
+}
+
 /// A connection's close is fixed when it is made, at its SVID's expiry,
 /// however long the pool waits before first polling it.
 #[tokio::test]
@@ -699,24 +776,50 @@ async fn a_scheduling_lease_only_moves_forward() {
     let lease = |token: &[u8], at: SystemTime| SchedulingLease::new(token.to_vec(), at);
     assert!(
         credentials
-            .renew_lease("w1", lease(b"", now + Duration::from_secs(900)))
+            .renew_lease("w1", None, lease(b"", now + Duration::from_secs(900)))
             .is_err()
     );
-    assert!(credentials.renew_lease("w1", lease(b"past", now)).is_err());
     assert!(
         credentials
-            .renew_lease("w1", lease(b"older", now + Duration::from_secs(60)))
+            .renew_lease("w1", None, lease(b"past", now))
+            .is_err()
+    );
+    assert!(
+        credentials
+            .renew_lease("w1", None, lease(b"older", now + Duration::from_secs(60)))
             .is_err(),
         "expires before the lease it replaces"
     );
     credentials
-        .renew_lease("w1", lease(b"newer", now + Duration::from_secs(900)))
+        .renew_lease("w1", None, lease(b"newer", now + Duration::from_secs(900)))
         .unwrap();
     assert!(
         credentials
-            .renew_lease("w2", lease(b"x", now + Duration::from_secs(900)))
+            .renew_lease("w2", None, lease(b"x", now + Duration::from_secs(900)))
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn a_renewal_must_name_the_bound_identity() {
+    let credentials = store(FakeIssuer::new(Duration::from_secs(60)));
+    credentials
+        .bind(
+            "w1",
+            grant(vec![], &["aud"]).with_identity_ref("payments".into()),
+        )
+        .unwrap();
+    let lease =
+        || SchedulingLease::new(b"x".to_vec(), SystemTime::now() + Duration::from_secs(900));
+    assert!(credentials.renew_lease("w1", None, lease()).is_err());
+    assert!(
+        credentials
+            .renew_lease("w1", Some("billing"), lease())
+            .is_err()
+    );
+    credentials
+        .renew_lease("w1", Some("payments"), lease())
+        .unwrap();
 }
 
 #[tokio::test]
@@ -736,7 +839,7 @@ async fn a_revoked_identity_cannot_be_rebound_until_released() {
     assert!(credentials.bind("w1", grant(vec![], &["aud"])).is_err());
     assert!(credentials.admit("w1", &app()).is_err());
     let lease = SchedulingLease::new(b"x".to_vec(), SystemTime::now() + Duration::from_secs(900));
-    assert!(credentials.renew_lease("w1", lease).is_err());
+    assert!(credentials.renew_lease("w1", None, lease).is_err());
 
     credentials.release("w1");
     credentials.bind("w1", grant(vec![], &["aud"])).unwrap();
@@ -971,6 +1074,7 @@ async fn lease_refresh_wakes_a_waiting_renewal() {
     credentials
         .renew_lease(
             "w1",
+            None,
             SchedulingLease::new(
                 b"second".to_vec(),
                 SystemTime::now() + Duration::from_secs(600),

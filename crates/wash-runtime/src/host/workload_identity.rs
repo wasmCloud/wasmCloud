@@ -256,10 +256,14 @@ impl std::error::Error for IssuerError {}
 
 /// Mints SVIDs for workloads this host runs.
 ///
-/// The implementer authenticates as the host and decides, from the request
-/// and the scheduling lease, which workload identifier the caller may act as.
-/// Nothing in the request comes from the guest. Calls that take longer than
-/// 30 seconds are abandoned and retried.
+/// The implementer authenticates as the host and decides, from the scheduling
+/// lease alone, which identity the caller may act as. Nothing in the request
+/// comes from the guest, but `workload_id`, `namespace`, `identity_ref` and
+/// `loaded_digests` come from whoever may start workloads on this host, so
+/// they are claims to check against the lease, never grounds to issue. An
+/// issuer must refuse a lease that was not minted for exactly this workload
+/// id, namespace, identity and host, and digests the lease does not approve.
+/// Calls that take longer than 30 seconds are abandoned and retried.
 #[async_trait]
 pub trait IdentityIssuer: Send + Sync + 'static {
     /// Sign `csr_der`, a PKCS#10 request for a key the host holds.
@@ -436,14 +440,24 @@ impl Entry {
         *self.released.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The SVID to present now, if one is unexpired and not revoked.
+    /// The SVID to present now, if one is unexpired and not revoked, and the
+    /// scheduling lease that placed the workload here is current.
     fn presentable(&self) -> Option<Arc<Presenting>> {
-        if self.released() {
+        let now = SystemTime::now();
+        if self.released() || self.lease_expires_at() <= now {
             return None;
         }
         self.presenting
             .load_full()
-            .filter(|presenting| presenting.not_after > SystemTime::now())
+            .filter(|presenting| presenting.not_after > now)
+    }
+
+    fn lease_expires_at(&self) -> SystemTime {
+        self.grant
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scheduling_lease
+            .expires_at
     }
 
     fn admitted(&self) -> bool {
@@ -657,8 +671,15 @@ impl WorkloadCredentials {
     ///
     /// Refused for an empty or already expired lease, and for one that
     /// expires before the lease it replaces, so an older lease replayed
-    /// cannot shorten or roll back the current one.
-    pub fn renew_lease(&self, workload_id: &str, lease: SchedulingLease) -> anyhow::Result<()> {
+    /// cannot shorten or roll back the current one. Refused too unless
+    /// `identity_ref` is the one the workload was bound with, so a renewal
+    /// meant for another identity under the same id is never installed.
+    pub fn renew_lease(
+        &self,
+        workload_id: &str,
+        identity_ref: Option<&str>,
+        lease: SchedulingLease,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(!lease.token.is_empty(), "the scheduling lease is empty");
         anyhow::ensure!(
             lease.is_current(SystemTime::now()),
@@ -669,6 +690,10 @@ impl WorkloadCredentials {
         })?;
         entry.store(|| {
             let mut grant = entry.grant.lock().unwrap_or_else(|e| e.into_inner());
+            anyhow::ensure!(
+                grant.identity_ref.as_deref() == identity_ref,
+                "the renewal names a different identity than workload {workload_id} runs as"
+            );
             anyhow::ensure!(
                 lease.expires_at >= grant.scheduling_lease.expires_at,
                 "the scheduling lease expires before the one it would replace"
@@ -883,21 +908,42 @@ impl ClientTlsConfigResolver for IdentityTls {
         let Some(presenting) = entry.presentable() else {
             return Some(DestinationTls::new(Arc::clone(&self.not_issued)));
         };
-        let left = presenting
-            .not_after
-            .duration_since(SystemTime::now())
-            .unwrap_or_default();
-        let deadline = tokio::time::Instant::now() + left;
-        let revoked = entry.revoked.clone().cancelled_owned();
         Some(DestinationTls {
             config: Arc::clone(&presenting.config),
-            closes: Some(Box::pin(async move {
-                tokio::select! {
-                    () = tokio::time::sleep_until(deadline) => {}
-                    () = revoked => {}
-                }
-            })),
+            closes: Some(Box::pin(presented_until(
+                Arc::downgrade(&entry),
+                presenting.not_after,
+            ))),
         })
+    }
+}
+
+/// Resolves when a connection that presented an SVID expiring at `not_after`
+/// must close: at that expiry, on revoke, or once the scheduling lease lapses
+/// without being renewed.
+async fn presented_until(entry: std::sync::Weak<Entry>, not_after: SystemTime) {
+    loop {
+        let Some(held) = entry.upgrade() else {
+            return;
+        };
+        let revoked = held.revoked.clone();
+        let lease_changed = Arc::clone(&held.lease_changed);
+        // Created before the lease is read, so a renewal in between still wakes it.
+        let renewed = lease_changed.notified();
+        let until = not_after.min(held.lease_expires_at());
+        drop(held);
+
+        let Ok(left) = until.duration_since(SystemTime::now()) else {
+            return;
+        };
+        if left.is_zero() || revoked.is_cancelled() {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(left) => {}
+            () = renewed => {}
+            () = revoked.cancelled() => return,
+        }
     }
 }
 
