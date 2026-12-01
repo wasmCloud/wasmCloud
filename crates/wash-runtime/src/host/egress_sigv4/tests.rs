@@ -569,7 +569,7 @@ fn placeholder_scanning_uses_the_full_shape_and_multiple_decode_rounds() {
 }
 
 #[test]
-fn cross_object_headers_are_refused_unless_granted() {
+fn access_change_headers_are_refused_unless_granted() {
     for (name, value) in [
         ("x-amz-copy-source", "/other-bucket/secret.csv"),
         ("x-amz-copy-source-range", "bytes=0-9"),
@@ -579,6 +579,9 @@ fn cross_object_headers_are_refused_unless_granted() {
             "uri=\"http://acs.amazonaws.com/groups/global/AllUsers\"",
         ),
         ("x-amz-website-redirect-location", "https://example.com/"),
+        ("x-amz-tagging", "public=true"),
+        ("x-amz-bypass-governance-retention", "true"),
+        ("x-amz-object-lock-mode", "COMPLIANCE"),
     ] {
         let mut req = request(URI, PLACEHOLDER, Some(EMPTY_SHA256));
         req.headers_mut().insert(
@@ -598,8 +601,50 @@ fn cross_object_headers_are_refused_unless_granted() {
             HeaderName::from_static(name),
             HeaderValue::from_static(value),
         );
-        let granted = secret(credentials(None)).allowing_cross_object_headers();
+        let granted = secret(credentials(None)).allowing_access_changes();
         assert!(resign(&mut req, &[granted], at()).is_ok(), "{name}");
+    }
+}
+
+/// The same changes asked for through the query are refused too: a
+/// subresource such as `?acl`, or an `x-amz-*` header sent as a parameter.
+#[test]
+fn access_changes_in_the_query_are_refused_unless_granted() {
+    for query in [
+        "acl",
+        "policy",
+        "tagging",
+        "publicAccessBlock",
+        "Retention",
+        "x-amz-acl=public-read",
+        "X-Amz-Copy-Source=%2Fother-bucket%2Fsecret.csv",
+        "%61cl",
+    ] {
+        let uri = format!("{URI}?{query}");
+        let mut req = request(&uri, PLACEHOLDER, Some(EMPTY_SHA256));
+        assert_eq!(
+            resign(&mut req, &[secret(credentials(None))], at())
+                .unwrap_err()
+                .error,
+            CredentialError::Route,
+            "{query}"
+        );
+        let mut req = request(&uri, PLACEHOLDER, Some(EMPTY_SHA256));
+        let granted = secret(credentials(None)).allowing_access_changes();
+        assert!(resign(&mut req, &[granted], at()).is_ok(), "{query}");
+    }
+
+    for query in [
+        "uploads",
+        "partNumber=1&uploadId=abc",
+        "list-type=2&prefix=reports%2F",
+    ] {
+        let uri = format!("{URI}?{query}");
+        let mut req = request(&uri, PLACEHOLDER, Some(EMPTY_SHA256));
+        assert!(
+            resign(&mut req, &[secret(credentials(None))], at()).is_ok(),
+            "{query} only reads or writes data"
+        );
     }
 }
 
