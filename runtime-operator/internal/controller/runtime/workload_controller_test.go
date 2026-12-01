@@ -71,7 +71,7 @@ func TestPlacementCarriesComponentInstanceLimits(t *testing.T) {
 				ReclaimMinInstances:  2,
 			}},
 		},
-		Status: runtimev1alpha1.WorkloadStatus{HostID: testHeartbeatHostID, StableName: "limits"},
+		Status: runtimev1alpha1.WorkloadStatus{HostID: testHeartbeatHostID},
 	}
 
 	// Placement ends by skipping the rest of the reconciliation, having sent
@@ -602,7 +602,6 @@ func TestPlacementSkipsHostThatIsGone(t *testing.T) {
 		r := &WorkloadReconciler{Client: newWorkloadClient(t), Bus: bus, OperatorNamespace: testNamespace}
 		workload := &runtimev1alpha1.Workload{ObjectMeta: metav1.ObjectMeta{Name: "chosen"}}
 		workload.Status.HostID = testHeartbeatHostID
-		workload.Status.StableName = workload.Name
 		if pinned {
 			workload.Spec.HostID = testHeartbeatHostID
 		}
