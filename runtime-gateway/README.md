@@ -11,7 +11,7 @@ When an HTTP request is received, the gateway determines which host to forward t
 It also enriches the request with additional headers with:
 
 - `X-Real-Ip`: The IP address of the peer connected to the gateway. When a load balancer or ingress sits in front of the gateway, this is the proxy's address rather than the client's.
-- `X-Workload-Id`: The unique identifier of the workload handling the request.
+- `X-Workload-Id`: The unique identifier of the workload handling the request. The gateway replaces any value the client sent. A host keeps this header only when the gateway connects with a client certificate the host verifies; over plain HTTP, the host removes it before routing.
 
 ## Configuration
 

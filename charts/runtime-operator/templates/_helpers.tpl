@@ -699,28 +699,67 @@ cannot parse, so numbers render as integers and anything else as is.
 {{- end }}
 
 {{/*
-TLS reload intervals use ordered shorthand units, with a fraction only on the
-last unit, as required by the host's duration parser. Sum in seconds instead
-of using Go's duration parser, which accepts repeated or out-of-order units
-and does not support days or weeks.
+TLS reload intervals mirror the host's duration parser, Jiff's "friendly"
+format (wash_runtime::duration::parse_duration): units from weeks down to
+nanoseconds, largest first and each at most once, by short or long name
+(`30s`, `5 minutes`, `1 hour, 30 minutes`), with a fraction only on the last
+unit of hours or smaller, or a trailing HH:MM:SS. Weeks and days are capped
+at Jiff's limits, and the total must be at least 1s. Go's duration parser is
+not used: it accepts repeated or out-of-order units and has no days or weeks.
 */}}
 {{- define "runtime-operator.tlsReloadInterval" -}}
-{{- $error := "http.tls.reloadInterval must be an ordered duration of at least 1s using w/d/h/m/s/ms/us/ns units, with a fraction only on the last clock unit; leave it empty to read the certificate once" }}
+{{- $error := "http.tls.reloadInterval must be a duration of at least 1s, such as 30s, 5m or \"1 hour, 30 minutes\", with units from weeks down to nanoseconds, largest first, and a fraction only on the last unit; leave it empty to read the certificate once" }}
 {{- if not (kindIs "string" .) }}
 {{- fail $error }}
 {{- end }}
 {{- if ne . "" }}
 {{- $interval := trim . }}
-{{- $pattern := "^([0-9]+w *)?([0-9]+d *)?([0-9]+(\\.[0-9]{1,9})?h *)?([0-9]+(\\.[0-9]{1,9})?m *)?([0-9]+(\\.[0-9]{1,9})?s *)?([0-9]+(\\.[0-9]{1,9})?ms *)?([0-9]+(\\.[0-9]{1,9})?(us|µs) *)?([0-9]+ns *)?$" }}
-{{- $fraction := regexFind "[0-9]+\\.[0-9]+[a-zµ]+" $interval }}
-{{- if or (not $interval) (not (regexMatch $pattern $interval)) (and $fraction (not (hasSuffix $fraction $interval))) }}
+{{- $units := dict
+    "w" "weeks|week|wks|wk|w"
+    "d" "days|day|d"
+    "h" "hours|hour|hrs|hr|h"
+    "m" "minutes|minute|mins|min|m"
+    "s" "seconds|second|secs|sec|s"
+    "ms" "milliseconds|millisecond|millis|milli|msecs|msec|ms"
+    "us" "microseconds|microsecond|micros|micro|usecs|usec|µsecs|µsec|µs|us"
+    "ns" "nanoseconds|nanosecond|nanos|nano|nsecs|nsec|ns" }}
+{{- $sep := "(?:,\\s+|\\s*)" }}
+{{- $fraction := "(?:[.,][0-9]{1,9})?" }}
+{{- $hms := printf "[0-9]+:[0-9]+:[0-9]+%s" $fraction }}
+{{- $calendar := "" }}
+{{- range list "w" "d" }}
+{{- $calendar = printf "%s(?:[0-9]+\\s*(?:%s)%s)?" $calendar (get $units .) $sep }}
+{{- end }}
+{{- $clock := "" }}
+{{- range list "h" "m" "s" "ms" "us" "ns" }}
+{{- $clock = printf "%s(?:[0-9]+%s\\s*(?:%s)%s)?" $clock $fraction (get $units .) $sep }}
+{{- end }}
+{{- $pattern := printf "^\\+?%s(?:%s|%s)$" $calendar $hms $clock }}
+{{- /* The pattern allows a fraction on every clock unit and a separator
+       after the last one; Jiff allows neither. */}}
+{{- $fractional := regexFind "[0-9]+[.,][0-9]+\\s*[a-zµ]+" $interval }}
+{{- if or (not (regexMatch $pattern $interval)) (not (regexMatch "[0-9]$|[a-zµ]$" $interval)) (and $fractional (not (hasSuffix $fractional $interval))) }}
 {{- fail $error }}
 {{- end }}
-{{- $secondsPerUnit := dict "w" 604800.0 "d" 86400.0 "h" 3600.0 "m" 60.0 "s" 1.0 "ms" 0.001 "us" 0.000001 "µs" 0.000001 "ns" 0.000000001 }}
+{{- $secondsPerUnit := dict "w" 604800.0 "d" 86400.0 "h" 3600.0 "m" 60.0 "s" 1.0 "ms" 0.001 "us" 0.000001 "ns" 0.000000001 }}
+{{- $limits := dict "w" 1043497.0 "d" 7304484.0 }}
 {{- $seconds := 0.0 }}
-{{- range regexFindAll "[0-9]+(\\.[0-9]+)?(ms|us|µs|ns|s|m|h|d|w)" $interval -1 }}
-{{- $unit := regexFind "[a-zµ]+$" . }}
-{{- $seconds = addf $seconds (mulf (float64 (trimSuffix $unit .)) (get $secondsPerUnit $unit)) }}
+{{- range regexFindAll "[0-9]+(?:[.,][0-9]+)?\\s*[a-zµ]+" $interval -1 }}
+{{- $value := regexFind "^[0-9]+(?:[.,][0-9]+)?" . }}
+{{- $label := trim (trimPrefix $value .) }}
+{{- $amount := float64 (replace "," "." $value) }}
+{{- range $unit, $labels := $units }}
+{{- if has $label (splitList "|" $labels) }}
+{{- if and (hasKey $limits $unit) (gt $amount (get $limits $unit)) }}
+{{- fail $error }}
+{{- end }}
+{{- $seconds = addf $seconds (mulf $amount (get $secondsPerUnit $unit)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- with regexFind (printf "%s$" $hms) $interval }}
+{{- $parts := splitList ":" (replace "," "." .) }}
+{{- $seconds = addf $seconds (mulf (float64 (index $parts 0)) 3600.0) (mulf (float64 (index $parts 1)) 60.0) (float64 (index $parts 2)) }}
 {{- end }}
 {{- if lt $seconds 1.0 }}
 {{- fail $error }}

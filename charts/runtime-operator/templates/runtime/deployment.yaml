@@ -161,10 +161,17 @@ spec:
           secret:
             secretName: {{ $top.Values.global.certificates.dataCertSecretName }}
         {{- if and (.http) (.http.enabled) (.http.tls) (.http.tls.enabled) }}
+        {{- /* The key is mounted owner-read-only and owned by root, so a
+               non-root host reads it through the fsGroup Kubernetes applies. */}}
+        {{- $runAsUser := dig "runAsUser" (dig "runAsUser" nil $top.Values.runtime.podSecurityContext) ($top.Values.runtime.securityContext | default dict) }}
+        {{- if and (not (hasKey ($top.Values.runtime.podSecurityContext | default dict) "fsGroup")) (ne (toString $runAsUser) "0") }}
+        {{- fail (printf "hostGroups[%s].http.tls.enabled mounts the TLS key readable only through runtime.podSecurityContext.fsGroup; set fsGroup (the default is 65532) or run the host as root" .name) }}
+        {{- end }}
         - name: tls-cert
           secret:
             secretName: {{ if and (.http.tls.certificate) (.http.tls.certificate.secretName) }}{{ .http.tls.certificate.secretName }}{{ else }}hostgroup-{{ .name }}-http-tls{{ end }}
-            defaultMode: 0400
+            # 0400, written in decimal so YAML 1.1 and 1.2 parsers agree.
+            defaultMode: 256
         {{- end }}
         {{- end }}
         {{- /* Client identity is independent of the chart CA. */}}
@@ -172,8 +179,9 @@ spec:
         - name: client-identity
           secret:
             secretName: {{ $identity.secretName }}
+            # 0400, written in decimal so YAML 1.1 and 1.2 parsers agree.
             # fsGroup grants the host read access.
-            defaultMode: 0400
+            defaultMode: 256
         {{- end }}
         {{- /* Optional pod volumes (e.g. ConfigMap / Secret mounts). Rendered
                unconditionally — outside the global.tls.enabled guard above —
@@ -202,8 +210,9 @@ spec:
           secret:
             secretName: {{ . }}
             # Matches the Kubernetes Secret volume `defaultMode: 0400` posture
-            # `crate::workload`'s own `file:` secret handling documents.
-            defaultMode: 0400
+            # `crate::workload`'s own `file:` secret handling documents,
+            # written in decimal so YAML 1.1 and 1.2 parsers agree.
+            defaultMode: 256
         {{- end }}
         {{- end }}
       serviceAccountName: {{ include "runtime.serviceAccountName" $top }}
