@@ -281,7 +281,9 @@ impl CliCommand for DevCommand {
         // Checked anyway, so an entry a host would refuse fails in dev first.
         check_local_routes(&dev_config.host_interfaces)?;
 
+        let workload_id = uuid::Uuid::new_v4();
         let http_handler = wash_runtime::host::http::DevRouter::with_secrets(
+            workload_id.to_string(),
             dev_secrets.iter().map(|m| m.secret.clone()),
         );
 
@@ -493,7 +495,7 @@ impl CliCommand for DevCommand {
         )
         .await?;
         // Running workload ID for reloads
-        let workload_id = reload_component(host.clone(), &workload, None).await?;
+        let workload_id = reload_component(host.clone(), &workload, workload_id, None).await?;
 
         // Display 127.0.0.1 instead of 0.0.0.0 for user-friendly clickable URL
         let display_addr = http_addr.replace("0.0.0.0", "127.0.0.1");
@@ -933,6 +935,7 @@ fn build_workload_host_interfaces(
 async fn reload_component(
     host: Arc<Host>,
     workload: &Workload,
+    new_id: uuid::Uuid,
     workload_id: Option<String>,
 ) -> anyhow::Result<String> {
     if let Some(workload_id) = workload_id {
@@ -942,7 +945,7 @@ async fn reload_component(
 
     let response = host
         .workload_start(WorkloadStartRequest {
-            workload_id: uuid::Uuid::new_v4().to_string(),
+            workload_id: new_id.to_string(),
             workload: workload.to_owned(),
         })
         .await?;
@@ -1232,8 +1235,15 @@ mod lifecycle_tests {
             None,
             &ResolvedWorkload::default(),
         );
-        let first = reload_component(Arc::clone(&host), &workload, None).await?;
-        let second = reload_component(Arc::clone(&host), &workload, Some(first.clone())).await?;
+        let first =
+            reload_component(Arc::clone(&host), &workload, uuid::Uuid::new_v4(), None).await?;
+        let second = reload_component(
+            Arc::clone(&host),
+            &workload,
+            uuid::Uuid::new_v4(),
+            Some(first.clone()),
+        )
+        .await?;
         assert_ne!(first, second);
         let old = host
             .workload_status(WorkloadStatusRequest { workload_id: first })
@@ -1262,7 +1272,7 @@ mod lifecycle_tests {
             None,
             &ResolvedWorkload::default(),
         );
-        let error = reload_component(Arc::clone(&host), &workload, None)
+        let error = reload_component(Arc::clone(&host), &workload, uuid::Uuid::new_v4(), None)
             .await
             .unwrap_err();
         assert!(

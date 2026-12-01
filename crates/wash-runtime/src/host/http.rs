@@ -1517,14 +1517,20 @@ impl OutgoingHandler for DefaultOutgoingHandler {
 #[derive(Default)]
 pub struct DevRouter {
     last_workload_id: std::sync::RwLock<Option<String>>,
-    secrets: Arc<[EgressSecret]>,
+    secrets: std::sync::RwLock<HashMap<String, Arc<[EgressSecret]>>>,
 }
 
 impl DevRouter {
-    /// Every workload may send these secrets by placeholder.
-    pub fn with_secrets(secrets: impl IntoIterator<Item = EgressSecret>) -> Self {
+    /// Bind these secrets to the dev workload until it stops.
+    pub fn with_secrets(
+        workload_id: String,
+        secrets: impl IntoIterator<Item = EgressSecret>,
+    ) -> Self {
         Self {
-            secrets: secrets.into_iter().collect(),
+            secrets: std::sync::RwLock::new(HashMap::from([(
+                workload_id,
+                secrets.into_iter().collect(),
+            )])),
             ..Default::default()
         }
     }
@@ -1546,6 +1552,10 @@ impl Router for DevRouter {
     }
 
     async fn on_workload_unbind(&self, workload_id: &str) -> anyhow::Result<()> {
+        self.secrets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(workload_id);
         let mut lock = self
             .last_workload_id
             .write()
@@ -1584,8 +1594,18 @@ impl Router for DevRouter {
         check_allowed_hosts(request, allowed_hosts)
     }
 
-    fn egress_secrets(&self, _caller: EgressCaller<'_>) -> anyhow::Result<Arc<[EgressSecret]>> {
-        Ok(Arc::clone(&self.secrets))
+    fn egress_secrets(
+        &self,
+        workload_id: &str,
+        _component_id: Option<&str>,
+    ) -> anyhow::Result<Arc<[EgressSecret]>> {
+        Ok(self
+            .secrets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(workload_id)
+            .cloned()
+            .unwrap_or_default())
     }
 
     /// Pick a workload ID based on the incoming request
@@ -6412,6 +6432,16 @@ mod tests {
             .find(|kv| kv.key.as_str() == URL_FULL)
             .map(|kv| kv.value.to_string());
         assert_eq!(url.as_deref(), Some(uri.as_str()));
+    }
+
+    #[tokio::test]
+    async fn dev_secrets_expire_when_the_granted_workload_unbinds() {
+        let router = DevRouter::with_secrets("dev".to_owned(), [api_secret(None)]);
+        assert!(router.egress_secrets("other", None).unwrap().is_empty());
+        Router::on_workload_unbind(&router, "other").await.unwrap();
+        assert_eq!(router.egress_secrets("dev", None).unwrap().len(), 1);
+        Router::on_workload_unbind(&router, "dev").await.unwrap();
+        assert!(router.egress_secrets("dev", None).unwrap().is_empty());
     }
 
     #[tokio::test]
