@@ -35,6 +35,12 @@ Wed–Thu as a buffer for any same-week follow-up patch.
    only workspace member entries change), and bumps `appVersion` in
    `charts/runtime-operator/Chart.yaml`. It then moves the
    [VEX assessments](vex/README.md) to the new version and lists them in the PR body.
+   The prepared changes are saved as an immutable artifact before a separate job runs
+   `cargo publish --dry-run --allow-dirty --locked` for both crates.
+   That verification job has only `contents: read`, no persisted Git credentials, no OIDC,
+   and no cache; dependency build scripts and proc macros execute there.
+   Only after verification succeeds does a fresh runner obtain the Octo STS token,
+   apply the original prepared changes, and push the release branch.
 3. A PR labeled `release-train` is opened; the job enables **rebase auto-merge** (not squash —
    see [Why rebase merge](#why-rebase-merge)) and watches the PR's required checks. If checks
    fail, the job fails loudly with a stage-tagged Slack message to `#release-bot` so a human
@@ -173,6 +179,7 @@ matrix binary build and is what `release-tag.yml` looks for to identify a releas
      git tag -s runtime-operator/vX.Y.Z <MERGE_SHA> -m "Release runtime-operator/vX.Y.Z"
      git push origin vX.Y.Z runtime-operator/vX.Y.Z
      ```
+     Only an organization administrator can push this break-glass tag.
      Local signing uses the maintainer's OIDC identity. Publish the expected identity and
      issuer through a trusted project channel, and document this exception in the release
      notes so users can verify it with the flags in [Verifying release tags](#verifying-release-tags).
@@ -207,10 +214,33 @@ All five ship from a single `vX.Y.Z` tag and are co-versioned.
 `wash-runtime.yml` publishes `wash-runtime` and then `wash` with crates.io trusted publishing: the job exchanges its GitHub OIDC
 token for a short-lived crates.io token through `rust-lang/crates-io-auth-action`, so no registry
 token is stored in the repo. Each crate has a trusted publisher on crates.io configured for
-repository `wasmCloud/wasmCloud`, workflow `wash-runtime.yml`, environment `release`. The `release` GitHub
-environment only allows `v*` tags. `wash` pins `wash-runtime` to the exact release version in
-the root `Cargo.toml`; the train bumps that pin together with the workspace version. Renaming the workflow file or the environment breaks publishing
-until the crates.io configuration is updated to match.
+repository `wasmCloud/wasmCloud`, workflow `wash-runtime.yml`, environment `release`.
+Renaming the workflow file or the environment breaks publishing until the crates.io configuration is updated to match.
+`wash` pins `wash-runtime` to the exact release version in the root `Cargo.toml`;
+the train bumps that pin together with the workspace version.
+
+The tag workflow first runs `cargo package --locked -p wash-runtime -p wash` on a read-only runner without OIDC or a cache.
+After it succeeds, the publish job checks out the same tag on a fresh runner and runs `cargo publish --no-verify --locked` in dependency order.
+It repackages from source rather than accepting files from the runner that executed dependency code.
+Only the publish job enters the `release` environment and can request an OIDC token.
+
+These repository settings are part of the publishing trust boundary and must remain configured:
+
+- The [release tag creation ruleset](https://github.com/wasmCloud/wasmCloud/rules/28489429) restricts creation of `v*` tags.
+  Only the Octo STS app (app ID `801323`) and organization administrators for break-glass recovery can bypass creation restrictions.
+  GitHub grants this bypass to the app, not an individual Octo STS trust policy;
+  other identities using the same app also depend on the environment approval below.
+  The separate [release tags ruleset](https://github.com/wasmCloud/wasmCloud/rules/15801902) blocks updates, deletion, and force pushes,
+  with only organization administrators allowed to bypass it.
+  Keeping these rules separate prevents the app's creation bypass from allowing existing tags to be changed.
+- The [release environment](https://github.com/wasmCloud/wasmCloud/settings/environments) allows only `v*` tags,
+  requires approval from `wash-maintainers`, prevents self-review, and disables administrator bypass.
+  Before approving, confirm that the tag was created by a successful `release-tag.yml` run on `main`
+  and points to its validated release commit.
+  For documented [manual recovery](#if-the-train-is-offline), verify the validated commit and the maintainer's expected signing identity instead.
+
+Version, ancestry, or signature checks in a tag-triggered workflow cannot replace these settings:
+a writer who can create a tag on an arbitrary commit also controls that commit's workflow file.
 
 ## Canary builds
 
@@ -366,8 +396,8 @@ the exact merge commit.
 
 ### Tag immutability
 
-- **Git tags** (`vX.Y.Z`) are protected by the [tag ruleset](#ruleset-release-tags): no force
-  push, no update, no delete. `release-tag.yml` checks `git ls-remote` before pushing and is a
+- **Git tags** (`vX.Y.Z`) have [restricted creation](https://github.com/wasmCloud/wasmCloud/rules/28489429)
+  and a separate [immutability ruleset](https://github.com/wasmCloud/wasmCloud/rules/15801902): no force push, no update, no delete. `release-tag.yml` checks `git ls-remote` before pushing and is a
   no-op if the tag exists.
 - **OCI tags** are not registry-immutable on GHCR, but the workflow contract makes them so:
   only `release-tag.yml` writes `vX.Y.Z`, and the promote step skips if the OCI tag already

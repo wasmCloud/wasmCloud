@@ -20,25 +20,14 @@ defaults:
     shell: bash
 
 jobs:
-  publish:
-    name: Publish to crates.io
-    if: github.repository_owner == 'wasmCloud'
+  package:
+    name: Verify crates.io packages
+    if: github.repository == 'wasmCloud/wasmCloud'
     runs-on: ubuntu-latest
-    # `cargo publish` verify-builds each crate from its packaged tarball, cold,
-    # so wasmtime and wgpu compile once for wash-runtime and again for wash.
     timeout-minutes: 120
-    # The crates.io trusted publisher is bound to this workflow file and this
-    # environment, and the environment only allows `v*` tags, so no other
-    # workflow or ref can mint a crates.io token.
-    environment: release
     permissions:
       contents: read
-      # crates.io trusted publishing: exchange this job's OIDC token for a
-      # short-lived crates.io token. No registry secret is stored.
-      id-token: write
     env:
-      # The verify builds only need to compile; skip debug info to save time
-      # and disk.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
@@ -51,12 +40,34 @@ jobs:
         uses: $/.github/actions/free-disk-space
 
       - name: Setup Rust
-        uses: $/.github/actions/setup-rust
+        run: rustup toolchain install
+
+      # Package together so wash resolves the unpublished wash-runtime.
+      # Dependency build scripts and proc macros run only on this runner,
+      # without OIDC, registry credentials, or a restored build cache.
+      - name: Package and verify crates
+        run: cargo package --locked -p wash-runtime -p wash
+
+  publish:
+    name: Publish to crates.io
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Required reviewers approve this job before it can exchange an OIDC token.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Repackage from a fresh checkout of the same tag; do not consume files
+      # or build artifacts from the runner that executed dependency code.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # No cache in a job that publishes: never build the uploaded crates
-          # from target/ artifacts another workflow cached.
-          cache: "false"
-          rust-targets: ""
+          persist-credentials: false
+
+      - name: Setup Rust
+        run: rustup toolchain install
 
       - name: Check versions against the tag and crates.io
         id: check
@@ -108,5 +119,5 @@ jobs:
           # cargo publish waits for each crate to appear in the index before
           # returning, so wash resolves the wash-runtime published just before.
           for CRATE in ${CRATES}; do
-            cargo publish --locked -p "${CRATE}"
+            cargo publish --no-verify --locked -p "${CRATE}"
           done
