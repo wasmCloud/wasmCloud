@@ -197,12 +197,12 @@ impl ClientBinding {
         let (name, secret, value, proof) = match &self.presenter {
             Presenter::Bearer(source) => {
                 let secret = source.current().map_err(unavailable)?;
-                let value = prefixed(b"Bearer ", &secret);
+                let value = prefixed(b"Bearer ", secret.as_bytes());
                 (header::AUTHORIZATION, secret, value, None)
             }
             Presenter::Header(name, source) => {
                 let secret = source.current().map_err(unavailable)?;
-                let value = HeaderValue::from_bytes(&secret).ok();
+                let value = HeaderValue::from_bytes(secret.as_bytes()).ok();
                 (name.clone(), secret, value, None)
             }
             Presenter::Token(exchange) => {
@@ -210,13 +210,13 @@ impl ClientBinding {
                 match (exchange.token_type(), exchange.dpop_key()) {
                     (Some(TokenType::Dpop), Some(key)) => {
                         let proof = key
-                            .proof(request.method(), request.uri(), Some(&token))
+                            .proof(request.method(), request.uri(), Some(token.as_bytes()))
                             .map_err(|_| DeniedReason::CredentialUnavailable)?;
-                        let value = prefixed(b"DPoP ", &token);
+                        let value = prefixed(b"DPoP ", token.as_bytes());
                         (header::AUTHORIZATION, token, value, Some(proof))
                     }
                     (Some(TokenType::Bearer), None) => {
-                        let value = prefixed(b"Bearer ", &token);
+                        let value = prefixed(b"Bearer ", token.as_bytes());
                         (header::AUTHORIZATION, token, value, None)
                     }
                     _ => return Err(DeniedReason::CredentialUnavailable),
@@ -227,7 +227,7 @@ impl ClientBinding {
         let scrub = Substituted::presented(
             &[
                 value.as_bytes(),
-                &secret,
+                secret.as_bytes(),
                 proof.as_ref().map_or(&[][..], HeaderValue::as_bytes),
             ],
             REDACTED,
@@ -477,12 +477,12 @@ struct Issuer {
 
 impl Issuer {
     fn caller(&self) -> EgressCaller<'_> {
-        EgressCaller {
-            workload_id: &self.workload_id,
-            namespace: &self.namespace,
-            name: &self.name,
-            component_id: Some(&*self.component_id).filter(|id| !id.is_empty()),
-        }
+        EgressCaller::new(
+            &self.workload_id,
+            &self.namespace,
+            &self.name,
+            Some(&*self.component_id).filter(|id| !id.is_empty()),
+        )
     }
 
     /// The router's say, asked before the credential is written in.
@@ -827,10 +827,7 @@ mod tests {
 
     fn source(value: &[u8]) -> Arc<dyn EgressCredentialSource> {
         let lease = LeasedSource::default();
-        lease.renew(
-            zeroize::Zeroizing::new(value.to_vec()),
-            std::time::Duration::from_secs(60),
-        );
+        lease.renew(value.to_vec().into(), std::time::Duration::from_secs(60));
         Arc::new(lease)
     }
 

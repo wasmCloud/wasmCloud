@@ -12,8 +12,8 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use tokio::time::timeout;
+use wash_runtime::host::egress_credential::SecretBytes;
 use wasmtime_wasi_http::{RequestOptions, WasiBody};
-use zeroize::Zeroizing;
 
 use wash_runtime::{
     engine::{Engine, workload::ResolvedWorkload},
@@ -188,7 +188,7 @@ impl Router for Gate {
         }
         self.brokered.lock().unwrap().push((
             request.uri().to_string(),
-            caller.component_id.map(str::to_string),
+            caller.component_id().map(str::to_string),
         ));
         anyhow::ensure!(!self.veto, "brokered egress is switched off");
         Ok(())
@@ -234,7 +234,7 @@ impl BrokerPolicy for Policy {
         self.callers.lock().unwrap().push(caller.clone());
         let token = LeasedSource::default();
         token.renew(
-            Zeroizing::new(b"gh-token".to_vec()),
+            SecretBytes::new(b"gh-token".to_vec()),
             Duration::from_secs(300),
         );
         let token: Arc<dyn EgressCredentialSource> = Arc::new(token);
@@ -675,7 +675,7 @@ async fn refreshed_dpop_exchange() -> Result<(Arc<TokenExchange>, TokenRefresh)>
     let (endpoint, tls) = dpop_token_endpoint().await?;
     let svid = LeasedSource::default();
     svid.renew(
-        Zeroizing::new(b"svid.jwt.sig".to_vec()),
+        SecretBytes::new(b"svid.jwt.sig".to_vec()),
         Duration::from_secs(300),
     );
     let exchange = Arc::new(

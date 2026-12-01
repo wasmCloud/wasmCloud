@@ -71,7 +71,7 @@ where
 fn svid() -> Arc<dyn EgressCredentialSource> {
     let lease = LeasedSource::default();
     lease.renew(
-        Zeroizing::new(b"svid.jwt.sig".to_vec()),
+        SecretBytes::new(b"svid.jwt.sig".to_vec()),
         Duration::from_secs(60),
     );
     Arc::new(lease)
@@ -180,9 +180,9 @@ fn now() -> u64 {
 struct Minting(std::sync::atomic::AtomicUsize);
 
 impl EgressCredentialSource for Minting {
-    fn current(&self) -> Result<Zeroizing<Vec<u8>>, CredentialError> {
+    fn current(&self) -> Result<SecretBytes, CredentialError> {
         let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Zeroizing::new(format!("svid-{n}").into_bytes()))
+        Ok(SecretBytes::new(format!("svid-{n}").into_bytes()))
     }
 }
 
@@ -401,7 +401,7 @@ async fn the_refresh_task_leases_the_token_it_was_issued() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(exchange.current().unwrap().as_slice(), b"at-1");
+    assert_eq!(exchange.current().unwrap().as_bytes(), b"at-1");
     assert_eq!(exchange.token_type(), Some(TokenType::Bearer));
     drop(task);
     assert!(
@@ -410,7 +410,7 @@ async fn the_refresh_task_leases_the_token_it_was_issued() {
     );
     exchange
         .held
-        .renew(Zeroizing::new(b"late".to_vec()), Duration::from_secs(60));
+        .renew(SecretBytes::new(b"late".to_vec()), Duration::from_secs(60));
     assert!(
         exchange.current().is_err(),
         "a renewal racing the drop stores nothing"
@@ -422,8 +422,8 @@ async fn the_refresh_task_leases_the_token_it_was_issued() {
 struct Revocable(tokio_util::sync::CancellationToken);
 
 impl EgressCredentialSource for Revocable {
-    fn current(&self) -> Result<Zeroizing<Vec<u8>>, CredentialError> {
-        Ok(Zeroizing::new(b"svid.jwt.sig".to_vec()))
+    fn current(&self) -> Result<SecretBytes, CredentialError> {
+        Ok(SecretBytes::new(b"svid.jwt.sig".to_vec()))
     }
 
     fn revocation(&self) -> Option<tokio_util::sync::CancellationToken> {
@@ -465,7 +465,7 @@ async fn a_revoked_subject_ends_the_refresh_and_closes_the_exchange() {
     assert!(exchange.current().is_err(), "the token is dropped");
     exchange
         .held
-        .renew(Zeroizing::new(b"late".to_vec()), Duration::from_secs(60));
+        .renew(SecretBytes::new(b"late".to_vec()), Duration::from_secs(60));
     assert!(
         exchange.current().is_err(),
         "the exchange is closed for good"
