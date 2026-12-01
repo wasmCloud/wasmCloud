@@ -478,14 +478,12 @@ type WorkloadStatus struct {
 	Environment string `json:"environment,omitempty"`
 	// +kubebuilder:validation:Optional
 	WorkloadID string `json:"workloadId,omitempty"`
-	// StableName is the name the host gives this Workload's replicas, as
-	// computed from what it was sent when first placed. It comes from names
-	// in the Workload's own namespace, chosen by whoever created it or its
-	// owners, so it is unique only within that namespace. It is fixed once
-	// placed: a later placement that would change it is refused with reason
-	// StableNameChanged, and the remedy is to recreate the Workload. Workloads
-	// placed before this field existed do not have it until they are
-	// recreated.
+	// StableName is the replica name derived from the annotations sent to the
+	// host. The name is scoped to the Workload's namespace. Placement records
+	// it before sending the first start request. Already-running Workloads
+	// created before this field existed can have an empty StableName.
+	// If a later attempt would use a different name, placement reports
+	// StableNameChanged. Recreate the Workload to use the new name.
 	// +kubebuilder:validation:Optional
 	StableName string `json:"stableName,omitempty"`
 }
