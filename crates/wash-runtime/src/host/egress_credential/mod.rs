@@ -345,15 +345,24 @@ impl SecretDestination {
     }
 
     fn matches(&self, uri: &hyper::Uri) -> bool {
-        let Some(authority) = uri.authority() else {
-            return false;
-        };
-        // Reject userinfo (`user@host`) so downstream transports cannot
-        // disagree over which authority receives the secret.
-        !authority.as_str().contains('@')
-            && authority.host().eq_ignore_ascii_case(&self.host)
-            && uri.port_u16().unwrap_or(443) == self.port
+        uri.authority()
+            .and_then(|authority| https_host_port(authority.as_str()))
+            .is_some_and(|(host, port)| host.eq_ignore_ascii_case(&self.host) && port == self.port)
     }
+}
+
+/// Only an omitted port defaults to 443. HTTP's Authority::port_u16 also
+/// returns None for an explicit port that it cannot represent.
+fn https_host_port(authority: &str) -> Option<(&str, u16)> {
+    if !authority.ends_with(']')
+        && let Some((host, port)) = authority.rsplit_once(':')
+    {
+        if !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some((host, port.parse().ok()?));
+    }
+    Some((authority, 443))
 }
 
 /// `host`, `host:port` or `https://host[:port]`; the port defaults to 443.
@@ -367,18 +376,8 @@ impl FromStr for SecretDestination {
             None => s,
         };
         let rest = rest.strip_suffix('/').unwrap_or(rest);
-        let (host, port) = match rest.rsplit_once(':') {
-            Some((host, port))
-                if !host.ends_with(':') && (!host.starts_with('[') || host.ends_with(']')) =>
-            {
-                (
-                    host,
-                    port.parse()
-                        .map_err(|_| anyhow::anyhow!("`{port}` is not a port"))?,
-                )
-            }
-            _ => (rest, 443),
-        };
+        let (host, port) = https_host_port(rest)
+            .ok_or_else(|| anyhow::anyhow!("a secret's destination has an invalid port"))?;
         Self::new(host, port)
     }
 }

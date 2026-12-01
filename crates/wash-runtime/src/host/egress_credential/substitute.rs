@@ -94,7 +94,10 @@ impl Substituted {
                 dropped.push(name.clone());
             } else if changed {
                 match HeaderValue::from_bytes(&text) {
-                    Ok(reverted) => *value = reverted,
+                    Ok(mut reverted) => {
+                        reverted.set_sensitive(value.is_sensitive());
+                        *value = reverted;
+                    }
                     Err(_) => dropped.push(name.clone()),
                 }
             }
@@ -159,19 +162,18 @@ fn placeholder_in_uri(uri: &hyper::Uri) -> bool {
         uri.path_and_query().map_or("", |p| p.as_str()),
     ]
     .iter()
-    .any(|part| any_spelling(part.as_bytes(), has_placeholder))
+    .any(|part| encoded_placeholder(part.as_bytes()))
 }
 
 fn placeholder_in_headers(headers: &HeaderMap) -> bool {
     headers.iter().any(|(name, value)| {
-        any_spelling(name.as_str().as_bytes(), has_placeholder)
-            || placeholder_in_header(name, value)
+        encoded_placeholder(name.as_str().as_bytes()) || placeholder_in_header(name, value)
     })
 }
 
 fn placeholder_in_header(name: &HeaderName, value: &HeaderValue) -> bool {
-    any_spelling(value.as_bytes(), has_placeholder)
-        || basic_credentials(name, value).is_some_and(|b| any_spelling(&b, has_placeholder))
+    encoded_placeholder(value.as_bytes())
+        || basic_credentials(name, value).is_some_and(|b| encoded_placeholder(&b))
 }
 
 /// The URI with the query value substituted, or `None` if there was nothing
@@ -193,7 +195,7 @@ fn substitute_uri<B>(
     let mut changed = false;
     let mut pieces = Vec::new();
     for piece in query.split('&') {
-        if !any_spelling(piece.as_bytes(), has_placeholder) {
+        if !encoded_placeholder(piece.as_bytes()) {
             pieces.push(Zeroizing::new(piece.to_string()));
             continue;
         }
@@ -406,18 +408,42 @@ fn refuse_any_placeholder(text: &[u8], secrets: &[EgressSecret]) -> Result<(), R
     })
 }
 
+/// Neither a plus nor a space can occur in a placeholder. Only percent
+/// escapes can reveal a marker that was missing in the previous spelling.
+fn encoded_placeholder(text: &[u8]) -> bool {
+    let mut current = text;
+    let mut decoded;
+    for _ in 0..DECODE_ROUNDS {
+        if has_placeholder(current) {
+            return true;
+        }
+        let std::borrow::Cow::Owned(next) = percent_decode(current, false) else {
+            return false;
+        };
+        let next = Zeroizing::new(next);
+        if current == next.as_slice() {
+            return false;
+        }
+        decoded = next;
+        current = &decoded;
+    }
+    has_placeholder(current)
+}
+
 /// Whether `text` holds the marker followed by enough random characters to be
 /// a placeholder.
 fn has_placeholder(text: &[u8]) -> bool {
+    if !text.contains(&b'_') {
+        return false;
+    }
     let marker = PLACEHOLDER_MARKER.as_bytes();
     let mut rest = text;
     while let Some(at) = rest.windows(marker.len()).position(|w| w == marker) {
         rest = rest.get(at + marker.len()..).unwrap_or_default();
-        let random = rest
-            .iter()
-            .take_while(|b| b.is_ascii_alphanumeric())
-            .count();
-        if random >= MIN_RANDOM {
+        if rest
+            .get(..MIN_RANDOM)
+            .is_some_and(|random| random.iter().all(u8::is_ascii_alphanumeric))
+        {
             return true;
         }
     }
@@ -485,10 +511,7 @@ fn any_spelling(text: &[u8], mut found: impl FnMut(&[u8]) -> bool) -> bool {
 /// `text` with `%XX` escapes decoded, and `+` read as a space if
 /// `plus_as_space`.
 fn percent_decode(text: &[u8], plus_as_space: bool) -> std::borrow::Cow<'_, [u8]> {
-    if !text
-        .iter()
-        .any(|b| *b == b'%' || (plus_as_space && *b == b'+'))
-    {
+    if !(text.contains(&b'%') || plus_as_space && text.contains(&b'+')) {
         return std::borrow::Cow::Borrowed(text);
     }
     let hex = |b: u8| {
