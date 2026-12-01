@@ -38,11 +38,14 @@ use crate::engine::linked_call::{
 };
 use crate::engine::value::carries_cross_store_handle;
 
+#[cfg(feature = "host-component-plugins")]
+pub(super) mod service;
 mod values;
 use values::{extract_callee_results, extract_params, inject_param_into_callee, inject_results};
 
 /// Link-time target recipe for a call routed into a companion store.
 pub(crate) struct CompanionTarget {
+    pub(crate) callback_group: Option<Weak<CompanionGroup>>,
     pub(crate) call: Arc<EphemeralLinkedCall>,
     pub(crate) param_tys: Arc<[Type]>,
     pub(crate) result_tys: Arc<[Type]>,
@@ -63,15 +66,18 @@ pub(crate) struct CompanionGroup {
     starts: tokio::sync::Mutex<HashMap<Arc<str>, Weak<tokio::sync::Mutex<()>>>>,
 }
 
-struct CompanionEndpoint {
+pub(super) struct CompanionEndpoint {
     tx: mpsc::UnboundedSender<CompanionCommand>,
-    task: AbortOnDropHandle<()>,
+    task: Option<AbortOnDropHandle<()>>,
+    deployment: Weak<super::linked_call::ComponentMap>,
 }
 
 impl Drop for CompanionGroup {
     fn drop(&mut self) {
         for endpoint in self.companions.get_mut().values().filter_map(Weak::upgrade) {
-            endpoint.task.abort();
+            if let Some(task) = &endpoint.task {
+                task.abort();
+            }
         }
     }
 }
@@ -122,7 +128,12 @@ impl CompanionGroup {
             .map_err(|error| {
                 crate::engine::pool_usage::explain_instantiate_failure(store.data(), error)
             })?;
-        let endpoint = CompanionEndpoint::start(store, instance, call.active_component_id.clone());
+        let endpoint = CompanionEndpoint::start(
+            store,
+            instance,
+            call.active_component_id.clone(),
+            call.components.clone(),
+        );
         let mut companions = self.companions.lock().await;
         companions.retain(|_, endpoint| endpoint.strong_count() != 0);
         companions.insert(call.active_component_id.clone(), Arc::downgrade(&endpoint));
@@ -201,6 +212,7 @@ impl CompanionEndpoint {
         mut store: wasmtime::Store<SharedCtx>,
         instance: wasmtime::component::Instance,
         callee_id: Arc<str>,
+        deployment: Weak<super::linked_call::ComponentMap>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|owner: &Weak<Self>| {
             let owner = owner.clone();
@@ -232,7 +244,7 @@ impl CompanionEndpoint {
                                     let callee_id = callee_id.clone();
                                     let owner = owner.clone();
                                     let _ = accessor.spawn(async move |accessor| {
-                                        run_companion_call(
+                                        let _ = run_companion_call(
                                             accessor, instance, &callee_id, &owner, &resources,
                                             &sequence, command,
                                         )
@@ -258,7 +270,11 @@ impl CompanionEndpoint {
                     })
                     .await;
             }));
-            Self { tx, task }
+            Self {
+                tx,
+                task: Some(task),
+                deployment,
+            }
         })
     }
 
@@ -300,6 +316,25 @@ pub(crate) struct CompanionResource {
     /// `true` when this table slot represents ownership of the resource;
     /// `false` for temporary borrow slots installed for the duration of a call.
     owned: bool,
+}
+
+pub(crate) fn link_resource(
+    linker: &mut wasmtime::component::LinkerInstance<'_, SharedCtx>,
+    name: &str,
+) -> wasmtime::Result<()> {
+    linker
+        .resource(
+            name,
+            ResourceType::host::<CompanionResource>(),
+            |mut store, rep| {
+                store
+                    .data_mut()
+                    .table
+                    .delete(Resource::<CompanionResource>::new_own(rep))?;
+                Ok(())
+            },
+        )
+        .map(|_| ())
 }
 
 impl CompanionResource {
@@ -496,9 +531,13 @@ pub(crate) async fn invoke_companion_async_export(
     inv: &LinkedExportInvocation,
     target: &CompanionTarget,
 ) -> wasmtime::Result<()> {
-    let group = accessor
-        .with(|mut access| access.data_mut().companion_group())
-        .map_err(|e| wasmtime::format_err!("{e:#}"))?;
+    let group = if let Some(group) = &target.callback_group {
+        group.upgrade().context("callback workload has stopped")?
+    } else {
+        accessor
+            .with(|mut access| access.data_mut().companion_group())
+            .map_err(|e| wasmtime::format_err!("{e:#}"))?
+    };
     let endpoint = group.get_or_start(&target.call).await?;
     let tys = argument_types(&endpoint, inv, target).await?;
     let args =
@@ -573,7 +612,7 @@ async fn run_companion_call(
     owned_resources: &Arc<Mutex<HashMap<u64, ResourceAny>>>,
     next_resource_id: &Arc<AtomicU64>,
     cmd: CompanionCallCommand,
-) {
+) -> anyhow::Result<()> {
     let CompanionCallCommand {
         func_idx,
         import_name,
@@ -610,12 +649,13 @@ async fn run_companion_call(
             cleanup_temp_entries(accessor, temp_entries);
             drop(borrow_guards);
             let _ = reply.send(Err(e));
-            return;
+            return Ok(());
         }
     };
 
     let mut results_buf = vec![Val::Bool(false); result_tys.len()];
     let call_timeout = crate::timeouts::shared_store_call();
+    let mut cancelled = false;
     let call_res = tokio::select! {
         result = timeout(
             call_timeout,
@@ -626,9 +666,17 @@ async fn run_companion_call(
                 "companion function call timed out after {call_timeout:?}: {error}"
             )),
         },
-        () = reply.closed() => Err(wasmtime::format_err!("companion caller cancelled")),
+        () = reply.closed() => {
+            cancelled = true;
+            Err(wasmtime::format_err!("companion caller cancelled"))
+        },
     };
 
+    let guest_failure = call_res
+        .as_ref()
+        .err()
+        .filter(|_| !cancelled)
+        .map(|error| anyhow::anyhow!("{import_name}.{export_name}: {error:#}"));
     let extracted = accessor.with(|mut access| -> wasmtime::Result<Vec<CompanionVal>> {
         for temp in temp_entries {
             let _ = access.data_mut().table.delete(temp);
@@ -647,6 +695,7 @@ async fn run_companion_call(
 
     drop(borrow_guards);
     let _ = reply.send(extracted);
+    guest_failure.map_or(Ok(()), Err)
 }
 
 fn cleanup_temp_entries(
@@ -667,7 +716,8 @@ fn cleanup_temp_entries(
 fn test_endpoint(tx: mpsc::UnboundedSender<CompanionCommand>) -> Arc<CompanionEndpoint> {
     Arc::new(CompanionEndpoint {
         tx,
-        task: AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
+        task: Some(AbortOnDropHandle::new(tokio::spawn(std::future::pending()))),
+        deployment: Weak::new(),
     })
 }
 
@@ -689,7 +739,11 @@ mod tests {
             let _held = held;
             std::future::pending::<()>().await;
         }));
-        let endpoint = Arc::new(CompanionEndpoint { tx, task });
+        let endpoint = Arc::new(CompanionEndpoint {
+            tx,
+            task: Some(task),
+            deployment: Weak::new(),
+        });
         group
             .companions
             .lock()

@@ -29,6 +29,19 @@ pub(super) fn extract_val(
     if !carries_cross_store_handle(ty) {
         return Ok(CompanionVal::Plain(val.clone()));
     }
+    if let Val::Resource(any) = val
+        && any.ty() != ResourceType::host::<CompanionResource>()
+        && (store.data().resource_registry.is_some()
+            || any.ty() == crate::engine::store::resource_bridge::proxy_resource_type())
+    {
+        return crate::engine::store::relocate::extract(
+            store.as_context_mut(),
+            val,
+            ty,
+            &mut Vec::new(),
+        )
+        .map(CompanionVal::Relocated);
+    }
     if matches!(ty, Type::Own(_) | Type::Stream(_) | Type::Future(_))
         && let Some(owner) = store.data().payload_owner.clone()
     {
@@ -209,6 +222,22 @@ pub(super) fn inject_param_into_callee(
     borrow_guards: &mut Vec<BorrowGuard>,
     temp_entries: &mut Vec<Resource<CompanionResource>>,
 ) -> wasmtime::Result<Val> {
+    let belongs_to_store = |entry: &CompanionResourceEntry| -> wasmtime::Result<bool> {
+        let owner = store
+            .data()
+            .payload_owner
+            .as_ref()
+            .and_then(|o| o.endpoint.upgrade())
+            .context("resource owner retired")?;
+        if !Weak::ptr_eq(&entry.owner.deployment, &owner.deployment) {
+            wasmtime::bail!("callback resource belongs to another workload deployment");
+        }
+        let same_store = Arc::ptr_eq(&entry.owner, &owner);
+        if !same_store && entry.owner_component_id == *callee_id {
+            wasmtime::bail!("resource belongs to a previous store incarnation");
+        }
+        Ok(same_store)
+    };
     match val {
         CompanionVal::Plain(v) => Ok(v),
         CompanionVal::Relocated(value) => {
@@ -348,10 +377,12 @@ pub(super) fn inject_param_into_callee(
             Err(None) => Ok(Val::Result(Err(None))),
         },
         CompanionVal::OwnResource(guard) => {
+            let same_owner =
+                belongs_to_store(guard.0.as_deref().context("missing owned resource")?)?;
             let entry = guard
                 .disarm()
                 .context("owned companion resource was already consumed")?;
-            if entry.owner_component_id == *callee_id {
+            if same_owner {
                 let real = owned_resources
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -376,7 +407,7 @@ pub(super) fn inject_param_into_callee(
         }
         CompanionVal::BorrowResource(entry, guard) => {
             borrow_guards.push(guard);
-            if entry.owner_component_id == *callee_id {
+            if belongs_to_store(&entry)? {
                 let real = owned_resources
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -451,6 +482,17 @@ pub(super) fn extract_callee_result(
 ) -> wasmtime::Result<CompanionVal> {
     if !carries_cross_store_handle(ty) {
         return Ok(CompanionVal::Plain(val));
+    }
+    if let Val::Resource(any) = &val
+        && any.ty() == crate::engine::store::resource_bridge::proxy_resource_type()
+    {
+        return crate::engine::store::relocate::extract(
+            store.as_context_mut(),
+            &val,
+            ty,
+            &mut Vec::new(),
+        )
+        .map(CompanionVal::Relocated);
     }
     if matches!(ty, Type::Stream(_) | Type::Future(_)) {
         // An outstanding result pump leases the producer store until drain.

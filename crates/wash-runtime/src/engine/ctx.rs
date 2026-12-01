@@ -96,6 +96,9 @@ pub struct SharedCtx {
     pub exporter_instances: HashMap<Arc<str>, Instance>,
     /// Owner of guest resources emitted while an async payload is being pumped.
     pub(crate) payload_owner: Option<crate::engine::companion::PayloadOwner>,
+    #[cfg(feature = "host-component-plugins")]
+    /// Keeps the service resource-drop queue open between callbacks.
+    pub(super) service_resource_endpoint: Option<Arc<super::companion::CompanionEndpoint>>,
     /// Dropping the root store tears down every companion in this group.
     pub(crate) companion_group: Option<crate::engine::companion::CompanionGroupHandle>,
     /// Present only on a *host component plugin* store: the registry of real
@@ -264,6 +267,8 @@ impl SharedCtx {
             contexts: Default::default(),
             exporter_instances: Default::default(),
             payload_owner: None,
+            #[cfg(feature = "host-component-plugins")]
+            service_resource_endpoint: None,
             companion_group: None,
             resource_registry: None,
             abandoned: Arc::default(),

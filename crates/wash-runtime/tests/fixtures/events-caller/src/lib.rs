@@ -36,7 +36,24 @@ fn tag() -> String {
     std::env::var("EVENT_TAG").unwrap_or_else(|_| "untagged".to_string())
 }
 
+use bindings::exports::acme::events::handler::{GuestSession, Session};
+pub struct SessionValue(u32);
+impl GuestSession for SessionValue {
+    async fn read(&self) -> Result<u32, CallError> {
+        Ok(self.0)
+    }
+}
+
 impl HandlerGuest for Component {
+    type Session = SessionValue;
+    async fn issue(value: u32) -> Result<Session, CallError> {
+        Ok(Session::new(SessionValue(value)))
+    }
+    async fn redeem(input: wit_bindgen::FutureReader<Option<Session>>) -> Result<u32, CallError> {
+        let session = input.await.ok_or_else(|| CallError::Other(None))?;
+        Ok(session.get::<SessionValue>().0)
+    }
+
     /// Called by the plugin across the store boundary. Reports which workload
     /// handled it, and what it was handed.
     async fn notify(message: String) -> Result<String, CallError> {
@@ -58,6 +75,14 @@ impl HttpGuest for Component {
             None => (path.as_str(), ""),
         };
 
+        if route == "/resource" {
+            let id = query_get(query, "id").unwrap_or_default();
+            let result = control::resource_roundtrip(id).await;
+            return Ok(match result {
+                Ok(value) => make_response(200, value.to_string().into_bytes()),
+                Err(error) => make_response(500, error.into_bytes()),
+            });
+        }
         if route.starts_with("/echo") {
             let msg = query_get(query, "msg").unwrap_or_default();
             let reply = control::echo(msg).await;
@@ -77,13 +102,17 @@ impl HttpGuest for Component {
         }
         if route.starts_with("/bulk-absorb") {
             let id = query_get(query, "id").unwrap_or_default();
-            let n = query_get(query, "n").and_then(|n| n.parse().ok()).unwrap_or(0);
+            let n = query_get(query, "n")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
             let reply = control::bulk_absorb(id, n).await;
             return Ok(make_response(200, reply.into_bytes()));
         }
         if route.starts_with("/bulk-emit") {
             let id = query_get(query, "id").unwrap_or_default();
-            let n = query_get(query, "n").and_then(|n| n.parse().ok()).unwrap_or(0);
+            let n = query_get(query, "n")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
             let reply = control::bulk_emit(id, n).await;
             return Ok(make_response(200, reply.into_bytes()));
         }

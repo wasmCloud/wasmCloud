@@ -412,6 +412,150 @@ mod external_calls {
             .unwrap()
     }
 
+    /// Produce both handles in the native caller's store. Neither future's item
+    /// is registered in the bridge's typed payload registry.
+    #[tokio::test]
+    async fn typed_rust_producers_send_store_bound_handles_and_release_callees()
+    -> anyhow::Result<()> {
+        use crate::engine::{
+            Engine,
+            ctx::{Ctx, SharedCtx},
+            linked_call::invoke_linked_async_export,
+        };
+        use wasmtime::component::{FutureReader, StreamReader, Val};
+        crate::init_crypto();
+        let engine = Engine::builder().with_pooling_allocator(true).build()?;
+        let fixture = |name: &str, bytes| crate::types::Component {
+            name: name.into(),
+            bytes: bytes::Bytes::from_static(bytes),
+            pool_size: 0,
+            ..Default::default()
+        };
+        let workload = crate::types::Workload {
+            namespace: "test".into(),
+            name: "typed".into(),
+            service: None,
+            components: vec![
+                fixture(
+                    "backend",
+                    include_bytes!("../../tests/wasm/bridge_backend.wasm"),
+                ),
+                fixture(
+                    "producer",
+                    include_bytes!("../../tests/wasm/borrow_producer_p3.wasm"),
+                ),
+            ],
+            annotations: Default::default(),
+            host_interfaces: vec![],
+            volumes: vec![],
+        };
+        let resolved = engine
+            .initialize_workload("typed", workload)
+            .await?
+            .resolve(
+                None,
+                &Default::default(),
+                &crate::host::HostRef::detached(),
+                &Default::default(),
+            )
+            .await?;
+        let route = async |interface: &str, name: &str| -> anyhow::Result<LinkedExportInvocation> {
+            let (id, signature) = resolved
+                .components
+                .read()
+                .await
+                .iter()
+                .find_map(|(id, c)| {
+                    let (_, index) = c.metadata.component.get_export(None, interface)?;
+                    let (ComponentItem::ComponentFunc(signature), _) =
+                        c.metadata.component.get_export(Some(&index), name)?
+                    else {
+                        return None;
+                    };
+                    Some((id.clone(), signature))
+                })
+                .context("fixture export missing")?;
+            let params = signature.params().map(|(_, ty)| ty).collect::<Vec<_>>();
+            let results = signature.results().collect::<Vec<_>>();
+            Ok(resolved
+                .external_export_invocations(
+                    &id,
+                    interface,
+                    &[ExternalCallFunc {
+                        name,
+                        param_tys: &params,
+                        result_tys: &results,
+                    }],
+                )
+                .await?
+                .remove(name)
+                .unwrap())
+        };
+        let sum = route("wasmcloud:bridge/ops@0.1.0", "sum-handles").await?;
+        let factory = "wasmcloud:borrow-test-p3/factory@0.1.0";
+        let create = route(factory, "[constructor]token").await?;
+        let read = route(factory, "read-token").await?;
+        let mut caller = wasmtime::Store::new(
+            engine.inner(),
+            SharedCtx::new(Ctx::builder("typed", "native").build()),
+        );
+        for resource in [false, true, false, true] {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                caller.run_concurrent(async |accessor| -> wasmtime::Result<()> {
+                    let mut out = [Val::Bool(false)];
+                    let (op, input, expected) = if resource {
+                        invoke_linked_async_export(
+                            accessor,
+                            &[Val::String("native".into())],
+                            &mut out,
+                            &create,
+                        )
+                        .await?;
+                        let [Val::Resource(token)] = out else {
+                            panic!("expected guest token")
+                        };
+                        let input = accessor.with(|mut access| {
+                            FutureReader::new(&mut access, async move {
+                                Ok::<_, wasmtime::Error>(Some(token))
+                            })?
+                            .try_into_future_any(&mut access)
+                        })?;
+                        (&read, input, Val::String("hello native".into()))
+                    } else {
+                        let input = accessor.with(|mut access| {
+                            let mut values = Vec::new();
+                            for value in [19u32, 23] {
+                                values.push(FutureReader::new(&mut access, async move {
+                                    Ok::<_, wasmtime::Error>(value)
+                                })?);
+                            }
+                            let stream = StreamReader::new(&mut access, values)?;
+                            FutureReader::new(&mut access, async move {
+                                Ok::<_, wasmtime::Error>(Some(stream))
+                            })?
+                            .try_into_future_any(&mut access)
+                        })?;
+                        (&sum, input, Val::U32(42))
+                    };
+                    invoke_linked_async_export(accessor, &[Val::Future(input)], &mut out, op)
+                        .await?;
+                    assert_eq!(out, [expected]);
+                    Ok(())
+                }),
+            )
+            .await???;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while engine.pool_usage().unwrap().component_instances.in_use != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .context("native caller retained an idle Wasm callee")?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn component_routes_require_the_item_interface_and_function() -> anyhow::Result<()> {
         let component = component("callee", EXPORTER);
@@ -530,7 +674,7 @@ mod external_calls {
     }
 
     #[tokio::test]
-    async fn unproxied_external_resources_fail_deployment() -> anyhow::Result<()> {
+    async fn resource_callbacks_route_to_the_owning_component_or_service() -> anyhow::Result<()> {
         let callee = component("callee", EXPORTER);
         let id = callee.id().to_string();
         let resolved = resolve(Some(service(SERVICE_EXPORTER)), [callee]).await?;
@@ -546,23 +690,12 @@ mod external_calls {
                     param_tys: &params,
                     result_tys: &results,
                 }];
-                let component_error = resolved
+                let components = resolved
                     .external_export_invocations(&id, API, &funcs)
-                    .await
-                    .err()
-                    .unwrap();
-                let service_error = resolved
-                    .service_export_invocations(&claim, API, &funcs)
-                    .err()
-                    .unwrap();
-                for error in [component_error, service_error] {
-                    let message = error.to_string();
-                    assert!(
-                        message.contains(&format!("{API}#f carries a handle")),
-                        "{message}"
-                    );
-                    assert!(message.contains("no proxy"), "{message}");
-                }
+                    .await?;
+                assert!(matches!(components["f"].target, LinkedTarget::Companion(_)));
+                let services = resolved.service_export_invocations(&claim, API, &funcs)?;
+                assert!(matches!(services["f"].target, LinkedTarget::Service(_)));
             }
         }
         Ok(())

@@ -1372,29 +1372,7 @@ fn classify_workload_imports(
              export carries no label to route by. Import the interface directly instead.",
             imported.name
         );
-        anyhow::ensure!(
-            imported.resources.is_empty(),
-            "host component plugin '{id}' imports {} for a workload to export, but the interface \
-             defines resource types, which cannot cross the boundary between a plugin's store \
-             and a workload's",
-            imported.name
-        );
-        // The interface may define no resource of its own and still name one in
-        // a signature — a `borrow<session>` from a sibling `types` interface, or
-        // a `wasi:io` stream. Classify every function the way the call itself
-        // will be classified, so an unbridgeable signature is one clear failure
-        // when the plugin loads rather than a deploy failure in every workload
-        // that exports the interface.
         for func in &imported.funcs {
-            anyhow::ensure!(
-                crate::engine::linked_call::types_are_bridge_safe(&func.param_tys)
-                    && crate::engine::linked_call::types_are_bridge_safe(&func.result_tys),
-                "host component plugin '{id}' imports {}#{} for a workload to export, but its \
-                 signature carries a handle that cannot cross the boundary between a plugin's \
-                 store and a workload's because the resource has no proxy on this route",
-                imported.name,
-                func.name
-            );
             anyhow::ensure!(
                 workload_call::error_shape(&func.result_tys).is_some(),
                 "host component plugin '{id}' imports {}#{} for a workload to export, but it \
@@ -3071,11 +3049,8 @@ mod tests {
         );
     }
 
-    /// A resource handle has no representation on the far side of a
-    /// plugin/workload store boundary, so an interface defining one is refused
-    /// when the plugin loads rather than trapping on a call much later.
     #[test]
-    fn a_resource_carrying_import_is_refused() {
+    fn a_resource_carrying_import_is_routable() {
         let wat = format!(
             r#"
             (component
@@ -3086,20 +3061,14 @@ mod tests {
             )
         "#
         );
-        let err = workload_facing(&wat, &[]).expect_err("a resource import should be refused");
-        assert!(
-            err.to_string().contains("resource types"),
-            "the error should name the reason, got: {err}"
+        assert_eq!(
+            workload_facing(&wat, &[]).unwrap(),
+            ["acme:events/handler@0.1.0"]
         );
     }
 
-    /// A resource the interface does not define itself but names in a
-    /// signature is refused too — the guard reads the functions, not just the
-    /// interface's own type definitions, so an unbridgeable signature is one
-    /// clear failure at load rather than a deploy failure in every workload
-    /// that exports the interface.
     #[test]
-    fn an_imported_resource_in_a_signature_is_refused() {
+    fn an_imported_resource_in_a_signature_is_routable() {
         let wat = format!(
             r#"
             (component
@@ -3109,15 +3078,16 @@ mod tests {
                 ))
                 (alias export $types "session" (type $session))
                 (import "acme:events/handler@0.1.0" (instance
-                    (export "notify" (func (param "s" (own $session))))
+                    (export "notify" (func async (param "s" (own $session)) (result (result (error string)))))
                 ))
             )
         "#
         );
-        let err = workload_facing(&wat, &[]).expect_err("a resource parameter should be refused");
+        let interfaces = workload_facing(&wat, &[]).unwrap();
         assert!(
-            err.to_string().contains("cannot cross"),
-            "the error should name the reason, got: {err}"
+            interfaces
+                .iter()
+                .any(|name| name == "acme:events/handler@0.1.0")
         );
     }
 

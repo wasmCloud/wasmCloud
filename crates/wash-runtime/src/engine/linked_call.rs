@@ -138,7 +138,7 @@ pub(crate) fn component_ctx_template_from_metadata_with_tls(
 }
 
 /// A workload's components, keyed by id.
-type ComponentMap = RwLock<BTreeMap<Arc<str>, Box<WorkloadComponent>>>;
+pub(super) type ComponentMap = RwLock<BTreeMap<Arc<str>, Box<WorkloadComponent>>>;
 
 /// Everything needed to spin up a throwaway store for a single cross-component
 /// linked call.
@@ -602,7 +602,7 @@ pub(crate) enum LinkedTarget {
 }
 
 impl LinkedExportInvocation {
-    pub(super) fn for_caller(&self, signature: &ComponentFunc) -> Self {
+    pub(crate) fn for_caller(&self, signature: &ComponentFunc) -> Self {
         let mut invocation = self.clone();
         if let LinkedTarget::Companion(target) = &self.target
             && target
@@ -613,9 +613,22 @@ impl LinkedExportInvocation {
             invocation.target =
                 LinkedTarget::Companion(Arc::new(super::companion::CompanionTarget {
                     call: target.call.clone(),
+                    callback_group: target.callback_group.clone(),
                     param_tys: target.param_tys.clone(),
                     result_tys: signature.results().collect(),
                 }));
+        }
+        #[cfg(feature = "host-component-plugins")]
+        if let LinkedTarget::Service(target) = &self.target
+            && target
+                .result_tys
+                .iter()
+                .any(super::value::resource_in_payload)
+        {
+            invocation.target = LinkedTarget::Service(Arc::new(ServiceExportCall {
+                result_tys: signature.results().collect(),
+                ..(**target).clone()
+            }));
         }
         invocation
     }
@@ -1074,8 +1087,10 @@ async fn invoke_ephemeral_plain(
 /// included: a handle-free value relocates as itself, and using one path for
 /// both keeps `stream<T>`/`future<T>` working without a second implementation.
 #[cfg(feature = "host-component-plugins")]
+#[derive(Clone)]
 pub(crate) struct ServiceExportCall {
     /// The ingress the running service serves dispatched calls on.
+    pub(super) components: Weak<ComponentMap>,
     pub(crate) calls: Arc<crate::engine::dispatch::ServiceCalls>,
     pub(crate) param_tys: Arc<[Type]>,
     pub(crate) result_tys: Arc<[Type]>,
@@ -1106,6 +1121,15 @@ async fn invoke_service_export(
     inv: &LinkedExportInvocation,
     service_call: &Arc<ServiceExportCall>,
 ) -> wasmtime::Result<()> {
+    if service_call
+        .param_tys
+        .iter()
+        .chain(service_call.result_tys.iter())
+        .any(super::value::carries_resource)
+    {
+        return super::companion::service::invoke(accessor, params, results, inv, service_call)
+            .await;
+    }
     let args = if service_call.plain {
         // Nothing in this signature can carry a handle, so relocation would
         // walk every value only to clone it. Skip to the clone.

@@ -47,7 +47,8 @@ Typed adapters registered through `Engine::stream_payloads()` remain available.
 A native Rust consumer of an unregistered guest payload can use the dynamic value reader.
 Native producers passed through a guest without a read retain their Rust item type
 when the item contains only portable values.
-Native Rust payloads containing store-bound handles require a producer that uses dynamic values.
+For typed Rust producers carrying resources or nested readers, Wasmtime converts each item
+in the source store when the receiving side reads it.
 A nested reader keeps its producer alive after the outer reader finishes.
 Consuming or dropping the last reader releases the producer.
 Error-context values own their messages and can outlive their source store.
@@ -56,8 +57,9 @@ Owned guest resources in async payloads follow the same companion ownership rule
 When returning a resource to its owner the bridge restores the original handle.
 Other stores receive a proxy, whose destructor routes back to the owning instance.
 The payload type is taken from the receiving instance so Wasmtime can check nominal resource identities.
-The reverse host-plugin dispatch route (plugin calling into a workload) still requires a signature
-without guest resources because that route has no resource owner or destructor proxy.
+A host plugin calling into a workload can borrow, return, and drop guest resources.
+The plugin holds a proxy to the component or service that created the handle.
+The deployment and store identity are checked before the bridge restores that handle.
 
 ## HTTP, sockets, and async execution
 
@@ -92,7 +94,7 @@ use the reexported dependency types consistently.
 The wasi-gfx Wasmtime compatibility change has been merged and published as 0.7.0.
 The wasi-gfx packages come from the registry.
 Wasmtime itself is temporarily patched to
-[`90553621d`](https://github.com/ricochet/wasmtime/commit/90553621d7a6bd13143fb3ad14d969b9754e10b4)
+[`dfa89f27b`](https://github.com/ricochet/wasmtime/commit/dfa89f27b3cc036c938d92acab765f5a6d5760cb)
 for portable host error contexts and dynamic stream and future payloads.
 The fork remains based on 51.0.0; replace the pin with an upstream 51 patch release once available.
 Embedders consuming `wash-runtime` as a path or Git dependency must repeat the

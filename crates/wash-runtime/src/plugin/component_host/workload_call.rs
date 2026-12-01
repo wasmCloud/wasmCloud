@@ -21,12 +21,9 @@
 //!   whose *lifetime* is the routing scope, which is what lets a plugin's own
 //!   `wasi:cli/run` dispatch to a workload with no inbound call to inherit.
 //!
-//! The call itself reuses the workload↔workload machinery unchanged: each
-//! function resolves to a [`LinkedExportInvocation`] pinned to the ephemeral
-//! path, so a call runs on one of the callee's warm instances (or a store built
-//! for it alone) and its arguments and results cross the boundary through
-//! [`crate::engine::store::relocate`]. A `resource` handle cannot cross this
-//! way and is rejected when the workload deploys.
+//! Calls reuse the linked component and service dispatch paths. A callback
+//! carrying a guest resource runs in its owning companion or running service.
+//! The plugin holds a proxy and routes its destructor back to the same instance.
 //!
 //! [`HostPlugin::on_workload_resolved`]: crate::plugin::HostPlugin::on_workload_resolved
 //! [`wasmcloud:host/identity`]: super::install_host_identity
@@ -770,6 +767,9 @@ pub(super) fn add_workload_calls_to_linker(
         .instance(&iface.name)
         .map_err(|e| e.context(format!("failed to open linker instance {}", iface.name)))?;
 
+    for resource in &iface.resources {
+        crate::engine::companion::link_resource(&mut linker_instance, resource)?;
+    }
     for func in &iface.funcs {
         anyhow::ensure!(
             func.is_async,
@@ -795,14 +795,20 @@ pub(super) fn add_workload_calls_to_linker(
         linker_instance
             .func_new_concurrent(
                 func.name.as_ref(),
-                move |accessor, _func_ty, params: &[Val], results: &mut [Val]| {
+                move |accessor, func_ty, params: &[Val], results: &mut [Val]| {
                     let state = Arc::clone(&state);
                     let interface = Arc::clone(&interface);
                     let func = Arc::clone(&func_name);
                     let shape = shape.clone();
                     Box::pin(async move {
                         route_workload_call(
-                            accessor, &state, interface, func, &shape, params, results,
+                            accessor,
+                            &state,
+                            (interface, func),
+                            &shape,
+                            &func_ty,
+                            params,
+                            results,
                         )
                         .await
                     })
@@ -845,9 +851,9 @@ pub(super) fn add_workload_calls_to_linker(
 async fn route_workload_call(
     accessor: &Accessor<SharedCtx>,
     state: &ComponentHostPluginState,
-    interface: Arc<str>,
-    func: Arc<str>,
+    (interface, func): (Arc<str>, Arc<str>),
     shape: &ErrorShape,
+    signature: &wasmtime::component::types::ComponentFunc,
     params: &[Val],
     results: &mut [Val],
 ) -> wasmtime::Result<()> {
@@ -962,7 +968,10 @@ async fn route_workload_call(
         );
     };
 
-    if let Err(e) = invoke_linked_async_export(accessor, params, results, &invocation).await {
+    if let Err(e) =
+        invoke_linked_async_export(accessor, params, results, &invocation.for_caller(signature))
+            .await
+    {
         // The callee's own failure — a guest trap, a store that could not be
         // built, a call past the host's ceiling. Reported rather than
         // propagated: this is the case the whole no-trap contract exists for.
