@@ -487,10 +487,11 @@ threats:
   - id: WASMCLOUD.WASH.HOST.THR22
     title: Broker Signing Key Used as an Oracle
     description: |
-      A broker signing key with no signing context signs any bytes a
-      component sends. If the embedder uses the same key anywhere else, for
-      example to sign JWTs, the component can forge what that other use
-      accepts. Give each binding a dedicated key or a signing context.
+      A broker signing key signs the bytes a component sends, framed by the
+      binding's signing context when it has one. If the embedder uses the
+      same key material anywhere else, for example to sign JWTs, a component
+      may be able to produce signatures that other use accepts. Give every
+      signer a context and dedicate its key material to one binding.
     group: elevation-of-privilege
     capabilities:
       - reference-id: WASMCLOUD.WASH.HOST.CAPS

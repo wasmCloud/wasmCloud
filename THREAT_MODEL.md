@@ -158,7 +158,7 @@ For example:
 - **Identity leases are not signed.** Where an embedder installs workload credentials, the host takes the identity reference, approved digests and scheduling lease from control-plane messages and reads only the lease's expiry, capped at one hour. The issuer is the authority that validates the lease and can refuse an SVID. Restrict who may publish to `runtime.host.>`.
 - **Injected credentials can be echoed back.** The host scrubs a substituted or brokered credential from response headers and error bodies, but not from successful response bodies. A granted destination that echoes requests hands the credential to the workload. Grant credentials only to the routes that need them.
 - **Egress response scrubbing leaks timing.** The scrubber holds back a chunk tail that could begin the secret until the next chunk arrives, so release timing depends on how much of the tail matches. Exploiting this needs a cooperating destination and a quiet network; the secret's content never leaks.
-- **Broker signing keys sign what they are given.** A key with no signing context signs any bytes the component sends. Dedicate each key to one binding, or give it a context.
+- **Broker signing keys sign what they are given.** A signer signs the bytes a component sends, framed by its signing context. Give every signer a context, and dedicate its key material to one binding.
 
 ## Operator responsibilities
 
