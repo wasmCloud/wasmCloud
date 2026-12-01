@@ -954,16 +954,20 @@ async fn lease_refresh_wakes_a_waiting_renewal() {
     let issuer = FakeIssuer::new(Duration::from_secs(300));
     let credentials = WorkloadCredentials::new(issuer.clone(), issuer.host_tls())
         .with_retry(Duration::from_secs(60));
-    let mut approved = grant(Vec::new(), &["a"]);
-    approved.scheduling_lease = SchedulingLease::new(
-        b"first".to_vec(),
-        SystemTime::now() + Duration::from_millis(50),
-    );
-    credentials.bind("w1", approved).unwrap();
-    // Admit after expiry: the task must wait for a new lease before issuing.
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    credentials.bind("w1", grant(Vec::new(), &["a"])).unwrap();
+    // Expire the bound lease before admission without a short validity window
+    // that can lapse before bind has checked it on a busy runner.
+    credentials
+        .entry("w1")
+        .unwrap()
+        .grant
+        .lock()
+        .unwrap()
+        .scheduling_lease
+        .expires_at = SystemTime::now();
     credentials.admit("w1", &app()).unwrap();
     tokio::task::yield_now().await;
+    assert_eq!(issuer.jwt_calls.load(Ordering::SeqCst), 0);
     credentials
         .renew_lease(
             "w1",
@@ -973,7 +977,7 @@ async fn lease_refresh_wakes_a_waiting_renewal() {
             ),
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         while issuer.jwt_calls.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
