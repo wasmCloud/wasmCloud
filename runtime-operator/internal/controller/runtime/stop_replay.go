@@ -50,14 +50,17 @@ func (r *WorkloadReconciler) recordPendingStop(ctx context.Context, workload *ru
 		// The host's Pod was removed, so its process and workloads are gone.
 		return nil
 	}
-	id := sha256.Sum256([]byte(workload.Status.HostID + "/" + string(workload.UID)))
 	record := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: fmt.Sprintf("workload-stop-%x", id[:20]), Namespace: r.OperatorNamespace,
+			Name: pendingStopName(workload.Status.HostID, string(workload.UID)), Namespace: r.OperatorNamespace,
 			Labels: map[string]string{pendingStopLabel: pendingStopValue},
 		},
 		Immutable: new(true),
-		Data:      map[string]string{"hostID": workload.Status.HostID, "workloadID": string(workload.UID)},
+		Data: map[string]string{
+			"hostID": workload.Status.HostID, "workloadID": string(workload.UID),
+			// Where to find the Workload if it is placed on the host again.
+			"namespace": workload.Namespace, "name": workload.Name,
+		},
 	}
 	err := r.Create(ctx, record)
 	if !apierrors.IsAlreadyExists(err) {
@@ -77,6 +80,47 @@ func (r *WorkloadReconciler) recordPendingStop(ctx context.Context, workload *ru
 		return fmt.Errorf("pending stop record %s conflicts with workload cleanup", record.Name)
 	}
 	return nil
+}
+
+// pendingStopName names the record for workloadID's stop on hostID.
+func pendingStopName(hostID, workloadID string) string {
+	id := sha256.Sum256([]byte(hostID + "/" + workloadID))
+	return fmt.Sprintf("workload-stop-%x", id[:20])
+}
+
+// clearPendingStop drops the record for workload's stop on its current host
+// before a start is sent there under the same ID: replaying that stop later
+// would stop the new instance. The caller holds the record's stopLocks entry.
+func (r *WorkloadReconciler) clearPendingStop(ctx context.Context, workload *runtimev1alpha1.Workload) error {
+	record := &corev1.ConfigMap{}
+	key := client.ObjectKey{Namespace: r.OperatorNamespace, Name: pendingStopName(workload.Status.HostID, string(workload.UID))}
+	if err := r.Get(ctx, key, record); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if record.Data["hostID"] != workload.Status.HostID || record.Data["workloadID"] != string(workload.UID) {
+		return nil
+	}
+	return r.deletePendingStop(ctx, record)
+}
+
+// replacedOnHost reports whether record's workload has been placed on its
+// host again since the record was written, read uncached so a start sent
+// just before cannot be missed.
+func (r *WorkloadReconciler) replacedOnHost(ctx context.Context, record *corev1.ConfigMap) (bool, error) {
+	if record.Data["namespace"] == "" || record.Data["name"] == "" {
+		return false, nil
+	}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	workload := &runtimev1alpha1.Workload{}
+	key := client.ObjectKey{Namespace: record.Data["namespace"], Name: record.Data["name"]}
+	if err := reader.Get(ctx, key, workload); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	return string(workload.UID) == record.Data["workloadID"] && workload.DeletionTimestamp.IsZero() &&
+		workload.Status.HostID == record.Data["hostID"], nil
 }
 
 func pendingStopIndexValue(obj client.Object) []string {
@@ -139,6 +183,19 @@ func (r *WorkloadReconciler) replayStop(ctx context.Context, req reconcile.Reque
 		release()
 		r.wakeWaiter(pool, true)
 	}()
+	// Placement clears this record before starting the same workload on this
+	// host again. The lock keeps that start and this stop from overlapping.
+	releaseLock, ok := r.stopLocks.acquire(record.Name, 1)
+	if !ok {
+		return reconcile.Result{RequeueAfter: jittered(busyRetry)}, nil
+	}
+	defer releaseLock()
+	if replaced, err := r.replacedOnHost(ctx, record); err != nil || replaced {
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		return reconcile.Result{}, r.deletePendingStop(ctx, record)
+	}
 	stopCtx, cancel := context.WithTimeout(ctx, workloadEvictionStopTimeout)
 	defer cancel()
 	_, err = NewWashHostClient(r.Bus, hostID).Stop(stopCtx, &runtimev2.WorkloadStopRequest{WorkloadId: record.Data["workloadID"]})

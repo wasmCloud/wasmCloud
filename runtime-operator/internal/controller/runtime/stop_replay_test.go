@@ -295,3 +295,44 @@ func TestStopReplayWatchFollowsAvailability(t *testing.T) {
 		t.Fatal("a heartbeat with no change replayed stops")
 	}
 }
+
+func TestPendingStopIsNotReplayedOverARestart(t *testing.T) {
+	host := &runtimev1alpha1.Host{ObjectMeta: metav1.ObjectMeta{Name: "host", Namespace: testNamespace}, HostID: testHeartbeatHostID}
+	host.Status.SetConditions(condition.ReadyCondition(condition.TypeReady))
+	w := placedWorkload()
+	w.Namespace = testTenant
+	c := newWorkloadClient(t, host, w)
+	bus := &mockBus{}
+	r := &WorkloadReconciler{Client: c, Bus: bus, OperatorNamespace: testNamespace}
+	if err := r.recordPendingStop(t.Context(), w); err != nil {
+		t.Fatal(err)
+	}
+	records := pendingStopRecords(t, r)
+	if len(records) != 1 {
+		t.Fatalf("records: %+v", records)
+	}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&records[0])}
+
+	// A start of the same workload on the host holds off the replay.
+	release, _ := r.stopLocks.acquire(records[0].Name, 1)
+	if result, err := r.replayStop(t.Context(), req); err != nil || result.RequeueAfter == 0 || len(bus.requests) != 0 {
+		t.Fatalf("replay overlapped a start: %+v %v", result, err)
+	}
+	release()
+
+	// The workload is placed on the host again: its old stop is discarded.
+	if _, err := r.replayStop(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if len(bus.requests) != 0 || len(pendingStopRecords(t, r)) != 0 {
+		t.Fatalf("stopped a re-placed workload: %d stops, %d records", len(bus.requests), len(pendingStopRecords(t, r)))
+	}
+
+	// Placement clears a record left for the host it is about to start on.
+	if err := r.recordPendingStop(t.Context(), w); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.clearPendingStop(t.Context(), w); err != nil || len(pendingStopRecords(t, r)) != 0 {
+		t.Fatalf("start left the pending stop: %v", err)
+	}
+}

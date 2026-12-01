@@ -55,7 +55,8 @@ type EmbeddedOperatorConfig struct {
 	// Namespace is the namespace the operator itself runs in. Every Host
 	// CRD is created here regardless of where the underlying host pod
 	// runs; tenant attribution is carried on the Host's Environment
-	// field.
+	// field. Pending-stop ConfigMaps are also kept here, so the manager's
+	// cache must include this namespace for ConfigMaps.
 	Namespace string
 	// HostNamespaces is the list of namespaces where host Pods run. The
 	// operator's Pod informer cache and per-namespace Pod RBAC cover this
