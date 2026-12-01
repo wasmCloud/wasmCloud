@@ -632,6 +632,20 @@ impl ComponentHostPlugin {
 
         let linker = item.linker()?;
         for exported in self.exports.iter() {
+            // Shared value types carry no callable capability or resource.
+            // WIT imports them plainly even when every operation is labeled.
+            if exported.funcs.is_empty() && exported.resources.is_empty() {
+                for label in import_labels(&world, &exported.wit) {
+                    add_capabilities_to_linker(
+                        linker,
+                        &self.state,
+                        exported,
+                        label.as_deref(),
+                        None,
+                    )?;
+                }
+                continue;
+            }
             let iface_names: Vec<&str> =
                 exported.wit.interfaces.iter().map(String::as_str).collect();
             // Only wire interfaces this workload was actually matched on.
