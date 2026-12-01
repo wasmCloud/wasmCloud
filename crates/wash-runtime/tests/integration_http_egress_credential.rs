@@ -15,8 +15,7 @@ use wash_runtime::{
         HostApi, HostBuilder,
         allowed_hosts::AllowedHost,
         egress_credential::{
-            CredentialError, EgressCaller, EgressCredentialSource, EgressSecret, SecretBytes,
-            SecretForm,
+            CredentialError, EgressCredentialSource, EgressSecret, SecretBytes, SecretForm,
         },
         http::{
             DynamicRouter, Ingress, IngressRoute, OutgoingHandler, RequestIoFuture, RouteError,
@@ -24,7 +23,10 @@ use wash_runtime::{
         },
     },
     plugin::{wasi_config::DynamicConfig, wasi_logging::TracingLogger},
-    types::{Component, LocalResources, Workload, WorkloadOwner, WorkloadStartRequest},
+    types::{
+        Component, LocalResources, Workload, WorkloadOwner, WorkloadStartRequest,
+        WorkloadStopRequest,
+    },
     wit::WitInterface,
 };
 
@@ -85,10 +87,11 @@ impl EgressCredentialSource for Fixed {
 
 const PLACEHOLDER: &str = "wash_ph_9fKq2Lm7Xv4Rt8Zb3Nd6Wc1Y";
 
-/// Gives every component its `api.example.com` token by placeholder.
+/// Grants the verified deployment a token for its workload instance.
 struct CredentialingRouter {
     inner: DynamicRouter,
-    callers: Arc<Mutex<Vec<Caller>>>,
+    granted_id: Mutex<Option<String>>,
+    callers: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 #[async_trait::async_trait]
@@ -104,6 +107,10 @@ impl Router for CredentialingRouter {
     }
 
     async fn on_workload_unbind(&self, workload_id: &str) -> anyhow::Result<()> {
+        self.granted_id
+            .lock()
+            .unwrap()
+            .take_if(|id| id == workload_id);
         self.inner.on_workload_unbind(workload_id).await
     }
 
@@ -128,15 +135,18 @@ impl Router for CredentialingRouter {
             .allow_outgoing_request(workload_id, request, options, allowed_hosts)
     }
 
-    fn egress_secrets(&self, caller: EgressCaller<'_>) -> anyhow::Result<Arc<[EgressSecret]>> {
-        self.callers.lock().unwrap().push((
-            caller.component_id().map(str::to_string),
-            caller.owner().cloned(),
-        ));
-        anyhow::ensure!(
-            caller.namespace() == "test" && caller.owner() == Some(&deployment_owner()),
-            "egress names its workload: {caller:?}"
-        );
+    fn egress_secrets(
+        &self,
+        workload_id: &str,
+        component_id: Option<&str>,
+    ) -> anyhow::Result<Arc<[EgressSecret]>> {
+        self.callers
+            .lock()
+            .unwrap()
+            .push(component_id.map(str::to_owned));
+        if self.granted_id.lock().unwrap().as_deref() != Some(workload_id) {
+            return Ok(Arc::from([]));
+        }
         let secret = EgressSecret::new(PLACEHOLDER, Arc::new(Fixed), SecretForm::Bearer)?
             .for_destinations(["https://api.example.com".parse()?])?;
         Ok(Arc::from([secret]))
@@ -236,21 +246,22 @@ async fn get_with(
     Ok((response.status().as_u16(), response.text().await?))
 }
 
-/// A caller the router saw: its component and the owner it was named by.
-type Caller = (Option<String>, Option<WorkloadOwner>);
-
 struct Started {
     addr: std::net::SocketAddr,
     outgoing: RecordingOutgoing,
-    callers: Arc<Mutex<Vec<Caller>>>,
-    _host: Arc<wash_runtime::host::Host>,
+    callers: Arc<Mutex<Vec<Option<String>>>>,
+    host: Arc<wash_runtime::host::Host>,
 }
 
 async fn start(request: WorkloadStartRequest) -> Result<Started> {
     let outgoing = RecordingOutgoing::default();
-    let callers = Arc::<Mutex<Vec<Caller>>>::default();
+    let callers = Arc::default();
+    let granted_id = (request.workload.namespace == "test"
+        && request.workload.owner.as_ref() == Some(&deployment_owner()))
+    .then(|| request.workload_id.clone());
     let router = CredentialingRouter {
         inner: DynamicRouter::default(),
+        granted_id: Mutex::new(granted_id),
         callers: Arc::clone(&callers),
     };
     let ingress = Ingress::builder(router, "127.0.0.1:0".parse()?)
@@ -271,7 +282,7 @@ async fn start(request: WorkloadStartRequest) -> Result<Started> {
         addr,
         outgoing,
         callers,
-        _host: host,
+        host,
     })
 }
 
@@ -280,12 +291,14 @@ async fn start(request: WorkloadStartRequest) -> Result<Started> {
 /// The same placeholder sent to a host the secret is not for is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guest_placeholder_leaves_as_the_host_secret() -> Result<()> {
+    let request = workload();
+    let workload_id = request.workload_id.clone();
     let Started {
         addr,
         outgoing,
         callers,
-        _host,
-    } = start(workload()).await?;
+        host,
+    } = start(request).await?;
 
     let (status, body) = get(addr, "/token").await?;
     assert_eq!(status, 200, "{body}");
@@ -309,9 +322,19 @@ async fn a_guest_placeholder_leaves_as_the_host_secret() -> Result<()> {
     assert!(
         callers
             .iter()
-            .all(|(id, _)| id.as_deref().is_some_and(|id| !id.is_empty())),
+            .all(|id| id.as_deref().is_some_and(|id| !id.is_empty())),
         "{callers:?}"
     );
+    host.workload_stop(WorkloadStopRequest {
+        workload_id: workload_id.clone(),
+    })
+    .await?;
+    let mut next = workload();
+    next.workload_id = workload_id;
+    next.workload.owner = None;
+    host.workload_start(next).await?;
+    assert_eq!(get(addr, "/token").await?.0, 403);
+    assert_eq!(outgoing.sent.lock().unwrap().len(), 1);
     Ok(())
 }
 
@@ -336,12 +359,8 @@ async fn a_claimed_name_is_not_an_owner() -> Result<()> {
     let started = start(request).await?;
 
     let (status, body) = get(started.addr, "/token").await?;
-    assert_ne!(status, 200, "{body}");
+    assert_eq!(status, 403, "{body}");
     assert!(started.outgoing.sent.lock().unwrap().is_empty());
-    let callers = started.callers.lock().unwrap().clone();
-    assert!(
-        matches!(callers.as_slice(), [(_, None)]),
-        "the router was named an owner: {callers:?}"
-    );
+    assert_eq!(started.callers.lock().unwrap().len(), 1);
     Ok(())
 }

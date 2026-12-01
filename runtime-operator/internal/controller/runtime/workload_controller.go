@@ -764,31 +764,9 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	if err != nil {
 		return err
 	}
-	owner, err := r.workloadOwner(ctx, workload)
-	if errors.Is(err, errOwnerUnverified) {
-		if !errors.Is(err, errSetNotRecorded) {
-			r.warn(workload, reasonOwnerUnverified, err)
-		}
-		return condition.ErrWithReason(reasonOwnerUnverified, err)
-	} else if err != nil {
+	owner, err := r.recordPlacementOwner(ctx, workload)
+	if err != nil {
 		return err
-	}
-	// Only the object read by this name holds it, so a new UID means the old
-	// owner is gone and its replacement adopted this Workload.
-	if placed := workload.Status.Owner; placed != nil && (placed.Kind != owner.Kind || placed.Name != owner.Name) {
-		err := fmt.Errorf("this workload is owned by %s %s, but it was first placed for %s %s; recreate the Workload to run it for its new owner",
-			owner.Kind, owner.Name, placed.Kind, placed.Name)
-		r.warn(workload, reasonOwnerChanged, err)
-		return condition.ErrWithReason(reasonOwnerChanged, err)
-	}
-	// Recorded before any host is asked, so what the host consults during
-	// the start, such as an identity issuer, reads the owner it was sent.
-	if placed := workload.Status.Owner; placed == nil || *placed != *owner {
-		workload.Status.Owner = owner
-		condition.ForceStatusUpdate(ctx)
-		condition.RequireOptimisticLock(ctx)
-		condition.ForceRequeue(ctx)
-		return condition.ErrNoop()
 	}
 	if host != nil && host.Labels[hostAcceptsOwnerLabel] == "true" {
 		spec.Owner = &runtimev2.WorkloadOwner{Kind: owner.Kind, Name: owner.Name, Uid: string(owner.UID)}
@@ -820,6 +798,37 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	workload.Status.WorkloadID = workloadID
 	condition.ForceStatusUpdate(ctx)
 	return condition.ErrSkipReconciliation()
+}
+
+// recordPlacementOwner verifies and persists the owner before the first start.
+func (r *WorkloadReconciler) recordPlacementOwner(ctx context.Context, workload *runtimev1alpha1.Workload) (*runtimev1alpha1.WorkloadOwner, error) {
+	owner, err := r.workloadOwner(ctx, workload)
+	if errors.Is(err, errOwnerUnverified) {
+		if !errors.Is(err, errSetNotRecorded) {
+			r.warn(workload, reasonOwnerUnverified, err)
+		}
+		return nil, condition.ErrWithReason(reasonOwnerUnverified, err)
+	} else if err != nil {
+		return nil, err
+	}
+	// Only the object read by this name holds it, so a new UID means the old
+	// owner is gone and its replacement adopted this Workload.
+	if placed := workload.Status.Owner; placed != nil && (placed.Kind != owner.Kind || placed.Name != owner.Name) {
+		err := fmt.Errorf("this workload is owned by %s %s, but it was first placed for %s %s; recreate the Workload to run it for its new owner",
+			owner.Kind, owner.Name, placed.Kind, placed.Name)
+		r.warn(workload, reasonOwnerChanged, err)
+		return nil, condition.ErrWithReason(reasonOwnerChanged, err)
+	}
+	// Recorded before any host is asked, so what the host consults during
+	// the start, such as an identity issuer, reads the owner it was sent.
+	if placed := workload.Status.Owner; placed == nil || *placed != *owner {
+		workload.Status.Owner = owner
+		condition.ForceStatusUpdate(ctx)
+		condition.RequireOptimisticLock(ctx)
+		condition.ForceRequeue(ctx)
+		return nil, condition.ErrNoop()
+	}
+	return owner, nil
 }
 
 // placedID is the id under which host's answer to a start places the workload.
