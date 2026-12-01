@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use tracing::{debug, warn};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::host::client_identity::RotatingClientIdentity;
 use crate::host::egress_credential::{CredentialError, EgressCredentialSource, SecretBytes};
@@ -65,7 +65,7 @@ impl SchedulingLease {
     }
 
     fn is_current(&self, now: SystemTime) -> bool {
-        self.expires_at > now
+        !self.token.is_empty() && self.expires_at > now
     }
 }
 
@@ -237,7 +237,11 @@ struct Presenting {
 /// Presents one fixed credential, so a connection's certificate and its
 /// deadline always come from the same SVID.
 #[derive(Debug)]
-struct FixedClientCert(Arc<rustls::sign::CertifiedKey>);
+struct FixedClientCert {
+    key: Arc<rustls::sign::CertifiedKey>,
+    not_after: SystemTime,
+    revoked: tokio_util::sync::CancellationToken,
+}
 
 impl rustls::client::ResolvesClientCert for FixedClientCert {
     fn resolve(
@@ -245,11 +249,11 @@ impl rustls::client::ResolvesClientCert for FixedClientCert {
         _root_hint_subjects: &[&[u8]],
         _sigschemes: &[rustls::SignatureScheme],
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        Some(Arc::clone(&self.0))
+        self.has_certs().then(|| Arc::clone(&self.key))
     }
 
     fn has_certs(&self) -> bool {
-        true
+        !self.revoked.is_cancelled() && self.not_after > SystemTime::now()
     }
 }
 
@@ -302,6 +306,13 @@ impl Entry {
         {
             let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
             *released = true;
+            // Keep just the destination policy usable by the TLS resolver.
+            self.grant
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .scheduling_lease
+                .token
+                .zeroize();
             self.svid.clear();
             self.presenting.store(None);
             for jwt in self.jwts.values() {
@@ -487,19 +498,18 @@ impl WorkloadCredentials {
             lease.is_current(SystemTime::now()),
             "the scheduling lease has already expired"
         );
-        let entry = self
-            .entry(workload_id)
-            .filter(|entry| !entry.released())
-            .ok_or_else(|| {
-                anyhow::anyhow!("workload {workload_id} has no identity on this host")
-            })?;
-        let mut grant = entry.grant.lock().unwrap_or_else(|e| e.into_inner());
-        anyhow::ensure!(
-            lease.expires_at >= grant.scheduling_lease.expires_at,
-            "the scheduling lease expires before the one it would replace"
-        );
-        grant.scheduling_lease = lease;
-        Ok(())
+        let entry = self.entry(workload_id).ok_or_else(|| {
+            anyhow::anyhow!("workload {workload_id} has no identity on this host")
+        })?;
+        entry.store(|| {
+            let mut grant = entry.grant.lock().unwrap_or_else(|e| e.into_inner());
+            anyhow::ensure!(
+                lease.expires_at >= grant.scheduling_lease.expires_at,
+                "the scheduling lease expires before the one it would replace"
+            );
+            grant.scheduling_lease = lease;
+            Ok(())
+        })
     }
 
     /// Check the digests of what loaded for `workload_id` and start renewing
@@ -602,6 +612,13 @@ impl WorkloadCredentials {
             && let Some(entry) = entries.remove(workload_id)
         {
             drop(entries);
+            entry.stop();
+        }
+    }
+
+    /// Stop all issuance while retaining the fail-closed policy during shutdown.
+    pub(super) fn revoke_all(&self) {
+        for entry in self.entries().values() {
             entry.stop();
         }
     }
@@ -803,7 +820,6 @@ async fn renew(
         };
         lease_warned = false;
         let request = parts.request(&workload_id);
-        let issued = SystemTime::now();
         let outcome =
             tokio::time::timeout(ISSUE_TIMEOUT, issue(&inner, &held, &request, &credential))
                 .await
@@ -816,7 +832,7 @@ async fn renew(
         let wait = match outcome {
             Ok(expires) => {
                 backoff = retry;
-                renew_in(issued, expires)
+                renew_in(SystemTime::now(), expires)
             }
             Err(err) => {
                 warn!(workload_id, %credential, %err, "failed to renew the workload's credential");
@@ -829,11 +845,10 @@ async fn renew(
     }
 }
 
-/// How long after `issued` a credential that expires at `expires` is
-/// renewed: half way through its life, within the bounds above.
-fn renew_in(issued: SystemTime, expires: SystemTime) -> Duration {
+/// Wait half the remaining validity measured after the issuer has answered.
+fn renew_in(received: SystemTime, expires: SystemTime) -> Duration {
     let life = expires
-        .duration_since(issued)
+        .duration_since(received)
         .unwrap_or_default()
         .min(MAX_LIFETIME);
     (life / 2).max(MIN_RENEWAL)
@@ -858,7 +873,6 @@ async fn issue_x509(
     request: &IssueRequest<'_>,
 ) -> anyhow::Result<SystemTime> {
     let (csr, der) = {
-        use zeroize::Zeroize as _;
         let mut key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
         let csr = rcgen::CertificateParams::default().serialize_request(&key);
         let der = Zeroizing::new(key.serialize_der());
@@ -875,7 +889,11 @@ async fn issue_x509(
             .certified()
             .ok_or_else(|| anyhow::anyhow!("the installed X.509-SVID was not held"))?;
         let mut config = (*inner.host_tls).clone();
-        config.client_auth_cert_resolver = Arc::new(FixedClientCert(certified));
+        config.client_auth_cert_resolver = Arc::new(FixedClientCert {
+            key: certified,
+            not_after: expires,
+            revoked: entry.revoked.clone(),
+        });
         config.resumption = rustls::client::Resumption::disabled();
         debug!(
             workload_id = request.workload_id,
@@ -964,28 +982,41 @@ fn leaf_spiffe_id(chain: &[CertificateDer<'_>]) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("the issued X.509-SVID chain is empty"))?;
     let (_, cert) = x509_parser::parse_x509_certificate(leaf)
         .map_err(|err| anyhow::anyhow!("failed to parse the issued X.509-SVID: {err}"))?;
-    let ids: Vec<String> = cert
+    let san = cert
         .subject_alternative_name()
         .map_err(|err| anyhow::anyhow!("failed to read the X.509-SVID's SAN: {err}"))?
-        .map(|san| {
-            san.value
-                .general_names
-                .iter()
-                .filter_map(|name| match name {
-                    x509_parser::extensions::GeneralName::URI(uri)
-                        if uri.starts_with("spiffe://") =>
-                    {
-                        Some(uri.to_string())
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    match ids.as_slice() {
-        [id] => Ok(id.clone()),
-        _ => anyhow::bail!("an X.509-SVID carries exactly one spiffe:// URI SAN"),
-    }
+        .ok_or_else(|| anyhow::anyhow!("the X.509-SVID has no SAN"))?;
+    let mut uris = san
+        .value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            x509_parser::extensions::GeneralName::URI(uri) => Some(*uri),
+            _ => None,
+        });
+    let (Some(id), None) = (uris.next(), uris.next()) else {
+        anyhow::bail!("an X.509-SVID must contain exactly one URI SAN");
+    };
+    anyhow::ensure!(valid_leaf_id(id), "invalid leaf SPIFFE ID");
+    Ok(id.to_owned())
+}
+
+/// Inspect the original URI so percent escapes and relative segments cannot be normalized away.
+fn valid_leaf_id(id: &str) -> bool {
+    let Some((domain, path)) = id
+        .strip_prefix("spiffe://")
+        .and_then(|id| id.split_once('/'))
+    else {
+        return false;
+    };
+    let allowed = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_');
+    (1..=255).contains(&domain.len())
+        && domain
+            .bytes()
+            .all(|c| allowed(c) && !c.is_ascii_uppercase())
+        && path
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && part.bytes().all(allowed))
 }
 
 fn is_sha256_digest(digest: &str) -> bool {
