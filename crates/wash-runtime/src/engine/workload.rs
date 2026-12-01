@@ -3996,9 +3996,18 @@ impl UnresolvedWorkload {
                     );
                     // A WASI override redefines names the host already linked; the
                     // linker allows that only for the duration of this bind.
-                    let overriding = !p.wasi_overrides().imports.is_empty();
+                    let overrides = p.wasi_overrides();
+                    let overriding = !overrides.imports.is_empty();
                     let bound = async {
                         if overriding {
+                            #[cfg(feature = "wasm_component_model_implements")]
+                            if workload_item.plugins().as_ref().is_some_and(|plugins| {
+                                plugins.contains_key(
+                                    crate::plugin::wasmcloud_broker::WASMCLOUD_BROKER_ID,
+                                )
+                            }) {
+                                crate::plugin::wasmcloud_broker::check_overrides(&overrides)?;
+                            }
                             workload_item.linker()?.allow_shadowing(true);
                         }
                         let bound = p
