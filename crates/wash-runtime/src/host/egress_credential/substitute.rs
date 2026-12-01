@@ -448,7 +448,7 @@ fn refuse_any_placeholder(text: &[u8], secrets: &[EgressSecret]) -> Result<(), R
 
 /// Neither a plus nor a space can occur in a placeholder. Only percent
 /// escapes can reveal a marker that was missing in the previous spelling.
-fn encoded_placeholder(text: &[u8]) -> bool {
+pub(crate) fn encoded_placeholder(text: &[u8]) -> bool {
     let mut current = text;
     let mut decoded;
     for _ in 0..DECODE_ROUNDS {
@@ -470,7 +470,7 @@ fn encoded_placeholder(text: &[u8]) -> bool {
 
 /// Whether `text` holds the marker followed by enough random characters to be
 /// a placeholder.
-fn has_placeholder(text: &[u8]) -> bool {
+pub(crate) fn has_placeholder(text: &[u8]) -> bool {
     if !text.contains(&b'_') {
         return false;
     }

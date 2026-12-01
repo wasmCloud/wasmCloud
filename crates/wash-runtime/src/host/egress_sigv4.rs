@@ -19,11 +19,12 @@ use std::time::{Instant, SystemTime};
 use hmac::{Hmac, Mac as _};
 use http::{HeaderName, HeaderValue};
 use sha2::{Digest as _, Sha256};
-use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::host::egress_credential::{
-    CarriesSecret, CredentialError, MIN_RANDOM, PLACEHOLDER_MARKER, Refused, SecretDestination,
+    CarriesSecret, CredentialError, CredentialRevocation, MAX_LEASE, MIN_RANDOM, MIN_SECRET_LEN,
+    PLACEHOLDER_MARKER, Refused, SecretDestination, SecretString, can_carry_secret,
+    encoded_placeholder, has_method_override_param, has_placeholder, is_override,
 };
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -40,12 +41,45 @@ pub const S3_SERVICES: [&str; 3] = ["s3", OBJECT_LAMBDA, "s3-outposts"];
 const OBJECT_LAMBDA: &str = "s3-object-lambda";
 
 /// Credentials the host signs with.
+#[non_exhaustive]
 pub struct AwsCredentials {
-    pub access_key_id: String,
-    pub secret_access_key: Zeroizing<String>,
-    pub session_token: Option<Zeroizing<String>>,
+    pub(crate) access_key_id: String,
+    pub(crate) secret_access_key: SecretString,
+    pub(crate) session_token: Option<SecretString>,
     /// When the credentials stop working, for temporary ones.
-    pub expires_at: Option<SystemTime>,
+    pub(crate) expires_at: Option<SystemTime>,
+}
+
+impl AwsCredentials {
+    pub fn access_key_id(&self) -> &str {
+        &self.access_key_id
+    }
+    pub fn secret_access_key(&self) -> &str {
+        &self.secret_access_key
+    }
+    pub fn session_token(&self) -> Option<&str> {
+        self.session_token.as_deref()
+    }
+    pub fn expires_at(&self) -> Option<SystemTime> {
+        self.expires_at
+    }
+    pub fn with_session_token(mut self, token: SecretString) -> Self {
+        self.session_token = Some(token);
+        self
+    }
+    pub fn with_expiry(mut self, expires_at: SystemTime) -> Self {
+        self.expires_at = Some(expires_at);
+        self
+    }
+
+    pub fn new(access_key_id: String, secret_access_key: SecretString) -> Self {
+        Self {
+            access_key_id,
+            secret_access_key,
+            session_token: None,
+            expires_at: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for AwsCredentials {
@@ -77,7 +111,7 @@ pub struct LeasedAwsCredentials {
 struct AwsLease {
     credentials: Option<(Arc<AwsCredentials>, Instant)>,
     closed: bool,
-    source_revocation: Option<CancellationToken>,
+    source_revocation: Option<CredentialRevocation>,
 }
 
 impl LeasedAwsCredentials {
@@ -90,9 +124,10 @@ impl LeasedAwsCredentials {
         &self,
         credentials: AwsCredentials,
         valid_for: std::time::Duration,
-        source_revocation: Option<CancellationToken>,
+        source_revocation: Option<CredentialRevocation>,
     ) {
-        let until = Instant::now() + valid_for;
+        let now = Instant::now();
+        let until = now.checked_add(valid_for.min(MAX_LEASE)).unwrap_or(now);
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         if !held.closed {
             held.source_revocation = source_revocation;
@@ -125,7 +160,7 @@ impl AwsCredentialSource for LeasedAwsCredentials {
                 if !held
                     .source_revocation
                     .as_ref()
-                    .is_some_and(CancellationToken::is_cancelled)
+                    .is_some_and(CredentialRevocation::is_cancelled)
                     && Instant::now() < *until
                     && credentials
                         .expires_at
@@ -270,9 +305,7 @@ fn parse_authorization(value: &str) -> Option<Signed<'_>> {
 
 /// Whether `value` is a SigV4 `Authorization` naming a placeholder.
 fn names_placeholder(value: &HeaderValue) -> bool {
-    let marker = PLACEHOLDER_MARKER.as_bytes();
-    value.as_bytes().starts_with(ALGORITHM.as_bytes())
-        && value.as_bytes().windows(marker.len()).any(|w| w == marker)
+    value.as_bytes().starts_with(ALGORITHM.as_bytes()) && has_placeholder(value.as_bytes())
 }
 
 /// Take `request`'s SigV4 `Authorization` if it names a placeholder, so
@@ -393,8 +426,42 @@ pub(crate) fn resign<B>(
         return Err(refused(CredentialError::Destination));
     }
 
+    if !can_carry_secret(request.method()) {
+        return Err(refused(CredentialError::Route));
+    }
+    if has_method_override_param(request.uri())
+        || request.headers().keys().any(|name| is_override(name, &[]))
+    {
+        return Err(refused(CredentialError::Overridden));
+    }
+    let authority = request
+        .uri()
+        .authority()
+        .map_or("", |authority| authority.as_str());
+    if request
+        .headers()
+        .get_all(http::header::HOST)
+        .iter()
+        .any(|host| !host.as_bytes().eq_ignore_ascii_case(authority.as_bytes()))
+    {
+        return Err(refused(CredentialError::Destination));
+    }
+
     let payload_hash = payload_hash(request.headers()).map_err(refused)?;
     let credentials = secret.source.current().map_err(refused)?;
+    if credentials.access_key_id.len() < MIN_SECRET_LEN
+        || !credentials
+            .access_key_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric())
+        || credentials.secret_access_key.is_empty()
+        || credentials
+            .session_token
+            .as_ref()
+            .is_some_and(|token| token.len() < MIN_SECRET_LEN)
+    {
+        return Err(refused(CredentialError::InvalidValue));
+    }
 
     let region = signed.region.to_string();
     let service = signed.service.to_string();
@@ -414,12 +481,7 @@ pub(crate) fn resign<B>(
     names.dedup();
     // A placeholder still in what is signed would be sent, and echoed back in
     // any signature error, so only a fully substituted request is signed.
-    let marker = PLACEHOLDER_MARKER.as_bytes();
-    let unsubstituted = |bytes: &[u8]| {
-        percent_decode(bytes)
-            .windows(marker.len())
-            .any(|w| w == marker)
-    };
+    let unsubstituted = |bytes: &[u8]| has_placeholder(bytes) || encoded_placeholder(bytes);
     let headers_left = names.iter().any(|name| {
         request
             .headers()

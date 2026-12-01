@@ -2463,7 +2463,7 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
     ) -> SendFuture {
         let identity = self.identity_destination(workload_id, request.uri());
         if identity && !self.outgoing_handler.presents_workload_identity() {
-            warn!(workload_id, uri = %request.uri(), "outgoing request denied: the outgoing handler cannot present the workload's X.509-SVID");
+            warn!(workload_id, authority = ?request.uri().authority(), "outgoing request denied: the outgoing handler cannot present the workload's X.509-SVID");
             return deny_request(request);
         }
         if !is_grpc_request(&request) {
@@ -2487,7 +2487,7 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
                 Box::new(async move { client.send_grpc_request(request, options).await })
             }
             None if identity => {
-                warn!(workload_id, uri = %request.uri(), "outgoing gRPC request denied: no transport can present the workload's X.509-SVID");
+                warn!(workload_id, authority = ?request.uri().authority(), "outgoing gRPC request denied: no transport can present the workload's X.509-SVID");
                 deny_request(request)
             }
             None => Box::new(send_grpc_request(
@@ -2505,6 +2505,9 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
             return false;
         };
         uri.scheme() == Some(&http::uri::Scheme::HTTPS)
+            && uri
+                .authority()
+                .is_some_and(|authority| !authority.as_str().contains('@'))
             && uri.host().is_some_and(|host| {
                 credentials.grants_mtls_destination(
                     workload_id,
@@ -6673,7 +6676,25 @@ mod tests {
             }
         }
 
-        let (server, spy) = credential_ingress(CredentialRouter::default()).await;
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let query_secret = EgressSecret::new(
+            PLACEHOLDER,
+            Arc::new(crate::host::egress_credential::tests::Fixed(Some(
+                b"host-secret-0123456789",
+            ))),
+            SecretForm::Query("key".into()),
+        )
+        .unwrap()
+        .for_destinations(["api.example.com".parse().unwrap()])
+        .unwrap();
+        let (server, spy) = credential_ingress(CredentialRouter::with(query_secret)).await;
         let credentials = WorkloadCredentials::new(
             Arc::new(NoIssuer),
             crate::host::http_client::default_client_tls_config(),
@@ -6698,7 +6719,7 @@ mod tests {
 
         let result = send_from_component(
             &server,
-            build_request("https://api.example.com/"),
+            build_request(&format!("https://api.example.com/?key={PLACEHOLDER}")),
             &[AllowedHost::Any],
         )
         .await;
@@ -6707,6 +6728,9 @@ mod tests {
             Err(wasmtime_wasi_http::Error::HttpRequestDenied)
         ));
         assert!(spy.sent.lock().unwrap().is_empty());
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("cannot present the workload"));
+        assert!(!output.contains("host-secret-0123456789"));
 
         // Destinations outside the grant still reach the handler.
         let _ = send_from_component(

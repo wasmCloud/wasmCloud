@@ -7,9 +7,9 @@ fn credentials(token: Option<&str>) -> Arc<LeasedAwsCredentials> {
     let source = Arc::new(LeasedAwsCredentials::default());
     source.renew(
         AwsCredentials {
-            access_key_id: "ASIAREAL".into(),
-            secret_access_key: Zeroizing::new("realsecret".into()),
-            session_token: token.map(|t| Zeroizing::new(t.to_string())),
+            access_key_id: "ASIAREALKEY1234567890".into(),
+            secret_access_key: SecretString::new("realsecret"),
+            session_token: token.map(SecretString::new),
             expires_at: None,
         },
         std::time::Duration::from_secs(60),
@@ -91,14 +91,14 @@ fn the_canonical_request_matches_the_published_example() {
 
 #[test]
 fn a_placeholder_key_is_re_signed_with_the_hosts_credentials() {
-    let secrets = [secret(credentials(Some("session-token")))];
+    let secrets = [secret(credentials(Some("session-token-1234567890")))];
     let mut req = request(URI, PLACEHOLDER, Some(EMPTY_SHA256));
     let signed = resign(&mut req, &secrets, at()).unwrap().unwrap();
     assert_eq!(&*signed.placeholder, PLACEHOLDER);
     let authorization = req.headers()[http::header::AUTHORIZATION].to_str().unwrap();
     assert!(
         authorization.starts_with(
-            "AWS4-HMAC-SHA256 Credential=ASIAREAL/20251117/us-east-1/s3/aws4_request, "
+            "AWS4-HMAC-SHA256 Credential=ASIAREALKEY1234567890/20251117/us-east-1/s3/aws4_request, "
         ),
         "{authorization}"
     );
@@ -108,7 +108,10 @@ fn a_placeholder_key_is_re_signed_with_the_hosts_credentials() {
         "{authorization}"
     );
     assert!(!authorization.contains("deadbeef") && !authorization.contains(PLACEHOLDER));
-    assert_eq!(req.headers()["x-amz-security-token"], "session-token");
+    assert_eq!(
+        req.headers()["x-amz-security-token"],
+        "session-token-1234567890"
+    );
     assert_eq!(req.headers()["x-amz-date"], "20251117T000000Z");
     assert!(req.extensions().get::<CarriesSecret>().is_some());
 }
@@ -292,7 +295,7 @@ fn the_signature_matches_an_independent_signer() {
     let ours = authorization.rsplit_once("Signature=").unwrap().1;
 
     let identity = aws_credential_types::Credentials::new(
-        "ASIAREAL",
+        "ASIAREALKEY1234567890",
         "realsecret",
         Some("session/token+value".into()),
         None,
@@ -452,10 +455,103 @@ fn the_guest_token_is_held_back_and_the_host_values_reverted() {
     assert_eq!(done.signed().len(), 2);
 
     let mut echoed = http::HeaderMap::new();
-    echoed.insert("x-amz-echo", "ASIAREAL host-session-token".parse().unwrap());
+    echoed.insert(
+        "x-amz-echo",
+        "ASIAREALKEY1234567890 host-session-token".parse().unwrap(),
+    );
     done.revert(&mut echoed);
     assert_eq!(
         echoed["x-amz-echo"].to_str().unwrap(),
         format!("{PLACEHOLDER} {PLACEHOLDER}")
     );
+}
+
+#[test]
+fn signing_refuses_method_and_authority_overrides() {
+    let secrets = [secret(credentials(None))];
+    for method in ["TRACE", "CONNECT", "trace", "connect"] {
+        let mut req = request(URI, PLACEHOLDER, Some(EMPTY_SHA256));
+        *req.method_mut() = method.parse().unwrap();
+        assert_eq!(
+            resign(&mut req, &secrets, at()).unwrap_err().error,
+            CredentialError::Route
+        );
+    }
+    for name in super::super::egress_credential::OVERRIDE_HEADERS {
+        let mut req = request(URI, PLACEHOLDER, Some(EMPTY_SHA256));
+        req.headers_mut().insert(*name, "guest".parse().unwrap());
+        assert_eq!(
+            resign(&mut req, &secrets, at()).unwrap_err().error,
+            CredentialError::Overridden
+        );
+    }
+    for query in ["?_method=DELETE", "?a=1;_MeThOd=TRACE", "?%5fmethod=DELETE"] {
+        let mut req = request(&format!("{URI}{query}"), PLACEHOLDER, Some(EMPTY_SHA256));
+        assert_eq!(
+            resign(&mut req, &secrets, at()).unwrap_err().error,
+            CredentialError::Overridden
+        );
+    }
+    let mut req = request(URI, PLACEHOLDER, Some(EMPTY_SHA256));
+    req.headers_mut()
+        .insert(http::header::HOST, "evil.example".parse().unwrap());
+    assert_eq!(
+        resign(&mut req, &secrets, at()).unwrap_err().error,
+        CredentialError::Destination
+    );
+}
+
+#[test]
+fn signing_checks_credential_values_before_mutation() {
+    for (key, secret_key, token) in [
+        ("", "secret", None),
+        ("ASIAKEY/INVALID12345", "secret", None),
+        ("ASIAKEY,INVALID12345", "secret", None),
+        ("ASIAKEY INVALID12345", "secret", None),
+        ("ASIAREALKEY1234567890", "", None),
+        ("ASIAREALKEY1234567890", "secret", Some("")),
+        ("short", "secret", None),
+        ("ASIAREALKEY1234567890", "secret", Some("short")),
+    ] {
+        let source = Arc::new(LeasedAwsCredentials::default());
+        source.renew(
+            AwsCredentials {
+                access_key_id: key.into(),
+                secret_access_key: SecretString::new(secret_key),
+                session_token: token.map(SecretString::new),
+                expires_at: None,
+            },
+            std::time::Duration::MAX,
+        );
+        let mut req = request(URI, PLACEHOLDER, Some(EMPTY_SHA256));
+        let original = req.headers().clone();
+        assert_eq!(
+            resign(&mut req, &[secret(source)], at()).unwrap_err().error,
+            CredentialError::InvalidValue
+        );
+        assert_eq!(req.headers(), &original);
+    }
+}
+
+#[test]
+fn placeholder_scanning_uses_the_full_shape_and_multiple_decode_rounds() {
+    let secrets = [secret(credentials(None))];
+    let mut req = request(
+        "https://bucket.s3.us-east-1.amazonaws.com/docs/wash_ph_1.txt",
+        PLACEHOLDER,
+        Some(EMPTY_SHA256),
+    );
+    assert!(resign(&mut req, &secrets, at()).unwrap().is_some());
+    for prefix in ["%77ash_ph_", "%2577ash_ph_", "%252577ash_ph_"] {
+        let uri = format!("https://bucket.s3.us-east-1.amazonaws.com/{prefix}7Qm2xYk9Lr4Tz8Vb1Nc6");
+        let mut req = request(&uri, PLACEHOLDER, Some(EMPTY_SHA256));
+        assert_eq!(
+            resign(&mut req, &secrets, at()).unwrap_err().error,
+            CredentialError::Misplaced
+        );
+    }
+    let value = HeaderValue::from_static(
+        "AWS4-HMAC-SHA256 Credential=wash_ph_short/20200101/us-east-1/s3/aws4_request",
+    );
+    assert!(!names_placeholder(&value));
 }

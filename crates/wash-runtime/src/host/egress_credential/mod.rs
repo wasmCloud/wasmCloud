@@ -31,7 +31,9 @@ use hyper::header::{self, HeaderName};
 use hyper::http::uri::Scheme;
 use zeroize::Zeroizing;
 
-pub(crate) use substitute::{Refused, Substituted, carries_placeholder, substitute};
+pub(crate) use substitute::{
+    Refused, Substituted, carries_placeholder, encoded_placeholder, has_placeholder, substitute,
+};
 
 /// Every placeholder ends in this marker and at least [`MIN_RANDOM`] random
 /// alphanumerics, so the host can recognise one it holds no secret for.
@@ -132,6 +134,51 @@ impl From<String> for SecretBytes {
 impl std::fmt::Debug for SecretBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SecretBytes(<redacted>)")
+    }
+}
+
+/// Owned UTF-8 secret text, zeroized on drop and redacted in diagnostics.
+pub struct SecretString(Zeroizing<String>);
+
+impl SecretString {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(Zeroizing::new(text.into()))
+    }
+}
+
+impl std::ops::Deref for SecretString {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SecretString(<redacted>)")
+    }
+}
+
+/// A source's permanent revocation signal. Derived credentials stop serving
+/// as soon as the source cancels it.
+#[derive(Clone, Default)]
+pub struct CredentialRevocation(pub(crate) tokio_util::sync::CancellationToken);
+
+impl CredentialRevocation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+    pub async fn cancelled(&self) {
+        self.0.cancelled().await;
     }
 }
 
@@ -256,7 +303,7 @@ pub trait EgressCredentialSource: Send + Sync + 'static {
     ///
     /// A source that wraps another must forward this, or what is derived
     /// from the inner one outlives its revocation.
-    fn revocation(&self) -> Option<tokio_util::sync::CancellationToken> {
+    fn revocation(&self) -> Option<CredentialRevocation> {
         None
     }
 
@@ -353,15 +400,7 @@ impl SecretDestination {
     /// and no trailing dot. A wildcard would let the guest send the secret to
     /// any name under it, including one it controls.
     pub fn new(host: &str, port: u16) -> anyhow::Result<Self> {
-        let named = !host.is_empty()
-            && host.split('.').all(|label| {
-                !label.is_empty()
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            });
+        let named = valid_dns_host(host);
         let ipv6 = host
             .strip_prefix('[')
             .and_then(|h| h.strip_suffix(']'))
@@ -639,15 +678,7 @@ impl EgressSecret {
             return Err(CredentialError::Destination);
         }
 
-        // Check both `&`- and `;`-delimited query parameters for `_method`,
-        // since some frameworks split queries on semicolons.
-        let method_param = uri.query().is_some_and(|query| {
-            query.split(['&', ';']).any(|piece| {
-                url::form_urlencoded::parse(piece.as_bytes())
-                    .any(|(name, _)| name.eq_ignore_ascii_case(METHOD_OVERRIDE_PARAM))
-            })
-        });
-        if method_param
+        if has_method_override_param(uri)
             || request
                 .headers()
                 .keys()
@@ -696,7 +727,32 @@ impl std::fmt::Debug for EgressSecret {
     }
 }
 
-fn is_override(name: &HeaderName, extra: &[HeaderName]) -> bool {
+/// Whether `host` is a valid DNS hostname or IPv4 literal (non-empty labels of
+/// ASCII alphanumerics and internal hyphens, with no trailing dot).
+pub(crate) fn valid_dns_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// Check both `&`- and `;`-delimited query parameters for `_method`, since
+/// some frameworks split queries on semicolons.
+pub(crate) fn has_method_override_param(uri: &hyper::Uri) -> bool {
+    uri.query().is_some_and(|query| {
+        query.split(['&', ';']).any(|piece| {
+            url::form_urlencoded::parse(piece.as_bytes())
+                .any(|(name, _)| name.eq_ignore_ascii_case(METHOD_OVERRIDE_PARAM))
+        })
+    })
+}
+
+pub(crate) fn is_override(name: &HeaderName, extra: &[HeaderName]) -> bool {
     OVERRIDE_HEADERS.contains(&name.as_str()) || extra.contains(name)
 }
 
@@ -714,7 +770,7 @@ fn is_ambiguous(path: &str) -> bool {
 
 /// TRACE reflects request headers in the body. CONNECT opens a tunnel beyond
 /// the authorized HTTP route.
-fn can_carry_secret(method: &Method) -> bool {
+pub(crate) fn can_carry_secret(method: &Method) -> bool {
     !method.as_str().eq_ignore_ascii_case("TRACE")
         && !method.as_str().eq_ignore_ascii_case("CONNECT")
 }
