@@ -1086,8 +1086,13 @@ fn decoded_response_metadata_is_checked_against_the_sent_basic_token() {
     assert!(fields.is_empty());
 }
 
-/// Run with `cargo test -p wash-runtime --release --lib benchmark_response_header_revert
-/// -- --ignored --nocapture`. Kept here so `revert` stays crate-private.
+/// Criterion timing benchmark registered as an ignored unit test so it can
+/// access crate-private `Substituted::revert`. Default test runs skip it.
+///
+/// Run explicitly with:
+/// ```text
+/// cargo test -p wash-runtime --release --lib benchmark_response_header_revert -- --ignored --nocapture
+/// ```
 #[test]
 #[ignore = "Criterion response-header benchmark"]
 fn benchmark_response_header_revert() {
