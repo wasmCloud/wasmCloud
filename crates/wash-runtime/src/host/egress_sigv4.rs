@@ -23,8 +23,8 @@ use zeroize::Zeroizing;
 
 use crate::host::egress_credential::{
     CarriesSecret, CredentialError, CredentialRevocation, MAX_LEASE, MIN_RANDOM, MIN_SECRET_LEN,
-    PLACEHOLDER_MARKER, Refused, SecretDestination, SecretString, can_carry_secret,
-    encoded_placeholder, has_method_override_param, has_placeholder, is_override,
+    PLACEHOLDER_MARKER, Refused, SecretDestination, SecretRoute, SecretString, can_carry_secret,
+    encoded_placeholder, has_method_override_param, has_placeholder, is_override, routes_allow,
 };
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -39,6 +39,22 @@ pub const S3_SERVICES: [&str; 3] = ["s3", OBJECT_LAMBDA, "s3-outposts"];
 
 /// Successful Object Lambda responses can contain transformed user data.
 const OBJECT_LAMBDA: &str = "s3-object-lambda";
+
+/// Header prefixes that make S3 act beyond the object a request names: read
+/// another object into it, or change who may access it. Refused unless the
+/// grant opts in with [`SigV4Secret::allowing_cross_object_headers`].
+const CROSS_OBJECT_HEADERS: [&str; 4] = [
+    "x-amz-copy-source",
+    "x-amz-acl",
+    "x-amz-grant-",
+    "x-amz-website-redirect-location",
+];
+
+fn is_cross_object(name: &HeaderName) -> bool {
+    CROSS_OBJECT_HEADERS
+        .iter()
+        .any(|prefix| name.as_str().starts_with(prefix))
+}
 
 /// Credentials the host signs with.
 #[non_exhaustive]
@@ -115,7 +131,7 @@ struct AwsLease {
 }
 
 impl LeasedAwsCredentials {
-    /// A no-op once closed.
+    /// A no-op once revoked.
     pub fn renew(&self, credentials: AwsCredentials, valid_for: std::time::Duration) {
         self.renew_from(credentials, valid_for, None);
     }
@@ -135,17 +151,9 @@ impl LeasedAwsCredentials {
         }
     }
 
+    /// Stop serving for good: a later [`Self::renew`], such as one from a
+    /// refresh that was mid-flight, serves nothing.
     pub fn revoke(&self) {
-        self.held
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .credentials
-            .take();
-    }
-
-    /// Revoke for good: a later [`Self::renew`], such as one from a refresh
-    /// that was mid-flight, serves nothing.
-    pub fn close(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         held.credentials.take();
         held.closed = true;
@@ -177,12 +185,19 @@ impl AwsCredentialSource for LeasedAwsCredentials {
 }
 
 /// A placeholder access key ID the host re-signs for.
+///
+/// The host signs whatever the guest asks of the granted destinations, so
+/// what the credentials' own policy permits there is what the guest may do.
+/// Narrow it with [`Self::for_routes`]: on a path-style endpoint the bucket
+/// is the first path segment.
 pub struct SigV4Secret {
     placeholder: Arc<str>,
     source: Arc<dyn AwsCredentialSource>,
     destinations: Vec<SecretDestination>,
     services: Vec<String>,
     regions: Vec<String>,
+    routes: Arc<[SecretRoute]>,
+    cross_object: bool,
 }
 
 impl SigV4Secret {
@@ -211,6 +226,8 @@ impl SigV4Secret {
             destinations: Vec::new(),
             services: Vec::new(),
             regions: Vec::new(),
+            routes: Arc::from([]),
+            cross_object: false,
         })
     }
 
@@ -226,6 +243,11 @@ impl SigV4Secret {
 
     /// Services (the scope's fourth field) requests may be signed for, each
     /// one of [`S3_SERVICES`]. None declared refuses every request.
+    ///
+    /// An `s3-object-lambda` response is the operator's Lambda's output, so
+    /// its success body is passed through unscrubbed. AWS hands that Lambda
+    /// a URL presigned with these credentials: one that echoes its event
+    /// gives the guest the access key ID and a short-lived presigned URL.
     pub fn for_services<S: AsRef<str>>(
         mut self,
         services: impl IntoIterator<Item = S>,
@@ -247,6 +269,27 @@ impl SigV4Secret {
         self
     }
 
+    /// Methods and paths requests may be signed for. An empty list is
+    /// refused, since it reads as "none"; without this call any route is.
+    pub fn for_routes(
+        mut self,
+        routes: impl IntoIterator<Item = SecretRoute>,
+    ) -> anyhow::Result<Self> {
+        let routes: Arc<[SecretRoute]> = routes.into_iter().collect();
+        anyhow::ensure!(!routes.is_empty(), "a SigV4 grant's routes cannot be empty");
+        self.routes = routes;
+        Ok(self)
+    }
+
+    /// Sign requests that copy from another object or set access control
+    /// (`x-amz-copy-source*`, `x-amz-acl`, `x-amz-grant-*`,
+    /// `x-amz-website-redirect-location`), which are refused by default: they
+    /// reach whatever the credentials can, beyond the routes granted.
+    pub fn allowing_cross_object_headers(mut self) -> Self {
+        self.cross_object = true;
+        self
+    }
+
     pub fn placeholder(&self) -> &str {
         &self.placeholder
     }
@@ -258,6 +301,8 @@ impl std::fmt::Debug for SigV4Secret {
             .field("destinations", &self.destinations)
             .field("services", &self.services)
             .field("regions", &self.regions)
+            .field("routes", &self.routes)
+            .field("cross_object", &self.cross_object)
             .finish_non_exhaustive()
     }
 }
@@ -426,7 +471,10 @@ pub(crate) fn resign<B>(
         return Err(refused(CredentialError::Destination));
     }
 
-    if !can_carry_secret(request.method()) {
+    if !can_carry_secret(request.method())
+        || !routes_allow(&secret.routes, request.method(), request.uri().path())
+        || (!secret.cross_object && request.headers().keys().any(is_cross_object))
+    {
         return Err(refused(CredentialError::Route));
     }
     if has_method_override_param(request.uri())

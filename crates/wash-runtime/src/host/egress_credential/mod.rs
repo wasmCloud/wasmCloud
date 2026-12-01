@@ -742,13 +742,7 @@ impl EgressSecret {
             return Err(CredentialError::Overridden);
         }
 
-        if !self.routes.is_empty()
-            && (is_ambiguous(uri.path())
-                || !self
-                    .routes
-                    .iter()
-                    .any(|r| r.allows(request.method(), uri.path())))
-        {
+        if !routes_allow(&self.routes, request.method(), uri.path()) {
             return Err(CredentialError::Route);
         }
         Ok(())
@@ -809,6 +803,12 @@ pub(crate) fn has_method_override_param(uri: &hyper::Uri) -> bool {
 
 pub(crate) fn is_override(name: &HeaderName, extra: &[HeaderName]) -> bool {
     OVERRIDE_HEADERS.contains(&name.as_str()) || extra.contains(name)
+}
+
+/// Whether one of `routes` allows `method` and `path`. No routes allows all.
+pub(crate) fn routes_allow(routes: &[SecretRoute], method: &Method, path: &str) -> bool {
+    routes.is_empty()
+        || (!is_ambiguous(path) && routes.iter().any(|route| route.allows(method, path)))
 }
 
 /// Whether `path` has a form a server might resolve differently than a prefix

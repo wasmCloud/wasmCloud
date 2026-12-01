@@ -488,6 +488,12 @@ pub trait Router: Send + Sync + 'static {
     /// Remove the binding in [`Self::on_workload_unbind`] before the ID can
     /// be reused. A subsequent workload with the same ID needs a fresh grant.
     ///
+    /// `component_id` is `None` when no single component can be attested:
+    /// the store links several components, or no component is behind the
+    /// request. Return only grants made to the whole workload then. Returning
+    /// a component's grants for `None` hands them to every component in the
+    /// workload, including ones it was never granted to.
+    ///
     /// Asked only after [`Self::allow_outgoing_request`] accepted the request.
     /// The host does the substituting and refuses a placeholder sent anywhere
     /// its secret is not for. An error refuses the request. A request that had
@@ -505,7 +511,12 @@ pub trait Router: Send + Sync + 'static {
     /// for, asked alongside [`Self::egress_secrets`] with the same rules. The
     /// host substitutes the request's other placeholders first, then re-signs,
     /// so the signature covers what is sent. Bind and remove grants on the same
-    /// workload lifecycle as [`Self::egress_secrets`]. Default: none.
+    /// workload lifecycle as [`Self::egress_secrets`], and never return a
+    /// component's signers for a `component_id` of `None`.
+    ///
+    /// Give each workload its own [`LeasedAwsCredentials`](crate::host::egress_sigv4::LeasedAwsCredentials):
+    /// one shared by several is revoked only with the identity that last
+    /// renewed it. Default: none.
     fn egress_signers(
         &self,
         _workload_id: &str,
