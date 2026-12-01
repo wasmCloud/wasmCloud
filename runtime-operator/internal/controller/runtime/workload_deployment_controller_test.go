@@ -801,3 +801,46 @@ func TestSyncReportsASetThatIsNoLongerTheOneRecorded(t *testing.T) {
 		})
 	}
 }
+
+func TestScaleRefusesUnrecordedCurrentReplicaSet(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*runtimev1alpha1.WorkloadReplicaSet)
+	}{
+		{name: "changed UID", edit: func(rs *runtimev1alpha1.WorkloadReplicaSet) { rs.UID = "replaced-uid" }},
+		{name: "edited template", edit: func(rs *runtimev1alpha1.WorkloadReplicaSet) {
+			rs.Spec.Template.Labels = map[string]string{"tampered": "by-hand"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := baseReplicaSet("prev-rs")
+			prev.UID = "prev-uid"
+			rs := baseReplicaSet(testReplicaSetName)
+			rs.UID = "recorded-uid"
+			zero := int32(0)
+			rs.Spec.Replicas = &zero
+			rs.Status.SetConditions(condition.ReadyCondition(condition.TypeReady))
+
+			wd := readyDeployment(prev.Name)
+			wd.Status.CurrentReplicaSet = recorded(rs)
+			wd.Status.PreviousReplicaSet = recorded(prev)
+			tc.edit(rs)
+
+			r := newScaleReconciler(t, rs, prev)
+			err := r.reconcileScale(t.Context(), wd)
+			if !condition.IsStatusUnknown(err) || !strings.Contains(err.Error(), "differs from the set this deployment recorded") {
+				t.Fatalf("scale returned %v", err)
+			}
+			var gotRS runtimev1alpha1.WorkloadReplicaSet
+			if err := r.Get(t.Context(), client.ObjectKeyFromObject(rs), &gotRS); err != nil {
+				t.Fatal(err)
+			}
+			if gotRS.Spec.Replicas == nil || *gotRS.Spec.Replicas != 0 {
+				t.Fatalf("unrecorded current ReplicaSet was scaled to %v", gotRS.Spec.Replicas)
+			}
+			if err := r.Get(t.Context(), client.ObjectKeyFromObject(prev), &runtimev1alpha1.WorkloadReplicaSet{}); err != nil {
+				t.Fatalf("previous ReplicaSet was deleted: %v", err)
+			}
+		})
+	}
+}
