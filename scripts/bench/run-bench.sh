@@ -66,7 +66,7 @@ fi
 # does not replace Rust's older bundled wasm32-wasip2 linker.
 export CARGO_TARGET_WASM32_WASIP2_LINKER="${CARGO_TARGET_WASM32_WASIP2_LINKER:-/usr/local/bin/wasm-component-ld}"
 linker_version="not needed"
-if [[ "$bench" != memory_pressure ]] && ! linker_version=$("$CARGO_TARGET_WASM32_WASIP2_LINKER" --version); then
+if [[ "$bench" != memory_pressure && -z "${WASMCLOUD_BENCH_FIXED_FIXTURES:-}" ]] && ! linker_version=$("$CARGO_TARGET_WASM32_WASIP2_LINKER" --version); then
   echo "cannot run the fixture linker at ${CARGO_TARGET_WASM32_WASIP2_LINKER}; run ansible-playbook provision.yml --tags wasm-component-ld" >&2
   exit 1
 fi
@@ -95,6 +95,7 @@ log="${CARGO_TARGET_DIR}/run-${bench}-${GITHUB_RUN_ID:-local}.log"
   echo "ref:    ${WASMCLOUD_BENCH_REF:-${GITHUB_REF_NAME:-?}}"
   echo "ts:     $(date -u +%FT%TZ)"
   echo "linker: ${linker_version} (${CARGO_TARGET_WASM32_WASIP2_LINKER})"
+  rustc --version --verbose
   echo
 } | tee "$log"
 
@@ -115,7 +116,13 @@ touch "$marker"
 # xtask dir because compare-bench.sh checks out arbitrary refs: refs that
 # predate the xtask crate build their fixtures during `cargo bench`
 # themselves, so the explicit step is skipped for them.
-if [[ "$bench" != memory_pressure ]] && [ -d xtask ]; then
+if [ -n "${WASMCLOUD_BENCH_FIXED_FIXTURES:-}" ]; then
+  mkdir -p crates/wash-runtime/tests/wasm
+  for fixture in http_handler_p2 http_handler_p3 svc_http_proxy http_sleeper; do
+    cp "${WASMCLOUD_BENCH_FIXED_FIXTURES}/${fixture}.wasm" "crates/wash-runtime/tests/wasm/${fixture}.wasm"
+    sha256sum "crates/wash-runtime/tests/wasm/${fixture}.wasm" | tee -a "$log"
+  done
+elif [[ "$bench" != memory_pressure ]] && [ -d xtask ]; then
   echo "building wasm test fixtures via xtask" | tee -a "$log"
   cargo xtask build-fixtures 2>&1 | tee -a "$log"
 fi

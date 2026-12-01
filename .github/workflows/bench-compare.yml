@@ -50,6 +50,14 @@ on:
         description: "candidate ref (branch, tag, sha, or #PR) — required"
         type: string
         required: true
+      toolchain:
+        description: "Optional common Rust toolchain for both refs"
+        type: string
+        default: ""
+      fixtures_ref:
+        description: "Optional ref whose HTTP guest binaries are built once for both refs"
+        type: string
+        default: ""
       host:
         description: "runner label of the bench host (hetzner = the dedicated host)"
         type: string
@@ -76,6 +84,8 @@ jobs:
       WASMCLOUD_BENCH_HOST_LABEL: ${{ inputs.host }}
       WASMCLOUD_BENCH_REF_A: ${{ inputs.ref_a }}
       WASMCLOUD_BENCH_REF_B: ${{ inputs.ref_b }}
+      WASMCLOUD_BENCH_TOOLCHAIN: ${{ inputs.toolchain }}
+      WASMCLOUD_BENCH_FIXTURES_REF: ${{ inputs.fixtures_ref }}
       WASMCLOUD_BENCH_COMPARE_DIR: /tmp/bench-compare-${{ github.run_id }}
     steps:
       - name: checkout
@@ -110,6 +120,15 @@ jobs:
           else
             echo "_no delta.md produced — see job logs_" >> "${GITHUB_STEP_SUMMARY}"
           fi
+
+      - name: upload comparison data
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compare-${{ inputs.bench }}-${{ github.run_id }}
+          path: ${{ env.WASMCLOUD_BENCH_COMPARE_DIR }}
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: clean compare working dir
         if: always()

@@ -95,6 +95,46 @@ saved_head=$(git symbolic-ref --quiet --short HEAD || git rev-parse HEAD)
 
 mkdir -p "${compare_dir}/a" "${compare_dir}/b"
 
+# Always return the worktree to where it started — caller (the workflow or
+# operator) shouldn't be surprised by detached HEAD on failure. If the
+# restore itself fails, log it loudly: the operator needs to know the
+# worktree is in an unexpected state, otherwise the next local run picks
+# up half-applied state from the comparison.
+#
+# --force for the same reason as the checkout in run_one: the tree is
+# dirty by the time we get here (run-bench.sh and cargo's stale-lock
+# repair both write into it), and a non-forcing checkout would refuse,
+# stranding the host on a comparison ref.
+cleanup() {
+  rc=$?
+  if ! git checkout --quiet --force "$saved_head" 2>/dev/null; then
+    echo "::warning::failed to restore worktree to ${saved_head}; worktree may be on a comparison ref" >&2
+  fi
+  exit $rc
+}
+trap cleanup EXIT
+
+# Controls are opt-in: ordinary comparisons keep each ref's compiler and guests.
+rm -f "${compare_dir}/inputs.md"
+if [ -n "${WASMCLOUD_BENCH_TOOLCHAIN:-}" ]; then
+  export RUSTUP_TOOLCHAIN="$WASMCLOUD_BENCH_TOOLCHAIN"
+  printf 'Common Rust toolchain: `%s`.\n' "$RUSTUP_TOOLCHAIN" > "${compare_dir}/inputs.md"
+fi
+
+run_bench="${script_dir}/run-bench.sh"
+unset WASMCLOUD_BENCH_FIXED_FIXTURES
+fixtures_ref="${WASMCLOUD_BENCH_FIXTURES_REF:-}"
+if [ -n "$fixtures_ref" ]; then
+  case "$bench" in
+    http_invoke | service_http | gungraun) ;;
+    *) echo "fixed HTTP fixtures are unsupported for ${bench}" >&2; exit 1 ;;
+  esac
+  fixtures_sha=$(resolve_sha "$fixtures_ref")
+  # Keep a runner that understands frozen guests when measuring older refs.
+  cp "$run_bench" "${compare_dir}/run-bench.sh"
+  run_bench="${compare_dir}/run-bench.sh"
+fi
+
 # Build bench-tools BEFORE switching the worktree, then invoke the binary
 # at the absolute path cargo reports. If we relied on `cargo run` after
 # each checkout we'd pick up whatever version of bench-tools lives at
@@ -128,24 +168,24 @@ if [ -z "$bench_tools" ] || [ ! -x "$bench_tools" ]; then
   exit 1
 fi
 
-# Always return the worktree to where it started — caller (the workflow or
-# operator) shouldn't be surprised by detached HEAD on failure. If the
-# restore itself fails, log it loudly: the operator needs to know the
-# worktree is in an unexpected state, otherwise the next local run picks
-# up half-applied state from the comparison.
-#
-# --force for the same reason as the checkout in run_one: the tree is
-# dirty by the time we get here (run-bench.sh and cargo's stale-lock
-# repair both write into it), and a non-forcing checkout would refuse,
-# stranding the host on a comparison ref.
-cleanup() {
-  rc=$?
-  if ! git checkout --quiet --force "$saved_head" 2>/dev/null; then
-    echo "::warning::failed to restore worktree to ${saved_head}; worktree may be on a comparison ref" >&2
-  fi
-  exit $rc
-}
-trap cleanup EXIT
+if [ -n "$fixtures_ref" ]; then
+  git checkout --quiet --detach --force "$fixtures_sha"
+  export CARGO_TARGET_WASM32_WASIP2_LINKER="${CARGO_TARGET_WASM32_WASIP2_LINKER:-/usr/local/bin/wasm-component-ld}"
+  linker_version=$("$CARGO_TARGET_WASM32_WASIP2_LINKER" --version)
+  cargo xtask build-fixtures http-handler-p2 http-handler-p3 svc-http-proxy http-sleeper
+  export WASMCLOUD_BENCH_FIXED_FIXTURES="${compare_dir}/fixtures"
+  mkdir -p "$WASMCLOUD_BENCH_FIXED_FIXTURES"
+  for fixture in http_handler_p2 http_handler_p3 svc_http_proxy http_sleeper; do
+    cp "crates/wash-runtime/tests/wasm/${fixture}.wasm" "$WASMCLOUD_BENCH_FIXED_FIXTURES/"
+  done
+  {
+    printf 'Guest fixture source: `%s` @ `%s`.\n' "$fixtures_ref" "$fixtures_sha"
+    printf 'Guest fixture linker: `%s`.\n\n```text\n' "$linker_version"
+    rustc --version --verbose
+    (cd "$WASMCLOUD_BENCH_FIXED_FIXTURES" && sha256sum ./*.wasm)
+    printf '```\n'
+  } >> "${compare_dir}/inputs.md"
+fi
 
 step() { printf '\n=== %s ===\n' "$*"; }
 
@@ -163,6 +203,10 @@ snapshot() {
       cp -a "${CARGO_TARGET_DIR}/${d}" "${dest}/${d}"
     fi
   done
+  local log="${CARGO_TARGET_DIR}/run-${bench}-${GITHUB_RUN_ID:-local}.log"
+  if [ -f "$log" ]; then
+    cp "$log" "${dest}/run.log"
+  fi
 }
 
 # --force because the bench host's tree is a disposable CI checkout and is
@@ -174,7 +218,7 @@ run_one() {
   local side="$1" sha="$2" iter="$3"
   step "[${side} iter ${iter}] checkout ${sha:0:12} and run ${bench}"
   git checkout --quiet --detach --force "$sha"
-  "${script_dir}/run-bench.sh" "$bench"
+  "$run_bench" "$bench"
   snapshot "$side" "$iter"
 }
 
@@ -191,3 +235,8 @@ WASMCLOUD_BENCH_SHORT_A="$short_a" WASMCLOUD_BENCH_REF_A="$ref_a" \
 WASMCLOUD_BENCH_SHORT_B="$short_b" WASMCLOUD_BENCH_REF_B="$ref_b" \
 WASMCLOUD_BENCH_NAME="$bench" WASMCLOUD_BENCH_ITERS="$iters" \
   "$bench_tools" delta
+
+if [ -f "${compare_dir}/inputs.md" ]; then
+  printf '\n' | tee -a "${compare_dir}/delta.md"
+  tee -a "${compare_dir}/delta.md" < "${compare_dir}/inputs.md"
+fi
