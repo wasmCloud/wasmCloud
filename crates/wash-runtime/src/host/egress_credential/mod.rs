@@ -1,0 +1,758 @@
+//! Secrets the host writes into a workload's outgoing HTTP requests.
+//!
+//! The guest holds a placeholder, never the secret. It receives the
+//! placeholder where it would have received the secret (an environment
+//! variable or config value) and sends it with an unmodified HTTP client. After
+//! the request clears `allowed_hosts`, the ingress swaps each placeholder for
+//! its secret, but only in the one place its [`SecretForm`] names, for the
+//! destinations, and on the routes that secret names. A placeholder anywhere
+//! else refuses the request, and so does any placeholder the caller holds no
+//! secret for.
+//!
+//! The request must not set `Host` apart from its authority, which `wasi:http`
+//! already forbids, nor any header that asks a server to treat it as another
+//! method, path or host (see [`OVERRIDE_HEADERS`]). In the response head the
+//! host swaps the secret back for the placeholder in headers and trailers, so
+//! an upstream that echoes it (a redirect's `Location`, say) does not hand it
+//! to the guest. Response bodies are not scanned, and neither are request
+//! bodies, so a server that reads a method override from the body (a `_method`
+//! form field) is not covered.
+
+mod substitute;
+#[cfg(test)]
+pub(crate) mod tests;
+
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hyper::Method;
+use hyper::header::{self, HeaderName};
+use hyper::http::uri::Scheme;
+use zeroize::Zeroizing;
+
+pub(crate) use substitute::{Refused, Substituted, carries_placeholder, substitute};
+
+/// Every placeholder ends in this marker and at least [`MIN_RANDOM`] random
+/// alphanumerics, so the host can recognise one it holds no secret for.
+pub const PLACEHOLDER_MARKER: &str = "wash_ph_";
+
+/// Random characters after the marker: about 119 bits, so no two placeholders
+/// and no real value ever collide.
+pub const MIN_RANDOM: usize = 20;
+
+/// The shortest secret the host substitutes. A shorter one is refused when it
+/// is used: swapping it back out of a response would let the guest probe for
+/// it a character at a time.
+pub const MIN_SECRET_LEN: usize = 16;
+
+/// The longest a [`LeasedSource`] lease runs, whatever it is renewed for.
+pub const MAX_LEASE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// Headers a request carrying a secret may not set, because servers and
+/// proxies commonly honor them as another method, path, host or scheme.
+pub const OVERRIDE_HEADERS: &[&str] = &[
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+    "x-original-method",
+    "x-original-url",
+    "x-original-uri",
+    "x-original-host",
+    "x-rewrite-url",
+    "x-envoy-original-path",
+    "x-forwarded-host",
+    "x-forwarded-prefix",
+    "x-forwarded-path",
+    "x-forwarded-uri",
+    "x-forwarded-server",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-scheme",
+    "x-host",
+    "forwarded",
+];
+
+/// A query parameter frameworks honor as the method, refused like
+/// [`OVERRIDE_HEADERS`].
+const METHOD_OVERRIDE_PARAM: &str = "_method";
+
+/// Headers that describe the message or connection rather than the caller.
+const RESERVED: [HeaderName; 7] = [
+    header::HOST,
+    header::CONTENT_LENGTH,
+    header::TRANSFER_ENCODING,
+    header::CONNECTION,
+    header::TE,
+    header::UPGRADE,
+    header::CONTENT_TYPE,
+];
+
+const ALPHANUMERIC: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/// A secret's raw bytes, redacted in [`Debug`] and zeroed on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretBytes(Zeroizing<Vec<u8>>);
+
+impl SecretBytes {
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
+        Self(Zeroizing::new(bytes.into()))
+    }
+
+    /// The raw bytes of the secret. Never log them.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn into_zeroizing(self) -> Zeroizing<Vec<u8>> {
+        self.0
+    }
+}
+
+impl From<Vec<u8>> for SecretBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::new(bytes)
+    }
+}
+
+impl From<String> for SecretBytes {
+    fn from(text: String) -> Self {
+        Self::new(text.into_bytes())
+    }
+}
+
+impl std::fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretBytes(<redacted>)")
+    }
+}
+
+/// The guest that issued an outgoing request, as the host attests it.
+#[derive(Clone, Copy, Debug)]
+pub struct EgressCaller<'a> {
+    workload_id: &'a str,
+    namespace: &'a str,
+    name: &'a str,
+    component_id: Option<&'a str>,
+}
+
+impl<'a> EgressCaller<'a> {
+    pub fn new(
+        workload_id: &'a str,
+        namespace: &'a str,
+        name: &'a str,
+        component_id: Option<&'a str>,
+    ) -> Self {
+        Self {
+            workload_id,
+            namespace,
+            name,
+            component_id,
+        }
+    }
+
+    pub fn workload_id(&self) -> &'a str {
+        self.workload_id
+    }
+
+    /// The workload's namespace, for matching it to grants. Empty when the
+    /// host was not told it, as for a host component plugin.
+    pub fn namespace(&self) -> &'a str {
+        self.namespace
+    }
+
+    /// The workload's name across replicas, so grants can target the
+    /// deployment: its deployment, daemonset or replicaset annotation, else
+    /// its `app.kubernetes.io/name` annotation, else its own name. Empty when
+    /// unknown.
+    ///
+    /// Both names come from the start request, so they are only as
+    /// trustworthy as its sender: any workload started in a namespace can
+    /// carry another's application-name annotation and claim its name. Bind
+    /// authority to something the sender cannot choose where that matters.
+    pub fn name(&self) -> &'a str {
+        self.name
+    }
+
+    /// `None` when no single component can be attested: the request reached
+    /// the host without a component behind it, or the store links multiple
+    /// components (whose tasks share one active-component slot). Scope a
+    /// secret to the workload to keep it usable then.
+    pub fn component_id(&self) -> Option<&'a str> {
+        self.component_id
+    }
+}
+
+/// Why a placeholder was not substituted. Every variant refuses the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CredentialError {
+    Unavailable,
+    NotTls,
+    /// The destination host, port or `Host` header is not one the secret is
+    /// for.
+    Destination,
+    /// The method or path is not one the secret is for.
+    Route,
+    /// The request sets a header or parameter that overrides its method, path
+    /// or host.
+    Overridden,
+    /// The placeholder is somewhere its secret's form does not put it.
+    Misplaced,
+    /// A placeholder the caller holds no secret for.
+    Unknown,
+    /// Shorter than [`MIN_SECRET_LEN`], or not a valid value where it is
+    /// placed.
+    InvalidValue,
+    /// The router could not say which secrets the caller holds.
+    Undecided,
+    /// The host's outgoing handler has not declared it can carry secrets.
+    Unsupported,
+}
+
+impl std::fmt::Display for CredentialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable => "secret is not available",
+            Self::NotTls => "secret refused for a request that is not https",
+            Self::Destination => "secret is not for this destination",
+            Self::Route => "secret is not for this method or path",
+            Self::Overridden => "request sets a header that overrides its method, path or host",
+            Self::Misplaced => "placeholder is somewhere the host does not substitute",
+            Self::Unknown => "placeholder is not one this workload holds",
+            Self::InvalidValue => "secret is too short or not a valid value where it is placed",
+            Self::Undecided => "no decision on which secrets this caller holds",
+            Self::Unsupported => "the host's egress transport does not carry secrets",
+        })
+    }
+}
+
+impl std::error::Error for CredentialError {}
+
+/// Where a secret's value comes from.
+///
+/// Called on the request path, so it must answer from what it already holds:
+/// a source refreshes its value elsewhere and returns
+/// [`CredentialError::Unavailable`] once what it holds has expired.
+pub trait EgressCredentialSource: Send + Sync + 'static {
+    fn current(&self) -> Result<SecretBytes, CredentialError>;
+}
+
+/// A value served only until its lease runs out or it is revoked.
+///
+/// Whoever holds the authority renews it. If that authority becomes
+/// unreachable, the value stops being served when the last lease ends, which
+/// bounds how long a revoked secret can outlive its revocation.
+#[derive(Default)]
+pub struct LeasedSource {
+    held: Mutex<Option<(SecretBytes, Instant)>>,
+}
+
+impl LeasedSource {
+    /// `valid_for` is capped at [`MAX_LEASE`].
+    pub fn renew(&self, value: SecretBytes, valid_for: Duration) {
+        let now = Instant::now();
+        let until = now.checked_add(valid_for.min(MAX_LEASE)).unwrap_or(now);
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some((value, until));
+    }
+
+    pub fn revoke(&self) {
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+impl EgressCredentialSource for LeasedSource {
+    fn current(&self) -> Result<SecretBytes, CredentialError> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        match &*held {
+            Some((value, until)) if Instant::now() < *until => Ok(value.clone()),
+            _ => {
+                held.take();
+                Err(CredentialError::Unavailable)
+            }
+        }
+    }
+}
+
+/// The one place in a request a secret's placeholder may stand.
+///
+/// In every form the placeholder is the whole credential, never part of one,
+/// so the host never splices a secret into text the guest chose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecretForm {
+    /// `authorization: Bearer <placeholder>`.
+    Bearer,
+    /// `authorization: Basic`, with the placeholder as the whole password.
+    BasicPassword,
+    /// The whole value of this header.
+    Header(HeaderName),
+    /// The whole value of this query parameter.
+    Query(String),
+}
+
+/// An exact https host and port a secret may be sent to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretDestination {
+    host: Arc<str>,
+    port: u16,
+}
+
+impl SecretDestination {
+    /// `host` is a DNS name or IP literal (IPv6 in brackets), with no wildcard
+    /// and no trailing dot. A wildcard would let the guest send the secret to
+    /// any name under it, including one it controls.
+    pub fn new(host: &str, port: u16) -> anyhow::Result<Self> {
+        let named = !host.is_empty()
+            && !host.starts_with(['.', '-'])
+            && !host.ends_with(['.', '-'])
+            && !host.contains("..")
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        let ipv6 = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok());
+        anyhow::ensure!(
+            named || ipv6,
+            "a secret's destination is an exact host name or IP address, not `{host}`"
+        );
+        anyhow::ensure!(port != 0, "a secret's destination needs a port");
+        Ok(Self {
+            host: host.to_ascii_lowercase().into(),
+            port,
+        })
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn matches(&self, uri: &hyper::Uri) -> bool {
+        let Some(authority) = uri.authority() else {
+            return false;
+        };
+        // Reject userinfo (`user@host`) so downstream transports cannot
+        // disagree over which authority receives the secret.
+        !authority.as_str().contains('@')
+            && authority.host().eq_ignore_ascii_case(&self.host)
+            && uri.port_u16().unwrap_or(443) == self.port
+    }
+}
+
+/// `host`, `host:port` or `https://host[:port]`; the port defaults to 443.
+impl FromStr for SecretDestination {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        let rest = match s.split_once("://") {
+            Some(("https", rest)) => rest,
+            Some(_) => anyhow::bail!("a secret's destination must be https"),
+            None => s,
+        };
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((host, port))
+                if !host.ends_with(':') && (!host.starts_with('[') || host.ends_with(']')) =>
+            {
+                (
+                    host,
+                    port.parse()
+                        .map_err(|_| anyhow::anyhow!("`{port}` is not a port"))?,
+                )
+            }
+            _ => (rest, 443),
+        };
+        Self::new(host, port)
+    }
+}
+
+impl std::fmt::Display for SecretDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.host, self.port)
+    }
+}
+
+/// A method and path prefix a secret may be sent on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretRoute {
+    method: Option<Method>,
+    path_prefix: Arc<str>,
+}
+
+impl SecretRoute {
+    /// `method` of `None` allows any method. `path_prefix` matches whole
+    /// segments: `/v1/repos` allows `/v1/repos/x` but not `/v1/reposx`.
+    pub fn new(method: Option<Method>, path_prefix: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            method.as_ref().is_none_or(can_carry_secret),
+            "TRACE and CONNECT cannot carry an egress secret"
+        );
+        anyhow::ensure!(
+            path_prefix.starts_with('/')
+                && !path_prefix.contains(['?', '#'])
+                && path_prefix
+                    .parse::<hyper::http::uri::PathAndQuery>()
+                    .is_ok()
+                && !is_ambiguous(path_prefix),
+            "a route needs an absolute path without a query, fragment, dot segments or escapes"
+        );
+        Ok(Self {
+            method,
+            path_prefix: path_prefix.into(),
+        })
+    }
+
+    pub fn method(&self) -> Option<&Method> {
+        self.method.as_ref()
+    }
+
+    pub fn path_prefix(&self) -> &str {
+        &self.path_prefix
+    }
+
+    fn allows(&self, method: &Method, path: &str) -> bool {
+        self.method.as_ref().is_none_or(|m| m == method) && is_under(path, &self.path_prefix)
+    }
+}
+
+/// A secret a workload may send by placeholder.
+#[derive(Clone)]
+pub struct EgressSecret {
+    placeholder: Arc<str>,
+    form: SecretForm,
+    destinations: Arc<[SecretDestination]>,
+    routes: Arc<[SecretRoute]>,
+    refused_headers: Arc<[HeaderName]>,
+    source: Arc<dyn EgressCredentialSource>,
+}
+
+/// A new placeholder: `prefix`, the marker, then random alphanumerics, padded
+/// to `len` characters when that is longer than the minimum.
+///
+/// The prefix lets a placeholder pass an SDK that checks a key's shape before
+/// sending it, such as `sk-` or `ghp_`.
+pub fn mint_placeholder(prefix: &str, len: usize) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && !prefix.contains(PLACEHOLDER_MARKER),
+        "a placeholder prefix uses only [A-Za-z0-9_-] and does not contain `{PLACEHOLDER_MARKER}`"
+    );
+    let fixed = prefix.len() + PLACEHOLDER_MARKER.len();
+    let target = fixed + len.saturating_sub(fixed).max(MIN_RANDOM);
+    let mut placeholder = format!("{prefix}{PLACEHOLDER_MARKER}");
+    while placeholder.len() < target {
+        let random = rand::random::<[u8; 32]>();
+        // Rejection sampling keeps every character equally likely.
+        let chars = random
+            .iter()
+            .filter(|byte| **byte < 248)
+            .filter_map(|byte| ALPHANUMERIC.get(usize::from(byte % 62)))
+            .take(target - placeholder.len());
+        placeholder.extend(chars.map(|c| char::from(*c)));
+    }
+    Ok(placeholder)
+}
+
+impl EgressSecret {
+    /// Sent for no destination until [`Self::for_destinations`].
+    ///
+    /// The placeholder is `[prefix]wash_ph_` and at least [`MIN_RANDOM`]
+    /// alphanumerics (see [`mint_placeholder`]).
+    pub fn new(
+        placeholder: impl Into<Arc<str>>,
+        source: Arc<dyn EgressCredentialSource>,
+        form: SecretForm,
+    ) -> anyhow::Result<Self> {
+        let placeholder = placeholder.into();
+        let shaped = placeholder
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && placeholder
+                .split_once(PLACEHOLDER_MARKER)
+                .is_some_and(|(prefix, random)| {
+                    !prefix.contains(PLACEHOLDER_MARKER)
+                        && random.len() >= MIN_RANDOM
+                        && random.bytes().all(|b| b.is_ascii_alphanumeric())
+                });
+        anyhow::ensure!(
+            shaped,
+            "a placeholder is an optional [A-Za-z0-9_-] prefix, `{PLACEHOLDER_MARKER}`, then at \
+             least {MIN_RANDOM} alphanumerics"
+        );
+        match &form {
+            SecretForm::Header(name) => {
+                anyhow::ensure!(
+                    !RESERVED.contains(name) && !is_override(name, &[]),
+                    "`{name}` cannot carry a secret"
+                );
+            }
+            SecretForm::Query(name) => {
+                anyhow::ensure!(!name.is_empty(), "a query parameter needs a name");
+                anyhow::ensure!(
+                    !name.eq_ignore_ascii_case(METHOD_OVERRIDE_PARAM),
+                    "`{name}` cannot carry a secret"
+                );
+            }
+            SecretForm::Bearer | SecretForm::BasicPassword => {}
+        }
+        Ok(Self {
+            placeholder,
+            form,
+            destinations: Arc::from([]),
+            routes: Arc::from([]),
+            refused_headers: Arc::from([]),
+            source,
+        })
+    }
+
+    pub fn for_destinations(
+        mut self,
+        destinations: impl IntoIterator<Item = SecretDestination>,
+    ) -> anyhow::Result<Self> {
+        let destinations: Arc<[SecretDestination]> = destinations.into_iter().collect();
+        anyhow::ensure!(!destinations.is_empty(), "a secret needs a destination");
+        self.destinations = destinations;
+        Ok(self)
+    }
+
+    /// Methods and paths the secret may be sent on. An empty list is refused,
+    /// since it reads as "none"; use [`Self::any_route`] to allow every route.
+    pub fn for_routes(
+        mut self,
+        routes: impl IntoIterator<Item = SecretRoute>,
+    ) -> anyhow::Result<Self> {
+        let routes: Arc<[SecretRoute]> = routes.into_iter().collect();
+        anyhow::ensure!(
+            !routes.is_empty(),
+            "a secret needs a route, or `any_route` to allow every one"
+        );
+        self.routes = routes;
+        Ok(self)
+    }
+
+    /// Send the secret on any method and path of its destinations, which is
+    /// also the default.
+    pub fn any_route(mut self) -> Self {
+        self.routes = Arc::from([]);
+        self
+    }
+
+    /// Headers refused on a request carrying this secret, beyond
+    /// [`OVERRIDE_HEADERS`], which are always refused.
+    pub fn refusing_headers(mut self, headers: impl IntoIterator<Item = HeaderName>) -> Self {
+        self.refused_headers = headers.into_iter().collect();
+        self
+    }
+
+    pub fn placeholder(&self) -> &str {
+        &self.placeholder
+    }
+
+    pub fn form(&self) -> &SecretForm {
+        &self.form
+    }
+
+    pub fn destinations(&self) -> &[SecretDestination] {
+        &self.destinations
+    }
+
+    pub fn routes(&self) -> &[SecretRoute] {
+        &self.routes
+    }
+
+    pub fn refused_headers(&self) -> &[HeaderName] {
+        &self.refused_headers
+    }
+
+    pub(super) fn found_in(&self, haystack: &[u8]) -> bool {
+        substitute::contains(haystack, self.placeholder.as_bytes())
+    }
+
+    pub(super) fn check<B>(&self, request: &hyper::Request<B>) -> Result<(), CredentialError> {
+        let uri = request.uri();
+        if uri.scheme() != Some(&Scheme::HTTPS) {
+            return Err(CredentialError::NotTls);
+        }
+        if !can_carry_secret(request.method()) {
+            return Err(CredentialError::Route);
+        }
+        if !self.destinations.iter().any(|d| d.matches(uri)) {
+            return Err(CredentialError::Destination);
+        }
+
+        let authority = uri.authority().map_or("", |a| a.as_str());
+        let host_header = request.headers().get_all(header::HOST);
+        if host_header
+            .iter()
+            .any(|h| !h.as_bytes().eq_ignore_ascii_case(authority.as_bytes()))
+        {
+            return Err(CredentialError::Destination);
+        }
+
+        // Check both `&`- and `;`-delimited query parameters for `_method`,
+        // since some frameworks split queries on semicolons.
+        let method_param = uri.query().is_some_and(|query| {
+            query.split(['&', ';']).any(|piece| {
+                url::form_urlencoded::parse(piece.as_bytes())
+                    .any(|(name, _)| name.eq_ignore_ascii_case(METHOD_OVERRIDE_PARAM))
+            })
+        });
+        if method_param
+            || request
+                .headers()
+                .keys()
+                .any(|name| is_override(name, &self.refused_headers))
+        {
+            return Err(CredentialError::Overridden);
+        }
+
+        if !self.routes.is_empty()
+            && (is_ambiguous(uri.path())
+                || !self
+                    .routes
+                    .iter()
+                    .any(|r| r.allows(request.method(), uri.path())))
+        {
+            return Err(CredentialError::Route);
+        }
+        Ok(())
+    }
+
+    /// The secret's value, refused if it is too short to swap back safely.
+    pub(super) fn value(&self) -> Result<Zeroizing<Vec<u8>>, Refused> {
+        let value = self.source.current().map_err(|e| self.refuse(e))?;
+        if value.len() < MIN_SECRET_LEN {
+            return Err(self.refuse(CredentialError::InvalidValue));
+        }
+        Ok(value.into_zeroizing())
+    }
+
+    pub(super) fn refuse(&self, error: CredentialError) -> Refused {
+        Refused {
+            placeholder: Some(Arc::clone(&self.placeholder)),
+            error,
+        }
+    }
+}
+
+impl std::fmt::Debug for EgressSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EgressSecret")
+            .field("placeholder", &self.placeholder)
+            .field("form", &self.form)
+            .field("destinations", &self.destinations)
+            .field("routes", &self.routes)
+            .finish_non_exhaustive()
+    }
+}
+
+fn is_override(name: &HeaderName, extra: &[HeaderName]) -> bool {
+    OVERRIDE_HEADERS.contains(&name.as_str()) || extra.contains(name)
+}
+
+/// Whether `path` has a form a server might resolve differently than a prefix
+/// match reads it.
+fn is_ambiguous(path: &str) -> bool {
+    path.contains('%')
+        || path.contains(';')
+        || path.contains('\\')
+        || path.contains("//")
+        || path
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+}
+
+/// TRACE reflects request headers in the body. CONNECT opens a tunnel beyond
+/// the authorized HTTP route.
+fn can_carry_secret(method: &Method) -> bool {
+    !method.as_str().eq_ignore_ascii_case("TRACE")
+        && !method.as_str().eq_ignore_ascii_case("CONNECT")
+}
+
+fn is_under(path: &str, prefix: &str) -> bool {
+    prefix == "/"
+        || path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| prefix.ends_with('/') || rest.starts_with('/'))
+}
+
+/// Set on a request once the host has written a secret into it.
+///
+/// An [`crate::host::http::OutgoingHandler`] must send such a request only
+/// over TLS verified against the host's own trust roots, ignoring any
+/// per-workload TLS configuration.
+#[derive(Clone, Copy, Debug)]
+pub struct CarriesSecret;
+
+/// One use or refusal of a placeholder, for audit.
+#[derive(Debug)]
+pub struct SecretUse<'a> {
+    caller: EgressCaller<'a>,
+    placeholder: Option<&'a str>,
+    method: &'a Method,
+    authority: &'a str,
+    path: &'a str,
+    outcome: Result<(), &'a CredentialError>,
+}
+
+impl<'a> SecretUse<'a> {
+    pub(crate) fn new(
+        caller: EgressCaller<'a>,
+        placeholder: Option<&'a str>,
+        method: &'a Method,
+        authority: &'a str,
+        path: &'a str,
+        outcome: Result<(), &'a CredentialError>,
+    ) -> Self {
+        Self {
+            caller,
+            placeholder,
+            method,
+            authority,
+            path,
+            outcome,
+        }
+    }
+
+    pub fn caller(&self) -> EgressCaller<'a> {
+        self.caller
+    }
+
+    /// `None` when the refused placeholder is not one the caller holds.
+    pub fn placeholder(&self) -> Option<&'a str> {
+        self.placeholder
+    }
+
+    pub fn method(&self) -> &'a Method {
+        self.method
+    }
+
+    pub fn authority(&self) -> &'a str {
+        self.authority
+    }
+
+    /// Without the query, which may hold the secret.
+    pub fn path(&self) -> &'a str {
+        self.path
+    }
+
+    pub fn outcome(&self) -> Result<(), &'a CredentialError> {
+        self.outcome
+    }
+}
