@@ -57,12 +57,12 @@ so it reaches a router only from a peer the listener authenticated.
 `TlsConfig::with_reload_interval` returns an error for intervals below `TlsConfig::MIN_RELOAD_INTERVAL` (1s).
 Set `--tls-reload-interval=30s` (or `dev.tls_reload_interval` for `wash dev`) to pick up rotated files.
 Publish the certificate, key and CA together using an atomic update, such as a Kubernetes Secret volume.
-New connections use the replacement configuration and established connections keep theirs.
+New connections use the replacement configuration.
+CA changes close established connections, including HTTP/1.1 keep-alive connections and HTTP/2 streams.
 Deleting or emptying the client CA bundle rejects every client after two consecutive reloads observe it.
 A malformed CA bundle keeps the previous CA trusted.
-CA changes require readable, valid serving files; an unreadable key or invalid replacement certificate chain blocks revocation, including by CA deletion.
-Restore valid serving files or stop the host in that case.
-An unchanged serving certificate that has expired does not block CA changes.
+CA changes apply independently of serving certificate and key reloads.
+An unreadable key or invalid replacement certificate chain does not block revocation.
 
 ### Egress and workload identity for Rust embedders
 
@@ -76,6 +76,14 @@ When constructing the generated `Workload` message directly, use
 Implement the generated `WorkloadService::workload_identity_renew` RPC
 when serving workload identities.
 Servers without issuer support can return an unimplemented RPC status.
+Before cloning a `WorkloadCredentials` store, configure its X.509 trust domain and CA bundle with `with_x509_trust`.
+X.509 issuance fails closed without this configuration.
+Issued certificates must chain to that bundle, name the configured trust domain,
+declare `CA=false`, and carry critical digital signature key usage without CA signing permissions.
+When extended key usage is present, it must allow both client and server authentication.
+Scheduling leases are refused if they expire more than one hour after the host's current time.
+Grants may request at most 16 JWT audiences, and successful issuance is renewed no sooner than 30 seconds later.
+
 Use `SocketPolicy::default()` to inherit the host's socket defaults when
 constructing a policy. Set `no_virtual_connect` to deny virtual connections
 for components whose network access is brokered.

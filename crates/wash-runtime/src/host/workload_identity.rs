@@ -43,8 +43,10 @@ const ISSUE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Renewal never comes sooner than this after an issuance, nor later than
 /// half of [`MAX_LIFETIME`], whatever lifetime the issuer claims.
-const MIN_RENEWAL: Duration = Duration::from_secs(1);
+const MIN_RENEWAL: Duration = Duration::from_secs(30);
 const MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_LEASE_TTL: Duration = Duration::from_secs(60 * 60);
+const MAX_JWT_AUDIENCES: usize = 16;
 
 /// Longest a connection to a SPIFFE-verified server is reused, so a peer
 /// bundle that stops being refreshed is not trusted past this through an
@@ -179,6 +181,7 @@ impl IdentityGrant {
         self.mtls_destinations = destinations;
         self
     }
+    /// Request at most 16 audiences; a larger grant is refused at bind time.
     pub fn with_jwt_audiences(mut self, audiences: Vec<String>) -> Self {
         self.jwt_audiences = audiences;
         self
@@ -616,6 +619,12 @@ struct Inner {
     bundles: TrustBundles,
     entries: Mutex<HashMap<String, Arc<Entry>>>,
     retry: Duration,
+    x509_trust: Option<X509Trust>,
+}
+
+struct X509Trust {
+    domain: String,
+    verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 }
 
 /// The identity material for every workload on this host.
@@ -629,6 +638,7 @@ pub struct WorkloadCredentials {
 impl WorkloadCredentials {
     /// `host_tls` supplies server verification for mTLS destinations; its own
     /// client identity, if any, is never presented.
+    /// Configure [`Self::with_x509_trust`] before admitting X.509 workloads.
     pub fn new(issuer: Arc<dyn IdentityIssuer>, host_tls: Arc<rustls::ClientConfig>) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -637,8 +647,35 @@ impl WorkloadCredentials {
                 bundles: TrustBundles::new(),
                 entries: Mutex::default(),
                 retry: RETRY,
+                x509_trust: None,
             }),
         }
+    }
+
+    /// Verify issued X.509-SVIDs against this trust domain and CA bundle.
+    /// Configure before cloning the store. Issuance fails closed without it.
+    pub fn with_x509_trust(
+        mut self,
+        trust_domain: &str,
+        trust_bundle: Vec<CertificateDer<'static>>,
+    ) -> anyhow::Result<Self> {
+        crate::init_crypto();
+        anyhow::ensure!(
+            valid_trust_domain(trust_domain),
+            "invalid SPIFFE trust domain"
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in trust_bundle {
+            roots.add(cert)?;
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+        let inner = Arc::get_mut(&mut self.inner)
+            .ok_or_else(|| anyhow::anyhow!("configure X.509 trust before cloning the store"))?;
+        inner.x509_trust = Some(X509Trust {
+            domain: trust_domain.to_owned(),
+            verifier,
+        });
+        Ok(self)
     }
 
     #[cfg(test)]
@@ -682,6 +719,7 @@ impl WorkloadCredentials {
             grant.scheduling_lease.is_current(SystemTime::now()),
             "the identity grant's scheduling lease has expired"
         );
+        validate_lease_expiry(&grant.scheduling_lease, SystemTime::now())?;
         anyhow::ensure!(
             !grant.approved_digests.is_empty(),
             "an identity grant needs the digests its components must have"
@@ -695,6 +733,10 @@ impl WorkloadCredentials {
         anyhow::ensure!(
             grant.jwt_audiences.iter().all(|a| !a.is_empty()),
             "a JWT-SVID audience cannot be empty"
+        );
+        anyhow::ensure!(
+            grant.jwt_audiences.len() <= MAX_JWT_AUDIENCES,
+            "an identity grant may name at most {MAX_JWT_AUDIENCES} JWT-SVID audiences"
         );
         let mut grant = grant;
         grant.ingress_hosts = grant
@@ -798,6 +840,7 @@ impl WorkloadCredentials {
     /// cannot shorten or roll back the current one. Refused too unless
     /// `identity_ref` is the one the workload was bound with, so a renewal
     /// meant for another identity under the same id is never installed.
+    /// Expiry must be within one hour of the host's current time.
     pub fn renew_lease(
         &self,
         workload_id: &str,
@@ -809,6 +852,7 @@ impl WorkloadCredentials {
             lease.is_current(SystemTime::now()),
             "the scheduling lease has already expired"
         );
+        validate_lease_expiry(&lease, SystemTime::now())?;
         let entry = self.entry(workload_id).ok_or_else(|| {
             anyhow::anyhow!("workload {workload_id} has no identity on this host")
         })?;
@@ -1195,6 +1239,59 @@ use renewal::{Credential, renew};
 #[cfg(test)]
 use renewal::{jwt_claims, renew_in};
 
+fn validate_lease_expiry(lease: &SchedulingLease, now: SystemTime) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        lease.expires_at.duration_since(now).unwrap_or_default() <= MAX_LEASE_TTL,
+        "the scheduling lease exceeds the maximum TTL of {MAX_LEASE_TTL:?}"
+    );
+    Ok(())
+}
+
+impl X509Trust {
+    fn verify(&self, chain: &[CertificateDer<'_>]) -> anyhow::Result<String> {
+        let Some((leaf, intermediates)) = chain.split_first() else {
+            anyhow::bail!("the issued X.509-SVID chain is empty");
+        };
+        let id = leaf_spiffe_id(chain)?;
+        anyhow::ensure!(
+            id.strip_prefix("spiffe://")
+                .and_then(|id| id.split_once('/'))
+                .map(|(domain, _)| domain)
+                == Some(self.domain.as_str()),
+            "the issued X.509-SVID belongs to another trust domain"
+        );
+        let (_, cert) = x509_parser::parse_x509_certificate(leaf)
+            .map_err(|err| anyhow::anyhow!("failed to parse the issued X.509-SVID: {err}"))?;
+        let constraints = cert
+            .basic_constraints()
+            .map_err(|err| anyhow::anyhow!("invalid X.509-SVID basic constraints: {err}"))?;
+        anyhow::ensure!(
+            constraints.is_some_and(|constraints| !constraints.value.ca),
+            "the issued X.509-SVID must declare CA=false"
+        );
+        let usage = cert
+            .key_usage()
+            .map_err(|err| anyhow::anyhow!("invalid X.509-SVID key usage: {err}"))?;
+        anyhow::ensure!(
+            usage.is_some_and(|usage| usage.critical
+                && usage.value.digital_signature()
+                && !usage.value.key_cert_sign()
+                && !usage.value.crl_sign()),
+            "the issued X.509-SVID must allow digital signatures and forbid CA signing"
+        );
+        let extended = cert
+            .extended_key_usage()
+            .map_err(|err| anyhow::anyhow!("invalid X.509-SVID extended key usage: {err}"))?;
+        anyhow::ensure!(
+            extended.is_none_or(|usage| usage.value.client_auth && usage.value.server_auth),
+            "the issued X.509-SVID must permit both client and server authentication"
+        );
+        self.verifier
+            .verify_client_cert(leaf, intermediates, UnixTime::now())?;
+        Ok(id)
+    }
+}
+
 fn leaf_spiffe_id(chain: &[CertificateDer<'_>]) -> anyhow::Result<String> {
     let leaf = chain
         .first()
@@ -1229,13 +1326,17 @@ fn valid_leaf_id(id: &str) -> bool {
         return false;
     };
     let allowed = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_');
-    (1..=255).contains(&domain.len())
-        && domain
-            .bytes()
-            .all(|c| allowed(c) && !c.is_ascii_uppercase())
+    valid_trust_domain(domain)
         && path
             .split('/')
             .all(|part| !matches!(part, "" | "." | "..") && part.bytes().all(allowed))
+}
+
+fn valid_trust_domain(domain: &str) -> bool {
+    (1..=255).contains(&domain.len())
+        && domain.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')
+        })
 }
 
 fn is_sha256_digest(digest: &str) -> bool {

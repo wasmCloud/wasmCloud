@@ -72,10 +72,9 @@ pub(super) async fn renew(
                 wait
             }
         };
-        tokio::select! {
-            () = tokio::time::sleep(wait) => {}
-            () = &mut changed => {}
-        }
+        // Lease updates wake an expired lease above, but must not bypass the
+        // issuance interval for a credential already being renewed.
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -106,6 +105,10 @@ async fn issue_x509(
     entry: &Entry,
     request: &IssueRequest<'_>,
 ) -> anyhow::Result<SystemTime> {
+    let trust = inner
+        .x509_trust
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no X.509-SVID trust domain and bundle configured"))?;
     let (csr, der) = {
         let mut key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
         let csr = rcgen::CertificateParams::default().serialize_request(&key);
@@ -114,7 +117,7 @@ async fn issue_x509(
         (csr?, der)
     };
     let svid = inner.issuer.issue_x509(request, csr.der()).await?;
-    let spiffe_id = leaf_spiffe_id(&svid.chain)?;
+    let spiffe_id = trust.verify(&svid.chain)?;
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.as_slice()));
     entry.store(|| {
         let (certified, expires) = RotatingClientIdentity::issued_key(svid.chain, &key)?;

@@ -208,15 +208,14 @@ Storage drivers that apply ownership themselves must preserve the scratch root's
 The minimum interval is `1s`; omitting it reads the files once at startup.
 `wash dev` uses `dev.tls_reload_interval`, and the runtime chart uses `http.tls.reloadInterval` (default `30s`, empty to disable).
 
-A failed reload logs a warning and keeps the running configuration.
+A failed serving certificate or key reload logs a warning and keeps the running serving identity.
 **To revoke a client CA, replace the bundle with one that excludes that CA.**
 Deleting the CA file, or replacing it with one that holds no certificates, rejects every client once two reloads in a row see it, until a bundle with certificates loads.
 A malformed CA file is logged as an error and leaves the previous CA trusted until a valid replacement loads or the host stops.
-CA changes also require a readable serving certificate and key that build a valid TLS configuration.
-An unreadable or invalid key, or an invalid replacement certificate chain (including an expired one), keeps the previous CA trusted even if the CA file is deleted.
-Restore valid serving files or stop the host to revoke trust in that case.
-An unchanged serving certificate that has expired does not block CA changes.
-Reloading affects new connections; close existing connections or restart the host to end their negotiated trust.
+CA changes apply independently of serving certificate and key reloads.
+An unreadable key or invalid replacement certificate chain does not block CA revocation.
+CA changes close existing connections, including HTTP/1.1 keep-alive connections and HTTP/2 streams.
+Serving certificate rotation alone affects new connections.
 At startup, a missing or empty CA file stops the host.
 
 The host removes the `X-Workload-Id` header from requests whose peer did not present a client certificate the listener verified.

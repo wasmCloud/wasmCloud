@@ -256,7 +256,11 @@ fn s3_paths_are_signed_as_sent() {
         .body(())
         .unwrap();
     let canonical = canonical_request(&request, &["host".into()], EMPTY_SHA256).unwrap();
-    assert!(canonical.contains("\n/a%20b//c/../d\n"), "{canonical}");
+    assert!(
+        canonical.contains("\n/a%20b//c/../d\n"),
+        "{}",
+        canonical.as_str()
+    );
 }
 
 #[test]
@@ -268,13 +272,14 @@ fn query_parameters_are_sorted_and_encoded() {
     let canonical = canonical_request(&request, &["host".into()], EMPTY_SHA256).unwrap();
     assert!(
         canonical.contains("\nlist-type=2&prefix=a%2Fb&x=\n"),
-        "{canonical}"
+        "{}",
+        canonical.as_str()
     );
     let binary = hyper::Request::get("https://bucket.s3.amazonaws.com/?k=%FF%FE")
         .body(())
         .unwrap();
     let canonical = canonical_request(&binary, &["host".into()], EMPTY_SHA256).unwrap();
-    assert!(canonical.contains("\nk=%FF%FE\n"), "{canonical}");
+    assert!(canonical.contains("\nk=%FF%FE\n"), "{}", canonical.as_str());
 }
 
 /// The re-signed request carries the signature AWS's own signer computes for
@@ -674,4 +679,21 @@ fn routes_narrow_what_is_signed() {
         );
     }
     assert!(secret(credentials(None)).for_routes([]).is_err());
+}
+
+#[test]
+fn canonical_request_and_session_token_are_zeroized() {
+    let request = hyper::Request::get("https://bucket.s3.amazonaws.com/")
+        .header("x-amz-security-token", "secret-session-token")
+        .body(())
+        .unwrap();
+    let mut canonical: Zeroizing<String> = canonical_request(
+        &request,
+        &["host".into(), "x-amz-security-token".into()],
+        EMPTY_SHA256,
+    )
+    .unwrap();
+    assert!(canonical.contains("secret-session-token"));
+    zeroize::Zeroize::zeroize(&mut canonical);
+    assert!(canonical.is_empty());
 }

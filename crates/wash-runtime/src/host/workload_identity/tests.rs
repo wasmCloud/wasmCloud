@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use base64::Engine as _;
 use rcgen::{
@@ -14,6 +14,7 @@ struct FakeIssuer {
     ca: Issuer<'static, KeyPair>,
     ca_der: CertificateDer<'static>,
     lifetime: Duration,
+    corrupt_x509: AtomicBool,
     x509_calls: AtomicUsize,
     jwt_calls: AtomicUsize,
     seen: Mutex<Vec<String>>,
@@ -33,6 +34,7 @@ impl FakeIssuer {
             ca: Issuer::new(params, key),
             ca_der,
             lifetime,
+            corrupt_x509: AtomicBool::new(false),
             x509_calls: AtomicUsize::new(0),
             jwt_calls: AtomicUsize::new(0),
             seen: Mutex::default(),
@@ -109,9 +111,15 @@ impl IdentityIssuer for FakeIssuer {
         csr.params.not_before = now - time::Duration::seconds(1);
         csr.params.not_after = now + time::Duration::milliseconds(self.lifetime.as_millis() as i64);
         csr.params.subject_alt_names = vec![SanType::URI(SPIFFE_ID.try_into().unwrap())];
+        csr.params.is_ca = IsCa::ExplicitNoCa;
+        csr.params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         let cert = csr.signed_by(&self.ca).unwrap();
+        let mut der = cert.der().to_vec();
+        if self.corrupt_x509.load(Ordering::SeqCst) {
+            *der.last_mut().unwrap() ^= 1;
+        }
         Ok(X509Svid {
-            chain: vec![cert.der().clone()],
+            chain: vec![CertificateDer::from(der)],
         })
     }
 
@@ -166,7 +174,11 @@ fn grant(destinations: Vec<MtlsDestination>, audiences: &[&str]) -> IdentityGran
 
 fn store(issuer: Arc<FakeIssuer>) -> WorkloadCredentials {
     let tls = issuer.host_tls();
-    WorkloadCredentials::new(issuer, tls).with_retry(Duration::from_millis(20))
+    let ca = issuer.ca_der.clone();
+    WorkloadCredentials::new(issuer, tls)
+        .with_x509_trust("acme.test", vec![ca])
+        .unwrap()
+        .with_retry(Duration::from_millis(20))
 }
 
 fn app() -> [(String, String); 1] {
@@ -373,7 +385,10 @@ async fn one_credential_waiting_on_the_issuer_does_not_hold_up_another() {
     }
     let issuer = FakeIssuer::new(Duration::from_secs(60));
     let tls = issuer.host_tls();
-    let credentials = WorkloadCredentials::new(Arc::new(SlowX509(issuer)), tls);
+    let ca = issuer.ca_der.clone();
+    let credentials = WorkloadCredentials::new(Arc::new(SlowX509(issuer)), tls)
+        .with_x509_trust("acme.test", vec![ca])
+        .unwrap();
     let destination = MtlsDestination::new("127.0.0.1", 8443).unwrap();
     credentials
         .bind("w1", grant(vec![destination], &["aud"]))
@@ -427,8 +442,11 @@ async fn a_slow_issuance_renews_half_way_through_the_remaining_validity() {
         *issuer.seen.lock().unwrap(),
         vec![digest(1), "tenant-a".to_string()]
     );
-    tokio::time::sleep(Duration::from_millis(1800)).await;
-    assert!(issuer.x509_calls.load(Ordering::SeqCst) >= 2);
+    tokio::time::pause();
+    tokio::time::advance(MIN_RENEWAL - Duration::from_secs(1)).await;
+    assert_eq!(issuer.x509_calls.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    eventually(|| issuer.x509_calls.load(Ordering::SeqCst) >= 2).await;
 }
 
 #[test]
@@ -1753,4 +1771,204 @@ mod federation {
             "a connection verified before the bundle was dropped carries no peer after"
         );
     }
+}
+
+#[test]
+fn a_future_lease_cannot_pin_subsequent_renewals() {
+    let credentials = store(FakeIssuer::new(Duration::from_secs(60)));
+    let now = SystemTime::now();
+    let mut future = grant(vec![], &[]);
+    future.scheduling_lease = SchedulingLease::new(b"future".to_vec(), now + MAX_LEASE_TTL * 2);
+    assert!(credentials.bind("w1", future).is_err());
+    credentials.bind("w1", grant(vec![], &[])).unwrap();
+    assert!(
+        credentials
+            .renew_lease(
+                "w1",
+                None, SchedulingLease::new(b"future".to_vec(), now + MAX_LEASE_TTL * 2,)
+            )
+            .is_err()
+    );
+    credentials
+        .renew_lease(
+            "w1",
+            None, SchedulingLease::new(b"real".to_vec(), now + Duration::from_secs(900)),
+        )
+        .unwrap();
+    let entry = credentials.entry("w1").unwrap();
+    assert_eq!(
+        &*entry.grant.lock().unwrap().scheduling_lease.token,
+        b"real"
+    );
+    let boundary = SchedulingLease::new(b"boundary".to_vec(), now + MAX_LEASE_TTL);
+    assert!(validate_lease_expiry(&boundary, now).is_ok());
+}
+
+#[test]
+fn jwt_audience_fan_out_is_bounded() {
+    let credentials = store(FakeIssuer::new(Duration::from_secs(60)));
+    let mut allowed = grant(vec![], &[]);
+    allowed.jwt_audiences = (0..MAX_JWT_AUDIENCES)
+        .map(|index| format!("aud-{index}"))
+        .collect();
+    credentials.bind("w1", allowed).unwrap();
+    assert_eq!(
+        credentials.entry("w1").unwrap().jwts.len(),
+        MAX_JWT_AUDIENCES
+    );
+    let mut excessive = grant(vec![], &[]);
+    excessive.jwt_audiences = vec!["aud".into(); MAX_JWT_AUDIENCES + 1];
+    assert!(credentials.bind("w2", excessive).is_err());
+    assert!(!credentials.is_bound("w2"));
+}
+
+#[test]
+fn issued_svids_require_trusted_chains_and_leaf_constraints() {
+    let issuer = FakeIssuer::new(Duration::from_secs(60));
+    let credentials = store(issuer.clone());
+    let trust = credentials.inner.x509_trust.as_ref().unwrap();
+    let key = KeyPair::generate().unwrap();
+    let params = || {
+        let mut params = CertificateParams::default();
+        params.subject_alt_names = vec![SanType::URI(SPIFFE_ID.try_into().unwrap())];
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        params
+    };
+    let leaf = params().signed_by(&key, &issuer.ca).unwrap();
+    assert_eq!(trust.verify(&[leaf.der().clone()]).unwrap(), SPIFFE_ID);
+    assert!(trust.verify(&[]).is_err());
+    let other = FakeIssuer::new(Duration::from_secs(60));
+    let foreign = params().signed_by(&key, &other.ca).unwrap();
+    assert!(
+        trust
+            .verify(&[foreign.der().clone(), other.ca_der.clone()])
+            .is_err()
+    );
+    let mut corrupt = leaf.der().to_vec();
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(trust.verify(&[CertificateDer::from(corrupt)]).is_err());
+
+    let mut invalid = Vec::new();
+    let mut wrong_domain = params();
+    wrong_domain.subject_alt_names =
+        vec![SanType::URI("spiffe://other.test/app".try_into().unwrap())];
+    invalid.push(wrong_domain);
+    let mut ca = params();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    invalid.push(ca);
+    let mut absent_constraints = params();
+    absent_constraints.is_ca = IsCa::NoCa;
+    invalid.push(absent_constraints);
+    for usages in [
+        vec![],
+        vec![rcgen::KeyUsagePurpose::KeyEncipherment],
+        vec![
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::KeyCertSign,
+        ],
+        vec![
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ],
+    ] {
+        let mut bad = params();
+        bad.key_usages = usages;
+        invalid.push(bad);
+    }
+    let mut server_only = params();
+    server_only.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    invalid.push(server_only);
+    let mut expired = params();
+    expired.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(2);
+    expired.not_after = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+    invalid.push(expired);
+    let mut future = params();
+    future.not_before = time::OffsetDateTime::now_utc() + time::Duration::days(1);
+    invalid.push(future);
+    for params in invalid {
+        let cert = params.signed_by(&key, &issuer.ca).unwrap();
+        assert!(trust.verify(&[cert.der().clone()]).is_err());
+    }
+    for domain in [
+        "",
+        "acme.test/path",
+        "ACME.test",
+        "acme.test:443",
+        "acme.test%2f",
+    ] {
+        assert!(
+            WorkloadCredentials::new(issuer.clone(), issuer.host_tls())
+                .with_x509_trust(domain, vec![issuer.ca_der.clone()])
+                .is_err(),
+            "{domain}"
+        );
+    }
+    assert!(
+        WorkloadCredentials::new(issuer.clone(), issuer.host_tls())
+            .with_x509_trust("acme.test", vec![])
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn invalid_issuance_keeps_the_previous_svid() {
+    let issuer = FakeIssuer::new(Duration::from_secs(600));
+    let credentials = store(issuer.clone());
+    credentials
+        .bind(
+            "w1",
+            grant(vec![MtlsDestination::new("127.0.0.1", 8443).unwrap()], &[]),
+        )
+        .unwrap();
+    credentials.admit("w1", &app()).unwrap();
+    eventually(|| credentials.spiffe_id("w1").is_some()).await;
+    let original = credentials
+        .entry("w1")
+        .unwrap()
+        .presenting
+        .load_full()
+        .unwrap();
+    issuer.corrupt_x509.store(true, Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    eventually(|| issuer.x509_calls.load(Ordering::SeqCst) >= 3).await;
+    let kept = credentials
+        .entry("w1")
+        .unwrap()
+        .presenting
+        .load_full()
+        .unwrap();
+    assert!(Arc::ptr_eq(&original, &kept));
+    credentials.release_all();
+}
+
+#[tokio::test]
+async fn lease_updates_cannot_bypass_the_renewal_floor() {
+    let issuer = FakeIssuer::new(Duration::from_secs(600));
+    let credentials = store(issuer.clone());
+    credentials.bind("w1", grant(vec![], &["aud"])).unwrap();
+    credentials.admit("w1", &app()).unwrap();
+    eventually(|| {
+        credentials
+            .jwt_source("w1", "aud")
+            .unwrap()
+            .current()
+            .is_ok()
+    })
+    .await;
+    credentials
+        .renew_lease(
+            "w1",
+            None, SchedulingLease::new(
+                b"new".to_vec(),
+                SystemTime::now() + Duration::from_secs(900),
+            ),
+        )
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(issuer.jwt_calls.load(Ordering::SeqCst), 1);
+    credentials.release_all();
 }

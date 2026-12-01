@@ -3983,9 +3983,10 @@ async fn run_http_server<T: Router>(
 
                         let handles_clone = workload_handles.clone();
                         let service_handlers_clone = service_handlers.clone();
-                        // The configuration current at accept time; a reload
-                        // applies to connections accepted after it.
-                        let tls_acceptor = tls.as_ref().map(|tls| (tls.acceptor(), tls.requires_client_certificate()));
+                        let tls_connection = tls.as_ref().map(|tls| (tls.connection(), tls.requires_client_certificate()));
+                        let trust_revoked = tls_connection.as_ref()
+                            .map(|((_, revoked), _)| revoked.clone())
+                            .unwrap_or_default();
                         let handler_clone = handler.clone();
                         let guest_meter = guest_meter.clone();
                         let identity = Arc::clone(&identity);
@@ -3996,7 +3997,7 @@ async fn run_http_server<T: Router>(
                         let served_connection = Arc::clone(&connection);
                         // What a guest is told it was reached over: this
                         // listener's own scheme, not a header a client can set.
-                        let client_scheme = if tls_acceptor.is_some() {
+                        let client_scheme = if tls_connection.is_some() {
                             hyper::http::uri::Scheme::HTTPS
                         } else {
                             hyper::http::uri::Scheme::HTTP
@@ -4054,7 +4055,7 @@ async fn run_http_server<T: Router>(
                                 .keep_alive_interval(Some(Duration::from_secs(20)));
 
                             let serve = async {
-                            if let Some((acceptor, require_listener_ca)) = tls_acceptor {
+                            if let Some(((acceptor, _), require_listener_ca)) = tls_connection {
                                 // Handle HTTPS connection. Bounded, because a
                                 // handshake nobody finishes holds a connection
                                 // slot that no request will ever release.
@@ -4115,6 +4116,10 @@ async fn run_http_server<T: Router>(
                                     // unanswered and unread. Polling first is what
                                     // makes "sent no request" mean it.
                                     biased;
+                                    () = trust_revoked.cancelled() => {
+                                        debug!(addr = ?client_addr, "closing a connection after ingress client trust changed");
+                                        return;
+                                    }
                                     result = &mut serve => break result,
                                     () = &mut deadline, if !expired => {
                                         expired = true;
@@ -7255,6 +7260,91 @@ mod tests {
             ["forged-workload", "another-forged-workload"]
         );
         assert_eq!(headers[0]["x-application-header"], "preserved");
+    }
+
+    #[tokio::test]
+    async fn ingress_ca_revocation_closes_http1_and_http2_connections() -> anyhow::Result<()> {
+        use crate::host::ingress_tls::test_pki::TestPki;
+        use http_body_util::BodyExt as _;
+
+        for http2 in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let pki = TestPki::new(dir.path());
+            let ingress = Ingress::builder(PeerSpyRouter::default(), "127.0.0.1:0".parse()?)
+                .tls(TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path))
+                .build()
+                .await?;
+            ingress.start().await?;
+            let mut config = (*pki.client_config(Some(&pki))).clone();
+            config.alpn_protocols = if http2 {
+                vec![b"h2".to_vec()]
+            } else {
+                vec![b"http/1.1".to_vec()]
+            };
+            let tcp = TcpStream::connect(ingress.addr()).await?;
+            let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(TestPki::server_name(), tcp)
+                .await?;
+            let request = || {
+                hyper::Request::get("https://127.0.0.1/")
+                    .header(hyper::header::HOST, "example.test")
+                    .body(http_body_util::Empty::<bytes::Bytes>::new())
+                    .unwrap()
+            };
+            let tls = ingress.tls.as_ref().unwrap();
+            if http2 {
+                let (mut sender, conn) = hyper::client::conn::http2::handshake(
+                    TokioExecutor::new(),
+                    TokioIo::new(stream),
+                )
+                .await?;
+                let connection = tokio::spawn(conn);
+                sender
+                    .send_request(request())
+                    .await?
+                    .into_body()
+                    .collect()
+                    .await?;
+                std::fs::remove_file(&pki.ca_path)?;
+                assert!(!tls.reload().await?);
+                sender
+                    .send_request(request())
+                    .await?
+                    .into_body()
+                    .collect()
+                    .await?;
+                assert!(tls.reload().await?);
+                let _ = tokio::time::timeout(Duration::from_secs(5), connection).await??;
+                assert!(sender.send_request(request()).await.is_err());
+            } else {
+                let (mut sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+                let connection = tokio::spawn(conn);
+                sender
+                    .send_request(request())
+                    .await?
+                    .into_body()
+                    .collect()
+                    .await?;
+                std::fs::remove_file(&pki.ca_path)?;
+                assert!(!tls.reload().await?);
+                sender
+                    .send_request(request())
+                    .await?
+                    .into_body()
+                    .collect()
+                    .await?;
+                assert!(tls.reload().await?);
+                let _ = tokio::time::timeout(Duration::from_secs(5), connection).await??;
+                assert!(sender.send_request(request()).await.is_err());
+            }
+            assert!(
+                send_get(ingress.addr(), Some(pki.client_config(Some(&pki))))
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 
     /// Local dispatch strips identity headers reserved for authenticated peers.

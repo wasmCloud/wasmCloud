@@ -46,6 +46,10 @@ pub fn run(workspace: &Path) -> Result<()> {
         .with_context(|| format!("failed to create {}", generated_dir.display()))?;
 
     tonic_prost_build::configure()
+        .skip_debug([
+            ".wasmcloud.runtime.v2.WorkloadIdentity",
+            ".wasmcloud.runtime.v2.WorkloadIdentityRenewRequest",
+        ])
         .out_dir(&generated_dir)
         .compile_well_known_types(true)
         .file_descriptor_set_path(&descriptor_file)
