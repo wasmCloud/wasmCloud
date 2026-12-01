@@ -469,6 +469,11 @@ pub trait Router: Send + Sync + 'static {
     /// the trusted control plane. Namespace and application-name metadata
     /// are available for auditing through [`SecretUse`], not authorization.
     ///
+    /// For owner-based policy, resolve the verified owner through the control
+    /// plane at workload start and bind its grants to this instance ID.
+    /// Remove the binding in [`Self::on_workload_unbind`] before the ID can
+    /// be reused. A subsequent workload with the same ID needs a fresh grant.
+    ///
     /// Asked only after [`Self::allow_outgoing_request`] accepted the request.
     /// The host does the substituting and refuses a placeholder sent anywhere
     /// its secret is not for. An error refuses the request. A request that had

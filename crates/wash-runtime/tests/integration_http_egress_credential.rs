@@ -87,7 +87,7 @@ const PLACEHOLDER: &str = "wash_ph_9fKq2Lm7Xv4Rt8Zb3Nd6Wc1Y";
 /// Gives the authorized workload its `api.example.com` token by placeholder.
 struct CredentialingRouter {
     inner: DynamicRouter,
-    workload_id: String,
+    granted_id: Mutex<Option<String>>,
     callers: Arc<Mutex<Vec<Option<String>>>>,
 }
 
@@ -104,6 +104,10 @@ impl Router for CredentialingRouter {
     }
 
     async fn on_workload_unbind(&self, workload_id: &str) -> anyhow::Result<()> {
+        self.granted_id
+            .lock()
+            .unwrap()
+            .take_if(|id| id == workload_id);
         self.inner.on_workload_unbind(workload_id).await
     }
 
@@ -137,7 +141,7 @@ impl Router for CredentialingRouter {
             .lock()
             .unwrap()
             .push(component_id.map(str::to_string));
-        if workload_id != self.workload_id {
+        if self.granted_id.lock().unwrap().as_deref() != Some(workload_id) {
             return Ok(Arc::from([]));
         }
         let secret = EgressSecret::new(PLACEHOLDER, Arc::new(Fixed), SecretForm::Bearer)?
@@ -240,7 +244,7 @@ async fn a_guest_placeholder_leaves_as_the_host_secret() -> Result<()> {
     let workload_id = authorized.workload_id.clone();
     let router = CredentialingRouter {
         inner: DynamicRouter::default(),
-        workload_id: workload_id.clone(),
+        granted_id: Mutex::new(Some(workload_id.clone())),
         callers: Arc::clone(&callers),
     };
     let ingress = Ingress::builder(router, "127.0.0.1:0".parse()?)
@@ -283,9 +287,12 @@ async fn a_guest_placeholder_leaves_as_the_host_secret() -> Result<()> {
             .all(|c| c.as_deref().is_some_and(|id| !id.is_empty())),
         "{callers:?}"
     );
-    host.workload_stop(WorkloadStopRequest { workload_id })
-        .await?;
+    host.workload_stop(WorkloadStopRequest {
+        workload_id: workload_id.clone(),
+    })
+    .await?;
     let mut impostor = workload();
+    impostor.workload_id = workload_id;
     impostor.workload.name = "impostor".to_string();
     impostor.workload.annotations.insert(
         "app.kubernetes.io/name".to_string(),
@@ -295,7 +302,7 @@ async fn a_guest_placeholder_leaves_as_the_host_secret() -> Result<()> {
     let (status, body) = get(addr, "/token").await?;
     assert_eq!(
         status, 403,
-        "a claimed application name grants no secret: {body}"
+        "reusing the stopped workload ID grants no secret: {body}"
     );
     assert_eq!(outgoing.sent.lock().unwrap().len(), 1);
     Ok(())
