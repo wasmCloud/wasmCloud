@@ -126,8 +126,10 @@ impl Substituted {
         let contains_secret =
             |bytes: &[u8]| self.sent.iter().any(|(sent, _)| contains(bytes, sent));
         let exposes_secret = |bytes: &[u8]| {
+            let mut candidates = 0;
             any_spelling(bytes, |spelling| {
-                contains_secret(spelling) || contains_basic_credential(spelling, contains_secret)
+                contains_secret(spelling)
+                    || contains_basic_credential(spelling, &mut candidates, contains_secret)
             })
         };
         for (name, value) in headers.iter_mut() {
@@ -619,36 +621,67 @@ fn decode_basic_payload(encoded: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     LENIENT_BASE64.decode(encoded).ok().map(Zeroizing::new)
 }
 
+/// Maximum Basic candidates across all decoded spellings of one metadata value.
+const MAX_BASIC_CANDIDATES: usize = 8;
+/// Maximum encoded bytes in a response Basic credential, including its user part.
+const MAX_BASIC_PAYLOAD: usize = 4 * 1024;
+
 /// Response metadata can put a Basic credential inside a larger header value.
-fn contains_basic_credential(value: &[u8], contains_secret: impl Fn(&[u8]) -> bool) -> bool {
-    value.windows(6).enumerate().any(|(offset, prefix)| {
+fn contains_basic_credential(
+    value: &[u8],
+    candidates: &mut usize,
+    contains_secret: impl Fn(&[u8]) -> bool,
+) -> bool {
+    let mut run_end = 0;
+    for (offset, prefix) in value.windows(6).enumerate() {
         let [scheme @ .., separator] = prefix else {
-            return false;
+            continue;
         };
         // Accept `+` as a separator too so form-encoded `Basic+<base64>`
         // still decodes when `<base64>` itself contains `+`.
         if !scheme.eq_ignore_ascii_case(b"basic")
             || (!separator.is_ascii_whitespace() && *separator != b'+')
         {
-            return false;
+            continue;
         }
-        let Some(payload) = value.get(offset + prefix.len()..) else {
-            return false;
-        };
-        let payload = payload.trim_ascii_start();
-        let end = payload
-            .iter()
-            .position(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'+' | b'/' | b'='))
-            .unwrap_or(payload.len());
-        payload
-            .get(..end)
-            .and_then(decode_basic_payload)
+        // Skipping candidates or truncating payloads could hide a secret past
+        // the cap, for example after a long user part in `user:secret`.
+        // Reporting exposure instead drops the entire header safely.
+        if *candidates == MAX_BASIC_CANDIDATES {
+            return true;
+        }
+        *candidates += 1;
+
+        let payload = value[offset + prefix.len()..].trim_ascii_start();
+        let start = value.len() - payload.len();
+        // Candidate starts advance monotonically. Cache each maximal base64
+        // run's end so overlapping `basic+` candidates never rescan its suffix.
+        // Whitespace skipped above cannot contain another candidate. Reading
+        // one byte past the payload cap is enough to fail closed on long runs.
+        if start >= run_end {
+            run_end = start
+                + payload
+                    .iter()
+                    .take(MAX_BASIC_PAYLOAD + 1)
+                    .take_while(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+                    })
+                    .count();
+        }
+        if run_end - start > MAX_BASIC_PAYLOAD {
+            return true;
+        }
+        if decode_basic_payload(&value[start..run_end])
             .is_some_and(|decoded| contains_secret(&decoded))
-    })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    !needle.is_empty() && memchr::memmem::find(haystack, needle).is_some()
 }
 
 fn replace(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
@@ -667,4 +700,51 @@ fn replace(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(rest);
     out
+}
+
+#[cfg(test)]
+mod basic_scan_tests {
+    use std::cell::Cell;
+
+    use super::{MAX_BASIC_CANDIDATES, MAX_BASIC_PAYLOAD, contains_basic_credential};
+
+    #[test]
+    fn basic_decoding_obeys_candidate_and_payload_budgets() {
+        let calls = Cell::new(0);
+        let contains_secret = |_: &[u8]| {
+            calls.set(calls.get() + 1);
+            false
+        };
+        let mut candidates = 0;
+        let allowed = "Basic YTpi;".repeat(MAX_BASIC_CANDIDATES);
+        assert!(!contains_basic_credential(
+            allowed.as_bytes(),
+            &mut candidates,
+            contains_secret,
+        ));
+        assert_eq!(calls.get(), MAX_BASIC_CANDIDATES);
+        // The budget is shared with subsequent decoded spellings.
+        assert!(contains_basic_credential(
+            b"Basic YTpi",
+            &mut candidates,
+            contains_secret,
+        ));
+        assert_eq!(calls.get(), MAX_BASIC_CANDIDATES);
+
+        let mut candidates = 0;
+        let allowed = format!("Basic {}", "A".repeat(MAX_BASIC_PAYLOAD));
+        assert!(!contains_basic_credential(
+            allowed.as_bytes(),
+            &mut candidates,
+            contains_secret,
+        ));
+        let before = calls.get();
+        let oversized = format!("{allowed}AAAA");
+        assert!(contains_basic_credential(
+            oversized.as_bytes(),
+            &mut candidates,
+            contains_secret,
+        ));
+        assert_eq!(calls.get(), before);
+    }
 }
