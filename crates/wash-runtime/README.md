@@ -27,6 +27,17 @@ A timed-out bind loses access to its secrets, and the workload ID cannot bind
 again until the unfinished hook and its cleanup return. Bind rejections with
 secrets withhold guest error details.
 
+## Outgoing HTTP secrets
+
+`EgressSecret` substitutes host-held secrets for guest placeholders only on authorized destinations and routes.
+By default, and with `any_route()` or `SecretRoute::new(None, ...)`, methods are limited to
+`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`, compared with exact case.
+To migrate an extension method, use `for_routes` and name it explicitly,
+for example `SecretRoute::new(Some(Method::from_bytes(b"PROPFIND")?), "/dav")` with `hyper::Method`.
+Only an operator can grant this permission, and the request must match both the method and path prefix.
+`TRACE`, `CONNECT`, `TRACK` and `DEBUG` are always refused, regardless of case.
+Requests without a placeholder are unaffected by these method restrictions.
+
 ## Usage
 
 ### HTTP ingress TLS
