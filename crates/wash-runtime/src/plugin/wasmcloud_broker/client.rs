@@ -36,7 +36,7 @@ use crate::engine::ctx::SharedCtx;
 use crate::host::dpop::{DPOP, wants_nonce};
 use crate::host::egress_credential::{
     CarriesSecret, EgressCaller, EgressCredentialSource, OVERRIDE_HEADERS, PLACEHOLDER_MARKER,
-    SecretRoute, Substituted, is_ambiguous,
+    SecretRoute, Substituted, can_carry_secret, has_method_override_param, is_ambiguous,
 };
 use crate::host::http::{BrokeredRequest, HostHandler, RequestIoFuture, SendFuture};
 use crate::host::token_exchange::{TokenExchange, TokenType};
@@ -114,8 +114,7 @@ impl ClientBinding {
     /// Check `request` against the binding and rewrite its destination to the
     /// one form the credential and any proof are bound to.
     fn authorize<B>(&self, request: &mut http::Request<B>) -> Result<(), DeniedReason> {
-        let method = request.method().as_str();
-        if method.eq_ignore_ascii_case("TRACE") || method.eq_ignore_ascii_case("CONNECT") {
+        if !can_carry_secret(request.method()) {
             return Err(DeniedReason::OperationNotAllowed);
         }
         let uri = request.uri();
@@ -138,11 +137,7 @@ impl ClientBinding {
         {
             return Err(DeniedReason::OperationNotAllowed);
         }
-        let overrides_method = uri.query().is_some_and(|q| {
-            url::form_urlencoded::parse(q.as_bytes())
-                .any(|(k, _)| k.eq_ignore_ascii_case("_method"))
-        });
-        if overrides_method {
+        if has_method_override_param(uri) {
             return Err(DeniedReason::ReservedHeader);
         }
         for (name, value) in request.headers() {
@@ -902,12 +897,15 @@ mod tests {
                 "{uri}"
             );
         }
-        assert_eq!(
-            named(b.authorize(&mut request(
-                "https://api.example.com/v1/repos?_method=DELETE"
-            ))),
-            Err("reserved-header")
-        );
+        for uri in [
+            "https://api.example.com/v1/repos?_method=DELETE",
+            "https://api.example.com/v1/repos?page=1;%5Fmethod=DELETE",
+        ] {
+            assert_eq!(
+                named(b.authorize(&mut request(uri))),
+                Err("reserved-header")
+            );
+        }
         for name in [
             "x-http-method-override",
             "x-original-url",
