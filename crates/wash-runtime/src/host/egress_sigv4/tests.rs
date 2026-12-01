@@ -211,6 +211,12 @@ fn only_s3_family_services_are_signed_and_one_must_be_named() {
             .for_services(["sqs"])
             .is_err()
     );
+    assert!(
+        SigV4Secret::new(PLACEHOLDER, credentials(None))
+            .unwrap()
+            .for_services(["s3express"])
+            .is_err()
+    );
     for service in S3_SERVICES {
         assert!(
             SigV4Secret::new(PLACEHOLDER, credentials(None))

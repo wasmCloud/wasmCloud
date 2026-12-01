@@ -19,6 +19,7 @@ use std::time::{Instant, SystemTime};
 use hmac::{Hmac, Mac as _};
 use http::{HeaderName, HeaderValue};
 use sha2::{Digest as _, Sha256};
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::host::egress_credential::{
@@ -32,10 +33,10 @@ const SECURITY_TOKEN: HeaderName = HeaderName::from_static("x-amz-security-token
 const DECODED_LENGTH: HeaderName = HeaderName::from_static("x-amz-decoded-content-length");
 
 /// Services that send `x-amz-content-sha256` and sign the path as sent.
-pub const S3_SERVICES: [&str; 4] = ["s3", "s3express", OBJECT_LAMBDA, "s3-outposts"];
+/// S3 Express session management would return fresh AWS credentials to the guest.
+pub const S3_SERVICES: [&str; 3] = ["s3", OBJECT_LAMBDA, "s3-outposts"];
 
-/// The S3 service whose responses come from the user's own Lambda, not from
-/// S3 echoing the request, so their bodies are left alone.
+/// Successful Object Lambda responses can contain transformed user data.
 const OBJECT_LAMBDA: &str = "s3-object-lambda";
 
 /// Credentials the host signs with.
@@ -76,14 +77,25 @@ pub struct LeasedAwsCredentials {
 struct AwsLease {
     credentials: Option<(Arc<AwsCredentials>, Instant)>,
     closed: bool,
+    source_revocation: Option<CancellationToken>,
 }
 
 impl LeasedAwsCredentials {
     /// A no-op once closed.
     pub fn renew(&self, credentials: AwsCredentials, valid_for: std::time::Duration) {
+        self.renew_from(credentials, valid_for, None);
+    }
+
+    pub(super) fn renew_from(
+        &self,
+        credentials: AwsCredentials,
+        valid_for: std::time::Duration,
+        source_revocation: Option<CancellationToken>,
+    ) {
         let until = Instant::now() + valid_for;
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         if !held.closed {
+            held.source_revocation = source_revocation;
             held.credentials = Some((Arc::new(credentials), until));
         }
     }
@@ -110,7 +122,11 @@ impl AwsCredentialSource for LeasedAwsCredentials {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         match &held.credentials {
             Some((credentials, until))
-                if Instant::now() < *until
+                if !held
+                    .source_revocation
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+                    && Instant::now() < *until
                     && credentials
                         .expires_at
                         .is_none_or(|at| at > SystemTime::now()) =>
@@ -299,7 +315,7 @@ pub(crate) fn substitute_and_sign<B>(
             done.note_signed(&signed.placeholder, sent);
         }
         if signed.service == OBJECT_LAMBDA {
-            done.keep_body();
+            done.keep_success_body();
         }
     }
     Ok(done)

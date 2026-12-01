@@ -36,8 +36,8 @@ pub(crate) struct Substituted {
     sent: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
     /// Values a re-signed request carried, which a response body may echo.
     signed: Vec<(Zeroizing<Vec<u8>>, Vec<u8>)>,
-    /// Set when the response body is not the server's echo of the request.
-    keep_body: bool,
+    /// Successful Object Lambda responses may carry transformed object bytes.
+    keep_success_body: bool,
 }
 
 impl std::fmt::Debug for Substituted {
@@ -77,14 +77,14 @@ impl Substituted {
         &self.signed
     }
 
-    /// Leave the response body as the server sent it.
-    pub(crate) fn keep_body(&mut self) {
-        self.keep_body = true;
+    /// Preserve successful responses for this signer.
+    pub(crate) fn keep_success_body(&mut self) {
+        self.keep_success_body = true;
     }
 
     /// Whether the response body is scrubbed of [`Self::signed`].
-    pub(crate) fn scrubs_body(&self) -> bool {
-        !self.signed.is_empty() && !self.keep_body
+    pub(crate) fn scrubs_body(&self, status: http::StatusCode) -> bool {
+        !self.signed.is_empty() && (!self.keep_success_body || !status.is_success())
     }
 
     fn note(&mut self, secret: &EgressSecret, sent: &[u8], placeholder: &[u8]) {
