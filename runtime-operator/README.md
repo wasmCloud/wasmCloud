@@ -232,13 +232,14 @@ If that write fails, deletion retries with the finalizer intact.
 A separate controller replays stops for the original Workload UIDs when the host
 becomes available, removing each record only after a successful stop RPC.
 These records survive operator restarts, Host removal, and tenant namespace deletion.
-A record is discarded when its host's Pod was removed, or when its Host is gone
-and the record is more than 24 hours old (counted from when the record was
-written, not from when the Host went away). Removed Pods are remembered only in
-the operator's memory, so after an operator restart such records wait out the
-24 hours instead.
-Records for a Host that remains registered but never becomes available stay
-until an administrator removes them.
+Missing Hosts and terminating Pods do not prove that the host process stopped.
+Unconfirmed records remain until a stop is acknowledged or an administrator removes them.
+Missing hosts are probed every five minutes; retired hosts can acknowledge stops
+without being registered for new placement.
+Eviction records also gate a later start of the same Workload UID on the same host,
+so an old stop completes before that ID is reused.
+Start and replay decisions read records uncached and share a lock.
+A confirmed stop wakes the waiting placement.
 Suppression alone never authorizes that shortcut for a Ready Host. A cancelled
 reconcile or a failed Host lookup does not count as a failed stop.
 

@@ -4,9 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"maps"
 	"time"
 
+	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
 	runtimev2 "go.wasmcloud.dev/runtime-operator/v2/pkg/rpc/wasmcloud/runtime/v2"
 	corev1 "k8s.io/api/core/v1"
@@ -31,12 +31,8 @@ const (
 	// replayWaitPrefix marks stop replays among a host's cleanup waiters, so
 	// a released cleanup slot wakes them through the replay controller.
 	replayWaitPrefix = "replay/"
-	// pendingStopRetention bounds how long a record waits for a host whose
-	// Host is gone to register again. Hosts take a new ID when their process
-	// restarts, so an ID that stays away this long is not coming back.
-	pendingStopRetention = 24 * time.Hour
-	// pendingStopGoneHostInterval paces checks on records whose Host is gone.
-	// A Host registering again wakes its records at once.
+	// pendingStopGoneHostInterval paces stop probes for missing hosts. They
+	// may reconnect without being allowed to register a Host object again.
 	pendingStopGoneHostInterval = 5 * time.Minute
 )
 
@@ -50,10 +46,6 @@ func (r *WorkloadReconciler) recordPendingStop(ctx context.Context, workload *ru
 	if r.OperatorNamespace == "" {
 		return fmt.Errorf("cannot record a pending stop without an operator namespace")
 	}
-	if r.RetiredHosts.contains(workload.Status.HostID) {
-		// The host's Pod was removed, so its process and workloads are gone.
-		return nil
-	}
 	record := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: pendingStopName(workload.Status.HostID, string(workload.UID)), Namespace: r.OperatorNamespace,
@@ -62,7 +54,7 @@ func (r *WorkloadReconciler) recordPendingStop(ctx context.Context, workload *ru
 		Immutable: new(true),
 		Data: map[string]string{
 			"hostID": workload.Status.HostID, "workloadID": string(workload.UID),
-			// Where to find the Workload if it is placed on the host again.
+			// Where to wake a placement waiting for this stop.
 			"namespace": workload.Namespace, "name": workload.Name,
 		},
 	}
@@ -72,15 +64,11 @@ func (r *WorkloadReconciler) recordPendingStop(ctx context.Context, workload *ru
 	}
 	// A retry after the record was persisted must also work before the cache
 	// sees it. Refuse a conflicting record rather than lose the stop intent.
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
 	existing := &corev1.ConfigMap{}
-	if err := reader.Get(ctx, client.ObjectKeyFromObject(record), existing); err != nil {
+	if err := r.pendingStopReader().Get(ctx, client.ObjectKeyFromObject(record), existing); err != nil {
 		return err
 	}
-	if existing.Labels[pendingStopLabel] != pendingStopValue || !maps.Equal(existing.Data, record.Data) || !existing.DeletionTimestamp.IsZero() {
+	if !pendingStopMatches(existing, workload) || !existing.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("pending stop record %s conflicts with workload cleanup", record.Name)
 	}
 	return nil
@@ -92,47 +80,32 @@ func pendingStopName(hostID, workloadID string) string {
 	return fmt.Sprintf("workload-stop-%x", id[:20])
 }
 
-// clearPendingStop drops the record for workload's stop on its current host
-// before a start is sent there under the same ID: replaying that stop later
-// would stop the new instance. The caller holds the record's stopLocks entry.
-// The read is uncached, so a record written just before is not missed.
-func (r *WorkloadReconciler) clearPendingStop(ctx context.Context, workload *runtimev1alpha1.Workload) error {
-	if r.OperatorNamespace == "" {
-		return nil
+// pendingStopReader bypasses informer lag for decisions that coordinate a
+// start with the durable completion of an old stop.
+func (r *WorkloadReconciler) pendingStopReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
 	}
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
-	record := &corev1.ConfigMap{}
-	key := client.ObjectKey{Namespace: r.OperatorNamespace, Name: pendingStopName(workload.Status.HostID, string(workload.UID))}
-	if err := reader.Get(ctx, key, record); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if record.Data["hostID"] != workload.Status.HostID || record.Data["workloadID"] != string(workload.UID) {
-		return nil
-	}
-	return r.deletePendingStop(ctx, record)
+	return r.Client
 }
 
-// replacedOnHost reports whether record's workload has been placed on its
-// host again since the record was written, read uncached so a start sent
-// just before cannot be missed.
-func (r *WorkloadReconciler) replacedOnHost(ctx context.Context, record *corev1.ConfigMap) (bool, error) {
-	if record.Data["namespace"] == "" || record.Data["name"] == "" {
-		return false, nil
+func pendingStopMatches(record *corev1.ConfigMap, workload *runtimev1alpha1.Workload) bool {
+	return record.Labels[pendingStopLabel] == pendingStopValue &&
+		record.Data["hostID"] == workload.Status.HostID && record.Data["workloadID"] == string(workload.UID)
+}
+
+// waitForPendingStop gates reuse of a workload ID on this host until the old
+// stop is confirmed. The caller holds the record's stopLocks entry.
+func (r *WorkloadReconciler) waitForPendingStop(ctx context.Context, workload *runtimev1alpha1.Workload) error {
+	record := &corev1.ConfigMap{}
+	key := client.ObjectKey{Namespace: r.OperatorNamespace, Name: pendingStopName(workload.Status.HostID, string(workload.UID))}
+	if err := r.pendingStopReader().Get(ctx, key, record); err != nil {
+		return client.IgnoreNotFound(err)
 	}
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
+	if !pendingStopMatches(record, workload) {
+		return fmt.Errorf("pending stop record %s conflicts with workload placement", record.Name)
 	}
-	workload := &runtimev1alpha1.Workload{}
-	key := client.ObjectKey{Namespace: record.Data["namespace"], Name: record.Data["name"]}
-	if err := reader.Get(ctx, key, workload); err != nil {
-		return false, client.IgnoreNotFound(err)
-	}
-	return string(workload.UID) == record.Data["workloadID"] && workload.DeletionTimestamp.IsZero() &&
-		workload.Status.HostID == record.Data["hostID"], nil
+	return condition.ErrStatusUnknown(fmt.Errorf("waiting for the pending stop on host %s before starting again", workload.Status.HostID))
 }
 
 func pendingStopIndexValue(obj client.Object) []string {
@@ -148,8 +121,16 @@ func (r *WorkloadReconciler) replayStop(ctx context.Context, req reconcile.Reque
 		return reconcile.Result{}, nil
 	}
 	key := replayWaitPrefix + req.String()
+	// A start and a replay of this record cannot overlap. Read uncached
+	// under the lock: a deleted record must never stop a newly started UID.
+	releaseLock, ok := r.stopLocks.acquire(req.Name, 1)
+	if !ok {
+		r.busyWaits.done(key)
+		return reconcile.Result{RequeueAfter: jittered(busyRetry)}, nil
+	}
+	defer releaseLock()
 	record := &corev1.ConfigMap{}
-	if err := r.Get(ctx, req.NamespacedName, record); err != nil {
+	if err := r.pendingStopReader().Get(ctx, req.NamespacedName, record); err != nil {
 		r.busyWaits.done(key)
 		return reconcile.Result{}, client.IgnoreNotFound(err)
 	}
@@ -162,26 +143,14 @@ func (r *WorkloadReconciler) replayStop(ctx context.Context, req reconcile.Reque
 	if err != nil {
 		return reconcile.Result{}, err
 	}
-	if host == nil {
-		r.busyWaits.done(key)
-		// A Host deleted during a partition registers again under the same ID
-		// when the host reconnects. One whose Pod was removed, or that stayed
-		// away past the retention, has no process left to stop the workload.
-		var age time.Duration
-		if !record.CreationTimestamp.IsZero() {
-			age = time.Since(record.CreationTimestamp.Time)
-		}
-		if r.RetiredHosts.contains(hostID) || age >= pendingStopRetention {
-			ctrl.LoggerFrom(ctx).Info("discarding pending stop for a host that is gone",
-				"hostID", hostID, "workloadID", record.Data["workloadID"])
-			return reconcile.Result{}, r.deletePendingStop(ctx, record)
-		}
-		return reconcile.Result{RequeueAfter: min(pendingStopRetention-age, pendingStopGoneHostInterval)}, nil
-	}
-	if hostUnavailable(host) {
+	if host != nil && hostUnavailable(host) && host.DeletionTimestamp.IsZero() && !r.RetiredHosts.contains(hostID) {
 		r.busyWaits.done(key)
 		return reconcile.Result{RequeueAfter: workloadReconcileInterval}, nil
 	}
+	// Neither a missing Host nor retirement proves that its process ended.
+	// Probe retired hosts too: their returning heartbeats cannot register
+	// them for placement, but they can still acknowledge pending stops.
+
 	// A host that did not answer a stop, from a deletion or a replay, is left
 	// alone until its stall ends, so replays do not hold the cleanup slots
 	// deletions need while each spends a stop timeout.
@@ -202,19 +171,6 @@ func (r *WorkloadReconciler) replayStop(ctx context.Context, req reconcile.Reque
 		release()
 		r.wakeWaiter(pool, true)
 	}()
-	// Placement clears this record before starting the same workload on this
-	// host again. The lock keeps that start and this stop from overlapping.
-	releaseLock, ok := r.stopLocks.acquire(record.Name, 1)
-	if !ok {
-		return reconcile.Result{RequeueAfter: jittered(busyRetry)}, nil
-	}
-	defer releaseLock()
-	if replaced, err := r.replacedOnHost(ctx, record); err != nil || replaced {
-		if err != nil {
-			return reconcile.Result{}, err
-		}
-		return reconcile.Result{}, r.deletePendingStop(ctx, record)
-	}
 	stopCtx, cancel := context.WithTimeout(ctx, workloadEvictionStopTimeout)
 	defer cancel()
 	resp, err := NewWashHostClient(r.Bus, hostID).Stop(stopCtx, &runtimev2.WorkloadStopRequest{WorkloadId: record.Data["workloadID"]})
@@ -224,6 +180,15 @@ func (r *WorkloadReconciler) replayStop(ctx context.Context, req reconcile.Reque
 		r.cleanupStalls.failed(hostID)
 	}
 	if err != nil {
+		if hostUnavailable(host) {
+			interval := workloadReconcileInterval
+			if host == nil {
+				interval = pendingStopGoneHostInterval
+			}
+			ctrl.LoggerFrom(ctx).V(1).Info("pending stop is unconfirmed; retaining its record",
+				"hostID", hostID, "workloadID", record.Data["workloadID"], "error", err)
+			return reconcile.Result{RequeueAfter: interval}, nil
+		}
 		return reconcile.Result{}, err
 	}
 	// A crash before this delete safely repeats the stop for the same UID.
@@ -232,7 +197,16 @@ func (r *WorkloadReconciler) replayStop(ctx context.Context, req reconcile.Reque
 
 func (r *WorkloadReconciler) deletePendingStop(ctx context.Context, record *corev1.ConfigMap) error {
 	err := r.Delete(ctx, record, client.Preconditions{UID: &record.UID, ResourceVersion: &record.ResourceVersion})
-	return client.IgnoreNotFound(err)
+	if err := client.IgnoreNotFound(err); err != nil {
+		return err
+	}
+	// A placement waiting to reuse this host/UID can now try its start. A
+	// dropped wake falls back to the Workload's periodic reconciliation.
+	if name, namespace := record.Data["name"], record.Data["namespace"]; name != "" && namespace != "" {
+		req := reconcile.Request{NamespacedName: client.ObjectKey{Name: name, Namespace: namespace}}
+		r.sendWake(r.startWakeChannel(), req, &runtimev1alpha1.Workload{})
+	}
+	return nil
 }
 
 // hostAvailabilityChanged passes the Host events that can make its pending

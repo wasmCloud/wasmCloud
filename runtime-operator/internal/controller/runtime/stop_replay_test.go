@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"testing"
-	"time"
 
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
@@ -20,6 +19,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
+
+// legacyPendingStopRecord omits the optional Workload name and namespace
+// metadata, as records written before placement wake-ups did.
+func legacyPendingStopRecord(w *runtimev1alpha1.Workload) *corev1.ConfigMap {
+	return pendingStopRecord(pendingStopName(w.Status.HostID, string(w.UID)), w.Status.HostID, string(w.UID))
+}
 
 func pendingStopRecords(t *testing.T, r *WorkloadReconciler) []corev1.ConfigMap {
 	t.Helper()
@@ -65,9 +70,11 @@ func TestDeletionRecordsUnconfirmedStopsAndReplaysAfterRestart(t *testing.T) {
 			// A new reconciler has no in-memory knowledge of the deletion.
 			replayBus := &mockBus{err: errors.New("still partitioned")}
 			r = &WorkloadReconciler{Client: c, Bus: replayBus, OperatorNamespace: testNamespace}
-			if result, err := r.replayStop(t.Context(), replayReq); err != nil || result.RequeueAfter == 0 || len(replayBus.requests) != 0 {
+			if result, err := r.replayStop(t.Context(), replayReq); err != nil || result.RequeueAfter != pendingStopGoneHostInterval || len(replayBus.requests) != 1 {
 				t.Fatalf("missing host replay: result=%+v err=%v", result, err)
 			}
+			// Advance to the next missing-host retry, after its shared backoff.
+			r.cleanupStalls.answered(w.Status.HostID)
 			host := &runtimev1alpha1.Host{ObjectMeta: metav1.ObjectMeta{Name: "returned", Namespace: testNamespace}, HostID: w.Status.HostID}
 			host.Status.SetConditions(condition.ReadyCondition(condition.TypeReady))
 			if err := c.Create(t.Context(), host); err != nil {
@@ -80,7 +87,6 @@ func TestDeletionRecordsUnconfirmedStopsAndReplaysAfterRestart(t *testing.T) {
 			if _, err := r.replayStop(t.Context(), replayReq); err == nil || len(pendingStopRecords(t, r)) != 1 {
 				t.Fatal("failed replay lost its record")
 			}
-			// The unanswered stop stalled the host (TestReplayWaitsOutAStalledHost).
 			r.cleanupStalls.answered(w.Status.HostID)
 			replayBus.err = nil
 			for _, state := range []runtimev2.WorkloadState{
@@ -193,48 +199,6 @@ func TestDeletionRetainsResponsibilityWhenHostRejectsStop(t *testing.T) {
 	}
 }
 
-func TestPendingStopForGoneHostIsBounded(t *testing.T) {
-	record := func(name string, created time.Time) *corev1.ConfigMap {
-		record := pendingStopRecord(name, name, "uid")
-		record.CreationTimestamp = metav1.NewTime(created)
-		return record
-	}
-	recent, stale, retired := record("recent", time.Now()), record("stale", time.Now().Add(-pendingStopRetention)), record("retired", time.Now())
-	retiredHosts := &RetiredHosts{}
-	retiredHosts.retire(&runtimev1alpha1.Host{HostID: "retired"}, time.Time{})
-	bus := &mockBus{}
-	r := &WorkloadReconciler{Client: newWorkloadClient(t, recent, stale, retired), Bus: bus,
-		OperatorNamespace: testNamespace, RetiredHosts: retiredHosts}
-	for _, tc := range []struct {
-		record *corev1.ConfigMap
-		kept   bool
-	}{{recent, true}, {stale, false}, {retired, false}} {
-		result, err := r.replayStop(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tc.record)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = r.Get(t.Context(), client.ObjectKeyFromObject(tc.record), &corev1.ConfigMap{})
-		if kept := err == nil; kept != tc.kept {
-			t.Errorf("%s: kept=%v (%v), want %v", tc.record.Name, kept, err, tc.kept)
-		}
-		if tc.kept && (result.RequeueAfter == 0 || result.RequeueAfter > pendingStopGoneHostInterval) {
-			t.Errorf("%s: requeue %v", tc.record.Name, result.RequeueAfter)
-		}
-	}
-	if len(bus.requests) != 0 {
-		t.Fatal("sent a stop to a host that is gone")
-	}
-	// No stop is kept pending for a host whose Pod was removed.
-	w := placedWorkload()
-	w.Status.HostID = "retired"
-	if err := r.recordPendingStop(t.Context(), w); err != nil {
-		t.Fatal(err)
-	}
-	if len(pendingStopRecords(t, r)) != 1 {
-		t.Fatal("recorded a stop for a retired host")
-	}
-}
-
 // replayFixture is an available host and a pending stop for it.
 func replayFixture() (*runtimev1alpha1.Host, *corev1.ConfigMap) {
 	host := &runtimev1alpha1.Host{ObjectMeta: metav1.ObjectMeta{Name: "replay-host", Namespace: testNamespace}, HostID: testHeartbeatHostID}
@@ -305,13 +269,13 @@ func TestStopReplayWatchFollowsAvailability(t *testing.T) {
 	}
 }
 
-func TestPendingStopIsNotReplayedOverARestart(t *testing.T) {
-	host := &runtimev1alpha1.Host{ObjectMeta: metav1.ObjectMeta{Name: "replay-host", Namespace: testNamespace}, HostID: testHeartbeatHostID}
+func TestStopReplayWaitsForConcurrentStart(t *testing.T) {
+	host := &runtimev1alpha1.Host{ObjectMeta: metav1.ObjectMeta{Name: "serial-stop-host", Namespace: testNamespace}, HostID: testHeartbeatHostID}
 	host.Status.SetConditions(condition.ReadyCondition(condition.TypeReady))
 	w := placedWorkload()
 	w.Namespace = testTenant
 	c := newWorkloadClient(t, host, w)
-	bus := &mockBus{}
+	bus := &mockBus{reply: stopReplayReply(t, string(w.UID), runtimev2.WorkloadState_WORKLOAD_STATE_STOPPING)}
 	r := &WorkloadReconciler{Client: c, Bus: bus, OperatorNamespace: testNamespace}
 	if err := r.recordPendingStop(t.Context(), w); err != nil {
 		t.Fatal(err)
@@ -322,27 +286,22 @@ func TestPendingStopIsNotReplayedOverARestart(t *testing.T) {
 	}
 	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&records[0])}
 
-	// A start of the same workload on the host holds off the replay.
 	release, _ := r.stopLocks.acquire(records[0].Name, 1)
 	if result, err := r.replayStop(t.Context(), req); err != nil || result.RequeueAfter == 0 || len(bus.requests) != 0 {
 		t.Fatalf("replay overlapped a start: %+v %v", result, err)
 	}
 	release()
 
-	// The workload is placed on the host again: its old stop is discarded.
+	// An assigned HostID alone does not establish that a new start ran.
+	// Placement must still wait for this pending stop to be confirmed.
+	if err := r.waitForPendingStop(t.Context(), w); !condition.IsStatusUnknown(err) {
+		t.Fatalf("placement bypassed its pending stop: %v", err)
+	}
 	if _, err := r.replayStop(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
-	if len(bus.requests) != 0 || len(pendingStopRecords(t, r)) != 0 {
-		t.Fatalf("stopped a re-placed workload: %d stops, %d records", len(bus.requests), len(pendingStopRecords(t, r)))
-	}
-
-	// Placement clears a record left for the host it is about to start on.
-	if err := r.recordPendingStop(t.Context(), w); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.clearPendingStop(t.Context(), w); err != nil || len(pendingStopRecords(t, r)) != 0 {
-		t.Fatalf("start left the pending stop: %v", err)
+	if len(bus.requests) != 1 || len(pendingStopRecords(t, r)) != 0 {
+		t.Fatal("pending stop was not confirmed")
 	}
 }
 

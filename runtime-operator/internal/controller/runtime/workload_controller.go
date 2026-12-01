@@ -96,8 +96,9 @@ type WorkloadReconciler struct {
 	// EvictionLimiter paces stopping workloads placed outside the
 	// Environment they may run in. Nil stops them all as they are found.
 	EvictionLimiter *rate.Limiter
-	// RetiredHosts names hosts whose Pod was removed. Their processes are
-	// gone, so no stop is kept pending for them.
+	// RetiredHosts identifies hosts whose Pods are terminating. Their stop
+	// records remain replayable even when their heartbeats cannot register
+	// them for placement again.
 	RetiredHosts *RetiredHosts
 	// stalledHosts, pinnedWaits and startWaits are this process's memory only.
 	// A restart or a new leader starts them empty: each stalled host gets one
@@ -706,15 +707,15 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 			return condition.ErrStatusUnknown(fmt.Errorf("workload changed before start; retrying"))
 		}
 	}
-	// A stop left pending for this workload on this host, as by an eviction
-	// that gave up, must not be replayed after the start below.
+	// Reusing this host/UID must wait for its old stop to be confirmed.
+	// Serialization also keeps a delayed replay from overlapping the start.
 	releaseStopLock, ok := r.stopLocks.acquire(pendingStopName(workload.Status.HostID, string(workload.UID)), 1)
 	if !ok {
 		condition.ForceRequeue(ctx)
 		return condition.ErrStatusUnknown(fmt.Errorf("a pending stop for this workload is being replayed on host %s; retrying", workload.Status.HostID))
 	}
 	defer releaseStopLock()
-	if err := r.clearPendingStop(ctx, workload); err != nil {
+	if err := r.waitForPendingStop(ctx, workload); err != nil {
 		return err
 	}
 	spec, err := r.materializeWorkload(ctx, workload)
