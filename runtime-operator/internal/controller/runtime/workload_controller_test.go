@@ -721,6 +721,10 @@ func TestEvictionGivesUpOnlyOnFailedHost(t *testing.T) {
 			t.Errorf("%s: second dropped = %v, stop sent %q; want dropped = %v without asking",
 				tc.name, dropped, bus.gotSubject, tc.wantDropped)
 		}
+		// Each dropped workload's stop stays pending in case the host recovers.
+		if records, want := pendingStopRecords(t, r), map[bool]int{true: 2}[tc.wantDropped]; len(records) != want {
+			t.Errorf("%s: %d pending stops recorded, want %d", tc.name, len(records), want)
+		}
 	}
 }
 

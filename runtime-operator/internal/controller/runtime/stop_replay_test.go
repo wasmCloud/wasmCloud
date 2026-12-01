@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
@@ -16,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -186,5 +188,110 @@ func TestDeletionRetainsResponsibilityWhenHostRejectsStop(t *testing.T) {
 				t.Fatal("a host that answered was marked stalled")
 			}
 		})
+	}
+}
+
+func TestPendingStopForGoneHostIsBounded(t *testing.T) {
+	record := func(name string, created time.Time) *corev1.ConfigMap {
+		return &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, CreationTimestamp: metav1.NewTime(created),
+				Labels: map[string]string{pendingStopLabel: pendingStopValue}},
+			Data: map[string]string{"hostID": name, "workloadID": "uid"},
+		}
+	}
+	recent, stale, retired := record("recent", time.Now()), record("stale", time.Now().Add(-pendingStopRetention)), record("retired", time.Now())
+	retiredHosts := &RetiredHosts{}
+	retiredHosts.retire(&runtimev1alpha1.Host{HostID: "retired"}, time.Time{})
+	bus := &mockBus{}
+	r := &WorkloadReconciler{Client: newWorkloadClient(t, recent, stale, retired), Bus: bus,
+		OperatorNamespace: testNamespace, RetiredHosts: retiredHosts}
+	for _, tc := range []struct {
+		record *corev1.ConfigMap
+		kept   bool
+	}{{recent, true}, {stale, false}, {retired, false}} {
+		result, err := r.replayStop(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tc.record)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = r.Get(t.Context(), client.ObjectKeyFromObject(tc.record), &corev1.ConfigMap{})
+		if kept := err == nil; kept != tc.kept {
+			t.Errorf("%s: kept=%v (%v), want %v", tc.record.Name, kept, err, tc.kept)
+		}
+		if tc.kept && (result.RequeueAfter == 0 || result.RequeueAfter > pendingStopGoneHostInterval) {
+			t.Errorf("%s: requeue %v", tc.record.Name, result.RequeueAfter)
+		}
+	}
+	if len(bus.requests) != 0 {
+		t.Fatal("sent a stop to a host that is gone")
+	}
+	// No stop is kept pending for a host whose Pod was removed.
+	w := placedWorkload()
+	w.Status.HostID = "retired"
+	if err := r.recordPendingStop(t.Context(), w); err != nil {
+		t.Fatal(err)
+	}
+	if len(pendingStopRecords(t, r)) != 1 {
+		t.Fatal("recorded a stop for a retired host")
+	}
+}
+
+func TestStopReplayQueuesWithCleanupWaiters(t *testing.T) {
+	host := &runtimev1alpha1.Host{ObjectMeta: metav1.ObjectMeta{Name: "host", Namespace: testNamespace}, HostID: testHeartbeatHostID}
+	host.Status.SetConditions(condition.ReadyCondition(condition.TypeReady))
+	stop := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "stop", Namespace: testNamespace, Labels: map[string]string{pendingStopLabel: pendingStopValue}},
+		Data:       map[string]string{"hostID": testHeartbeatHostID, "workloadID": string(testWorkloadUID)},
+	}
+	bus := &mockBus{reply: stopReplayReply(t, string(testWorkloadUID), runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND)}
+	r := &WorkloadReconciler{Client: newWorkloadClient(t, host, stop), Bus: bus, OperatorNamespace: testNamespace, HostConcurrency: 1,
+		cleanupWake: make(chan event.GenericEvent, 1), replayWake: make(chan event.GenericEvent, 1)}
+	pool := "cleanup/" + testHeartbeatHostID
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(stop)}
+
+	// A busy host queues the replay; the released slot wakes it.
+	release, _ := r.cleanupSlots.acquire(testHeartbeatHostID, 1)
+	if result, err := r.replayStop(t.Context(), req); err != nil || result.RequeueAfter == 0 {
+		t.Fatalf("busy replay: %+v %v", result, err)
+	}
+	release()
+	r.wakeWaiter(pool, true)
+	select {
+	case e := <-r.replayWake:
+		if e.Object.GetName() != stop.Name {
+			t.Fatalf("woke %s", e.Object.GetName())
+		}
+	default:
+		t.Fatal("a released cleanup slot did not wake the queued replay")
+	}
+
+	// A finished replay hands its slot to a queued deletion.
+	deletion := reconcile.Request{NamespacedName: client.ObjectKey{Namespace: testTenant, Name: "deleting"}}
+	r.busyWaits.retry(pool, "cleanup/"+deletion.String(), deletion, 1)
+	if _, err := r.replayStop(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case e := <-r.cleanupWake:
+		if e.Object.GetName() != deletion.Name {
+			t.Fatalf("woke %s", e.Object.GetName())
+		}
+	default:
+		t.Fatal("replay released its slot without waking the queued deletion")
+	}
+}
+
+func TestStopReplayWatchFollowsAvailability(t *testing.T) {
+	host := func(ready condition.Condition) *runtimev1alpha1.Host {
+		h := &runtimev1alpha1.Host{HostID: testHeartbeatHostID}
+		h.Status.SetConditions(ready)
+		return h
+	}
+	down := host(condition.UnknownCondition(condition.TypeReady, "Reconcile", "not reporting"))
+	up := host(condition.ReadyCondition(condition.TypeReady))
+	if !hostAvailabilityChanged.Update(event.UpdateEvent{ObjectOld: down, ObjectNew: up}) {
+		t.Fatal("a host becoming available did not replay its stops")
+	}
+	if hostAvailabilityChanged.Update(event.UpdateEvent{ObjectOld: up, ObjectNew: up.DeepCopy()}) {
+		t.Fatal("a heartbeat with no change replayed stops")
 	}
 }

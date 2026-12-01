@@ -7,6 +7,7 @@ import (
 	"time"
 
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -28,21 +29,37 @@ const (
 	// slotWakeBuffer bounds wake-ups not yet taken by the queue. A full buffer
 	// drops the wake-up; the waiter's own requeue still runs.
 	slotWakeBuffer = 1024
+	// startHeadGrace is how long a start waiter woken for a free slot has to
+	// claim it before another waiter that is already running may take it, so
+	// a slot does not sit idle while the woken waiter waits for a worker.
+	startHeadGrace = 2 * time.Second
+	// startRotationTTL keeps a host's namespace rotation across short gaps
+	// between bursts of starts. An idle host's entry is pruned after it.
+	startRotationTTL = busyRetryMax
 )
 
 // busyBackoff spaces out retries for requests that found no free slot. The
 // delay grows with how many requests wait on the same host, not with how long
 // one request has waited, so newly queued requests do not outrun old ones.
 type busyBackoff struct {
-	mu            sync.Mutex
-	waiting       map[string]map[string]waiter
-	hostOf        map[string]string
-	lastNamespace map[string]string
+	mu       sync.Mutex
+	waiting  map[string]map[string]waiter
+	hostOf   map[string]string
+	rotation map[string]rotation
+}
+
+// rotation is the namespace that last took a start slot in a pool.
+type rotation struct {
+	namespace string
+	at        time.Time
 }
 
 type waiter struct {
 	req   reconcile.Request
 	since time.Time
+	// woken is when a start waiter was last sent a wake for a free slot; zero
+	// when no wake is known to be on its way.
+	woken time.Time
 }
 
 // retry records key as waiting on host, a slot pool, and returns its requeue.
@@ -60,11 +77,12 @@ func (b *busyBackoff) retry(host, key string, req reconcile.Request, limit int) 
 	if b.waiting[host] == nil {
 		b.waiting[host] = make(map[string]waiter)
 	}
-	since := time.Now()
-	if w, ok := b.waiting[host][key]; ok {
-		since = w.since
+	w, ok := b.waiting[host][key]
+	if !ok {
+		w.since = time.Now()
 	}
-	b.waiting[host][key] = waiter{req: req, since: since}
+	w.req = req
+	b.waiting[host][key] = w
 	b.hostOf[key] = host
 	// Each round frees about limit slots; spread the waiters over the rounds
 	// ahead of them.
@@ -106,7 +124,7 @@ func (b *busyBackoff) next(host string) (string, waiter, bool) {
 // firstStart chooses the next namespace in lexical rotation, then its oldest
 // request. The caller holds mu. Rotation is independent for every shared host.
 func (b *busyBackoff) firstStart(host string) (string, waiter, bool) {
-	last := b.lastNamespace[host]
+	last := b.rotation[host].namespace
 	var key string
 	var first waiter
 	for candidate, w := range b.waiting[host] {
@@ -121,32 +139,73 @@ func (b *busyBackoff) firstStart(host string) (string, waiter, bool) {
 	return key, first, key != ""
 }
 
+// acquireStart admits key to a free start slot on host when it is the pool's
+// next waiter in namespace rotation. A free slot is held for that waiter only
+// while it is on its way: one with no wake pending is woken again, and once
+// startHeadGrace has passed since its wake, the slot goes to the waiter that
+// is running now rather than sit idle.
 func (r *WorkloadReconciler) acquireStart(host, pool, key string, req reconcile.Request) (func(), reconcile.Result, bool) {
-	result := r.busyWaits.retry(pool, key, req, r.hostConcurrency())
+	limit := r.hostConcurrency()
+	result := r.busyWaits.retry(pool, key, req, limit)
 	b := &r.busyWaits
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	first, _, _ := b.firstStart(pool)
-	if first != key {
-		return nil, result, false
+	now := time.Now()
+	headKey, head, _ := b.firstStart(pool)
+	if headKey != key {
+		if !r.startSlots.free(host, limit) {
+			b.mu.Unlock()
+			return nil, result, false
+		}
+		switch {
+		case head.woken.IsZero():
+			b.markWokenLocked(pool, headKey, now)
+			b.mu.Unlock()
+			if !r.sendWake(r.startWakeChannel(), head.req, &runtimev1alpha1.Workload{}) {
+				b.markWoken(pool, headKey, time.Time{})
+			}
+			return nil, result, false
+		case now.Sub(head.woken) < startHeadGrace:
+			b.mu.Unlock()
+			return nil, result, false
+		}
 	}
-	release, ok := r.startSlots.acquire(host, r.hostConcurrency())
+	release, ok := r.startSlots.acquire(host, limit)
 	if !ok {
+		b.mu.Unlock()
 		return nil, result, false
 	}
 	b.forget(key)
-	if b.lastNamespace == nil {
-		b.lastNamespace = make(map[string]string)
+	if b.rotation == nil {
+		b.rotation = make(map[string]rotation)
 	}
-	b.lastNamespace[pool] = req.Namespace
-	return func() {
-		release()
-		b.mu.Lock()
-		if len(b.waiting[pool]) == 0 {
-			delete(b.lastNamespace, pool)
+	b.rotation[pool] = rotation{namespace: req.Namespace, at: now}
+	b.pruneRotation(now)
+	b.mu.Unlock()
+	return release, reconcile.Result{}, true
+}
+
+// pruneRotation drops the rotation of pools with no waiters left that have
+// not admitted a start for startRotationTTL. The caller holds mu.
+func (b *busyBackoff) pruneRotation(now time.Time) {
+	for pool, last := range b.rotation {
+		if len(b.waiting[pool]) == 0 && now.Sub(last.at) >= startRotationTTL {
+			delete(b.rotation, pool)
 		}
-		b.mu.Unlock()
-	}, reconcile.Result{}, true
+	}
+}
+
+// markWoken records when key in pool was sent a wake; zero clears it.
+func (b *busyBackoff) markWoken(pool, key string, at time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.markWokenLocked(pool, key, at)
+}
+
+func (b *busyBackoff) markWokenLocked(pool, key string, at time.Time) {
+	if w, ok := b.waiting[pool][key]; ok {
+		w.woken = at
+		b.waiting[pool][key] = w
+	}
 }
 
 // restore puts back a waiter next removed but could not wake, keeping when it
@@ -190,7 +249,6 @@ func (b *busyBackoff) forget(key string) {
 	delete(b.waiting[host], key)
 	if len(b.waiting[host]) == 0 {
 		delete(b.waiting, host)
-		delete(b.lastNamespace, host)
 	}
 }
 
@@ -230,6 +288,13 @@ func (s *hostSlots) acquire(host string, limit int) (func(), bool) {
 			delete(s.active, host)
 		}
 	}, true
+}
+
+// free reports whether host has a slot left under limit.
+func (s *hostSlots) free(host string, limit int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active[host] < limit
 }
 
 func (r *WorkloadReconciler) withHostBudget(next reconcile.Reconciler, cleanup bool) reconcile.Reconciler {
@@ -280,7 +345,7 @@ func (r *WorkloadReconciler) withHostBudget(next reconcile.Reconciler, cleanup b
 		}
 		var release func()
 		var retry reconcile.Result
-		if slots == &r.startSlots && r.AllowSharedHosts {
+		if slots == &r.startSlots {
 			release, retry, ok = r.acquireStart(host, pool, key, req)
 		} else {
 			release, ok = slots.acquire(host, r.hostConcurrency())
@@ -296,7 +361,7 @@ func (r *WorkloadReconciler) withHostBudget(next reconcile.Reconciler, cleanup b
 			r.wakeWaiter(pool, cleanup)
 		}()
 		r.busyWaits.done(key)
-		if slots == &r.startSlots && r.AllowSharedHosts {
+		if slots == &r.startSlots {
 			// Several releases can coalesce into one wake for the same waiter.
 			// Chain admissions so any other free slots can also be filled.
 			r.wakeWaiter(pool, false)
@@ -322,29 +387,56 @@ func (r *WorkloadReconciler) withHostBudget(next reconcile.Reconciler, cleanup b
 
 // wakeWaiter queues the selected waiter now instead of waiting for its backoff.
 func (r *WorkloadReconciler) wakeWaiter(pool string, cleanup bool) {
-	wake := r.liveWake
-	if cleanup {
-		wake = r.cleanupWake
-	} else if strings.HasPrefix(pool, "start/") && r.startWake != nil {
-		wake = r.startWake
-	}
-	if wake == nil {
-		return
-	}
+	start := strings.HasPrefix(pool, "start/")
 	key, waiting, ok := r.busyWaits.next(pool)
 	if !ok {
 		return
 	}
-	w := &runtimev1alpha1.Workload{}
-	w.Name, w.Namespace = waiting.req.Name, waiting.req.Namespace
-	select {
-	case wake <- event.GenericEvent{Object: w}:
-	default:
-		// The wake buffer is full; the waiter falls back to its requeue and
-		// keeps its place for the next released slot. Start waiters were not
-		// removed; restoring one could resurrect an already admitted request.
-		if !strings.HasPrefix(pool, "start/") {
-			r.busyWaits.restore(pool, key, waiting)
+	wake := r.liveWake
+	var obj client.Object = &runtimev1alpha1.Workload{}
+	switch {
+	case strings.HasPrefix(key, replayWaitPrefix):
+		wake, obj = r.replayWake, &corev1.ConfigMap{}
+	case cleanup:
+		wake = r.cleanupWake
+	case start:
+		wake = r.startWakeChannel()
+	}
+	if r.sendWake(wake, waiting.req, obj) {
+		if start {
+			r.busyWaits.markWoken(pool, key, time.Now())
 		}
+		return
+	}
+	// The wake buffer is full; the waiter falls back to its requeue and keeps
+	// its place for the next released slot. Start waiters were not removed;
+	// clearing their wake lets the next start attempt on the host wake them.
+	if start {
+		r.busyWaits.markWoken(pool, key, time.Time{})
+	} else {
+		r.busyWaits.restore(pool, key, waiting)
+	}
+}
+
+func (r *WorkloadReconciler) startWakeChannel() chan event.GenericEvent {
+	if r.startWake != nil {
+		return r.startWake
+	}
+	return r.liveWake
+}
+
+// sendWake queues req on wake as obj's kind without blocking. A nil or full
+// channel reports false.
+func (r *WorkloadReconciler) sendWake(wake chan event.GenericEvent, req reconcile.Request, obj client.Object) bool {
+	if wake == nil {
+		return false
+	}
+	obj.SetName(req.Name)
+	obj.SetNamespace(req.Namespace)
+	select {
+	case wake <- event.GenericEvent{Object: obj}:
+		return true
+	default:
+		return false
 	}
 }
