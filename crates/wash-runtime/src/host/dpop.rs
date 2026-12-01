@@ -110,7 +110,7 @@ impl DpopKey {
     /// Remember the nonce `headers` carry for `uri`'s origin. Returns whether
     /// there was one.
     pub fn observe(&self, uri: &http::Uri, headers: &http::HeaderMap) -> bool {
-        let Some(nonce) = headers.get(DPOP_NONCE).and_then(|v| v.to_str().ok()) else {
+        let Some(nonce) = response_nonce(headers) else {
             return false;
         };
         let Some(origin) = origin(uri) else {
@@ -134,10 +134,22 @@ impl DpopKey {
     }
 }
 
+/// RFC 9449 §8 permits a single nonce field with one or more NQCHAR bytes.
+pub(crate) fn response_nonce(headers: &http::HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(DPOP_NONCE).iter();
+    let nonce = values.next()?.to_str().ok()?;
+    (values.next().is_none()
+        && !nonce.is_empty()
+        && nonce
+            .bytes()
+            .all(|b| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e)))
+    .then_some(nonce)
+}
+
 /// Whether a resource server answered that it wants a fresh nonce.
 pub fn wants_nonce(status: http::StatusCode, headers: &http::HeaderMap) -> bool {
     status == http::StatusCode::UNAUTHORIZED
-        && headers.contains_key(DPOP_NONCE)
+        && response_nonce(headers).is_some()
         && headers
             .get_all(http::header::WWW_AUTHENTICATE)
             .iter()
@@ -328,6 +340,29 @@ mod tests {
         headers.insert(DPOP_NONCE, "n".parse().unwrap());
         assert!(wants_nonce(http::StatusCode::UNAUTHORIZED, &headers));
         assert!(!wants_nonce(http::StatusCode::FORBIDDEN, &headers));
+    }
+
+    #[test]
+    fn malformed_nonces_neither_trigger_a_retry_nor_replace_a_cached_nonce() {
+        let key = DpopKey::generate().unwrap();
+        let uri = "https://api.example.com/".parse().unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert(DPOP_NONCE, "previous".parse().unwrap());
+        assert!(key.observe(&uri, &headers));
+        headers.insert(
+            http::header::WWW_AUTHENTICATE,
+            "DPoP error=use_dpop_nonce".parse().unwrap(),
+        );
+        for invalid in [b"".as_slice(), b"two words", b"quoted\"", &[0xff]] {
+            headers.insert(DPOP_NONCE, http::HeaderValue::from_bytes(invalid).unwrap());
+            assert!(!key.observe(&uri, &headers));
+            assert!(!wants_nonce(http::StatusCode::UNAUTHORIZED, &headers));
+        }
+        headers.insert(DPOP_NONCE, "first".parse().unwrap());
+        headers.append(DPOP_NONCE, "second".parse().unwrap());
+        assert!(!key.observe(&uri, &headers));
+        assert!(!wants_nonce(http::StatusCode::UNAUTHORIZED, &headers));
+        assert_eq!(key.nonce_for(&uri).as_deref(), Some("previous"));
     }
 
     #[test]
