@@ -671,16 +671,25 @@ pub fn open_secret_file(path: &Path, project_dir: &Path) -> Result<(File, PathBu
         use rustix::fs::{Mode, OFlags, openat};
         let parent = canonical.parent().context("expected a secret file")?;
         let name = canonical.file_name().context("expected a secret file")?;
-        let dir = crate::engine::volumes::open_canonical_dir(parent)?;
-        File::from(openat(
-            &dir,
-            name,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY,
-            Mode::empty(),
-        )?)
+        let dir = crate::engine::volumes::open_canonical_dir(parent)
+            .with_context(|| format!("could not open `{}`", parent.display()))?;
+        File::from(
+            openat(
+                &dir,
+                name,
+                OFlags::RDONLY
+                    | OFlags::CLOEXEC
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::NOCTTY,
+                Mode::empty(),
+            )
+            .with_context(|| format!("could not open `{}`", canonical.display()))?,
+        )
     };
     #[cfg(not(unix))]
-    let file = open_file_secure(&canonical)?;
+    let file = open_file_secure(&canonical)
+        .with_context(|| format!("could not open `{}`", canonical.display()))?;
     anyhow::ensure!(
         file.metadata()?.is_file(),
         "`{}` is not a regular file",
