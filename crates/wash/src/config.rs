@@ -1371,8 +1371,11 @@ pub struct DevConfig {
     /// Re-read `tls_cert_path`, `tls_key_path` and `tls_ca_path` on this
     /// interval (minimum `1s`), such as `30s` or `5m`, so a rotated certificate
     /// is served without restarting. Unset reads them once. A deleted or
-    /// empty CA file rejects every client; a malformed one keeps the
-    /// previous CA trusted.
+    /// empty CA file rejects every client after two consecutive reloads;
+    /// a malformed one keeps the previous CA trusted. An unreadable key or
+    /// invalid replacement certificate chain also keeps the previous CA
+    /// trusted, even if its file is deleted. Restore valid serving files or
+    /// stop the host in that case.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_reload_interval: Option<String>,
 

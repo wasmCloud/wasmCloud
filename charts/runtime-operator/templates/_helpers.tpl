@@ -742,7 +742,8 @@ not used: it accepts repeated or out-of-order units and has no days or weeks.
 {{- /* The pattern allows a fraction on every clock unit and a separator
        after the last one; Jiff allows neither. */}}
 {{- $fractional := regexFind "[0-9]+[.,][0-9]+\\s*[a-zµ]+" $interval }}
-{{- if or (not (regexMatch $pattern $interval)) (not (regexMatch "[0-9]$|[a-zµ]$" $interval)) (and $fractional (not (hasSuffix $fractional $interval))) }}
+{{- $fractionalNanos := regexMatch "[0-9]+[.,][0-9]+\\s*(?:nanoseconds|nanosecond|nanos|nano|nsecs|nsec|ns)$" $interval }}
+{{- if or (not (regexMatch $pattern $interval)) (not (regexMatch "[0-9]$|[a-zµ]$" $interval)) (and $fractional (not (hasSuffix $fractional $interval))) $fractionalNanos }}
 {{- fail $error }}
 {{- end }}
 {{- $secondsPerUnit := dict "w" 604800.0 "d" 86400.0 "h" 3600.0 "m" 60.0 "s" 1.0 "ms" 0.001 "us" 0.000001 "ns" 0.000000001 }}

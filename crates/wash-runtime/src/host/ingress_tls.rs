@@ -75,9 +75,13 @@ impl TlsConfig {
     ///
     /// To revoke a CA, supply a replacement bundle excluding it. A CA file
     /// that is deleted, empty or holds no certificates on two reloads in a row
-    /// rejects every client until a bundle with certificates loads. A malformed CA file keeps the
-    /// previous CA trusted and is logged as an error. Existing connections
-    /// retain their negotiated trust until closed.
+    /// rejects every client until a bundle with certificates loads. A malformed
+    /// CA file keeps the previous CA trusted and is logged as an error.
+    /// CA changes also require readable, valid serving files: an unreadable
+    /// key or invalid replacement chain blocks revocation, even by CA deletion.
+    /// Restore valid serving files or stop the host in that case. An unchanged
+    /// serving chain that has expired does not block CA changes. Existing
+    /// connections retain their negotiated trust until closed.
     pub fn with_reload_interval(mut self, interval: Duration) -> Result<Self> {
         ensure!(
             interval >= Self::MIN_RELOAD_INTERVAL,

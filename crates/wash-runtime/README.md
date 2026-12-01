@@ -47,6 +47,11 @@ so it reaches a router only from a peer the listener authenticated.
 Set `--tls-reload-interval=30s` (or `dev.tls_reload_interval` for `wash dev`) to pick up rotated files.
 Publish the certificate, key and CA together using an atomic update, such as a Kubernetes Secret volume.
 New connections use the replacement configuration and established connections keep theirs.
+Deleting or emptying the client CA bundle rejects every client after two consecutive reloads observe it.
+A malformed CA bundle keeps the previous CA trusted.
+CA changes require readable, valid serving files; an unreadable key or invalid replacement certificate chain blocks revocation, including by CA deletion.
+Restore valid serving files or stop the host in that case.
+An unchanged serving certificate that has expired does not block CA changes.
 
 ### Host heartbeat start time
 
