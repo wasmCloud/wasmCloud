@@ -802,6 +802,9 @@ Rust guest fixtures use release LTO and optimize for size,
 as the component templates do.
 Guest code size affects cold compilation cost;
 use the shared inputs in comparison runs to isolate host-runtime changes.
+The switch to this profile changed every guest's bytes,
+so the trend history shows a cold-start step at that commit that comes from the guests, not the host.
+Annotate the dashboard at that commit.
 
 The repository Actions policy restricts dispatch to the maintainer teams and
 release account. The single runner serializes dispatched measurements.
@@ -864,14 +867,19 @@ workflow; supply:
   here (the PR page shows it; `gh pr view <N> --json headRefOid` also
   works).
 - `toolchain` — optional common Rust toolchain, such as `1.100.0`.
+  The run installs it with rustup, along with the wasm targets the fixtures need.
 - `fixtures_ref` — optional source ref for a single build of the HTTP guest fixtures,
   shared by both measured refs. Supported for `http_invoke`, `service_http`, and `gungraun`.
+  The fixtures ref must include 711e2e441, where `cargo xtask build-fixtures` started accepting fixture names,
+  and both measured refs must include the xtask crate (38c90cd42);
+  older refs rebuild the guests during `cargo bench`, so the run refuses them.
+  The run builds `wash` from the fixtures ref too, since `wash build` adds its own adapter to P3 guests.
 
 Leaving these controls empty measures each ref with its own build inputs.
 Setting both holds the native compiler and guest bytes constant for a host-runtime comparison.
 This matters for cold starts: a new guest compiler can emit more functions
 and make component compilation slower even when the host runtime's compiler work is unchanged.
-The summary records the shared toolchain, fixture source commit, and guest SHA-256 hashes.
+The summary records the shared toolchain, fixture source commit, `wash` version, and guest SHA-256 hashes.
 Instruction comparisons also require both refs to include the corrected profiling windows from #6072.
 
 **Variance handling:**
