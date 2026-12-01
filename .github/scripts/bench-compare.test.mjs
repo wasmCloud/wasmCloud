@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -67,9 +67,14 @@ cargo bench
   git('checkout', '--quiet', '-b', 'control');
   copyFileSync(join(scripts, 'run-bench.sh'), join(repo, 'scripts/bench/run-bench.sh'));
   const head = commit('control', '1.100.0');
+  git('checkout', '--quiet', '--detach', 'a');
+  git('rm', '--quiet', '-r', 'xtask');
+  git('-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'before xtask');
+  git('tag', 'old');
+  git('checkout', '--quiet', 'control');
 
   writeFileSync(join(bin, 'mock'), `#!/usr/bin/env node
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { basename, join } from 'node:path';
@@ -78,8 +83,15 @@ const args = process.argv.slice(2);
 const guests = ${JSON.stringify(guests)};
 const ref = () => execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 const record = (value) => appendFileSync(process.env.BENCH_TEST_RECORDS, JSON.stringify(value) + '\\n');
-if (name === 'cargo' && args[0] === 'build') {
+if (name === 'cargo' && args[0] === 'build' && args.includes('wash')) {
+  record({ kind: 'wash', ref: ref(), target: process.env.CARGO_TARGET_DIR });
+  const dir = join(process.env.CARGO_TARGET_DIR, 'debug');
+  mkdirSync(dir, { recursive: true });
+  if (!existsSync(join(dir, 'wash'))) symlinkSync(realpathSync(process.argv[1]), join(dir, 'wash'));
+} else if (name === 'cargo' && args[0] === 'build') {
   console.log(JSON.stringify({ reason: 'compiler-artifact', target: { name: 'bench-tools', kind: ['bin'] }, executable: process.env.BENCH_TEST_RENDERER }));
+} else if (name === 'cargo' && args[0] === 'xtask' && args.includes('--help')) {
+  console.log(process.env.BENCH_TEST_OLD_XTASK ? 'Usage: xtask build-fixtures' : 'Arguments: [NAMES]...');
 } else if (name === 'cargo' && args[0] === 'xtask') {
   if (process.env.BENCH_TEST_FAIL_FIXTURES) {
     process.exitCode = 19;
@@ -91,6 +103,7 @@ if (name === 'cargo' && args[0] === 'build') {
 } else if (name === 'cargo' && args[0] === 'bench') {
   const binaries = guests.map((guest) => readFileSync('crates/wash-runtime/tests/wasm/' + guest + '.wasm', 'utf8'));
   record({ kind: 'bench', ref: ref(), compiler: process.env.RUSTUP_TOOLCHAIN || readFileSync('compiler', 'utf8'), binaries });
+  if (process.env.BENCH_TEST_REBUILD_GUESTS) writeFileSync('crates/wash-runtime/tests/wasm/' + guests[0] + '.wasm', 'rebuilt');
   mkdirSync(join(process.env.CARGO_TARGET_DIR, 'criterion'), { recursive: true });
 } else if (name === 'renderer') {
   writeFileSync(join(process.env.WASMCLOUD_BENCH_COMPARE_DIR, 'delta.md'), 'comparison\\n');
@@ -98,6 +111,10 @@ if (name === 'cargo' && args[0] === 'build') {
   for (const file of args) console.log(createHash('sha256').update(readFileSync(file)).digest('hex') + '  ' + file);
 } else if (name === 'rustc') {
   console.log('rustc ' + (process.env.RUSTUP_TOOLCHAIN || readFileSync('compiler', 'utf8')));
+} else if (name === 'rustup') {
+  record({ kind: 'rustup', args });
+} else if (name === 'wash') {
+  console.log('wash test');
 } else if (name === 'nproc') {
   console.log('5');
 } else if (name === 'awk' || name === 'linker') {
@@ -106,13 +123,14 @@ if (name === 'cargo' && args[0] === 'build') {
   throw new Error('unexpected tool: ' + name + ' ' + args.join(' '));
 }
 `, { mode: 0o755 });
-  for (const name of ['cargo', 'renderer', 'rustc', 'nproc', 'awk', 'linker', 'sha256sum']) {
+  for (const name of ['cargo', 'renderer', 'rustc', 'rustup', 'nproc', 'awk', 'linker', 'sha256sum']) {
     symlinkSync(join(bin, 'mock'), join(bin, name));
   }
   return {
     a, b, head, git, data,
-    run(extra = {}) {
-      return spawnSync('bash', ['scripts/bench/compare-bench.sh', 'http_invoke', 'a', 'b'], {
+    repo,
+    run(extra = {}, bench = 'http_invoke', refA = 'a', refB = 'b') {
+      return spawnSync('bash', ['scripts/bench/compare-bench.sh', bench, refA, refB], {
         cwd: repo, env: { ...env, ...extra }, encoding: 'utf8',
       });
     },
@@ -157,4 +175,58 @@ test('restores the original branch when preparing shared fixtures fails', (t) =>
   assert.equal(result.status, 19, result.stderr);
   assert.equal(c.git('symbolic-ref', '--short', 'HEAD'), 'control');
   assert.equal(c.git('rev-parse', 'HEAD'), c.head);
+});
+
+test('installs the wasm targets for a common toolchain', (t) => {
+  const c = comparison(t);
+  const result = c.run({ WASMCLOUD_BENCH_TOOLCHAIN: '1.96.0' });
+  assert.equal(result.status, 0, result.stderr);
+  const [install] = c.records().filter((r) => r.kind === 'rustup');
+  assert.deepEqual(install.args.slice(0, 3), ['toolchain', 'install', '1.96.0']);
+  for (const target of ['wasm32-unknown-unknown', 'wasm32-wasip1', 'wasm32-wasip2']) {
+    assert.ok(install.args.includes(target), target);
+  }
+});
+
+test('builds wash from the fixtures ref in its own target dir and records it', (t) => {
+  const c = comparison(t);
+  const result = c.run({ WASMCLOUD_BENCH_FIXTURES_REF: 'a' });
+  assert.equal(result.status, 0, result.stderr);
+  const [wash] = c.records().filter((r) => r.kind === 'wash');
+  assert.equal(wash.ref, c.a);
+  assert.match(wash.target, /bench-fixtures$/);
+  assert.match(readFileSync(join(c.data, 'delta.md'), 'utf8'), /Guest fixture wash: `wash test`/);
+});
+
+test('refuses a fixtures ref whose xtask cannot select fixtures', (t) => {
+  const c = comparison(t);
+  const result = c.run({ WASMCLOUD_BENCH_FIXTURES_REF: 'a', BENCH_TEST_OLD_XTASK: '1' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /includes 711e2e441/);
+  assert.equal(c.git('rev-parse', 'HEAD'), c.head);
+});
+
+test('refuses shared fixtures for a measured ref without the xtask crate', (t) => {
+  const c = comparison(t);
+  const result = c.run({ WASMCLOUD_BENCH_FIXTURES_REF: 'b' }, 'http_invoke', 'old', 'b');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /predates it/);
+  assert.equal(existsSync(join(c.data, 'a/iter-1')), false);
+});
+
+test('fails when a measured ref rebuilds the shared guests during the bench', (t) => {
+  const c = comparison(t);
+  const result = c.run({ WASMCLOUD_BENCH_FIXTURES_REF: 'a', BENCH_TEST_REBUILD_GUESTS: '1' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout + result.stderr, /changed during cargo bench/);
+  assert.equal(c.git('symbolic-ref', '--short', 'HEAD'), 'control');
+});
+
+test('leaves local edits alone when validation fails before any checkout', (t) => {
+  const c = comparison(t);
+  writeFileSync(join(c.repo, 'label'), 'local edit');
+  const result = c.run({ WASMCLOUD_BENCH_FIXTURES_REF: 'a' }, 'ids');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /unsupported for ids/);
+  assert.equal(readFileSync(join(c.repo, 'label'), 'utf8'), 'local edit');
 });

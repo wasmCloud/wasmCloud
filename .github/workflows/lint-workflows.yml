@@ -13,6 +13,7 @@ on:
       - '.github/scripts/**'
       - 'xtask/**'
       - 'fuzz/**'
+      - 'scripts/bench/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
 
@@ -41,6 +42,7 @@ jobs:
               - '.github/scripts/**'
               - 'xtask/**'
               - 'fuzz/**'
+              - 'scripts/bench/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
 

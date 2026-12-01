@@ -197,6 +197,17 @@ else
     | tee -a "$log"
 fi
 
+# The hashes logged above describe the measured guests only if nothing in
+# `cargo bench` (such as an older build.rs) rebuilt them in place.
+if [ -n "${WASMCLOUD_BENCH_FIXED_FIXTURES:-}" ]; then
+  for fixture in http_handler_p2 http_handler_p3 svc_http_proxy http_sleeper; do
+    if ! cmp -s "${WASMCLOUD_BENCH_FIXED_FIXTURES}/${fixture}.wasm" "crates/wash-runtime/tests/wasm/${fixture}.wasm"; then
+      echo "::error::${fixture}.wasm changed during cargo bench; this ref rebuilt the shared guest" | tee -a "$log"
+      exit 1
+    fi
+  done
+fi
+
 echo "WASMCLOUD_BENCH_LOG=${log}" >> "${GITHUB_OUTPUT:-/dev/null}"
 echo "WASMCLOUD_BENCH_MARKER=${marker}" >> "${GITHUB_OUTPUT:-/dev/null}"
 echo "log: $log"
