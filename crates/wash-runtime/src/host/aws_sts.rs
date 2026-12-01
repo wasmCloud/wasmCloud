@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use anyhow::Context as _;
 use http_body_util::{BodyExt as _, Full, Limited};
 use tracing::warn;
 use zeroize::{Zeroize as _, Zeroizing};
@@ -32,6 +33,7 @@ pub struct StsWebIdentity {
     role_arn: String,
     session_name: String,
     duration: Duration,
+    session_policy: Option<String>,
     tls: Arc<rustls::ClientConfig>,
 }
 
@@ -59,6 +61,7 @@ impl StsWebIdentity {
             role_arn: role_arn.to_string(),
             session_name: session_name.to_string(),
             duration: Duration::from_secs(3600),
+            session_policy: None,
             tls,
         })
     }
@@ -90,20 +93,48 @@ impl StsWebIdentity {
         self
     }
 
+    /// An inline JSON session policy restricting the role's permissions.
+    /// STS intersects it with the role policy; it cannot grant more access.
+    /// Use this to bound S3 actions and resources, including copy sources.
+    /// The document must be a JSON object of at most 2,048 characters in
+    /// STS's allowed character range. STS validates the policy's semantics.
+    pub fn with_session_policy(mut self, policy: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (1..=2048).contains(&policy.chars().count())
+                && policy
+                    .chars()
+                    .all(|ch| matches!(ch, '\t' | '\n' | '\r' | '\u{20}'..='\u{ff}')),
+            "an STS session policy needs 1 to 2048 characters in the STS policy character range"
+        );
+        let document: serde_json::Value =
+            serde_json::from_str(policy).context("invalid STS session policy JSON")?;
+        anyhow::ensure!(
+            document.is_object(),
+            "an STS session policy must be a JSON object"
+        );
+        self.session_policy = Some(policy.to_string());
+        Ok(self)
+    }
+
     /// Exchange `token` for credentials.
     ///
     /// The copies of the token and of the response this holds are zeroized
     /// when dropped.
     pub async fn assume(&self, token: &[u8]) -> anyhow::Result<AwsCredentials> {
         let token = std::str::from_utf8(token)?;
-        let body = form(&[
+        let duration = self.duration.as_secs().to_string();
+        let mut parameters = vec![
             ("Action", "AssumeRoleWithWebIdentity"),
             ("Version", "2011-06-15"),
             ("RoleArn", &self.role_arn),
             ("RoleSessionName", &self.session_name),
-            ("DurationSeconds", &self.duration.as_secs().to_string()),
+            ("DurationSeconds", &duration),
             ("WebIdentityToken", token),
-        ]);
+        ];
+        if let Some(policy) = &self.session_policy {
+            parameters.push(("Policy", policy));
+        }
+        let body = form(&parameters);
         let request = http::Request::post(self.endpoint.clone())
             .header(
                 http::header::CONTENT_TYPE,
@@ -478,6 +509,67 @@ mod tests {
             "{sent}"
         );
         assert!(sent.contains("RoleSessionName=wl-7f3c"), "{sent}");
+        assert!(!sent.contains("Policy="), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn sends_the_session_policy_on_each_exchange() {
+        let (sts, seen) = sts(
+            200,
+            credentials_xml(time::OffsetDateTime::now_utc() + time::Duration::hours(1)),
+        )
+        .await;
+        let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::reports/a+b&c/*"}]}"#;
+        let sts = sts.with_session_policy(policy).unwrap();
+        for _ in 0..2 {
+            sts.assume(b"header.payload.sig").await.unwrap();
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for sent in seen.iter() {
+            let policies: Vec<_> = url::form_urlencoded::parse(sent.as_bytes())
+                .filter(|(name, _)| name == "Policy")
+                .map(|(_, value)| value.into_owned())
+                .collect();
+            assert_eq!(policies, [policy]);
+        }
+    }
+
+    #[test]
+    fn validates_the_session_policy_document_and_sts_limits() {
+        let sts = StsWebIdentity::new(
+            "arn:aws:iam::123456789012:role/reports",
+            "wl",
+            crate::host::http_client::default_client_tls_config(),
+        )
+        .unwrap();
+        for invalid in [
+            "",
+            " ",
+            "not json",
+            "{",
+            "[]",
+            "null",
+            "true",
+            "\"policy\"",
+            "{\"x\":\"\u{100}\"}",
+            "{\"x\":\"\u{1f}\"}",
+        ] {
+            assert!(
+                sts.clone().with_session_policy(invalid).is_err(),
+                "{invalid:?}"
+            );
+        }
+        let at_limit = format!("{{\"x\":\"{}\"}}", "a".repeat(2040));
+        assert_eq!(at_limit.len(), 2048);
+        assert!(sts.clone().with_session_policy(&at_limit).is_ok());
+        assert!(sts.clone().with_session_policy(&(at_limit + " ")).is_err());
+        let latin1 = format!("{{\"x\":\"{}\"}}", "é".repeat(2040));
+        assert!(sts.clone().with_session_policy(&latin1).is_ok());
+        assert!(
+            sts.with_session_policy("{\n\t\"Statement\": []\r\n}")
+                .is_ok()
+        );
     }
 
     #[tokio::test]
