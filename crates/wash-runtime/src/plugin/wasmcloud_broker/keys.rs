@@ -32,7 +32,7 @@ pub const ABSORB_IDLE: Duration = Duration::from_secs(30);
 /// Hashed ahead of a context's length. A key with no context refuses a
 /// message that begins with it, so a plain message can never pass for a
 /// contextual one.
-const CONTEXT_LABEL: &[u8] = b"wasmcloud:secrets/context\0";
+const CONTEXT_LABEL: &[u8] = b"wasmcloud:crypto/context\0";
 
 enum SigningKey {
     Hmac(Box<hmac::Key>),
@@ -595,12 +595,15 @@ mod tests {
 
     #[test]
     fn a_context_is_length_prefixed_ahead_of_every_message() {
-        let mut framed = CONTEXT_LABEL.to_vec();
+        let mut framed = b"wasmcloud:crypto/context\0".to_vec();
         framed.extend_from_slice(&4u64.to_be_bytes());
         framed.extend_from_slice(b"ctx:msg");
-        let plain = run(&SignerKey::hmac_sha256(b"k"), &framed);
+        let key = hmac::Key::new(hmac::HMAC_SHA256, b"k");
+        let expected = hmac::sign(&key, &framed);
         let prefixed = run(&SignerKey::hmac_sha256(b"k").with_context(b"ctx:"), b"msg");
-        assert_eq!(plain, prefixed);
+        assert_eq!(expected.as_ref(), prefixed.as_slice());
+        let verifier = VerifierKey::hmac_sha256(b"k").with_context(b"ctx:");
+        assert!(check(&verifier, b"msg", expected.as_ref()));
 
         let ab_c = run(&SignerKey::hmac_sha256(b"k").with_context(b"ab"), b"c");
         let a_bc = run(&SignerKey::hmac_sha256(b"k").with_context(b"a"), b"bc");
@@ -618,7 +621,7 @@ mod tests {
             Some(label),
             "across chunks"
         );
-        assert_eq!(labelled(0, b"wasmcloud:secrets/contexts"), None);
+        assert_eq!(labelled(0, b"wasmcloud:crypto/contexts"), None);
         assert_eq!(labelled(0, b"wasm"), Some(4));
         assert_eq!(labelled(label, b"anything"), Some(label));
 
