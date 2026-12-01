@@ -21,8 +21,9 @@
 //! audience is that SVID's ID. Only request headers carry the peer; a guest
 //! reading trailers must not trust them.
 
+use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use hyper::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use rustls::ServerConfig;
@@ -65,6 +66,7 @@ struct Verified {
     id: SpiffeId,
     bundle: Arc<TrustBundle>,
     at: Instant,
+    validity: Range<SystemTime>,
 }
 
 #[derive(Debug)]
@@ -148,7 +150,7 @@ pub(crate) fn admit(
     {
         return Err(421);
     }
-    let verified = x509_peer(connection, workload_id)
+    let verified = x509_peer(connection, workload_id, SystemTime::now())
         .map(|id| (id, "x509"))
         .or_else(|| jwt_peer(connection, workload_id, headers).map(|id| (id, "jwt")));
     if let Some((id, svid)) = verified
@@ -160,7 +162,11 @@ pub(crate) fn admit(
     Ok(())
 }
 
-fn x509_peer(connection: &IngressConnection, workload_id: &str) -> Option<SpiffeId> {
+pub(super) fn x509_peer(
+    connection: &IngressConnection,
+    workload_id: &str,
+    now: SystemTime,
+) -> Option<SpiffeId> {
     let chain = connection.peer.as_ref()?;
     let bundles = connection.credentials.trust_bundles();
     let mut verified = connection
@@ -168,6 +174,7 @@ fn x509_peer(connection: &IngressConnection, workload_id: &str) -> Option<Spiffe
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Some(v) = verified.as_ref()
+        && v.validity.contains(&now)
         && v.at.elapsed() < REVERIFY_EVERY
         && bundles
             .get(v.id.trust_domain())
@@ -176,13 +183,17 @@ fn x509_peer(connection: &IngressConnection, workload_id: &str) -> Option<Spiffe
         return Some(v.id.clone());
     }
     *verified = None;
-    match bundles.verify_x509_svid_with_bundle(chain, SvidUsage::Client, UnixTime::now()) {
+    let at = UnixTime::since_unix_epoch(now.duration_since(SystemTime::UNIX_EPOCH).ok()?);
+    match bundles.verify_x509_svid_with_bundle(chain, SvidUsage::Client, at) {
         Ok((id, bundle)) => {
-            *verified = Some(Verified {
-                id: id.clone(),
-                bundle,
-                at: Instant::now(),
-            });
+            if let Ok((start, end)) = crate::host::client_identity::chain_validity(chain) {
+                *verified = Some(Verified {
+                    id: id.clone(),
+                    bundle,
+                    at: Instant::now(),
+                    validity: start..end,
+                });
+            }
             Some(id)
         }
         Err(err) => {

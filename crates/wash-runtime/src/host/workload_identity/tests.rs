@@ -1384,8 +1384,32 @@ mod federation {
             .trust_bundles()
             .replace([bundle("peer.test", &peer_ca_der, None)], later())
             .unwrap();
-        let capped = closes();
+        let rotated = closes();
+        let (_, rotated_ca) = ca();
+        credentials
+            .trust_bundles()
+            .insert(bundle("peer.test", &rotated_ca, None), later())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), rotated)
+            .await
+            .expect("replacing the TLS roots closes the connection");
+
+        let expiring = closes();
         tokio::time::pause();
+        let mut expiring = std::pin::pin!(expiring);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(
+            futures::poll!(expiring.as_mut()).is_ready(),
+            "the bundle lease bounds connection reuse"
+        );
+        credentials
+            .trust_bundles()
+            .insert(
+                bundle("peer.test", &rotated_ca, None),
+                SystemTime::now() + 2 * SPIFFE_CONNECTION_REUSE,
+            )
+            .unwrap();
+        let capped = closes();
         let mut capped = std::pin::pin!(capped);
         tokio::time::advance(SPIFFE_CONNECTION_REUSE - Duration::from_secs(1)).await;
         assert!(futures::poll!(capped.as_mut()).is_pending());
@@ -1553,6 +1577,7 @@ mod federation {
         };
 
         let caller = svid(&issuer.ca, CALLER, ExtendedKeyUsagePurpose::ClientAuth);
+        let (_, caller_expires) = crate::host::client_identity::chain_validity(&caller.0).unwrap();
         let _held = dial(client(Some(caller)), "svc.test")
             .await
             .expect("the client verified the workload's SVID");
@@ -1565,6 +1590,14 @@ mod federation {
         admit(&x509, "w1", &mut headers).unwrap();
         assert_eq!(headers[PEER_ID_HEADER], CALLER);
         assert_eq!(headers[PEER_SVID_HEADER], "x509");
+        assert!(
+            crate::host::ingress_identity::x509_peer(
+                &x509,
+                "w1",
+                caller_expires + Duration::from_secs(1)
+            )
+            .is_none()
+        );
 
         let (stranger_ca, _) = ca();
         let stranger = svid(&stranger_ca, CALLER, ExtendedKeyUsagePurpose::ClientAuth);

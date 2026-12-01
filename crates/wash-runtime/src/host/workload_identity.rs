@@ -1079,13 +1079,10 @@ impl ClientTlsConfigResolver for IdentityTls {
                     .dangerous()
                     .set_certificate_verifier(bundles.server_verifier(server.clone()));
                 left = left.min(SPIFFE_CONNECTION_REUSE);
-                // No bundle when resolved, so nothing verified then; one
-                // installed before the handshake is not watched, so close.
-                let dropped = bundles.dropped(server.trust_domain()).unwrap_or_else(|| {
-                    let closed = tokio_util::sync::CancellationToken::new();
-                    closed.cancel();
-                    closed.cancelled_owned()
-                });
+                let Some((until, dropped)) = bundles.tls_lease(server.trust_domain()) else {
+                    return Some(DestinationTls::new(Arc::clone(&self.not_issued)));
+                };
+                left = left.min(until.duration_since(SystemTime::now()).unwrap_or_default());
                 (Arc::new(config), Some(dropped))
             }
         };
