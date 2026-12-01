@@ -1,0 +1,75 @@
+package wasmcloud:credential-broker@0.1.0;
+
+/// Reasons a credential-bound request can be refused.
+@since(version = 0.1.0)
+interface types {
+  /// Why an operation was refused before anything left the implementer.
+  @since(version = 0.1.0)
+  variant denied-reason {
+    /// The implementer's policy refused this caller this operation.
+    not-entitled,
+    /// The scheme, host or port is not one the binding allows.
+    destination-not-allowed,
+    /// The destination resolved to an address the implementer refuses.
+    resolved-address-not-allowed,
+    /// The method or route is not one the binding allows.
+    operation-not-allowed,
+    /// The request set a header, trailer or URL part the implementer owns.
+    reserved-header,
+    /// The credential could not be obtained or has expired.
+    credential-unavailable,
+    /// A size, rate or concurrency limit on the binding was reached.
+    budget-exceeded,
+    /// The implementer cannot perform this kind of operation at all.
+    not-supported,
+    /// A reason not listed here, with detail when there is any.
+    other(option<string>),
+  }
+}
+
+/// Import this interface under a label such as `github`. The implementer binds
+/// that label to one credential before instantiating the component.
+/// The caller may perform the requests this import is bound to, with the
+/// credential bound to it. The implementer writes the credential in and
+/// removes it from response headers and trailers in the spellings it
+/// recognizes (wasmCloud: as sent and percent-encoded, not base64 or other
+/// encodings). Response bodies are passed through unread, so an upstream that
+/// echoes the credential in a body hands it to the caller.
+///
+/// `send` takes and returns `wasi:http` requests and responses, but its error
+/// type is this interface's own, so a component exporting `wasi:http/client`
+/// cannot stand in for it unchanged.
+@since(version = 0.1.0)
+interface http-client {
+  use wasi:http/types@0.3.0.{request, response, error-code as http-error-code};
+  use types.{denied-reason};
+
+  /// Why a send failed.
+  @since(version = 0.1.0)
+  variant error-code {
+    /// Refused before anything was sent.
+    denied(denied-reason),
+    /// Sent, then canceled or lost. A mutation may have taken effect, so do
+    /// not retry one blindly.
+    indeterminate(option<string>),
+    /// The upstream was unreachable or TLS failed, and nothing was accepted.
+    transport(http-error-code),
+    /// A failure not listed here, with detail when there is any.
+    other(option<string>),
+  }
+
+  /// Send `request` with the bound credential presented.
+  ///
+  /// Request and response bodies are the streams `wasi:http` defines, so
+  /// nothing is buffered. Dropping the response cancels the operation,
+  /// including an upload still in progress. A failure after the response head
+  /// arrives is reported through the body's own completion, as in `wasi:http`.
+  /// Redirects are returned, not followed. The implementer returns the audit
+  /// record's identifier in the `wasmcloud-audit-id` response header.
+  @since(version = 0.1.0)
+  send: async func(request: request) -> result<response, error-code>;
+}
+
+world imports {
+  import http-client;
+}
