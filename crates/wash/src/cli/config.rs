@@ -481,4 +481,26 @@ mod tests {
         );
         Ok(())
     }
+    #[tokio::test]
+    async fn validate_checks_dev_secret_policy_without_opening_sources() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ctx = context(temp.path());
+        let file = temp.path().join("config.yaml");
+        let valid = "dev:\n  secrets:\n    - env: TOKEN\n      fromFile: absent\n      destinations: [api.example.com]\n";
+        tokio::fs::write(&file, valid).await?;
+        assert!(cmd_validate(&ctx, Some(&file)).await?.is_success());
+        for (extra, expected) in [
+            ("header: x-key\n      query: key", "one header or one query"),
+            ("header: host", "cannot carry a secret"),
+            ("routes: [GET relative]", "absolute path"),
+            ("fromEnv: TOKEN", "exactly one"),
+            ("placeholderPrefix: 'bad prefix'", "placeholder prefix"),
+        ] {
+            tokio::fs::write(&file, format!("{valid}      {extra}\n")).await?;
+            let result = cmd_validate(&ctx, Some(&file)).await?;
+            assert!(!result.is_success());
+            assert!(result.text().contains(expected), "{}", result.text());
+        }
+        Ok(())
+    }
 }

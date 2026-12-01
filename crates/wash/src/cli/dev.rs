@@ -29,7 +29,7 @@ use crate::{
         CliCommand, CliContext, CommandOutput, component_build::build_dev_component,
         oci::OCI_CACHE_DIR, signal,
     },
-    config::{Config, WorkloadConfig, load_config_with_defaults},
+    config::{Config, DevComponent, DevConfig, WorkloadConfig, load_config_with_defaults},
     wit::WitConfig,
     workload::{ResolvedWorkload, resolve_component_workload, resolve_workload},
 };
@@ -96,6 +96,13 @@ impl CliCommand for DevCommand {
 
         let dev_config = config.dev();
         let ingress_tls = dev_config.ingress_tls()?;
+
+        // Resolve the environments before opening listeners, fetching sidecars, or running the build.
+        let dev_secrets = secrets::mint(&dev_config.secrets, project_dir)?;
+        let mut resolved_workload = resolve_workload(&config, project_dir, Some(project_dir))
+            .context("failed to resolve workload-level configuration")?;
+        secrets::deliver(&dev_secrets, &mut resolved_workload.environment)?;
+        let sidecars = resolve_sidecars(&config, &dev_config, project_dir, &resolved_workload)?;
 
         // Shared by every image source a dev session can name: the dev
         // component's sidecars, its service, and the host component plugins.
@@ -273,7 +280,6 @@ impl CliCommand for DevCommand {
         // Checked anyway, so an entry a host would refuse fails in dev first.
         check_local_routes(&dev_config.host_interfaces)?;
 
-        let dev_secrets = secrets::mint(&dev_config.secrets, project_dir)?;
         let http_handler = wash_runtime::host::http::DevRouter::with_secrets(
             dev_secrets.iter().map(|m| m.secret.clone()),
         );
@@ -467,13 +473,6 @@ impl CliCommand for DevCommand {
         let wasm_bytes = tokio::fs::read(&build_result.component_path)
             .await
             .context("failed to read component file")?;
-        // Resolve workload-level env / config / allowed_hosts now (before
-        // running the component) so that bad config or missing secrets fail
-        // before we deploy. Pass project_dir as the repo root for the
-        // gitignored-secret warning.
-        let mut resolved_workload = resolve_workload(&config, project_dir, Some(project_dir))
-            .context("failed to resolve workload-level configuration")?;
-        secrets::deliver(&dev_secrets, &mut resolved_workload.environment)?;
         if resolved_workload
             .allowed_hosts
             .contains(&wash_runtime::host::allowed_hosts::AllowedHost::Any)
@@ -485,10 +484,10 @@ impl CliCommand for DevCommand {
         }
         let workload = create_workload(
             &host,
-            &config,
-            project_dir,
+            &dev_config,
             wasm_bytes.into(),
             &resolved_workload,
+            sidecars,
             &oci_config,
         )
         .await?;
@@ -616,26 +615,49 @@ fn partition_local_routes(host_interfaces: &[WitInterface]) -> (Vec<&str>, Vec<&
         .partition(|entry| wash_runtime::host::http::parse_local_route(entry).is_some())
 }
 
-/// Thin wrapper around [`build_workload`]: extracts dev-component
-/// interfaces, loads sidecar bytes + interfaces, resolves each sidecar's
-/// overrides over the workload-level base, and (when configured) loads the
-/// service bytes. All workload-construction logic lives in `build_workload`.
+fn resolve_sidecars<'a>(
+    config: &Config,
+    dev_config: &'a DevConfig,
+    project_dir: &Path,
+    base: &ResolvedWorkload,
+) -> anyhow::Result<Vec<(&'a DevComponent, ResolvedWorkload)>> {
+    dev_config
+        .components
+        .iter()
+        .map(|component| {
+            let resolved = resolve_component_workload(
+                base,
+                component,
+                config,
+                project_dir,
+                Some(project_dir),
+            )?;
+            secrets::ensure_inherited(
+                &dev_config.secrets,
+                &base.environment,
+                &resolved.environment,
+                &component.name,
+            )?;
+            Ok((component, resolved))
+        })
+        .collect()
+}
+
+/// Load the component interfaces and sidecar and service bytes for the resolved workload.
 async fn create_workload(
     host: &Host,
-    config: &Config,
-    project_dir: &Path,
+    dev_config: &DevConfig,
     bytes: Bytes,
     resolved_workload: &ResolvedWorkload,
+    resolved_sidecars: Vec<(&DevComponent, ResolvedWorkload)>,
     oci_config: &OciConfig,
 ) -> anyhow::Result<Workload> {
-    let dev_config = config.dev();
-
     let dev_interfaces = host
         .intersect_interfaces(&bytes)
         .context("failed to extract component interfaces")?;
 
-    let mut sidecars = Vec::with_capacity(dev_config.components.len());
-    for dev_component in &dev_config.components {
+    let mut sidecars = Vec::with_capacity(resolved_sidecars.len());
+    for (dev_component, workload) in resolved_sidecars {
         let name = &dev_component.name;
         let loaded = dev_component
             .source
@@ -646,20 +668,6 @@ async fn create_workload(
         let interfaces = host
             .intersect_interfaces(&loaded.bytes)
             .context("failed to extract component interfaces")?;
-        // Errors already name the component.
-        let workload = resolve_component_workload(
-            resolved_workload,
-            dev_component,
-            config,
-            project_dir,
-            Some(project_dir),
-        )?;
-        secrets::ensure_inherited(
-            &dev_config.secrets,
-            &resolved_workload.environment,
-            &workload.environment,
-            name,
-        )?;
         sidecars.push(SidecarComponent {
             name: name.clone(),
             bytes: loaded.bytes,
@@ -697,7 +705,7 @@ async fn create_workload(
     };
 
     Ok(build_workload(
-        &dev_config,
+        dev_config,
         bytes,
         dev_interfaces,
         sidecars,
@@ -1021,6 +1029,37 @@ mod lifecycle_tests {
         }
     }
 
+    #[tokio::test]
+    async fn environment_conflicts_precede_host_setup_and_component_loading() -> anyhow::Result<()>
+    {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir()?;
+        let ctx = crate::cli::test_support::context(dir.path());
+        let mut token = tempfile::NamedTempFile::new_in(dir.path())?;
+        token.write_all(b"synthetic-credential")?;
+        let path = ctx.project_config_path();
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        for (section, expected) in [
+            (
+                "workload:\n  environment: {configFrom: [shared]}",
+                "workload.environment",
+            ),
+            (
+                "  components:\n    - name: sidecar\n      file: missing.wasm\n      environment: {configFrom: [shared]}",
+                "dev.components['sidecar'].environment",
+            ),
+        ] {
+            let yaml = format!(
+                "configs:\n  shared:\n    inline: {{TOKEN: overridden}}\ndev:\n  address: invalid\n  secrets:\n    - env: TOKEN\n      fromFile: {}\n      destinations: [api.example.com]\n{section}\n",
+                token.path().file_name().unwrap().to_string_lossy()
+            );
+            std::fs::write(&path, yaml)?;
+            let err = DevCommand {}.handle(&ctx).await.unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+        }
+        Ok(())
+    }
+
     fn component() -> Bytes {
         // Empty component with no imports or exports.
         Bytes::from_static(b"\0asm\x0d\0\x01\0")
@@ -1064,12 +1103,14 @@ mod lifecycle_tests {
             config: HashMap::from([("shared".into(), "workload".into())]),
             ..Default::default()
         };
+        let dev = config.dev();
+        let sidecars = resolve_sidecars(&config, &dev, dir.path(), &resolved)?;
         let workload = create_workload(
             &host(),
-            &config,
-            dir.path(),
+            &dev,
             component(),
             &resolved,
+            sidecars,
             &OciConfig::new_with_cache(dir.path().join("cache")),
         )
         .await?;
@@ -1121,10 +1162,10 @@ mod lifecycle_tests {
         };
         let workload = create_workload(
             &host(),
-            &config,
-            dir.path(),
+            &config.dev(),
             component(),
             &ResolvedWorkload::default(),
+            vec![],
             &OciConfig::new_with_cache(dir.path().join("cache")),
         )
         .await?;
@@ -1168,16 +1209,12 @@ mod lifecycle_tests {
                 dev: Some(dev),
                 ..Default::default()
             };
-            let error = create_workload(
-                &host,
-                &config,
-                dir.path(),
-                bytes,
-                &ResolvedWorkload::default(),
-                &oci,
-            )
-            .await
-            .unwrap_err();
+            let dev = config.dev();
+            let base = ResolvedWorkload::default();
+            let sidecars = resolve_sidecars(&config, &dev, dir.path(), &base)?;
+            let error = create_workload(&host, &dev, bytes, &base, sidecars, &oci)
+                .await
+                .unwrap_err();
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
         Ok(())

@@ -23,6 +23,9 @@ use wash_runtime::host::http::TlsConfig;
 use wash_runtime::oci::OciPullPolicy;
 use wash_runtime::wit::WitInterface;
 
+pub(crate) mod dev_secrets;
+pub use dev_secrets::DevSecret;
+
 pub use crate::project_paths::{locate_config as locate_user_config, locate_project_config};
 use crate::wit::WitConfig;
 
@@ -290,51 +293,6 @@ pub struct WorkloadConfig {
 pub use wash_runtime::config_source::{
     ConfigSource, EnvironmentLayer, PluginSecretSource, SecretEntry, SecretSource,
 };
-
-/// A secret `wash dev` substitutes into the component's outgoing requests.
-///
-/// Every component and service in the session may send every secret: `wash
-/// dev` has one caller, so it scopes a secret by destination and route only.
-/// Requests carrying one go over the host's own TLS configuration, which here
-/// is the developer's `http_client_trust_roots` and `http_client_ca_paths`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DevSecret {
-    /// The component's environment variable that receives the placeholder.
-    pub env: String,
-    /// A variable in the `wash dev` process's environment holding the value,
-    /// read once when the session starts. Exactly one of `fromEnv` and
-    /// `fromFile`.
-    #[serde(default, alias = "from_env", skip_serializing_if = "Option::is_none")]
-    pub from_env: Option<String>,
-    /// A file holding the value, relative to the project directory. Read when
-    /// the session starts and again every second in the background, so it can
-    /// rotate in place. Relative paths must stay inside the project. The file
-    /// must be regular, at most 64 KiB, and mode 0600 or 0400 on Unix.
-    /// Trailing whitespace is dropped. A dev volume cannot expose this path.
-    #[serde(default, alias = "from_file", skip_serializing_if = "Option::is_none")]
-    pub from_file: Option<PathBuf>,
-    /// Exact https hosts the secret may be sent to, e.g. `https://api.github.com`.
-    pub destinations: Vec<String>,
-    /// The header whose whole value is the placeholder. Without `header` or
-    /// `query`, the placeholder is a bearer token in `authorization`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub header: Option<String>,
-    /// The query parameter whose whole value is the placeholder. Exclusive
-    /// with `header`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub query: Option<String>,
-    /// Routes it may be sent on, as `/path` or `METHOD /path`. Empty allows any.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub routes: Vec<String>,
-    /// Prepended to the placeholder for SDKs that check a key's shape.
-    #[serde(
-        default,
-        alias = "placeholder_prefix",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub placeholder_prefix: Option<String>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DevVolume {
@@ -1697,6 +1655,10 @@ impl DevConfig {
 
     pub fn validate(&self) -> Result<()> {
         let mut errors: Vec<String> = Vec::new();
+
+        if let Err(err) = dev_secrets::parse(&self.secrets) {
+            errors.push(format!("{err:#}"));
+        }
 
         if let Some(addr) = &self.address
             && addr.parse::<std::net::SocketAddr>().is_err()

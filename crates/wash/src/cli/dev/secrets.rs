@@ -6,16 +6,18 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{Context as _, ensure};
 use tracing::warn;
 use wash_runtime::config_source::{open_secret_file, warn_if_in_repo};
 use wash_runtime::host::egress_credential::{
-    CredentialError, EgressCredentialSource, EgressSecret, MIN_SECRET_LEN, SecretBytes, SecretForm,
-    SecretRoute, mint_placeholder,
+    CredentialError, EgressCredentialSource, EgressSecret, MIN_SECRET_LEN, SecretBytes,
 };
 use zeroize::Zeroizing;
 
-use crate::config::DevSecret;
+use crate::config::{
+    DevSecret,
+    dev_secrets::{ParsedSecret, Source, parse},
+};
 
 /// How often a `fromFile` value is read again, off the request path.
 const FILE_REFRESH: Duration = Duration::from_secs(1);
@@ -115,25 +117,15 @@ fn read_value(file: std::fs::File, path: &Path) -> anyhow::Result<SecretBytes> {
 }
 
 pub(super) fn mint(secrets: &[DevSecret], project_dir: &Path) -> anyhow::Result<Vec<Minted>> {
-    let mut minted: Vec<Minted> = Vec::with_capacity(secrets.len());
-    for entry in secrets {
-        ensure!(
-            !entry.env.is_empty() && !entry.env.contains(['=', '\0']),
-            "a `dev.secrets` entry needs a valid environment variable name"
-        );
-        ensure!(
-            minted.iter().all(|m| m.env != entry.env),
-            "`dev.secrets` names `{}` twice",
-            entry.env
-        );
-        let secret = secret(entry, project_dir)
-            .with_context(|| format!("invalid `dev.secrets` entry for `{}`", entry.env))?;
-        minted.push(Minted {
-            env: entry.env.clone(),
-            secret,
-        });
-    }
-    Ok(minted)
+    parse(secrets)?
+        .into_iter()
+        .map(|entry| {
+            let env = entry.env.to_owned();
+            let secret = secret(entry, project_dir)
+                .with_context(|| format!("invalid `dev.secrets` entry for `{env}`"))?;
+            Ok(Minted { env, secret })
+        })
+        .collect()
 }
 
 /// Give each component the placeholders in place of the values.
@@ -170,79 +162,18 @@ pub(super) fn ensure_inherited(
     Ok(())
 }
 
-fn secret(entry: &DevSecret, project_dir: &Path) -> anyhow::Result<EgressSecret> {
-    let source: Arc<dyn EgressCredentialSource> = match (&entry.from_env, &entry.from_file) {
-        (Some(var), None) => {
+fn secret(entry: ParsedSecret<'_>, project_dir: &Path) -> anyhow::Result<EgressSecret> {
+    let source: Arc<dyn EgressCredentialSource> = match entry.source {
+        Source::Env(var) => {
             let value = std::env::var_os(var)
                 .with_context(|| format!("`{var}` is not set in this shell"))?;
             Arc::new(captured(SecretBytes::new(value.into_encoded_bytes()))?)
         }
-        (None, Some(path)) => Arc::new(FromFile::watch(
-            path,
-            project_dir,
-            &entry.env,
-            FILE_REFRESH,
-        )?),
-        _ => bail!("set exactly one of `fromEnv` and `fromFile`"),
+        Source::File(path) => {
+            Arc::new(FromFile::watch(path, project_dir, entry.env, FILE_REFRESH)?)
+        }
     };
-    let placeholder = mint_placeholder(entry.placeholder_prefix.as_deref().unwrap_or(""), 0)?;
-    let destinations = entry
-        .destinations
-        .iter()
-        .map(|d| {
-            d.parse()
-                .with_context(|| format!("`{d}` is not an https host"))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let secret =
-        EgressSecret::new(placeholder, source, form(entry)?)?.for_destinations(destinations)?;
-    if entry.routes.is_empty() {
-        return Ok(secret.any_route());
-    }
-    secret.for_routes(
-        entry
-            .routes
-            .iter()
-            .map(|r| route(r))
-            .collect::<anyhow::Result<Vec<_>>>()?,
-    )
-}
-
-/// The one place the placeholder goes: a query parameter, a header's whole
-/// value, or by default a bearer token.
-fn form(entry: &DevSecret) -> anyhow::Result<SecretForm> {
-    match (&entry.header, &entry.query) {
-        (Some(_), Some(_)) => bail!("a secret goes in one header or one query parameter"),
-        (None, Some(name)) => Ok(SecretForm::Query(name.clone())),
-        (None, None) => Ok(SecretForm::Bearer),
-        (Some(name), None) if name.eq_ignore_ascii_case("authorization") => Ok(SecretForm::Bearer),
-        (Some(name), None) => {
-            Ok(SecretForm::Header(name.parse().with_context(|| {
-                format!("`{name}` is not a header name")
-            })?))
-        }
-    }
-}
-
-/// The standard methods a route may name, in any case.
-const METHODS: [&str; 9] = [
-    "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "CONNECT",
-];
-
-/// `/path` or `METHOD /path`.
-fn route(route: &str) -> anyhow::Result<SecretRoute> {
-    let mut words = route.split_whitespace();
-    match (words.next(), words.next(), words.next()) {
-        (Some(path), None, None) => SecretRoute::new(None, path),
-        (Some(method), Some(path), None) => {
-            let method = METHODS
-                .iter()
-                .find(|m| m.eq_ignore_ascii_case(method))
-                .with_context(|| format!("`{method}` is not a standard HTTP method"))?;
-            SecretRoute::new(Some(method.parse()?), path)
-        }
-        _ => bail!("`{route}` is not `/path` or `METHOD /path`"),
-    }
+    entry.bind(source)
 }
 
 #[cfg(test)]
@@ -344,42 +275,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn routes_are_a_path_or_a_standard_method_and_path() {
-        for refused in [
-            "GET v1",
-            "FETCH /v1",
-            "GET /v1 extra",
-            "GET",
-            "",
-            "/v1/../x",
-        ] {
-            assert!(route(refused).is_err(), "{refused:?}");
-        }
-        for allowed in ["/v1", "GET /v1", "get /v1", "  DELETE   /v1/x  "] {
-            assert!(route(allowed).is_ok(), "{allowed:?}");
-        }
-    }
-
-    #[test]
-    fn the_form_follows_the_header_or_query_named() {
-        let form_of = |header: Option<&str>, query: Option<&str>| {
-            form(&DevSecret {
-                header: header.map(Into::into),
-                query: query.map(Into::into),
-                ..entry()
-            })
-            .unwrap()
-        };
-        assert_eq!(form_of(None, None), SecretForm::Bearer);
-        assert_eq!(form_of(Some("Authorization"), None), SecretForm::Bearer);
-        assert_eq!(
-            form_of(Some("x-api-key"), None),
-            SecretForm::Header("x-api-key".parse().unwrap())
-        );
-        assert_eq!(form_of(None, Some("key")), SecretForm::Query("key".into()));
-    }
-
     fn write_secret(path: &Path, value: impl AsRef<[u8]>) {
         use std::io::Write as _;
         let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
@@ -402,11 +297,11 @@ mod tests {
 
     #[test]
     fn a_missing_variable_is_named_but_a_value_never_shown() {
-        let err = secret(
-            &DevSecret {
+        let err = mint(
+            &[DevSecret {
                 from_env: Some("WASH_DEV_SECRET_THAT_IS_NOT_SET".into()),
                 ..entry()
-            },
+            }],
             Path::new("."),
         )
         .err()
