@@ -235,6 +235,17 @@ impl TokenExchange {
 
     /// Exchange the current SVID for a token, without leasing it.
     pub async fn exchange(&self) -> anyhow::Result<IssuedToken> {
+        tokio::select! {
+            biased;
+            () = self.held.closed() => anyhow::bail!("the token exchange is closed"),
+            result = self.request_token() => {
+                anyhow::ensure!(!self.is_revoked(), "the token exchange is closed");
+                result
+            }
+        }
+    }
+
+    async fn request_token(&self) -> anyhow::Result<IssuedToken> {
         let mut sent = Instant::now();
         let (mut status, nonce_received, mut response) = self.attempt().await?;
         let retry = status == http::StatusCode::BAD_REQUEST
@@ -250,6 +261,7 @@ impl TokenExchange {
     /// One post with the SVID read afresh, so a retry carries whatever the
     /// identity source serves now rather than a replay of the last assertion.
     async fn attempt(&self) -> anyhow::Result<(http::StatusCode, bool, TokenResponse)> {
+        anyhow::ensure!(!self.is_revoked(), "the token exchange is closed");
         let svid = self
             .subject
             .current()
@@ -537,12 +549,8 @@ pub fn spawn_token_refresh(exchange: Arc<TokenExchange>) -> anyhow::Result<Token
     let task = tokio::spawn(async move {
         let mut failures: u32 = 0;
         while !revoked.is_cancelled() {
-            let exchanged = tokio::select! {
-                () = revoked.cancelled() => break,
-                exchanged = exchange.exchange() => exchanged,
-            };
-            let wait = match exchanged {
-                Ok(_) if revoked.is_cancelled() => break,
+            let wait = match exchange.exchange().await {
+                _ if revoked.is_cancelled() => break,
                 Ok(issued) => {
                     failures = 0;
                     *exchange

@@ -334,6 +334,10 @@ impl LeasedSource {
         }
     }
 
+    pub(super) async fn closed(&self) {
+        self.closed.cancelled().await;
+    }
+
     /// `valid_for` is capped at [`MAX_LEASE`]. A no-op once closed.
     pub fn renew(&self, value: SecretBytes, valid_for: Duration) {
         let now = Instant::now();
