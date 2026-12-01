@@ -25,6 +25,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
+// builtinSliceManager is the managed-by value of Kubernetes' own EndpointSlice controller.
+const builtinSliceManager = "endpointslice-controller.k8s.io"
+
 func TestReplicaBatchesYieldAndPreserveTerminatingVictims(t *testing.T) {
 	rs := cleanupReplicaSet()
 	rs.Spec.Replicas = new(int32(10))
@@ -73,7 +76,8 @@ func TestReplicaBatchesYieldAndPreserveTerminatingVictims(t *testing.T) {
 func TestReplicaCleanupDeletesOneBatchPerPassAndRequeuesOnChangedIntent(t *testing.T) {
 	rs := cleanupReplicaSet()
 	rs.Spec.Replicas = new(int32(5))
-	objects := []client.Object{rs}
+	objects := make([]client.Object, 0, 11)
+	objects = append(objects, rs)
 	for i := range 5 {
 		previous := cleanupWorkload(rs, fmt.Sprintf("previous-%d", i))
 		previous.Annotations[workloadReplicaSetGenerationAnnotation] = cleanupPreviousHash
@@ -130,7 +134,7 @@ func TestReplicaScaleDownToleratesConflictsFromAStaleCache(t *testing.T) {
 			}
 			r := newCleanupReconciler(t, interceptor.Funcs{
 				Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
-					return apierrors.NewConflict(schema.GroupResource{Resource: "workloads"}, victim.Name, errors.New("stale resourceVersion"))
+					return apierrors.NewConflict(schema.GroupResource{Resource: workloadResource}, victim.Name, errors.New("stale resourceVersion"))
 				},
 			}, rs, victim)
 			r.APIReader = fake.NewClientBuilder().WithScheme(r.Scheme).WithObjects(rs.DeepCopy(), fresh).Build()
@@ -153,7 +157,7 @@ func TestReplicaScaleDownToleratesConflictsFromAStaleCache(t *testing.T) {
 func TestReplicaScaleDownBatchTakesUnavailableFirst(t *testing.T) {
 	rs := cleanupReplicaSet()
 	rs.Spec.Replicas = new(int32(1))
-	var objects []client.Object
+	objects := make([]client.Object, 0, 4)
 	objects = append(objects, rs)
 	for _, name := range []string{"a-good", "b-good"} {
 		w := cleanupWorkload(rs, name)
@@ -601,7 +605,7 @@ func TestNewEndpointSliceSkipsAForeignHolderOfItsName(t *testing.T) {
 		t.Fatalf("a foreign slice blocked routing: %v", err)
 	}
 	list := &discoveryv1.EndpointSliceList{}
-	if err := r.List(t.Context(), list, client.MatchingLabels{routeManagerLabel: "true"}); err != nil {
+	if err := r.List(t.Context(), list, client.MatchingLabels{routeManagerLabel: routeManagedValue}); err != nil {
 		t.Fatal(err)
 	}
 	total := 0
@@ -686,7 +690,7 @@ func TestManagedSliceServiceRequestIgnoresOtherControllers(t *testing.T) {
 		t.Fatalf("unlabeled owned slice mapped to %v", got)
 	}
 	builtin := owned.DeepCopy()
-	builtin.Labels = map[string]string{discoveryv1.LabelManagedBy: "endpointslice-controller.k8s.io"}
+	builtin.Labels = map[string]string{discoveryv1.LabelManagedBy: builtinSliceManager}
 	if got := managedSliceServiceRequest(t.Context(), builtin); len(got) != 0 {
 		t.Fatalf("built-in slice mapped to %v", got)
 	}
@@ -727,7 +731,7 @@ func TestEndpointSliceThatLostItsLabelIsAdopted(t *testing.T) {
 	builtin.Name, builtin.Namespace = "builtin", desired.Namespace
 	builtin.Labels = map[string]string{
 		discoveryv1.LabelServiceName: svc.Name,
-		discoveryv1.LabelManagedBy:   "endpointslice-controller.k8s.io",
+		discoveryv1.LabelManagedBy:   builtinSliceManager,
 	}
 	builtin.OwnerReferences = desired.OwnerReferences
 	if err := r.Create(t.Context(), builtin); err != nil {
@@ -737,7 +741,7 @@ func TestEndpointSliceThatLostItsLabelIsAdopted(t *testing.T) {
 		t.Fatalf("an unlabeled owned slice blocked routing: %v", err)
 	}
 	list := &discoveryv1.EndpointSliceList{}
-	if err := r.List(t.Context(), list, client.MatchingLabels{routeManagerLabel: "true"}); err != nil {
+	if err := r.List(t.Context(), list, client.MatchingLabels{routeManagerLabel: routeManagedValue}); err != nil {
 		t.Fatal(err)
 	}
 	seen := map[string]bool{}
