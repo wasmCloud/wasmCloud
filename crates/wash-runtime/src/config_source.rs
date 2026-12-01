@@ -553,17 +553,8 @@ impl SecretSource {
         out.extend(self.inline.clone());
 
         if let Some(file) = self.file.as_ref() {
-            let resolved_path = resolve_contained_path(file, project_dir)
-                .with_context(|| format!("secret source '{name}' has an unsafe `file:` path"))?;
-            // TOCTOU-safe sequence: open once (`O_NOFOLLOW`), `fstat` the
-            // open fd for perms, then read from that same fd. Closes both
-            // the canonicalize↔open race (symlink swap) and the
-            // perm-check↔read race (mode swap).
-            let handle = open_file_secure(&resolved_path)
+            let (handle, resolved_path) = open_secret_file(file, project_dir)
                 .with_context(|| format!("could not open `file:` for secret source '{name}'"))?;
-            check_secret_file_perms(&handle, &resolved_path).with_context(|| {
-                format!("secret source '{name}' file permissions are too permissive")
-            })?;
             warn_if_in_repo(&resolved_path, repo_root, name);
             let parsed = parse_env_file(handle, &resolved_path)
                 .with_context(|| format!("failed to parse `file:` for secret source '{name}'"))?;
@@ -664,6 +655,41 @@ fn extend_from_env(
     Ok(())
 }
 
+/// The configured location before following symlinks. Reserve this path so a
+/// rotating source is checked against its current target at volume admission.
+pub fn source_file_path(path: &Path, project_dir: &Path) -> PathBuf {
+    project_dir.join(expand_tilde(path))
+}
+
+/// Open a regular secret file for reading. Relative paths must stay
+/// within the project. Unix permissions are checked on the open descriptor.
+/// The canonical path is returned for diagnostics and repository warnings.
+pub fn open_secret_file(path: &Path, project_dir: &Path) -> Result<(File, PathBuf)> {
+    let canonical = resolve_contained_path(path, project_dir)?;
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, openat};
+        let parent = canonical.parent().context("expected a secret file")?;
+        let name = canonical.file_name().context("expected a secret file")?;
+        let dir = crate::engine::volumes::open_canonical_dir(parent)?;
+        File::from(openat(
+            &dir,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY,
+            Mode::empty(),
+        )?)
+    };
+    #[cfg(not(unix))]
+    let file = open_file_secure(&canonical)?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "`{}` is not a regular file",
+        canonical.display()
+    );
+    check_secret_file_perms(&file, &canonical)?;
+    Ok((file, canonical))
+}
+
 /// Canonicalizes `path` (resolving symlinks) and rejects anything that
 /// escapes `project_dir`.
 ///
@@ -671,15 +697,7 @@ fn extend_from_env(
 /// base dir without checking the result is still under it".
 /// Canonicalizing both sides and comparing prefixes is the standard fix.
 fn resolve_contained_path(path: &Path, project_dir: &Path) -> Result<PathBuf> {
-    // Allow `~` expansion for ergonomics.
-    let expanded = expand_tilde(path);
-
-    let candidate = if expanded.is_absolute() {
-        expanded
-    } else {
-        project_dir.join(expanded)
-    };
-
+    let candidate = source_file_path(path, project_dir);
     let canonical = candidate
         .canonicalize()
         .with_context(|| format!("could not resolve `file:` path: {}", candidate.display()))?;
@@ -1137,6 +1155,25 @@ mod tests {
 
         let resolved = resolve_contained_path(Path::new("a.env"), project.path()).unwrap();
         assert!(resolved.ends_with("a.env"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn secret_file_refuses_a_fifo_without_waiting_for_a_writer() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let dir = TempDir::new().unwrap();
+        mkfifoat(CWD, dir.path().join("token"), Mode::RUSR | Mode::WUSR).unwrap();
+        let root = dir.path().to_owned();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = open_secret_file(Path::new("token"), &root);
+            let _ = send.send(result);
+        });
+        let err = receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("regular file"), "{err}");
     }
 
     #[cfg(unix)]

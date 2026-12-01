@@ -309,7 +309,9 @@ pub struct DevSecret {
     pub from_env: Option<String>,
     /// A file holding the value, relative to the project directory. Read when
     /// the session starts and again every second in the background, so it can
-    /// rotate in place. At most 64 KiB; trailing whitespace is dropped.
+    /// rotate in place. Relative paths must stay inside the project. The file
+    /// must be regular, at most 64 KiB, and mode 0600 or 0400 on Unix.
+    /// Trailing whitespace is dropped. A dev volume cannot expose this path.
     #[serde(default, alias = "from_file", skip_serializing_if = "Option::is_none")]
     pub from_file: Option<PathBuf>,
     /// Exact https hosts the secret may be sent to, e.g. `https://api.github.com`.

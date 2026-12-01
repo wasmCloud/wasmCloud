@@ -112,6 +112,12 @@ impl CliCommand for DevCommand {
         let mut engine_builder = Engine::builder()
             // What the cache holds is loaded as code: no workload may mount it.
             .with_reserved_host_paths([ctx.cache_dir().join(OCI_CACHE_DIR)])
+            .with_reserved_host_paths(dev_config.secrets.iter().filter_map(|entry| {
+                entry
+                    .from_file
+                    .as_deref()
+                    .map(|path| wash_runtime::config_source::source_file_path(path, project_dir))
+            }))
             .with_pooling_allocator(true)
             .with_fuel_consumption(ctx.meters().consumes_fuel());
         for name in &dev_config.wasm_proposals {
