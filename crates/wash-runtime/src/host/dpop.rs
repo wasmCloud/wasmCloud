@@ -102,7 +102,9 @@ impl DpopKey {
             .sign(&SystemRandom::new(), signing_input.as_bytes())
             .map_err(|_| anyhow::anyhow!("could not sign a DPoP proof"))?;
         let jwt = format!("{signing_input}.{}", B64.encode(signature.as_ref()));
-        Ok(http::HeaderValue::try_from(jwt)?)
+        let mut proof = http::HeaderValue::try_from(jwt)?;
+        proof.set_sensitive(true);
+        Ok(proof)
     }
 
     /// Remember the nonce `headers` carry for `uri`'s origin. Returns whether

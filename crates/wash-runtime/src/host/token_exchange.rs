@@ -353,7 +353,24 @@ impl TokenExchange {
         elapsed: Duration,
     ) -> anyhow::Result<IssuedToken> {
         if !status.is_success() {
-            let error = response.error.take().unwrap_or_default();
+            // The refresh task logs this error. Only known protocol codes
+            // may cross from a token response into a diagnostic.
+            let error = match response.error.as_deref() {
+                Some(
+                    known @ ("invalid_request"
+                    | "invalid_client"
+                    | "invalid_grant"
+                    | "unauthorized_client"
+                    | "unsupported_grant_type"
+                    | "invalid_scope"
+                    | "invalid_target"
+                    | "use_dpop_nonce"
+                    | "invalid_dpop_proof"
+                    | "server_error"
+                    | "temporarily_unavailable"),
+                ) => known,
+                _ => "unrecognized OAuth error",
+            };
             anyhow::bail!("the token endpoint refused the exchange ({status}, {error})");
         }
         let access_token = Zeroizing::new(
@@ -366,8 +383,8 @@ impl TokenExchange {
         let token_type = match response.token_type.as_deref() {
             Some(t) if t.eq_ignore_ascii_case("dpop") && self.dpop.is_some() => TokenType::Dpop,
             Some(t) if t.eq_ignore_ascii_case("bearer") && self.dpop.is_none() => TokenType::Bearer,
-            other => anyhow::bail!(
-                "the token endpoint issued token_type {other:?}, not the {} asked for",
+            _ => anyhow::bail!(
+                "the token endpoint did not issue the requested {} token type",
                 if self.dpop.is_some() {
                     "DPoP"
                 } else {
@@ -378,8 +395,7 @@ impl TokenExchange {
         if self.grant == Grant::TokenExchange {
             anyhow::ensure!(
                 response.issued_token_type.as_deref() == Some(TOKEN_TYPE_ACCESS),
-                "the token endpoint issued {:?}, not an access token",
-                response.issued_token_type
+                "the token endpoint did not issue an access token"
             );
         }
         let lifetime = match &response.expires_in {
@@ -395,7 +411,7 @@ impl TokenExchange {
                         Duration::from_secs(secs)
                     }
                     _ => anyhow::bail!(
-                        "the token's expires_in of {raw} is not a whole number of seconds in (0, {}]",
+                        "the token's expires_in is not a whole number of seconds in (0, {}]",
                         self.max_lifetime.as_secs()
                     ),
                 }
@@ -403,10 +419,8 @@ impl TokenExchange {
         };
         if let (Some(requested), Some(granted)) = (&self.scope, &response.scope) {
             let requested: Vec<&str> = requested.split(' ').collect();
-            if let Some(extra) = granted.split(' ').find(|s| !requested.contains(s)) {
-                anyhow::bail!(
-                    "the token endpoint granted scope {extra:?}, which was not asked for"
-                );
+            if granted.split(' ').any(|scope| !requested.contains(&scope)) {
+                anyhow::bail!("the token endpoint granted an unrequested scope");
             }
         }
         // expires_in counts from the request. JWT exp is an absolute deadline
@@ -536,7 +550,7 @@ pub fn spawn_token_refresh(exchange: Arc<TokenExchange>) -> anyhow::Result<Token
                     refresh_after(issued.lifetime)
                 }
                 Err(err) => {
-                    warn!(endpoint = %exchange.endpoint, %err, "failed to exchange a workload identity for an access token");
+                    warn!(endpoint_host = exchange.endpoint.host(), %err, "failed to exchange a workload identity for an access token");
                     failures = failures.saturating_add(1);
                     backoff(failures)
                 }
