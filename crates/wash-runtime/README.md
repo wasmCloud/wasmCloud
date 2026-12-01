@@ -512,8 +512,15 @@ An unavailable initial footprint blocks starts and guest growth. Five consecutiv
 failed periodic samples also block admission until a valid reading returns.
 `process_memory.readable` is 0 while accounting is unavailable and 1 when it is
 readable; alert on sustained 0. The footprint gauge retains its last reading.
-On Linux, missing `VmPTE` or malformed accounting fields invalidate the sample;
+On native Linux, missing `VmPTE` or malformed accounting fields invalidate the sample;
 absent optional `VmSwap` and `VmPMD` fields still mean zero.
+On gVisor (identified by a kernel release ending in `-gvisor`), the guard accepts
+absent page-table counters and uses `VmRSS` when `RssAnon` is unavailable.
+Present malformed counters still invalidate the sample.
+This RSS fallback can count shared mappings repeatedly and excludes Sentry/gofer
+memory and outer-kernel page tables.
+Reserve headroom and enforce a memory limit outside the sandbox;
+the process threshold does not cap total sandbox memory.
 
 If the footprint stays above the threshold after workloads drain, inspect retained
 allocator memory and pool page tables. Decommitting a pooled slot can retain its

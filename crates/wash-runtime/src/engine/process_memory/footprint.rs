@@ -1,7 +1,9 @@
 //! Platform memory acquisition, separate from guard policy and sampling.
 
 /// This process's memory footprint, in bytes, counting pages the kernel has
-/// swapped or compressed. `None` where it cannot be read.
+/// swapped or compressed where the platform reports them. gVisor reports
+/// resident memory only; see the module's footprint table for its limitations.
+/// `None` where it cannot be read.
 pub fn process_footprint() -> Option<u64> {
     FootprintReader::new().read()
 }
@@ -13,7 +15,10 @@ pub fn process_footprint() -> Option<u64> {
 pub fn pid_footprint(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        linux_footprint(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
+        linux_footprint(
+            &std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?,
+            LinuxAccounting::from_kernel_release(sysinfo::System::kernel_version().as_deref()),
+        )
     }
     #[cfg(target_os = "macos")]
     {
@@ -44,6 +49,8 @@ pub(super) struct FootprintReader {
     status: Option<std::fs::File>,
     #[cfg(target_os = "linux")]
     buf: String,
+    #[cfg(target_os = "linux")]
+    accounting: LinuxAccounting,
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     system: sysinfo::System,
 }
@@ -55,6 +62,10 @@ impl FootprintReader {
             status: None,
             #[cfg(target_os = "linux")]
             buf: String::with_capacity(2048),
+            #[cfg(target_os = "linux")]
+            accounting: LinuxAccounting::from_kernel_release(
+                sysinfo::System::kernel_version().as_deref(),
+            ),
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             system: sysinfo::System::new_with_specifics(sysinfo::RefreshKind::new()),
         }
@@ -76,7 +87,7 @@ impl FootprintReader {
             self.status = None;
             return None;
         }
-        linux_footprint(&self.buf)
+        linux_footprint(&self.buf, self.accounting)
     }
 
     #[cfg(target_os = "macos")]
@@ -126,6 +137,26 @@ fn read_footprint(pid: u32) -> Option<u64> {
     Some(unsafe { info.assume_init() }.ri_phys_footprint)
 }
 
+/// The kernel marker selects a procfs compatibility profile, not a security
+/// boundary. Unknown or unavailable releases retain native Linux requirements.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinuxAccounting {
+    Native,
+    Gvisor,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxAccounting {
+    fn from_kernel_release(release: Option<&str>) -> Self {
+        if release.is_some_and(|release| release.trim_end().ends_with("-gvisor")) {
+            Self::Gvisor
+        } else {
+            Self::Native
+        }
+    }
+}
+
 /// `RssAnon + VmSwap + VmPTE + VmPMD` out of `/proc/self/status`, in bytes,
 /// with `VmRSS` in place of `RssAnon` on a kernel too old (before 4.5) to
 /// report it.
@@ -156,8 +187,14 @@ fn read_footprint(pid: u32) -> Option<u64> {
 /// (`RssShmem`) is left out along with file pages: wasmtime's images are
 /// memfds, which the kernel reports as shmem, so counting it would bring the
 /// same per-mapping overcount back.
+///
+/// gVisor omits `RssAnon`, `VmSwap`, and `VmPTE`. Its kernel release ends in
+/// `-gvisor`; there, absent page-table counters are allowed and `VmRSS` is
+/// used. This can overcount shared mappings and excludes Sentry/gofer overhead
+/// and outer-kernel page tables. Keep an outer container memory limit and
+/// reserve headroom for those costs.
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn linux_footprint(status: &str) -> Option<u64> {
+pub(super) fn linux_footprint(status: &str, accounting: LinuxAccounting) -> Option<u64> {
     let mut anon = None;
     let mut rss = None;
     let mut swap = None;
@@ -186,9 +223,13 @@ pub(super) fn linux_footprint(status: &str) -> Option<u64> {
     // but a present field must parse or the entire sample is unavailable.
     let kib = |value: &str| -> Option<u64> { value.trim().strip_suffix("kB")?.trim().parse().ok() };
     let resident = kib(anon.or(rss)?)?;
-    // VmPTE is mandatory on supported Linux kernels. Missing or malformed
-    // accounting must not silently restore the page-table undercount.
-    let page_tables = kib(pte?)?;
+    // gVisor exposes VmRSS but no page-table counters. Only its known kernel
+    // profile permits an absent VmPTE; a present malformed field still fails.
+    let page_tables = match pte {
+        Some(value) => kib(value)?,
+        None if accounting == LinuxAccounting::Gvisor => 0,
+        None => return None,
+    };
     // Swap may be absent without CONFIG_SWAP; modern kernels omit VmPMD.
     let kib_total = resident
         .saturating_add(swap.map_or(Some(0), kib)?)
@@ -203,6 +244,61 @@ mod tests {
     use super::*;
     use anyhow::Context as _;
     use std::io::{BufRead as _, Write as _};
+
+    #[test]
+    fn only_gvisor_kernel_releases_allow_missing_page_tables() {
+        for release in ["4.19.0-gvisor", "6.1.0-gvisor\n"] {
+            assert_eq!(
+                LinuxAccounting::from_kernel_release(Some(release)),
+                LinuxAccounting::Gvisor,
+            );
+        }
+        for release in [None, Some(""), Some("6.1.0"), Some("4.19.0-gvisor-custom")] {
+            assert_eq!(
+                LinuxAccounting::from_kernel_release(release),
+                LinuxAccounting::Native,
+            );
+        }
+    }
+
+    #[test]
+    fn gvisor_rss_is_readable_without_native_counters() {
+        // gVisor's procfs exposes these memory fields, not RssAnon or VmPTE.
+        let status = "Name: host\nVmSize: 1083850708 kB\nVmHWM: 8192 kB\n\
+                      VmRSS: 4096 kB\nVmData: 924312 kB\n";
+        assert_eq!(linux_footprint(status, LinuxAccounting::Native), None);
+        assert_eq!(
+            linux_footprint(status, LinuxAccounting::Gvisor),
+            Some(4 * 1024 * 1024)
+        );
+        assert_eq!(
+            linux_footprint("Name: exited\n", LinuxAccounting::Gvisor),
+            None
+        );
+    }
+
+    #[test]
+    fn gvisor_counts_available_counters_and_rejects_corruption() {
+        let status = "VmRSS: 4096 kB\nRssAnon: 2048 kB\nVmSwap: 1024 kB\n\
+                      VmPTE: 1024 kB\nVmPMD: 1024 kB\n";
+        assert_eq!(
+            linux_footprint(status, LinuxAccounting::Gvisor),
+            Some(5 * 1024 * 1024)
+        );
+        for field in ["VmRSS", "RssAnon", "VmSwap", "VmPTE", "VmPMD"] {
+            for bad in ["garbage", "-1", "18446744073709551616"] {
+                let mut status = format!("{field}: {bad} kB\n");
+                if field != "VmRSS" {
+                    status.push_str("VmRSS: 4096 kB\n");
+                }
+                assert_eq!(
+                    linux_footprint(&status, LinuxAccounting::Gvisor),
+                    None,
+                    "{status}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_failed_refresh_does_not_republish_cached_memory() -> anyhow::Result<()> {
