@@ -1231,8 +1231,8 @@ runtime:
           # -- Re-read the serving certificate on this interval, such as `30s`
           # or `5m`, so a rotated Secret is served without restarting the host.
           # Empty reads it once. Zero is invalid. Defaults to `30s` when the
-          # key is absent, including in host groups that omit it. Set this to
-          # "" for a host image that predates the --tls-reload-interval flag.
+          # key is absent. Older host images ignore this environment setting
+          # and read their certificate once at startup.
           #
           # New connections pick up the change and existing ones keep their
           # certificate. A failed reload keeps the current certificate. The

@@ -11,18 +11,24 @@ function render(tls) {
   };
   const docs = yamlToDocs(helmTemplate('charts/runtime-operator', 'test', [], { values }));
   const deployment = docs.find((doc) => doc.kind === 'Deployment' && doc.metadata.name === 'hostgroup-ingress');
-  return deployment.spec.template.spec.containers[0].args;
+  return deployment.spec.template.spec.containers[0];
 }
 
 it('defaults TLS reload for custom host groups and honors explicit overrides', () => {
   for (const [options, expected] of [
-    [{}, ['--tls-reload-interval=30s']],
+    [{}, ['30s']],
     [{ reloadInterval: '' }, []],
-    [{ reloadInterval: '1m30s' }, ['--tls-reload-interval=1m30s']],
+    [{ reloadInterval: '1m30s' }, ['1m30s']],
   ]) {
-    const args = render({ enabled: true, ...options });
-    assert.deepEqual(args.filter((arg) => arg.startsWith('--tls-reload-interval')), expected);
+    const { args, env } = render({ enabled: true, ...options });
+    assert.ok(!args.some((arg) => arg.startsWith('--tls-reload-interval')));
+    assert.deepEqual(env.filter(({ name }) => name === 'WASH_TLS_RELOAD_INTERVAL').map(({ value }) => value), expected);
   }
+});
+
+it('omits the reload interval when the HTTP listener uses plaintext', () => {
+  const { env } = render({ enabled: false });
+  assert.ok(!env.some(({ name }) => name === 'WASH_TLS_RELOAD_INTERVAL'));
 });
 
 it('refuses zero TLS reload intervals at render time', () => {

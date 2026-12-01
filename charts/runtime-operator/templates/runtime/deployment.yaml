@@ -307,6 +307,22 @@ spec:
             - name: WASH_HOSTCALL_FUEL
               value: "{{ include "runtime-operator.envNumber" . }}"
             {{- end }}
+            {{- if and $top.Values.global.tls.enabled .http .http.enabled .http.tls .http.tls.enabled }}
+            {{- /* Defaulted here rather than in values.yaml, which a
+                   user's own hostGroups list replaces wholesale. An explicit
+                   empty string reads the certificate once. */}}
+            {{- $interval := dig "reloadInterval" "30s" .http.tls }}
+            {{- if not (kindIs "string" $interval) }}
+            {{- fail "http.tls.reloadInterval must be a duration string such as 30s, or an empty string" }}
+            {{- end }}
+            {{- with $interval }}
+            {{- if not (regexMatch "[1-9]" .) }}
+            {{- fail "http.tls.reloadInterval must be greater than zero; leave it empty to read the certificate once" }}
+            {{- end }}
+            - name: WASH_TLS_RELOAD_INTERVAL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             {{- with $top.Values.runtime.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -416,19 +432,6 @@ spec:
             {{- if and ($top.Values.global.tls.enabled) (.http.tls) (.http.tls.enabled) }}
             - "--tls-cert-path=/tls-cert/tls.crt"
             - "--tls-key-path=/tls-cert/tls.key"
-            {{- /* Defaulted here rather than in values.yaml, which a
-                   user's own hostGroups list replaces wholesale. An explicit
-                   empty string reads the certificate once. */}}
-            {{- $interval := dig "reloadInterval" "30s" .http.tls }}
-            {{- if not (kindIs "string" $interval) }}
-            {{- fail "http.tls.reloadInterval must be a duration string such as 30s, or an empty string" }}
-            {{- end }}
-            {{- with $interval }}
-            {{- if not (regexMatch "[1-9]" .) }}
-            {{- fail "http.tls.reloadInterval must be greater than zero; leave it empty to read the certificate once" }}
-            {{- end }}
-            - {{ printf "--tls-reload-interval=%s" . | quote }}
-            {{- end }}
             {{- end }}
             {{- /* Same-host local routing: outgoing requests to a hostname
                    this host's ingress serves are answered in-memory by the
