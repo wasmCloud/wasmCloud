@@ -79,8 +79,11 @@ type WorkloadReconciler struct {
 	startWake            chan event.GenericEvent
 	replayWake           chan event.GenericEvent
 	cleanupStalls        stalledHosts
-	Bus                  wasmbus.Bus
-	Recorder             events.EventRecorder
+	// stopLocks serializes a pending stop's replay with a start of the same
+	// workload on the same host, keyed by the record's name.
+	stopLocks hostSlots
+	Bus       wasmbus.Bus
+	Recorder  events.EventRecorder
 	// OperatorNamespace is the namespace every Host CRD lives in. The
 	// scheduler always lists Hosts in this namespace; tenant boundaries
 	// are enforced via the Host.Environment field, not via Host.Namespace.
@@ -697,6 +700,17 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 			current.Status.WorkloadID != workload.Status.WorkloadID {
 			return condition.ErrStatusUnknown(fmt.Errorf("workload changed before start; retrying"))
 		}
+	}
+	// A stop left pending for this workload on this host, as by an eviction
+	// that gave up, must not be replayed after the start below.
+	releaseStopLock, ok := r.stopLocks.acquire(pendingStopName(workload.Status.HostID, string(workload.UID)), 1)
+	if !ok {
+		condition.ForceRequeue(ctx)
+		return condition.ErrStatusUnknown(fmt.Errorf("a pending stop for this workload is being replayed on host %s; retrying", workload.Status.HostID))
+	}
+	defer releaseStopLock()
+	if err := r.clearPendingStop(ctx, workload); err != nil {
+		return err
 	}
 	spec, err := r.materializeWorkload(ctx, workload)
 	if err != nil {
