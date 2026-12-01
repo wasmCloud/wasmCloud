@@ -48,8 +48,9 @@ const OBJECT_LAMBDA: &str = "s3-object-lambda";
 /// another object into it, or change who may access it or how it is
 /// protected. S3 also takes them as query parameters. Refused unless the
 /// grant opts in with [`SigV4Secret::allowing_access_changes`].
-const ACCESS_CHANGE_HEADERS: [&str; 9] = [
+pub const ACCESS_CHANGE_HEADERS: [&str; 10] = [
     "x-amz-copy-source",
+    "x-amz-rename-source",
     "x-amz-acl",
     "x-amz-grant-",
     "x-amz-website-redirect-location",
@@ -61,8 +62,12 @@ const ACCESS_CHANGE_HEADERS: [&str; 9] = [
 ];
 
 /// Query subresources that read or change a bucket's or object's access,
-/// protection or configuration rather than its data. Refused on the same terms.
-const ACCESS_SUBRESOURCES: [&str; 22] = [
+/// protection or configuration rather than its data, or move data from
+/// another key. Refused on the same terms.
+pub const ACCESS_SUBRESOURCES: [&str; 25] = [
+    "renameObject",
+    "abac",
+    "requestPayment",
     "acl",
     "policy",
     "policyStatus",
@@ -96,12 +101,16 @@ fn is_access_change_header(name: &str) -> bool {
 /// Whether `request` asks S3 to change access, by header or by query.
 fn changes_access<B>(request: &hyper::Request<B>) -> bool {
     let by_query = request.uri().query().is_some_and(|query| {
-        url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| {
-            let name = name.to_ascii_lowercase();
-            is_access_change_header(&name)
-                || ACCESS_SUBRESOURCES
-                    .iter()
-                    .any(|subresource| subresource.eq_ignore_ascii_case(&name))
+        // Split on ';' too, as some S3-compatible servers do, and as the
+        // method-override check does.
+        query.split(['&', ';']).any(|piece| {
+            url::form_urlencoded::parse(piece.as_bytes()).any(|(name, _)| {
+                let name = name.to_ascii_lowercase();
+                is_access_change_header(&name)
+                    || ACCESS_SUBRESOURCES
+                        .iter()
+                        .any(|subresource| subresource.eq_ignore_ascii_case(&name))
+            })
         })
     });
     by_query
@@ -336,10 +345,10 @@ impl SigV4Secret {
         Ok(self)
     }
 
-    /// Sign requests that copy from another object, or change access,
+    /// Sign requests that copy or rename from another key, or change access,
     /// tagging, retention or bucket configuration: the headers in
-    /// `ACCESS_CHANGE_HEADERS` (as headers or query parameters) and the
-    /// subresources in `ACCESS_SUBRESOURCES`, such as `?acl` or `?policy`.
+    /// [`ACCESS_CHANGE_HEADERS`] (as headers or query parameters) and the
+    /// subresources in [`ACCESS_SUBRESOURCES`], such as `?acl` or `?policy`.
     /// They are refused by default because they reach whatever the
     /// credentials can, beyond the routes granted.
     pub fn allowing_access_changes(mut self) -> Self {
