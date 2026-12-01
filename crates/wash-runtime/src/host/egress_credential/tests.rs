@@ -460,6 +460,7 @@ fn the_response_head_never_shows_the_secret() {
         "x-echo",
         HeaderValue::from_static("got k&y=1-0123456789abcdef"),
     );
+    headers.get_mut("x-echo").unwrap().set_sensitive(true);
     headers.insert("x-other", HeaderValue::from_static("untouched"));
     done.revert(&mut headers);
 
@@ -468,6 +469,8 @@ fn the_response_head_never_shows_the_secret() {
         format!("https://api.example.com/maps/?key={PLACEHOLDER}").as_str()
     );
     assert_eq!(headers["x-echo"], format!("got {PLACEHOLDER}").as_str());
+    assert!(headers["x-echo"].is_sensitive());
+    assert!(!headers[header::LOCATION].is_sensitive());
     assert_eq!(headers["x-other"], "untouched");
 
     let basic = STANDARD.encode(format!("svc:{PLACEHOLDER}"));
@@ -769,6 +772,16 @@ fn destinations_are_exact_https_hosts_and_ports() {
     ] {
         let parsed: SecretDestination = allowed.parse().unwrap();
         assert_eq!((parsed.host(), parsed.port()), (host, port), "{allowed}");
+    }
+    for host in ["api.example.com", "[::1]"] {
+        let destination = SecretDestination::new(host, 443).unwrap();
+        for port in ["", "invalid", "+443", "65536"] {
+            let authority = format!("{host}:{port}");
+            assert!(authority.parse::<SecretDestination>().is_err());
+            let uri = format!("https://{authority}/").parse().unwrap();
+            assert!(!destination.matches(&uri), "{authority}");
+        }
+        assert!(destination.matches(&format!("https://{host}/").parse().unwrap()));
     }
     let secret = EgressSecret::new(
         PLACEHOLDER,
