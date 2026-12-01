@@ -103,6 +103,16 @@ for components whose network access is brokered.
 `DevRouter::with_secrets` takes the workload ID chosen for the dev session.
 The router releases its credential bindings when the workload stops.
 
+### Owner-qualified grants
+
+Upgrade the operator before the hosts so new work placements carry a verified owner.
+Roll each deployment after the upgrade so its running replicas receive the owner.
+In Rust, supply `owner` when constructing `Workload` or `RequestingWorkload`.
+Use `None` for a workload without a verified owner.
+For an owner-qualified grant, use `WorkloadSelector::owner` and match the caller's
+owner kind, name and UID. A workload's grouping name can be shared by several controllers.
+Use `CtxBuilder::with_workload_owner` when building the caller context.
+
 ### Host heartbeat start time
 
 `HostHeartbeat::started_at` uses `std::time::SystemTime`.
