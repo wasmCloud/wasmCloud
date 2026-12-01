@@ -10,6 +10,10 @@
 //! spelling, percent-encoded ones included, as egress secrets are. Other
 //! encodings such as base64 are not recognized. Bodies are not scanned,
 //! so an upstream that echoes the credential in a body hands it to the guest.
+//! An echoed DPoP token and proof can be replayed for the proof's method and
+//! URI during the server's acceptance window unless it rejects repeated `jti`
+//! values. The proof does not bind the query or body; holding its private key
+//! in the host prevents new proofs, not reuse of an exposed proof.
 
 use std::pin::Pin;
 use std::sync::Arc;
