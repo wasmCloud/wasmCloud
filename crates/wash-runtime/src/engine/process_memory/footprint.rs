@@ -163,17 +163,21 @@ pub(super) fn linux_footprint(status: &str) -> Option<u64> {
     let mut swap = None;
     let mut pte = None;
     let mut pmd = None;
-    for line in status.lines() {
-        let Some((name, value)) = line.split_once(':') else {
+    // Match only the accounting prefixes, without scanning every status field
+    // a second time for its colon. Value parsing below also handles CRLF.
+    for line in status.split_terminator('\n') {
+        let (field, value) = if let Some(value) = line.strip_prefix("RssAnon:") {
+            (&mut anon, value)
+        } else if let Some(value) = line.strip_prefix("VmRSS:") {
+            (&mut rss, value)
+        } else if let Some(value) = line.strip_prefix("VmSwap:") {
+            (&mut swap, value)
+        } else if let Some(value) = line.strip_prefix("VmPTE:") {
+            (&mut pte, value)
+        } else if let Some(value) = line.strip_prefix("VmPMD:") {
+            (&mut pmd, value)
+        } else {
             continue;
-        };
-        let field = match name {
-            "RssAnon" => &mut anon,
-            "VmRSS" => &mut rss,
-            "VmSwap" => &mut swap,
-            "VmPTE" => &mut pte,
-            "VmPMD" => &mut pmd,
-            _ => continue,
         };
         field.get_or_insert(value);
     }

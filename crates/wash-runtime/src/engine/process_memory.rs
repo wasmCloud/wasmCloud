@@ -721,6 +721,17 @@ mod tests {
     }
 
     #[test]
+    fn linux_matches_whole_accounting_names_with_either_line_ending() {
+        let status = "RssAnonExtra: 9000 kB\nVmPTEExtra: 9000 kB\n\
+                      RssAnon: 2048 kB\nVmPTE: 1024 kB\nVmSwap: 1024 kB";
+        for ending in ["\n", "\r\n"] {
+            let status = status.replace('\n', ending);
+            assert_eq!(linux_footprint(&status), Some(4 * MIB));
+            assert_eq!(linux_footprint(&format!("{status}{ending}")), Some(4 * MIB));
+        }
+    }
+
+    #[test]
     fn invalid_or_missing_accounting_is_unavailable() {
         assert_eq!(linux_footprint("RssAnon: 1 kB\n"), None);
         for field in ["RssAnon", "VmPTE", "VmPMD", "VmSwap"] {
