@@ -29,7 +29,7 @@ use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
 use crate::host::client_identity::RotatingClientIdentity;
-use crate::host::egress_credential::{CredentialError, EgressCredentialSource};
+use crate::host::egress_credential::{CredentialError, EgressCredentialSource, SecretBytes};
 use crate::host::http_client::{ClientTlsConfigResolver, DestinationTls};
 
 /// First wait after a failed issuance. Doubles, with jitter, up to
@@ -210,12 +210,12 @@ pub trait IdentityIssuer: Send + Sync + 'static {
 /// A JWT-SVID the host renews, usable as a bearer egress credential.
 #[derive(Default)]
 struct JwtSvidSource {
-    current: ArcSwapOption<(Zeroizing<Vec<u8>>, SystemTime)>,
+    current: ArcSwapOption<(SecretBytes, SystemTime)>,
     revoked: tokio_util::sync::CancellationToken,
 }
 
 impl EgressCredentialSource for JwtSvidSource {
-    fn current(&self) -> Result<Zeroizing<Vec<u8>>, CredentialError> {
+    fn current(&self) -> Result<SecretBytes, CredentialError> {
         match self.current.load().as_deref() {
             Some((token, expires)) if *expires > SystemTime::now() => Ok(token.clone()),
             _ => Err(CredentialError::Unavailable),
@@ -915,7 +915,7 @@ async fn issue_jwt(
     );
     entry.store(|| {
         source.current.store(Some(Arc::new((
-            Zeroizing::new(svid.token.as_bytes().to_vec()),
+            SecretBytes::new(svid.token.as_bytes()),
             expires,
         ))));
         Ok(expires)
