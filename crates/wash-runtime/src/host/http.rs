@@ -3218,15 +3218,23 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
         fut: RequestIoFuture,
         allowed_hosts: &[AllowedHost],
     ) -> SendFuture {
+        let caller = EgressCaller::new(workload_id, "", "", None);
         // Without an attested caller there is no one to decide secrets for.
         if carries_placeholder(&request) {
             warn!(
                 workload_id,
                 "outgoing request denied: placeholder sent without a caller"
             );
+            self.router.on_secret_use(&SecretUse::new(
+                caller,
+                None,
+                request.method(),
+                request.uri().authority().map_or("", |a| a.as_str()),
+                request.uri().path(),
+                Err(&CredentialError::Undecided),
+            ));
             return deny_request(request);
         }
-        let caller = EgressCaller::new(workload_id, "", "", None);
         self.outgoing_request_from(caller, request, options, fut, allowed_hosts)
     }
 
@@ -3279,10 +3287,9 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                 Some(Substituted::default())
             } else {
                 let decided = if self.outgoing_handler.accepts_secrets() {
-                    self.router.egress_secrets(caller).map_err(|err| {
-                        warn!(workload_id, component_id, err = %err, "outgoing request denied: no secret decision");
-                        CredentialError::Undecided
-                    })
+                    self.router
+                        .egress_secrets(caller)
+                        .map_err(|_| CredentialError::Undecided)
                 } else {
                     Err(CredentialError::Unsupported)
                 };
@@ -5774,7 +5781,10 @@ mod tests {
 
         fn egress_secrets(&self, caller: EgressCaller<'_>) -> anyhow::Result<Arc<[EgressSecret]>> {
             *self.seen_component.lock().unwrap() = Some(caller.component_id().map(str::to_string));
-            anyhow::ensure!(!self.decision_fails, "policy snapshot expired");
+            anyhow::ensure!(
+                !self.decision_fails,
+                "private credential provider diagnostic"
+            );
             Ok(self.secrets.iter().cloned().collect())
         }
 
@@ -6023,6 +6033,17 @@ mod tests {
             }
         }
 
+        let (undecided, _) = credential_ingress(CredentialRouter {
+            decision_fails: true,
+            ..Default::default()
+        })
+        .await;
+        let request = with_placeholder(build_request("https://api.example.com/"));
+        assert!(
+            send_from_component(&undecided, request, &allowed)
+                .await
+                .is_err()
+        );
         assert_eq!(errors.len(), 3, "{errors:?}");
         assert_eq!(
             server
@@ -6038,6 +6059,7 @@ mod tests {
         );
         let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
         assert!(logged.contains("outgoing request denied"), "{logged}");
+        assert!(!logged.contains("private credential provider diagnostic"));
         for shown in [logged.as_str(), &errors.join("\n")] {
             assert!(!shown.contains("host-secret"), "{shown}");
         }
@@ -6587,6 +6609,10 @@ mod tests {
         ));
         assert!(spy.sent.lock().unwrap().is_empty());
         assert!(server.router.seen_component.lock().unwrap().is_none());
+        assert_eq!(
+            *server.router.audited.lock().unwrap(),
+            [(None, "/".to_string(), Err(CredentialError::Undecided))]
+        );
     }
 
     /// A router that cannot forget a workload.
