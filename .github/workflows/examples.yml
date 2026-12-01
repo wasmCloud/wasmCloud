@@ -106,6 +106,10 @@ jobs:
       - if: matrix.needs_protoc
         uses: $/.github/actions/setup-protoc
 
+      - name: Test demo credential rotation
+        if: matrix.workdir == 'examples/http-egress-secrets'
+        run: python3 -I examples/http-egress-secrets/mock/test_rotate.py
+
       - uses: $/.github/actions/build-rust-component
         with:
           working-directory: ${{ matrix.workdir }}

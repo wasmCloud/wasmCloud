@@ -4,6 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
-printf 'acme_live_%s\n' "$(openssl rand -hex 16)" > .secrets/acme-token.next
-mv .secrets/acme-token.next .secrets/acme-token
+random=$(openssl rand -hex 16)
+next_token=$(mktemp .secrets/acme-token.XXXXXXXX)
+trap 'rm -f -- "$next_token"' EXIT
+printf 'acme_live_%s\n' "$random" > "$next_token"
+mv -- "$next_token" .secrets/acme-token
 echo "rotated .secrets/acme-token"
