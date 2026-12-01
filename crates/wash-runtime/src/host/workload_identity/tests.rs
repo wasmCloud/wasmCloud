@@ -129,7 +129,9 @@ impl IdentityIssuer for FakeIssuer {
             + 300;
         let aud = self.aud.clone().unwrap_or_else(|| audience.into());
         Ok(JwtSvid {
-            token: Zeroizing::new(jwt(&serde_json::json!({ "aud": aud, "exp": exp }))),
+            token: super::super::egress_credential::SecretString::new(jwt(
+                &serde_json::json!({ "aud": aud, "exp": exp }),
+            )),
         })
     }
 }
@@ -137,7 +139,7 @@ impl IdentityIssuer for FakeIssuer {
 fn jwt(claims: &serde_json::Value) -> String {
     let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     format!(
-        "{}.{}.sig",
+        "{}.{}.c2ln",
         enc.encode(br#"{"alg":"ES256"}"#),
         enc.encode(claims.to_string())
     )
@@ -849,7 +851,8 @@ fn an_mtls_destination_is_exact() {
     assert!(MtlsDestination::new("example.com:443", 443).is_err());
     assert!(MtlsDestination::new("example.com", 0).is_err());
     let d = MtlsDestination::new("Example.com", 443).unwrap();
-    assert!(d.matches("example.COM.", 443) && !d.matches("example.com", 8443));
+    assert!(d.matches("example.COM", 443) && !d.matches("example.com", 8443));
+    assert!(!d.matches("example.com.", 443));
     for v6 in ["::1", "[::1]", "0:0:0:0:0:0:0:1"] {
         let d = MtlsDestination::new(v6, 443).unwrap();
         assert!(d.matches("[::1]", 443), "{v6}");
@@ -904,4 +907,115 @@ async fn a_granted_mtls_destination_is_network_only() {
             "{other}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_empty_workload_cannot_acquire_an_identity() {
+    let issuer = FakeIssuer::new(Duration::from_secs(300));
+    let credentials = store(Arc::clone(&issuer));
+    credentials
+        .bind("w1", grant(Vec::new(), &["audience"]))
+        .unwrap();
+    assert!(credentials.admit("w1", &[]).is_err());
+    assert_eq!(issuer.jwt_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn mtls_hosts_and_jwt_framing_are_strict() {
+    for host in [
+        "api..example.com",
+        "api.example.com.",
+        "api.example.com...",
+        " api.example.com",
+        "api.-example.com",
+        "api-.example.com",
+        "api.example.com?",
+        "api.example.com#",
+        "user@api.example.com",
+    ] {
+        assert!(MtlsDestination::new(host, 443).is_err(), "{host}");
+    }
+    let valid = jwt(&serde_json::json!({"aud":"a", "exp":5}));
+    let parts: Vec<_> = valid.split('.').collect();
+    for invalid in [
+        format!(".{}.c2ln", parts[1]),
+        format!("{}.{}.", parts[0], parts[1]),
+        format!("{valid}\n"),
+        format!("{valid} "),
+        format!("{valid}.extra"),
+    ] {
+        assert!(jwt_claims(&invalid).is_err());
+    }
+    assert!(!format!("{:?}", JwtSvid::new("private-token-value")).contains("private-token-value"));
+}
+
+#[tokio::test]
+async fn lease_refresh_wakes_a_waiting_renewal() {
+    let issuer = FakeIssuer::new(Duration::from_secs(300));
+    let credentials = WorkloadCredentials::new(issuer.clone(), issuer.host_tls())
+        .with_retry(Duration::from_secs(60));
+    let mut approved = grant(Vec::new(), &["a"]);
+    approved.scheduling_lease = SchedulingLease::new(
+        b"first".to_vec(),
+        SystemTime::now() + Duration::from_millis(50),
+    );
+    credentials.bind("w1", approved).unwrap();
+    // Admit after expiry: the task must wait for a new lease before issuing.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    credentials.admit("w1", &app()).unwrap();
+    tokio::task::yield_now().await;
+    credentials
+        .renew_lease(
+            "w1",
+            SchedulingLease::new(
+                b"second".to_vec(),
+                SystemTime::now() + Duration::from_secs(600),
+            ),
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while issuer.jwt_calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    credentials.release_all();
+}
+
+#[tokio::test]
+async fn a_cached_client_resolves_credentials_installed_later() {
+    let issuer = FakeIssuer::new(Duration::from_secs(300));
+    let credentials = store(issuer.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut observed = serve(listener, issuer.server_config());
+    credentials
+        .bind(
+            "w1",
+            grant(vec![MtlsDestination::new("127.0.0.1", port).unwrap()], &[]),
+        )
+        .unwrap();
+    let clients = crate::host::http_client::WorkloadClients::new(issuer.host_tls());
+    let early = clients.client("w1");
+    let resolver = clients.resolver();
+    assert!(resolver.destination_tls("w1", "127.0.0.1", port).is_none());
+    assert!(clients.install_workload_credentials(credentials.clone()));
+    credentials.admit("w1", &app()).unwrap();
+    eventually(|| credentials.spiffe_id("w1").is_some()).await;
+    let request = hyper::Request::get(format!("https://127.0.0.1:{port}/"))
+        .body(wasmtime_wasi_http::WasiBody::default())
+        .unwrap();
+    let (response, _io) =
+        tokio::time::timeout(Duration::from_secs(5), early.send_request(request, None))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(observed.recv().await.unwrap(), SPIFFE_ID);
+    let userinfo = hyper::Request::get(format!("https://guest@127.0.0.1:{port}/"))
+        .body(wasmtime_wasi_http::WasiBody::default())
+        .unwrap();
+    assert!(early.send_request(userinfo, None).await.is_err());
+    credentials.release_all();
 }

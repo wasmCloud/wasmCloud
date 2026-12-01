@@ -8,7 +8,7 @@ use http_body_util::{BodyExt as _, Full, Limited};
 use tracing::warn;
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::host::egress_credential::EgressCredentialSource;
+use crate::host::egress_credential::{CredentialRevocation, EgressCredentialSource, SecretString};
 use crate::host::egress_sigv4::{AwsCredentials, LeasedAwsCredentials};
 use crate::host::http_client::{Alpn, https_connector};
 
@@ -20,6 +20,7 @@ const MAX_RESPONSE: usize = 64 * 1024;
 
 /// How long to wait before asking STS again after a failure.
 const RETRY: Duration = Duration::from_secs(5);
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
 /// Longest one exchange, response included, may take.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -66,7 +67,11 @@ impl StsWebIdentity {
     pub fn with_endpoint(mut self, endpoint: &str) -> anyhow::Result<Self> {
         let endpoint: http::Uri = endpoint.parse()?;
         anyhow::ensure!(
-            endpoint.scheme() == Some(&http::uri::Scheme::HTTPS),
+            endpoint.scheme() == Some(&http::uri::Scheme::HTTPS)
+                && endpoint
+                    .authority()
+                    .is_some_and(|authority| !authority.as_str().contains('@'))
+                && endpoint.host().is_some_and(|host| !host.is_empty()),
             "the STS endpoint must be https"
         );
         self.endpoint = endpoint;
@@ -162,8 +167,8 @@ impl StsWebIdentity {
         );
         Ok(AwsCredentials {
             access_key_id: field("AccessKeyId")?.to_string(),
-            secret_access_key: field("SecretAccessKey")?,
-            session_token: Some(field("SessionToken")?),
+            secret_access_key: SecretString::new(field("SecretAccessKey")?.as_str()),
+            session_token: Some(SecretString::new(field("SessionToken")?.as_str())),
             expires_at: Some(expires_at),
         })
     }
@@ -208,12 +213,7 @@ impl Drop for RefreshLease {
 }
 
 impl RefreshLease {
-    fn renew(
-        &self,
-        credentials: AwsCredentials,
-        left: Duration,
-        revoked: &tokio_util::sync::CancellationToken,
-    ) {
+    fn renew(&self, credentials: AwsCredentials, left: Duration, revoked: &CredentialRevocation) {
         self.0.renew_from(credentials, left, Some(revoked.clone()));
     }
 }
@@ -241,9 +241,10 @@ pub fn spawn_web_identity_refresh(
     }
     tokio::spawn(async move {
         let revoked = revocation.unwrap_or_default();
+        let mut backoff = RETRY;
         while !revoked.is_cancelled() {
             let wait = match identity.current() {
-                Err(_) => RETRY,
+                Err(_) => retry_delay(&mut backoff),
                 Ok(token) => {
                     let assumed = tokio::select! {
                         () = revoked.cancelled() => break,
@@ -257,11 +258,12 @@ pub fn spawn_web_identity_refresh(
                                 .and_then(|at| at.duration_since(SystemTime::now()).ok())
                                 .unwrap_or_default();
                             lease.renew(credentials, left, &revoked);
+                            backoff = RETRY;
                             (left / 2).max(RETRY)
                         }
                         Err(err) => {
                             warn!(role_arn = sts.role_arn, %err, "failed to exchange a web identity for AWS credentials");
-                            RETRY
+                            retry_delay(&mut backoff)
                         }
                     }
                 }
@@ -272,6 +274,12 @@ pub fn spawn_web_identity_refresh(
             }
         }
     })
+}
+
+fn retry_delay(backoff: &mut Duration) -> Duration {
+    let wait = backoff.mul_f64(0.5 + fastrand::f64() / 2.0);
+    *backoff = (*backoff * 2).min(MAX_BACKOFF);
+    wait
 }
 
 fn form(pairs: &[(&str, &str)]) -> Zeroizing<String> {
@@ -462,10 +470,7 @@ mod tests {
         .await;
         let credentials = sts.assume(b"header.payload.sig").await.unwrap();
         assert_eq!(credentials.access_key_id, "ASIAX");
-        assert_eq!(
-            credentials.session_token.as_deref().map(|s| s.as_str()),
-            Some("st")
-        );
+        assert_eq!(credentials.session_token.as_deref(), Some("st"));
         let sent = seen.lock().unwrap()[0].clone();
         assert!(
             sent.contains("WebIdentityToken=header.payload.sig"),
@@ -562,8 +567,8 @@ mod tests {
             Ok(b"h.p.s".to_vec().into())
         }
 
-        fn revocation(&self) -> Option<tokio_util::sync::CancellationToken> {
-            Some(self.0.child_token())
+        fn revocation(&self) -> Option<CredentialRevocation> {
+            Some(CredentialRevocation(self.0.child_token()))
         }
     }
 
@@ -629,12 +634,44 @@ mod tests {
         leased.renew(
             AwsCredentials {
                 access_key_id: "ASIALATE".into(),
-                secret_access_key: Zeroizing::new("sk".into()),
+                secret_access_key: SecretString::new("sk"),
                 session_token: None,
                 expires_at: None,
             },
             Duration::from_secs(60),
         );
         assert!(leased.current().is_err(), "closed for good");
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    #[test]
+    fn retry_waits_are_jittered_and_bounded() {
+        let mut backoff = RETRY;
+        for _ in 0..20 {
+            let ceiling = backoff;
+            let wait = retry_delay(&mut backoff);
+            assert!(wait >= ceiling / 2 && wait <= ceiling);
+            assert_eq!(backoff, (ceiling * 2).min(MAX_BACKOFF));
+        }
+        assert_eq!(backoff, MAX_BACKOFF);
+    }
+    #[test]
+    fn sts_endpoints_require_a_plain_https_authority() {
+        let tls = crate::host::http_client::default_client_tls_config();
+        let sts = StsWebIdentity::new("arn:aws:iam::123456789012:role/reports", "wl", tls).unwrap();
+        for endpoint in [
+            "https://",
+            "https://user@sts.amazonaws.com/",
+            "http://sts.amazonaws.com/",
+        ] {
+            assert!(sts.clone().with_endpoint(endpoint).is_err());
+        }
+        assert!(
+            sts.with_endpoint("https://sts.us-east-1.amazonaws.com/")
+                .is_ok()
+        );
     }
 }

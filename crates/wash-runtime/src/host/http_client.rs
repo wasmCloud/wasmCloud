@@ -1046,15 +1046,24 @@ pub trait ClientTlsConfigResolver: Send + Sync + 'static {
 
 /// A destination's own TLS configuration, and when connections made with
 /// it must close.
+#[non_exhaustive]
 pub struct DestinationTls {
-    pub config: Arc<rustls::ClientConfig>,
+    pub(crate) config: Arc<rustls::ClientConfig>,
     /// Resolves when a connection made with `config` must close, for example
     /// when the credential it presents expires or is revoked. The pool closes
     /// the connection then, idle or not.
-    pub closes: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
+    pub(crate) closes: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
 }
 
 impl DestinationTls {
+    pub fn config(&self) -> &Arc<rustls::ClientConfig> {
+        &self.config
+    }
+    pub fn with_close(mut self, closes: impl Future<Output = ()> + Send + Sync + 'static) -> Self {
+        self.closes = Some(Box::pin(closes));
+        self
+    }
+
     /// A configuration whose connections stay valid while the pool keeps them.
     pub fn new(config: Arc<rustls::ClientConfig>) -> Self {
         Self {
@@ -1120,12 +1129,39 @@ pub struct WorkloadClients {
     egress: Arc<OnceLock<EgressAddressGate>>,
     /// The host's workload identities; see [`Self::install_workload_credentials`].
     identity: Arc<OnceLock<crate::host::workload_identity::WorkloadCredentials>>,
-    /// `tls` wrapped to present `identity`, built on first use after install.
+    /// The dynamic resolver connections share, including before identity installation.
     identified: Arc<OnceLock<Arc<dyn ClientTlsConfigResolver>>>,
     /// Unbinds whose invalidated clients have not been dropped yet. Non-zero
     /// while a task is dropping them, so a burst of unbinds runs one task
     /// rather than one each.
     release_pending: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct DeferredIdentityTls {
+    inner: Arc<dyn ClientTlsConfigResolver>,
+    identity: Arc<OnceLock<crate::host::workload_identity::WorkloadCredentials>>,
+    identified: OnceLock<Arc<dyn ClientTlsConfigResolver>>,
+}
+
+impl ClientTlsConfigResolver for DeferredIdentityTls {
+    fn config_for(&self, workload_id: &str) -> Arc<rustls::ClientConfig> {
+        self.inner.config_for(workload_id)
+    }
+    fn host_config(&self) -> Arc<rustls::ClientConfig> {
+        self.inner.host_config()
+    }
+    fn host_trusts_destination_overrides(&self) -> bool {
+        self.inner.host_trusts_destination_overrides()
+    }
+    fn destination_tls(&self, workload_id: &str, host: &str, port: u16) -> Option<DestinationTls> {
+        match self.identity.get() {
+            Some(credentials) => self
+                .identified
+                .get_or_init(|| credentials.tls_resolver(Arc::clone(&self.inner)))
+                .destination_tls(workload_id, host, port),
+            None => self.inner.destination_tls(workload_id, host, port),
+        }
+    }
 }
 
 struct WorkloadClient {
@@ -1139,7 +1175,7 @@ impl WorkloadClient {
         host_tls: Arc<rustls::ClientConfig>,
         mut bounds: ClientBounds,
         host_trusts_overrides: bool,
-        identity: Option<&crate::host::workload_identity::WorkloadCredentials>,
+        identity: &Arc<OnceLock<crate::host::workload_identity::WorkloadCredentials>>,
     ) -> Self {
         if host_trusts_overrides && Arc::ptr_eq(&workload_tls, &host_tls) {
             let regular = PooledClient::bounded(workload_tls, bounds);
@@ -1156,8 +1192,11 @@ impl WorkloadClient {
         bounds.idle_per_authority = 0;
         let regular = PooledClient::bounded(workload_tls, bounds.clone());
         if !host_trusts_overrides {
-            bounds.policy.destination_tls = identity
-                .map(|credentials| credentials.tls_resolver(Arc::new(Arc::clone(&host_tls))));
+            bounds.policy.destination_tls = Some(Arc::new(DeferredIdentityTls {
+                inner: Arc::new(Arc::clone(&host_tls)),
+                identity: Arc::clone(identity),
+                identified: OnceLock::new(),
+            }));
         }
         Self {
             regular,
@@ -1275,7 +1314,7 @@ impl WorkloadClients {
     }
 
     /// Present the X.509-SVIDs `credentials` holds to each workload's granted
-    /// mTLS destinations. Install before any client is built; the first
+    /// mTLS destinations, including for clients already built; the first
     /// installed stays. Returns whether this call installed it.
     pub fn install_workload_credentials(
         &self,
@@ -1297,13 +1336,13 @@ impl WorkloadClients {
     /// The resolver connections use: [`Self::tls_config_resolver`], wrapped
     /// to present workload identity once that is installed.
     pub(crate) fn resolver(&self) -> Arc<dyn ClientTlsConfigResolver> {
-        match self.identity.get() {
-            Some(credentials) => Arc::clone(
-                self.identified
-                    .get_or_init(|| credentials.tls_resolver(Arc::clone(&self.tls))),
-            ),
-            None => Arc::clone(&self.tls),
-        }
+        Arc::clone(self.identified.get_or_init(|| {
+            Arc::new(DeferredIdentityTls {
+                inner: Arc::clone(&self.tls),
+                identity: Arc::clone(&self.identity),
+                identified: OnceLock::new(),
+            })
+        }))
     }
 
     /// Record how many guest calls `workload_id` may run at once — call when
@@ -1377,7 +1416,7 @@ impl WorkloadClients {
                     },
                 },
                 self.tls.host_trusts_destination_overrides(),
-                self.identity.get(),
+                &self.identity,
             ))
         })
     }
@@ -1535,6 +1574,18 @@ impl tower_service::Service<hyper::Uri> for BoundedConnector {
     }
 
     fn call(&mut self, uri: hyper::Uri) -> Self::Future {
+        if uri
+            .authority()
+            .is_some_and(|authority| authority.as_str().contains('@'))
+        {
+            return Box::pin(async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "userinfo is not allowed in an outgoing authority",
+                )
+                .into())
+            });
+        }
         let gate = self.policy.gate.get().cloned();
         let port = uri.port_u16().unwrap_or(
             match uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS) {

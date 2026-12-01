@@ -100,7 +100,7 @@ impl MtlsDestination {
     }
 }
 
-/// `host` as a URI names it: lowercase, without a trailing dot, and an IPv6
+/// `host` as a URI names it: lowercase, with no trailing dot, and an IPv6
 /// address bracketed in its shortest form. `None` if it is not one host.
 fn canonical_host(host: &str) -> Option<String> {
     let bare = host
@@ -110,26 +110,73 @@ fn canonical_host(host: &str) -> Option<String> {
     if let Ok(ip) = bare.parse::<std::net::Ipv6Addr>() {
         return Some(format!("[{ip}]"));
     }
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    (!host.is_empty() && !host.contains(['*', '/', ':', '@', '[', ']'])).then_some(host)
+    super::egress_credential::valid_dns_host(host).then(|| host.to_ascii_lowercase())
 }
 
 /// What the control plane granted one workload.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct IdentityGrant {
     /// The namespace `identity_ref` is resolved in.
-    pub namespace: Option<String>,
+    pub(crate) namespace: Option<String>,
     /// The named `WorkloadIdentity` the workload runs as, if it names one.
-    pub identity_ref: Option<String>,
+    pub(crate) identity_ref: Option<String>,
     /// Digests every loaded component must have, as `sha256:<hex>` of the
     /// component's bytes. Required.
-    pub approved_digests: Vec<String>,
+    pub(crate) approved_digests: Vec<String>,
     /// Required.
-    pub scheduling_lease: SchedulingLease,
+    pub(crate) scheduling_lease: SchedulingLease,
     /// Destinations the X.509-SVID is presented to. Empty requests none.
-    pub mtls_destinations: Vec<MtlsDestination>,
+    pub(crate) mtls_destinations: Vec<MtlsDestination>,
     /// Audiences a JWT-SVID is kept for, one SVID per audience.
-    pub jwt_audiences: Vec<String>,
+    pub(crate) jwt_audiences: Vec<String>,
+}
+
+impl IdentityGrant {
+    pub fn with_namespace(mut self, namespace: String) -> Self {
+        self.namespace = Some(namespace);
+        self
+    }
+    pub fn with_identity_ref(mut self, identity_ref: String) -> Self {
+        self.identity_ref = Some(identity_ref);
+        self
+    }
+    pub fn with_mtls_destinations(mut self, destinations: Vec<MtlsDestination>) -> Self {
+        self.mtls_destinations = destinations;
+        self
+    }
+    pub fn with_jwt_audiences(mut self, audiences: Vec<String>) -> Self {
+        self.jwt_audiences = audiences;
+        self
+    }
+    pub fn namespace(&self) -> Option<&str> {
+        self.namespace.as_deref()
+    }
+    pub fn identity_ref(&self) -> Option<&str> {
+        self.identity_ref.as_deref()
+    }
+    pub fn approved_digests(&self) -> &[String] {
+        &self.approved_digests
+    }
+    pub fn scheduling_lease(&self) -> &SchedulingLease {
+        &self.scheduling_lease
+    }
+    pub fn mtls_destinations(&self) -> &[MtlsDestination] {
+        &self.mtls_destinations
+    }
+    pub fn jwt_audiences(&self) -> &[String] {
+        &self.jwt_audiences
+    }
+    pub fn new(approved_digests: Vec<String>, scheduling_lease: SchedulingLease) -> Self {
+        Self {
+            namespace: None,
+            identity_ref: None,
+            approved_digests,
+            scheduling_lease,
+            mtls_destinations: Vec::new(),
+            jwt_audiences: Vec::new(),
+        }
+    }
 }
 
 /// What the host tells the issuer about the workload it asks for.
@@ -155,13 +202,36 @@ impl std::fmt::Debug for IssueRequest<'_> {
 }
 
 /// An issued X.509-SVID: leaf first, then intermediates.
+#[non_exhaustive]
 pub struct X509Svid {
-    pub chain: Vec<CertificateDer<'static>>,
+    pub(crate) chain: Vec<CertificateDer<'static>>,
 }
 
 /// An issued JWT-SVID. Its `aud` claim names exactly the audience asked for.
+#[derive(Debug)]
+#[non_exhaustive]
 pub struct JwtSvid {
-    pub token: Zeroizing<String>,
+    pub(crate) token: super::egress_credential::SecretString,
+}
+
+impl X509Svid {
+    pub fn chain(&self) -> &[CertificateDer<'_>] {
+        &self.chain
+    }
+    pub fn new(chain: Vec<CertificateDer<'static>>) -> Self {
+        Self { chain }
+    }
+}
+
+impl JwtSvid {
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+    pub fn new(token: impl Into<String>) -> Self {
+        Self {
+            token: super::egress_credential::SecretString::new(token),
+        }
+    }
 }
 
 /// Why an issuer did not issue.
@@ -222,8 +292,10 @@ impl EgressCredentialSource for JwtSvidSource {
         }
     }
 
-    fn revocation(&self) -> Option<tokio_util::sync::CancellationToken> {
-        Some(self.revoked.child_token())
+    fn revocation(&self) -> Option<super::egress_credential::CredentialRevocation> {
+        Some(super::egress_credential::CredentialRevocation(
+            self.revoked.child_token(),
+        ))
     }
 }
 
@@ -350,6 +422,7 @@ struct Entry {
     released: Mutex<bool>,
     /// `Some` once admitted: one task per credential.
     renewal: Mutex<Option<Vec<tokio::task::JoinHandle<()>>>>,
+    lease_changed: Arc<tokio::sync::Notify>,
 }
 
 impl Entry {
@@ -555,6 +628,7 @@ impl WorkloadCredentials {
                 jwts,
                 released: Mutex::new(false),
                 renewal: Mutex::new(None),
+                lease_changed: Arc::default(),
             }),
         );
         Ok(())
@@ -600,6 +674,7 @@ impl WorkloadCredentials {
                 "the scheduling lease expires before the one it would replace"
             );
             grant.scheduling_lease = lease;
+            entry.lease_changed.notify_waiters();
             Ok(())
         })
     }
@@ -623,6 +698,10 @@ impl WorkloadCredentials {
         anyhow::ensure!(
             !entry.released(),
             "workload {workload_id}'s identity was revoked"
+        );
+        anyhow::ensure!(
+            !loaded.is_empty(),
+            "an identity needs at least one loaded component"
         );
         let wants_x509 = {
             let grant = entry.grant.lock().unwrap_or_else(|e| e.into_inner());
@@ -868,204 +947,10 @@ impl ServerCertVerifier for NotIssued {
     }
 }
 
-enum Credential {
-    X509,
-    Jwt(String),
-}
-
-impl std::fmt::Display for Credential {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::X509 => f.write_str("X.509-SVID"),
-            Self::Jwt(audience) => write!(f, "JWT-SVID for {audience}"),
-        }
-    }
-}
-
-/// Keep one credential current until the entry is released or dropped.
-async fn renew(
-    entry: Weak<Entry>,
-    workload_id: String,
-    credential: Credential,
-    inner: Weak<Inner>,
-) {
-    let Some(retry) = inner.upgrade().map(|inner| inner.retry) else {
-        return;
-    };
-    let mut backoff = retry;
-    let mut lease_warned = false;
-    loop {
-        let (Some(held), Some(inner)) = (entry.upgrade(), inner.upgrade()) else {
-            return;
-        };
-        let Some(parts) = held.request_parts() else {
-            if !lease_warned {
-                warn!(
-                    workload_id,
-                    "scheduling lease expired; not asking for credentials until it is renewed"
-                );
-                lease_warned = true;
-            }
-            drop((held, inner));
-            tokio::time::sleep(retry).await;
-            continue;
-        };
-        lease_warned = false;
-        let request = parts.request(&workload_id);
-        let outcome =
-            tokio::time::timeout(ISSUE_TIMEOUT, issue(&inner, &held, &request, &credential))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(anyhow::anyhow!(
-                        "the issuer did not answer within {ISSUE_TIMEOUT:?}"
-                    ))
-                });
-        drop((held, inner));
-        let wait = match outcome {
-            Ok(expires) => {
-                backoff = retry;
-                renew_in(SystemTime::now(), expires)
-            }
-            Err(err) => {
-                warn!(workload_id, %credential, %err, "failed to renew the workload's credential");
-                let wait = backoff.mul_f64(0.5 + fastrand::f64() / 2.0);
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-                wait
-            }
-        };
-        tokio::time::sleep(wait).await;
-    }
-}
-
-/// Wait half the remaining validity measured after the issuer has answered.
-fn renew_in(received: SystemTime, expires: SystemTime) -> Duration {
-    let life = expires
-        .duration_since(received)
-        .unwrap_or_default()
-        .min(MAX_LIFETIME);
-    (life / 2).max(MIN_RENEWAL)
-}
-
-/// Issue `credential` and install it. Returns when it expires.
-async fn issue(
-    inner: &Inner,
-    entry: &Entry,
-    request: &IssueRequest<'_>,
-    credential: &Credential,
-) -> anyhow::Result<SystemTime> {
-    match credential {
-        Credential::X509 => issue_x509(inner, entry, request).await,
-        Credential::Jwt(audience) => issue_jwt(inner, entry, request, audience).await,
-    }
-}
-
-async fn issue_x509(
-    inner: &Inner,
-    entry: &Entry,
-    request: &IssueRequest<'_>,
-) -> anyhow::Result<SystemTime> {
-    let (csr, der) = {
-        let mut key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-        let csr = rcgen::CertificateParams::default().serialize_request(&key);
-        let der = Zeroizing::new(key.serialize_der());
-        key.zeroize();
-        (csr?, der)
-    };
-    let svid = inner.issuer.issue_x509(request, csr.der()).await?;
-    let spiffe_id = leaf_spiffe_id(&svid.chain)?;
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.as_slice()));
-    entry.store(|| {
-        let expires = entry.svid.install(svid.chain, &key)?;
-        let certified = entry
-            .svid
-            .certified()
-            .ok_or_else(|| anyhow::anyhow!("the installed X.509-SVID was not held"))?;
-        let mut config = (*inner.host_tls).clone();
-        config.client_auth_cert_resolver = Arc::new(FixedClientCert::new(
-            &certified,
-            expires,
-            entry.revoked.clone(),
-        ));
-        config.resumption = rustls::client::Resumption::disabled();
-        debug!(
-            workload_id = request.workload_id,
-            spiffe_id, "installed X.509-SVID"
-        );
-        entry.presenting.store(Some(Arc::new(Presenting {
-            spiffe_id,
-            config: Arc::new(config),
-            not_after: expires,
-        })));
-        Ok(expires)
-    })
-}
-
-async fn issue_jwt(
-    inner: &Inner,
-    entry: &Entry,
-    request: &IssueRequest<'_>,
-    audience: &str,
-) -> anyhow::Result<SystemTime> {
-    let source = entry
-        .jwts
-        .get(audience)
-        .ok_or_else(|| anyhow::anyhow!("audience {audience} is not granted"))?;
-    let svid = inner.issuer.issue_jwt(request, audience).await?;
-    let claims = jwt_claims(&svid.token)?;
-    anyhow::ensure!(
-        claims.aud == [audience],
-        "the issued JWT-SVID must name {audience} as its only audience"
-    );
-    let expires = SystemTime::UNIX_EPOCH
-        .checked_add(Duration::from_secs(claims.exp))
-        .ok_or_else(|| anyhow::anyhow!("the issued JWT-SVID's exp is out of range"))?;
-    anyhow::ensure!(
-        expires > SystemTime::now(),
-        "the issued JWT-SVID has already expired"
-    );
-    entry.store(|| {
-        source.current.store(Some(Arc::new((
-            SecretBytes::new(svid.token.as_bytes()),
-            expires,
-        ))));
-        Ok(expires)
-    })
-}
-
-struct Claims {
-    exp: u64,
-    aud: Vec<String>,
-}
-
-/// The `exp` and `aud` claims of a compact JWS, unverified: the issuer is
-/// trusted, and these only steer renewal and catch a misissued token.
-fn jwt_claims(token: &str) -> anyhow::Result<Claims> {
-    use base64::Engine as _;
-    let mut parts = token.split('.');
-    let (Some(_), Some(payload), Some(_), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        anyhow::bail!("the issued JWT-SVID is not a compact JWS");
-    };
-    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload)?;
-    let claims: serde_json::Value = serde_json::from_slice(&payload)?;
-    let exp = claims
-        .get("exp")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| anyhow::anyhow!("the issued JWT-SVID has no exp claim"))?;
-    let aud = match claims.get("aud") {
-        Some(serde_json::Value::String(aud)) => vec![aud.clone()],
-        Some(serde_json::Value::Array(auds)) => auds
-            .iter()
-            .map(|a| a.as_str().map(str::to_string))
-            .collect::<Option<_>>()
-            .ok_or_else(|| {
-                anyhow::anyhow!("the issued JWT-SVID has an aud that is not a string")
-            })?,
-        _ => Vec::new(),
-    };
-    Ok(Claims { exp, aud })
-}
+mod renewal;
+use renewal::{Credential, renew};
+#[cfg(test)]
+use renewal::{jwt_claims, renew_in};
 
 fn leaf_spiffe_id(chain: &[CertificateDer<'_>]) -> anyhow::Result<String> {
     let leaf = chain
