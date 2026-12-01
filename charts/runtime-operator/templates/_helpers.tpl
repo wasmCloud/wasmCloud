@@ -213,8 +213,8 @@ which callers parse with `fromJson`. `pluginVolumes` is every entry's
 `runtime-operator.hostPluginVolumes` in declaration order, and each
 `fileBacked` entry carries its own as `resolvedVolumes`.
 
-Refuses an entry that is not a map, has no `id` or repeats one, and, when
-any plugin has volumes, a `scratchRoot` that overlaps one of them.
+Refuses an entry that is not a map, has no `id` or repeats one, a `scratchRoot`
+at a volume mount root, and, when any plugin has volumes, one that overlaps them.
 */}}
 {{- define "runtime-operator.hostPluginPartition" -}}
 {{- /* Removed keys, refused rather than ignored. Helm drops values nothing
@@ -264,6 +264,13 @@ any plugin has volumes, a `scratchRoot` that overlaps one of them.
        the host sees, so the host's own check covers those. */}}
 {{- if and .scratchRoot (hasPrefix "/" (toString .scratchRoot)) }}
 {{- $scratch := clean (toString .scratchRoot) }}
+{{- /* Kubernetes may grant group access at mount roots. Scratch needs a
+       private child directory whose permissions survive remounts. */}}
+{{- range .volumeMounts }}
+{{- if eq $scratch (clean (toString .mountPath)) }}
+{{- fail (printf "hostGroup %s: `scratchRoot` %s equals volumeMounts mountPath %s; choose a private child directory under the mounted volume" $group.name $scratch .mountPath) }}
+{{- end }}
+{{- end }}
 {{- range $pluginVolumes }}
 {{- $dir := .mountPath }}
 {{- if or (eq $scratch $dir) (hasPrefix (printf "%s/" (trimSuffix "/" $scratch)) $dir) (hasPrefix (printf "%s/" $dir) $scratch) }}

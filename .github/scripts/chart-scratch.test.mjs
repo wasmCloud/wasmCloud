@@ -47,3 +47,21 @@ it('renders a custom scratch directory inside a mounted volume', () => {
   assert.ok(host.volumeMounts.some(({ name, mountPath }) => name === 'workload-scratch' && mountPath === '/scratch'));
   assert.deepEqual(pod.volumes.find(({ name }) => name === 'workload-scratch').emptyDir, {});
 });
+
+for (const [scratchRoot, mountPath] of [
+  ['/scratch', '/scratch'],
+  ['/scratch/', '/scratch'],
+  ['/scratch/child/..', '/scratch'],
+  ['/scratch', '/scratch/./'],
+]) {
+  it(`refuses scratchRoot ${scratchRoot} at volume mount root ${mountPath}`, () => {
+    assert.throws(() => render({
+      hostGroups: [{
+        name: 'default',
+        scratchRoot,
+        volumes: [{ name: 'workload-scratch', emptyDir: {} }],
+        volumeMounts: [{ name: 'workload-scratch', mountPath }],
+      }],
+    }), /hostGroup default: `scratchRoot` .* equals volumeMounts mountPath .*choose a private child directory/);
+  });
+}

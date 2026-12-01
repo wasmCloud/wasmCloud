@@ -1173,7 +1173,7 @@ runtime:
       # volume is judged by its canonical path, so `..` and symlinks cannot
       # step outside an allowed directory. The host's own credential paths,
       # kernel filesystems (`/proc`, `/sys`, `/dev`), and any volume inside or
-      # containing `scratchRoot` (such as `/tmp` with the default root) are
+      # containing `scratchRoot` (such as `$HOME` with the default root) are
       # refused whatever is set here.
       # This is a host-wide guardrail, not a multi-tenant storage policy:
       # every workload on the host may mount any directory listed. Where
