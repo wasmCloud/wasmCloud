@@ -2121,8 +2121,10 @@ impl EngineBuilder {
         self
     }
 
-    /// Where `emptyDir` volumes live. Unset, `wasmcloud-scratch` under the
-    /// system temporary directory.
+    /// Where `emptyDir` volumes live. Unset, `wasmcloud/scratch` under the
+    /// user's cache directory. On Unix, the root must be owned by the current
+    /// user with private permissions (0700). Choose a trusted parent directory
+    /// that other users cannot modify. Symlinks at the root are refused.
     ///
     /// The engine claims a directory of its own here, and removes what hosts
     /// that are no longer running left behind. The root is reserved: no
@@ -2903,10 +2905,18 @@ impl EngineBuilder {
         let socket_policy = self.socket_policy.unwrap_or_default();
         let scratch_root = self
             .scratch_root
-            .unwrap_or_else(|| std::env::temp_dir().join("wasmcloud-scratch"));
-        let scratch = scratch::ScratchRoot::open(&scratch_root).map_err(|e| {
-            tracing::warn!(root = %scratch_root.display(), err = %e, "cannot claim the scratch root; emptyDir volumes will be refused");
-            Arc::from(format!("{e:#}"))
+            .map(Ok)
+            .unwrap_or_else(scratch::default_root);
+        let (scratch_root, scratch) = match scratch_root {
+            Ok(root) => {
+                let scratch = scratch::ScratchRoot::open(&root);
+                (Some(root), scratch)
+            }
+            Err(error) => (None, Err(error)),
+        };
+        let scratch = scratch.map_err(|error| {
+            tracing::warn!(root = ?scratch_root, err = %error, "cannot claim the scratch root; emptyDir volumes will be refused");
+            Arc::from(format!("{error:#}"))
         });
         let cache_engine_id = uuid::Uuid::new_v4();
         Ok(Engine {
@@ -2930,7 +2940,7 @@ impl EngineBuilder {
             host_paths: volumes::HostPathPolicy::new(
                 self.reserved_host_paths,
                 self.allowed_host_paths,
-                Some(scratch_root.clone()),
+                scratch_root,
                 // The socket policy's counters, so an operator reads every
                 // policy figure in one place.
                 socket_policy.meters.clone(),
@@ -3460,7 +3470,7 @@ mod tests {
     /// away takes its scratch with it.
     #[tokio::test]
     async fn empty_dir_scratch_lives_under_the_root_and_leaves_with_its_workload() {
-        let root = tempfile::tempdir().unwrap();
+        let root = scratch::test_root().unwrap();
         let engine = Engine::builder()
             .with_scratch_root(root.path())
             .build()
@@ -3495,7 +3505,7 @@ mod tests {
         assert_eq!(scratch_files(), before);
     }
 
-    /// A volume around the scratch root, as `/tmp` is around the default one,
+    /// A volume around the scratch root,
     /// the root itself, or a workload's scratch inside it would expose other
     /// workloads' scratch, so each is refused even when the allowlist names it.
     #[tokio::test]

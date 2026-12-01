@@ -791,8 +791,10 @@ pub struct HostCommand {
     )]
     pub allowed_host_paths: Vec<PathBuf>,
 
-    /// Where `emptyDir` volumes live. Defaults to `wasmcloud-scratch` under
-    /// the system temporary directory.
+    /// Where `emptyDir` volumes live. Defaults to `wasmcloud/scratch` under
+    /// the user's cache directory. On Unix, the root must be owned by the host
+    /// user with private permissions (0700). Choose a trusted parent directory
+    /// that other users cannot modify. Symlinks at the root are refused.
     ///
     /// The host claims a directory of its own here, removes each workload's
     /// scratch when the workload stops, and at startup removes what hosts that

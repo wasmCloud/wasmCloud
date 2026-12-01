@@ -185,6 +185,22 @@ Hosts can be extended with additional custom plugins at build time. See [Creatin
 
 Run `wash --help` or `wash help <command>` for detailed usage.
 
+Workload `emptyDir` volumes use a private scratch root at `wasmcloud/scratch` under the host user's cache directory.
+Set `wash host --scratch-root <path>` or `WASH_SCRATCH_ROOT` to choose another location.
+On Unix, an existing root must belong to the host user with private permissions (`0700`),
+and its parent directory must be trusted so other users cannot replace it.
+The root itself cannot be a symlink.
+An unsafe root disables `emptyDir` volumes; the host logs the reason.
+Each workload's scratch is removed when it stops, and a restarted host reclaims scratch left by crashed hosts at the same root.
+Scratch left at the previous defaults under the system temporary directory or the wash cache's `scratch` directory must be removed separately after the old hosts stop.
+
+The Kubernetes chart's default `HOME=/tmp` places scratch at `/tmp/.cache/wasmcloud/scratch` on its writable `emptyDir` volume,
+so the host can run without root privileges and with a read-only root filesystem.
+For a custom mounted volume, set `scratchRoot` to a private child directory, such as `/scratch/workloads`, rather than the mount root.
+For persistent volumes, retain `runtime.podSecurityContext.fsGroupChangePolicy: OnRootMismatch`
+to avoid recursively adding group permissions to private directories on remount.
+Storage drivers that apply ownership themselves must preserve the scratch root's ownership and private permissions.
+
 ### Shell completion
 
 <details>
