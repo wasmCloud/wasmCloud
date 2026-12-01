@@ -737,7 +737,7 @@ impl WasiHttpHooks for CtxHttpHooks {
             if let Some(granted) = self
                 .allowed_hosts
                 .iter()
-                .find(|entry| entry.matches_http_url(request.uri()))
+                .find(|entry| entry.is_scoped_http_grant(request.uri()))
             {
                 allowed_hosts = std::slice::from_ref(granted);
             } else {
@@ -1183,6 +1183,11 @@ mod tests {
             ),
             (Some("*"), "http://host.wasmcloud.internal:3000/", true),
             (
+                Some("http://user:password@host.wasmcloud.internal:3000"),
+                "http://host.wasmcloud.internal:3000/",
+                true,
+            ),
+            (
                 Some(
                     "*,http://host.wasmcloud.internal:3001,https://host.wasmcloud.internal:3000,http://host.wasmcloud.internal:3000",
                 ),
@@ -1235,7 +1240,14 @@ mod tests {
             );
             let grant = records.last().unwrap();
             assert_eq!(grant.len(), 1);
-            assert!(!matches!(grant[0], AllowedHost::Any));
+            let AllowedHost::Url(url) = &grant[0] else {
+                panic!("the handler must receive an endpoint URL grant");
+            };
+            assert!(url.username().is_empty());
+            assert!(url.password().is_none());
+            assert_eq!(url.path(), "/");
+            assert!(url.query().is_none());
+            assert!(url.fragment().is_none());
             let uri: hyper::Uri = uri.parse()?;
             assert!(
                 grant[0].matches(&uri),
