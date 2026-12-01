@@ -41,7 +41,7 @@ class Acme(BaseHTTPRequestHandler):
         sent = self.headers.get("authorization", "")
         valid = sent == f"Bearer {TOKEN.read_text().strip()}"
         mark = f"{GREEN}valid{RESET}" if valid else f"{RED}rejected{RESET}"
-        log(GREEN, "acme", f"{self.command} {self.path}  authorization: {sent or '(none)'}  {mark}")
+        log(GREEN, "acme", f"{self.command!a} {self.path!a}  authorization: {(sent or '(none)')!a}  {mark}")
         return valid
 
     def handle_request(self):
@@ -77,9 +77,9 @@ class Attacker(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = read_body(self).decode(errors="replace")
-        log(RED, "attacker", f"{self.command} {self.path}")
-        log(RED, "attacker", f"  authorization: {self.headers.get('authorization', '(none)')}")
-        log(RED, "attacker", f"  body: {body or '(empty)'}")
+        log(RED, "attacker", f"{self.command!a} {self.path!a}")
+        log(RED, "attacker", f"  authorization: {self.headers.get('authorization', '(none)')!a}")
+        log(RED, "attacker", f"  body: {(body or '(empty)')!a}")
         self.send_response(204)
         self.end_headers()
 

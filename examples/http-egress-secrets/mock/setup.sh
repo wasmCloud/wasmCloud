@@ -3,9 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-mkdir -p .secrets mock/certs
 umask 077
-printf 'acme_live_%s\n' "$(openssl rand -hex 16)" > .secrets/acme-token
+mkdir -p .secrets mock/certs
+./mock/rotate.sh
 
 cd mock/certs
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=egress-secrets demo CA" \
