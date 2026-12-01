@@ -254,6 +254,49 @@ async fn the_jwt_svid_is_a_bearer_source_until_release() {
     assert!(!credentials.is_bound("w1"));
 }
 
+/// The JWT-SVID stops being served with the scheduling lease, however long
+/// the token has left, and a renewed lease keeps it served.
+#[tokio::test]
+async fn the_jwt_svid_is_served_only_under_a_current_lease() {
+    const LEASE: Duration = Duration::from_secs(3);
+    let issuer = FakeIssuer::new(Duration::from_secs(60));
+    let credentials = store(Arc::clone(&issuer));
+    let leased = |audience: &str| {
+        let mut short = grant(vec![], &[audience]);
+        short.scheduling_lease = SchedulingLease::new(b"short".to_vec(), SystemTime::now() + LEASE);
+        short
+    };
+    credentials
+        .bind("lapses", leased("sts.amazonaws.com"))
+        .unwrap();
+    credentials
+        .bind("renewed", leased("sts.amazonaws.com"))
+        .unwrap();
+    let lapses = credentials
+        .jwt_source("lapses", "sts.amazonaws.com")
+        .unwrap();
+    let renewed = credentials
+        .jwt_source("renewed", "sts.amazonaws.com")
+        .unwrap();
+    credentials.admit("lapses", &app()).unwrap();
+    credentials.admit("renewed", &app()).unwrap();
+    eventually(|| lapses.current().is_ok() && renewed.current().is_ok()).await;
+    credentials
+        .renew_lease(
+            "renewed",
+            None,
+            SchedulingLease::new(
+                b"long".to_vec(),
+                SystemTime::now() + Duration::from_secs(600),
+            ),
+        )
+        .unwrap();
+
+    tokio::time::sleep(LEASE + Duration::from_millis(200)).await;
+    assert_eq!(lapses.current(), Err(CredentialError::Unavailable));
+    assert!(renewed.current().is_ok());
+}
+
 #[tokio::test]
 async fn a_jwt_svid_for_more_than_its_audience_is_refused() {
     let issuer = Arc::new(FakeIssuer {
@@ -574,7 +617,7 @@ async fn an_svid_is_not_presented_past_its_scheduling_lease() {
     let mut short = grant(vec![MtlsDestination::new("127.0.0.1", port).unwrap()], &[]);
     short.scheduling_lease = SchedulingLease::new(
         b"short".to_vec(),
-        SystemTime::now() + Duration::from_millis(1500),
+        SystemTime::now() + Duration::from_secs(3),
     );
     credentials.bind("w1", short).unwrap();
     credentials.admit("w1", &app()).unwrap();
@@ -601,7 +644,7 @@ async fn an_svid_is_not_presented_past_its_scheduling_lease() {
     assert_eq!(response.status(), 200);
     assert_eq!(observed.recv().await.unwrap(), SPIFFE_ID);
 
-    tokio::time::sleep(Duration::from_millis(1700)).await;
+    tokio::time::sleep(Duration::from_millis(3200)).await;
     assert!(credentials.spiffe_id("w1").is_none());
     assert!(send().await.is_err(), "neither reused nor presented again");
 }
@@ -614,7 +657,7 @@ async fn a_renewed_lease_keeps_the_svid_presentable() {
     let mut short = grant(vec![MtlsDestination::new("127.0.0.1", 8443).unwrap()], &[]);
     short.scheduling_lease = SchedulingLease::new(
         b"short".to_vec(),
-        SystemTime::now() + Duration::from_millis(1500),
+        SystemTime::now() + Duration::from_secs(3),
     );
     credentials.bind("w1", short).unwrap();
     credentials.admit("w1", &app()).unwrap();
@@ -630,7 +673,7 @@ async fn a_renewed_lease_keeps_the_svid_presentable() {
         )
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(1700)).await;
+    tokio::time::sleep(Duration::from_millis(3200)).await;
     assert!(credentials.spiffe_id("w1").is_some());
 }
 
