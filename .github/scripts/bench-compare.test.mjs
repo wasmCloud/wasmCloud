@@ -15,11 +15,15 @@ function comparison(t) {
   const repo = join(root, 'repo');
   const bin = join(root, 'bin');
   const data = join(root, 'comparison');
+  const testHome = join(root, 'home');
   mkdirSync(join(repo, 'scripts/bench'), { recursive: true });
   mkdirSync(join(repo, 'xtask'));
   mkdirSync(bin);
+  mkdirSync(join(testHome, '.cargo'), { recursive: true });
+  writeFileSync(join(testHome, '.cargo/env'), '');
   const env = {
     ...process.env,
+    HOME: testHome,
     PATH: `${bin}:${process.env.PATH}`,
     CARGO_TARGET_DIR: join(root, 'target'),
     CARGO_TARGET_WASM32_WASIP2_LINKER: join(bin, 'linker'),
