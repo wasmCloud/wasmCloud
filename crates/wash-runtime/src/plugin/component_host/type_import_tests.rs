@@ -234,3 +234,60 @@ async fn shared_types_do_not_make_a_plugin_workload_facing() -> anyhow::Result<(
     );
     Ok(())
 }
+
+/// Shared types are not credential-bearing operations, so a plain type import
+/// can coexist with operator-declared named bindings in the same package.
+#[tokio::test]
+async fn plain_shared_types_link_with_only_named_bindings() -> anyhow::Result<()> {
+    let engine = Engine::builder().with_pooling_allocator(false).build()?;
+    let wasm = wat::parse_str(
+        r#"(component
+        (core module $m (func (export "ping")))
+        (core instance $i (instantiate $m))
+        (func $ping (canon lift (core func $i "ping")))
+        (instance $api (export "ping" (func $ping)))
+        (export "example:plugin/service@1.0.0" (instance $api))
+        (type $text string)
+        (instance $records (export "text" (type $text)))
+        (export "example:shared/records@1.2.3" (instance $records))
+    )"#,
+    )?;
+    let plugin = ComponentHostPlugin::builder()
+        .id("shared-type-exporter")
+        .wasm(&wasm)
+        .engine(engine.clone())
+        .build()
+        .await?;
+    let caller = wasmtime::component::Component::new(
+        engine.inner(),
+        wat::parse_str(
+            r#"(component
+            (type $text string)
+            (import "example:shared/records@1.2.3" (instance
+                (export "text" (type (eq $text)))))
+        )"#,
+        )?,
+    )?;
+    let linker = Linker::new(engine.inner());
+    let mut component = WorkloadComponent::new(
+        "workload",
+        "workload",
+        "test",
+        "caller",
+        caller,
+        linker,
+        Vec::new(),
+        LocalResources::default(),
+        Arc::new(std::sync::Mutex::new(loopback::Network::default())),
+        InstancePolicy::Ephemeral,
+    );
+    let mut named = WitInterface::from("example:shared/records@1.2.3");
+    named.name = Some("database".into());
+    let declared = std::collections::HashSet::from([named]);
+    plugin.wire_workload_item(
+        &mut WorkloadItem::Component(&mut component),
+        WitInterfaces::new(&declared),
+    )?;
+    component.pre_instantiate()?;
+    Ok(())
+}
