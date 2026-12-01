@@ -719,7 +719,7 @@ fn canonical_request<B>(
         "" => "/",
         path => path,
     };
-    let mut query: Vec<(String, String)> = uri
+    let mut query: Vec<(Zeroizing<String>, Zeroizing<String>)> = uri
         .query()
         .unwrap_or_default()
         .split('&')
@@ -732,12 +732,22 @@ fn canonical_request<B>(
             )
         })
         .collect();
-    query.sort();
-    let query = query
+    query.sort_by(|left, right| {
+        (left.0.as_str(), left.1.as_str()).cmp(&(right.0.as_str(), right.1.as_str()))
+    });
+    let query_len = query
         .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&");
+        .map(|(key, value)| key.len() + value.len() + 2)
+        .sum();
+    let mut canonical_query = Zeroizing::new(String::with_capacity(query_len));
+    for (key, value) in &query {
+        if !canonical_query.is_empty() {
+            canonical_query.push('&');
+        }
+        canonical_query.push_str(key);
+        canonical_query.push('=');
+        canonical_query.push_str(value);
+    }
 
     let mut headers = Zeroizing::new(String::new());
     for name in names {
@@ -772,8 +782,9 @@ fn canonical_request<B>(
         headers.push('\n');
     }
     Ok(Zeroizing::new(format!(
-        "{}\n{path}\n{query}\n{}\n{}\n{payload_hash}",
+        "{}\n{path}\n{}\n{}\n{}\n{payload_hash}",
         request.method().as_str(),
+        canonical_query.as_str(),
         headers.as_str(),
         names.join(";")
     )))
@@ -791,31 +802,37 @@ fn collapse(value: &str) -> String {
 
 /// URI-encode as SigV4 does a query component: everything but unreserved
 /// characters.
-fn encode(value: &[u8]) -> String {
-    let mut out = String::with_capacity(value.len());
+fn encode(value: &[u8]) -> Zeroizing<String> {
+    use std::fmt::Write as _;
+
+    let mut out = Zeroizing::new(String::with_capacity(value.len().saturating_mul(3)));
     for &byte in value {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(char::from(byte))
             }
-            _ => out.push_str(&format!("%{byte:02X}")),
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
         }
     }
     out
 }
 
 /// A query component's bytes, decoded as a form is: `+` is a space.
-fn query_decode(bytes: &[u8]) -> Vec<u8> {
-    let spaced: Vec<u8> = bytes
-        .iter()
-        .map(|&b| if b == b'+' { b' ' } else { b })
-        .collect();
+fn query_decode(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+    let spaced = Zeroizing::new(
+        bytes
+            .iter()
+            .map(|&b| if b == b'+' { b' ' } else { b })
+            .collect::<Vec<_>>(),
+    );
     percent_decode(&spaced)
 }
 
 /// The bytes `bytes` percent-decodes to, which need not be UTF-8.
-fn percent_decode(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
+fn percent_decode(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
     let mut i = 0;
     while let Some(&byte) = bytes.get(i) {
         let hex = |b: u8| char::from(b).to_digit(16);

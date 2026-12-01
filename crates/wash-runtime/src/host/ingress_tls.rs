@@ -477,12 +477,10 @@ fn serving_resolver(
         )
     })?;
 
-    let certified = rustls::sign::CertifiedKey::from_der(
-        cert_chain,
-        key,
-        &rustls::crypto::aws_lc_rs::default_provider(),
-    )
-    .context("failed to create TLS serving key")?;
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .context("no rustls crypto provider installed")?;
+    let certified = rustls::sign::CertifiedKey::from_der(cert_chain, key, provider)
+        .context("failed to create TLS serving key")?;
     Ok(Arc::new(rustls::sign::SingleCertAndKey::from(certified)))
 }
 
