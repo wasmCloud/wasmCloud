@@ -223,6 +223,9 @@ pub(crate) trait WorkloadReservation {
 /// is conditional on the slot still holding the writer's own reservation.
 pub type Reservation = u64;
 
+pub(crate) const NO_IDENTITY_ISSUER: &str =
+    "the workload names an identity, but this host has no identity issuer";
+
 fn refused_start(workload_id: String, message: String) -> WorkloadStartResponse {
     WorkloadStartResponse {
         workload_status: WorkloadStatus {
@@ -790,6 +793,11 @@ impl Host {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.stopped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(credentials) = &self.workload_credentials {
+                // A failed or cancelled shutdown can leave handlers running. Keep
+                // their destination policies denying mTLS until teardown completes.
+                credentials.revoke_all();
+            }
         }
 
         self.http_handler
@@ -930,21 +938,41 @@ impl Host {
         grant: crate::host::workload_identity::IdentityGrant,
     ) -> anyhow::Result<WorkloadStartResponse> {
         let workload_id = request.workload_id.clone();
-        let Some(credentials) = &self.workload_credentials else {
-            return Ok(refused_start(
-                workload_id,
-                "the workload names an identity, but this host has no identity issuer".into(),
-            ));
-        };
+        if self.workload_credentials.is_none() {
+            return Ok(refused_start(workload_id, NO_IDENTITY_ISSUER.into()));
+        }
         let reservation = match self.workload_reserve(&workload_id).await {
             Ok(reservation) => reservation,
             Err(message) => return Ok(refused_start(workload_id, message)),
         };
-        if let Err(err) = credentials.bind(&workload_id, grant) {
+        if let Err(err) = self.bind_reserved_identity(&workload_id, reservation, grant) {
             self.workload_release(&workload_id, reservation).await;
             return Ok(refused_start(workload_id, format!("{err:#}")));
         }
         self.workload_start_reserved(reservation, request).await
+    }
+
+    /// Serialize grant binding with stop and failure transitions on the same reservation.
+    pub(crate) fn bind_reserved_identity(
+        &self,
+        workload_id: &str,
+        reservation: Reservation,
+        grant: workload_identity::IdentityGrant,
+    ) -> anyhow::Result<()> {
+        let credentials = self
+            .workload_credentials
+            .as_ref()
+            .context(NO_IDENTITY_ISSUER)?;
+        let workloads = self
+            .workloads
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        anyhow::ensure!(
+            !self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+                && matches!(workloads.get(workload_id), Some(HostWorkload::Starting(held)) if *held == reservation),
+            "workload {workload_id} is no longer starting"
+        );
+        credentials.bind(workload_id, grant)
     }
 
     /// Drop an identity bound for a start that was refused before it reserved
@@ -1113,6 +1141,10 @@ impl Host {
             return Ok(());
         };
         if !credentials.is_bound(&request.workload_id) {
+            anyhow::ensure!(
+                !self.stopped.load(std::sync::atomic::Ordering::SeqCst),
+                "host is stopped"
+            );
             return Ok(());
         }
         let mut pieces: Vec<(String, bytes::Bytes)> = request
@@ -1132,7 +1164,10 @@ impl Host {
         })
         .await
         .context("hashing the workload's components failed")?;
-        credentials.admit(&request.workload_id, &loaded)?;
+        anyhow::ensure!(
+            credentials.admit(&request.workload_id, &loaded)?,
+            "identity was released during admission"
+        );
         let mut digests = loaded
             .into_iter()
             .map(|(_, digest)| Some(format!("{CONTENT_DIGEST_PREFIX}{digest}")));
@@ -3386,6 +3421,67 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_stopped_reservation_cannot_bind_or_issue() -> anyhow::Result<()> {
+        let credentials = workload_identity::WorkloadCredentials::new(
+            Arc::new(NoIssuer),
+            http_client::default_client_tls_config(),
+        );
+        let host = Host::builder()
+            .with_workload_credentials(credentials.clone())
+            .build()?
+            .start()
+            .await?;
+        let reservation = host
+            .workload_reserve("preparing")
+            .await
+            .map_err(anyhow::Error::msg)?;
+        host.workload_stop(WorkloadStopRequest {
+            workload_id: "preparing".into(),
+        })
+        .await?;
+        let grant = identity_grant(workload_identity::sha256_digest(b"code"));
+        assert!(
+            host.bind_reserved_identity("preparing", reservation, grant)
+                .is_err()
+        );
+        assert!(!credentials.is_bound("preparing"));
+        host.workload_release("preparing", reservation).await;
+        host.stop().await
+    }
+
+    #[tokio::test]
+    async fn failed_shutdown_revokes_sources_and_prevents_late_binding() -> anyhow::Result<()> {
+        let credentials = workload_identity::WorkloadCredentials::new(
+            Arc::new(NoIssuer),
+            http_client::default_client_tls_config(),
+        );
+        let handler = UnbindRecordingHandler {
+            fail_stop: true,
+            ..Default::default()
+        };
+        let host = Host::builder()
+            .with_workload_credentials(credentials.clone())
+            .with_http_handler(Arc::new(handler))
+            .build()?
+            .start()
+            .await?;
+        let reservation = host
+            .workload_reserve("preparing")
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let grant = || identity_grant(workload_identity::sha256_digest(b"code"));
+        host.bind_reserved_identity("preparing", reservation, grant())?;
+        let source = credentials.jwt_source("preparing", "aud").unwrap();
+        assert!(Arc::clone(&host).stop().await.is_err());
+        assert!(source.is_revoked());
+        assert!(
+            host.bind_reserved_identity("preparing", reservation, grant())
+                .is_err()
+        );
+        Ok(())
+    }
+
     /// A start cancelled after its identity was admitted gives the identity
     /// up with the rest of its teardown, so the id can be bound again.
     #[tokio::test]
@@ -4913,6 +5009,7 @@ mod tests {
     #[derive(Default)]
     struct UnbindRecordingHandler {
         unbound: std::sync::Mutex<Vec<String>>,
+        fail_stop: bool,
     }
 
     #[async_trait::async_trait]
@@ -4922,6 +5019,7 @@ mod tests {
         }
 
         async fn stop(&self) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.fail_stop, "test shutdown error");
             Ok(())
         }
 

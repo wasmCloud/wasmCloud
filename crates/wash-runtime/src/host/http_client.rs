@@ -1546,7 +1546,8 @@ impl tower_service::Service<hyper::Uri> for BoundedConnector {
         // to the wrapping HttpsConnector.
         http.enforce_http(false);
         http.set_nodelay(true);
-        let (tls, closes) = self.tls_for(&uri, port);
+        // Pin the identity to this attempt, including time spent waiting for quota.
+        let (tls, mut closes) = self.tls_for(&uri, port);
         let mut inner = hyper_rustls::HttpsConnector::from((CanonicalHttpConnector(http), tls));
         let workload = self.workload.clone();
         let quota = self.quota.clone();
@@ -1564,20 +1565,31 @@ impl tower_service::Service<hyper::Uri> for BoundedConnector {
                     gate.filter([addr])?;
                 }
             }
-            let slot = quota
-                .acquire_outbound_http(permit_wait)
-                .await
-                .ok_or_else(|| {
-                    warn_permits_exhausted(&last_permit_warning, workload.as_deref(), &quota);
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "outbound connection limit reached (per-workload or host-wide)",
-                    )
-                })?;
-            let stream = tower_service::Service::call(&mut inner, uri).await?;
+            let connect = async {
+                let slot = quota
+                    .acquire_outbound_http(permit_wait)
+                    .await
+                    .ok_or_else(|| {
+                        warn_permits_exhausted(&last_permit_warning, workload.as_deref(), &quota);
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "outbound connection limit reached (per-workload or host-wide)",
+                        )
+                    })?;
+                let stream = tower_service::Service::call(&mut inner, uri).await?;
+                Ok::<_, BoxError>((stream, slot))
+            };
+            let (inner, slot) = match &mut closes {
+                Some(deadline) => tokio::select! {
+                    biased;
+                    () = deadline => return Err(credential_expired().into()),
+                    result = connect => result?,
+                },
+                None => connect.await?,
+            };
             Ok(PermittedStream {
-                inner: stream,
-                closes,
+                inner,
+                closes: closes.map(futures::FutureExt::fuse),
                 _slot: slot,
             })
         })
@@ -1748,19 +1760,23 @@ struct PermittedStream {
     /// When the credential the handshake presented stops being valid.
     /// Polling it from the I/O paths wakes an idle pooled connection so hyper
     /// drops it.
-    closes: Option<Closes>,
+    closes: Option<futures::future::Fuse<Closes>>,
     _slot: crate::host::quota::ConnectionSlot,
+}
+
+fn credential_expired() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        "the credential for this connection is no longer valid",
+    )
 }
 
 impl PermittedStream {
     fn expired(&mut self, cx: &mut std::task::Context<'_>) -> Option<std::io::Error> {
+        use futures::future::FusedFuture as _;
         let closes = self.closes.as_mut()?;
-        closes.as_mut().poll(cx).is_ready().then(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::ConnectionAborted,
-                "the credential this connection presented is no longer valid",
-            )
-        })
+        (closes.is_terminated() || std::pin::Pin::new(closes).poll(cx).is_ready())
+            .then(credential_expired)
     }
 }
 
@@ -1793,6 +1809,9 @@ impl hyper::rt::Write for PermittedStream {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), std::io::Error>> {
+        if let Some(err) = self.expired(cx) {
+            return std::task::Poll::Ready(Err(err));
+        }
         std::pin::Pin::new(&mut self.inner).poll_flush(cx)
     }
 

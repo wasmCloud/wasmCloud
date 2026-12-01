@@ -358,14 +358,18 @@ async fn an_expired_scheduling_lease_asks_the_issuer_nothing() {
 }
 
 #[tokio::test]
-async fn the_x509_svid_is_renewed_half_way_through_its_life() {
-    let issuer = FakeIssuer::new(Duration::from_millis(2500));
+async fn a_slow_issuance_renews_half_way_through_the_remaining_validity() {
+    let (issuer, gate) = FakeIssuer::gated(Duration::from_millis(2500));
     let credentials = store(Arc::clone(&issuer));
     let destination = MtlsDestination::new("127.0.0.1", 8443).unwrap();
     credentials
         .bind("w1", grant(vec![destination], &[]))
         .unwrap();
     credentials.admit("w1", &app()).unwrap();
+    eventually(|| issuer.x509_calls.load(Ordering::SeqCst) == 1).await;
+    // The issuer takes longer to answer than the lifetime it will grant.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    gate.add_permits(1);
     eventually(|| credentials.spiffe_id("w1").is_some()).await;
     assert_eq!(credentials.spiffe_id("w1").as_deref(), Some(SPIFFE_ID));
     assert_eq!(
@@ -578,6 +582,54 @@ async fn a_connections_close_is_fixed_when_it_is_made() {
         .expect("closes at the SVID's expiry, not a lifetime after the first poll");
 }
 
+#[tokio::test]
+async fn revocation_interrupts_a_pending_tls_handshake() {
+    let issuer = FakeIssuer::new(Duration::from_secs(60));
+    let credentials = store(Arc::clone(&issuer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    credentials
+        .bind(
+            "w1",
+            grant(vec![MtlsDestination::new("127.0.0.1", port).unwrap()], &[]),
+        )
+        .unwrap();
+    credentials.admit("w1", &app()).unwrap();
+    eventually(|| credentials.spiffe_id("w1").is_some()).await;
+
+    let resolver = credentials.tls_resolver(Arc::new(issuer.host_tls()));
+    let tls = resolver.destination_tls("w1", "127.0.0.1", port).unwrap();
+    let clients = crate::host::http_client::WorkloadClients::with_tls_config_resolver(
+        resolver,
+        crate::host::quota::QuotaRegistry::new(Default::default(), None),
+    );
+    let client = clients.client("w1");
+    let request = hyper::Request::builder()
+        .uri(format!("https://127.0.0.1:{port}/"))
+        .body(wasmtime_wasi_http::WasiBody::default())
+        .unwrap();
+    let send = client.send_request(request, None);
+    tokio::pin!(send);
+    let (_socket, _) = tokio::select! {
+        accepted = listener.accept() => accepted.unwrap(),
+        _ = &mut send => panic!("the handshake completed without a server"),
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("the client never connected"),
+    };
+    credentials.revoke("w1");
+    assert!(
+        tls.config
+            .client_auth_cert_resolver
+            .resolve(&[], &[])
+            .is_none()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), send)
+            .await
+            .expect("revocation must wake the stalled handshake")
+            .is_err()
+    );
+}
+
 /// A revoke closes the connections that presented the SVID, idle or not.
 #[tokio::test]
 async fn revoking_an_identity_closes_its_pooled_connections() {
@@ -756,6 +808,22 @@ fn an_svid_names_exactly_one_spiffe_id() {
         .unwrap();
     assert!(leaf_spiffe_id(&[plain.der().clone()]).is_err());
     assert!(leaf_spiffe_id(&[]).is_err());
+    for uris in [
+        vec![SPIFFE_ID, "https://example.com/other"],
+        vec![SPIFFE_ID, SPIFFE_ID],
+        vec!["spiffe://example.com"],
+        vec!["spiffe://example.com/"],
+        vec!["spiffe://example.com/../app"],
+        vec!["spiffe://example.com/app%2Fworker"],
+    ] {
+        let mut params = CertificateParams::new(vec!["example.com".to_owned()]).unwrap();
+        params.subject_alt_names.extend(
+            uris.iter()
+                .map(|uri| SanType::URI((*uri).try_into().unwrap())),
+        );
+        let cert = params.self_signed(&key).unwrap();
+        assert!(leaf_spiffe_id(&[cert.der().clone()]).is_err(), "{uris:?}");
+    }
 }
 
 #[test]

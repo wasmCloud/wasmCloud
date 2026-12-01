@@ -2134,8 +2134,13 @@ async fn workload_start(
     };
 
     if let Some(identity) = identity
-        && let Err(message) =
-            bind_identity(host, &workload_id, &request.workload.namespace, identity)
+        && let Err(message) = bind_identity(
+            host,
+            &workload_id,
+            reservation,
+            &request.workload.namespace,
+            identity,
+        )
     {
         host.workload_release(&workload_id, reservation).await;
         start_guard.disarm();
@@ -2161,13 +2166,14 @@ async fn workload_start(
 fn bind_identity(
     host: &Host,
     workload_id: &str,
+    reservation: crate::host::Reservation,
     namespace: &str,
     identity: types::v2::WorkloadIdentity,
 ) -> Result<(), String> {
     use crate::host::workload_identity::{IdentityGrant, MtlsDestination, SchedulingLease};
-    let Some(credentials) = host.workload_credentials() else {
-        return Err("the workload names an identity, but this host has no identity issuer".into());
-    };
+    if host.workload_credentials().is_none() {
+        return Err(crate::host::NO_IDENTITY_ISSUER.into());
+    }
     let expires_at = lease_expiry(identity.scheduling_lease_expires_at)?;
     let mtls_destinations = identity
         .mtls_destinations
@@ -2186,8 +2192,7 @@ fn bind_identity(
         mtls_destinations,
         jwt_audiences: identity.jwt_audiences,
     };
-    credentials
-        .bind(workload_id, grant)
+    host.bind_reserved_identity(workload_id, reservation, grant)
         .map_err(|e| format!("{e:#}"))
 }
 
