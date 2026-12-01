@@ -1992,3 +1992,20 @@ fn lease_ttl_allows_bounded_clock_skew_without_extending_expiry() {
     );
     assert!(validate_lease_expiry(&too_far, now).is_err());
 }
+
+/// A handshake that chose the SVID while the lease was current still fails
+/// at signing once the lease has lapsed.
+#[test]
+fn an_svid_refuses_to_sign_once_the_lease_lapses() {
+    let later = SystemTime::now() + Duration::from_secs(60);
+    let lease_expiry: LeaseExpiry = Arc::new(Mutex::new(later));
+    let validity = SvidValidity {
+        not_after: later,
+        revoked: tokio_util::sync::CancellationToken::new(),
+        lease_expiry: Arc::clone(&lease_expiry),
+    };
+    assert!(validity.check().is_ok());
+
+    *lease_expiry.lock().unwrap() = SystemTime::now();
+    assert!(validity.check().is_err());
+}

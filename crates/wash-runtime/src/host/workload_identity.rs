@@ -393,17 +393,23 @@ struct Presenting {
 struct FixedClientCert(Arc<rustls::sign::CertifiedKey>);
 
 impl FixedClientCert {
-    /// `key`, gated by [`SvidKey`] so the SVID signs only while it is valid.
+    /// `key`, gated by [`SvidKey`] so the SVID signs only while it is valid
+    /// and the scheduling lease is current.
     fn new(
         key: &rustls::sign::CertifiedKey,
         not_after: SystemTime,
         revoked: tokio_util::sync::CancellationToken,
+        lease_expiry: LeaseExpiry,
     ) -> Self {
         Self(Arc::new(rustls::sign::CertifiedKey {
             cert: key.cert.clone(),
             key: Arc::new(SvidKey {
                 inner: Arc::clone(&key.key),
-                validity: SvidValidity { not_after, revoked },
+                validity: SvidValidity {
+                    not_after,
+                    revoked,
+                    lease_expiry,
+                },
             }),
             ocsp: key.ocsp.clone(),
         }))
@@ -431,11 +437,18 @@ impl rustls::client::ResolvesClientCert for FixedClientCert {
 struct SvidValidity {
     not_after: SystemTime,
     revoked: tokio_util::sync::CancellationToken,
+    /// Checked at signing too, since a handshake chosen just before the lease
+    /// lapsed can reach its signature just after.
+    lease_expiry: LeaseExpiry,
 }
 
 impl SvidValidity {
     fn check(&self) -> Result<(), rustls::Error> {
-        if self.revoked.is_cancelled() || self.not_after <= SystemTime::now() {
+        let now = SystemTime::now();
+        if self.revoked.is_cancelled()
+            || self.not_after <= now
+            || read_expiry(&self.lease_expiry) <= now
+        {
             return Err(NotIssued::refuse());
         }
         Ok(())
@@ -1177,8 +1190,11 @@ async fn presented_until(entry: std::sync::Weak<Entry>, not_after: SystemTime) {
         };
         let revoked = held.revoked.clone();
         let lease_changed = Arc::clone(&held.lease_changed);
-        // Created before the lease is read, so a renewal in between still wakes it.
         let renewed = lease_changed.notified();
+        tokio::pin!(renewed);
+        // Registered before the lease is read, so a renewal in between still
+        // wakes it: `notify_waiters` stores no permit for a later poll.
+        renewed.as_mut().enable();
         let until = not_after.min(held.lease_expires_at());
         drop(held);
 
@@ -1190,7 +1206,7 @@ async fn presented_until(entry: std::sync::Weak<Entry>, not_after: SystemTime) {
         }
         tokio::select! {
             () = tokio::time::sleep(left) => {}
-            () = renewed => {}
+            () = &mut renewed => {}
             () = revoked.cancelled() => return,
         }
     }
