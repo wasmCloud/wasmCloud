@@ -38,21 +38,29 @@ interface signer {
     other(string),
   }
 
+  /// An encoded public verification key.
+  @since(version = 0.1.0)
+  variant public-key-format {
+    /// DER-encoded SubjectPublicKeyInfo.
+    spki-der(list<u8>),
+  }
+
   /// What a verifier needs to know about the bound key.
   @since(version = 0.1.0)
   record key-info {
     algorithm: algorithm,
     /// The identifier the implementer publishes the key under, if any.
     key-id: option<string>,
-    /// The public half as DER `SubjectPublicKeyInfo`. `none` for a MAC key.
-    public-key: option<list<u8>>,
-    /// The context the binding fixes, if any. With one, what is signed is the
+    /// The public verification key, if available. MAC keys have none.
+    public-key: option<public-key-format>,
+    /// The binding may fix a context to distinguish the purpose of every
+    /// message signed with this key. With one, what is signed is the
     /// 25 bytes `wasmcloud:secrets/context` and a zero byte, then the
     /// context's length as a big-endian u64, then the context, then
     /// `message`. Without one, it is `message` alone, and a message that
     /// begins with those 26 bytes is refused. A verifier needs this to check
     /// a signature elsewhere.
-    context: option<list<u8>>,
+    signing-context: option<list<u8>>,
   }
 
   /// The signature or tag over `message`, which is read as a stream and never

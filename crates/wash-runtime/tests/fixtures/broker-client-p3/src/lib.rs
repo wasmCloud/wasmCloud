@@ -72,7 +72,10 @@ impl Handler for Component {
             },
             "/key-info" => {
                 let info = release::get_key_info().await;
-                let key = hex(&info.public_key.unwrap_or_default());
+                let key = match info.public_key {
+                    Some(release::PublicKeyFormat::SpkiDer(der)) => hex(&der),
+                    None => String::new(),
+                };
                 respond(200, format!("{:?} {key}", info.algorithm))
             }
             "/verify" => match webhook::verify(body, unhex(&tag.unwrap_or_default())).await {

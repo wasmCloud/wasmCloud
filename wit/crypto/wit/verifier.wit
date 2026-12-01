@@ -1,0 +1,13 @@
+package wasmcloud:crypto@0.1.0;
+
+/// The caller may check a tag or signature against the one key this import is
+/// bound to, without being able to produce one.
+@since(version = 0.1.0)
+interface verifier {
+  use types.{error-code};
+
+  /// Whether `tag` is valid for `message`, compared in constant time.
+  /// `message` is read as a stream and never held whole.
+  @since(version = 0.1.0)
+  verify: async func(message: stream<u8>, tag: list<u8>) -> result<bool, error-code>;
+}

@@ -20,7 +20,7 @@ use aws_lc_rs::signature::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wasmtime::component::{Accessor, HasData, Source, StreamConsumer, StreamReader, StreamResult};
 
-use super::bindings::wasmcloud::crypto::signer::{Algorithm, KeyInfo};
+use super::bindings::wasmcloud::crypto::signer::{Algorithm, KeyInfo, PublicKeyFormat};
 use super::bindings::wasmcloud::crypto::types::ErrorCode;
 
 /// Default bound on one signed or verified message.
@@ -236,8 +236,8 @@ impl SignerKey {
         KeyInfo {
             algorithm: self.algorithm(),
             key_id: self.key_id.clone(),
-            public_key: self.public_key(),
-            context: self.context.clone(),
+            public_key: self.public_key().map(PublicKeyFormat::SpkiDer),
+            signing_context: self.context.clone(),
         }
     }
 
@@ -626,7 +626,7 @@ mod tests {
             .with_context(b"ctx:")
             .with_key_id("k1")
             .info();
-        assert_eq!(info.context.as_deref(), Some(&b"ctx:"[..]));
+        assert_eq!(info.signing_context.as_deref(), Some(&b"ctx:"[..]));
         assert_eq!(info.key_id.as_deref(), Some("k1"));
         assert!(info.public_key.is_none());
     }
