@@ -194,7 +194,7 @@ pub async fn start_service_host(
             local_resources: LocalResources {
                 allowed_hosts: backend
                     .map(|addr| {
-                        format!("http://host.wasmcloud.internal:{}", addr.port())
+                        format!("http://{addr}")
                             .parse()
                             .expect("valid benchmark URL")
                     })
@@ -237,10 +237,7 @@ pub async fn service_request(
     if let Some(backend) = backend {
         // The backend listens on this machine's loopback, which a guest
         // reaches by name under the default address policy.
-        req = req.header(
-            "x-backend",
-            format!("host.wasmcloud.internal:{}", backend.port()),
-        );
+        req = req.header("x-backend", backend.to_string());
     }
     tokio::time::timeout(REQUEST_TIMEOUT, async {
         let resp = req.send().await?;
