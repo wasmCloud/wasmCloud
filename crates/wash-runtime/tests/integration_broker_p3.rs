@@ -870,7 +870,7 @@ async fn the_guest_signs_and_verifies_with_host_held_keys() -> Result<()> {
         .verify(manifest.as_bytes(), &unhex(&signature))
         .expect("the signature verifies against the published key");
 
-    let mut forged = b"wasmcloud:secrets/context\0".to_vec();
+    let mut forged = b"wasmcloud:crypto/context\0".to_vec();
     forged.extend_from_slice(b"\0\0\0\0\0\0\0\0rest");
     let (status, body) = call(running.addr, "/sign", &[], forged).await?;
     assert_eq!(status, 502, "a plain key refuses the context label: {body}");
