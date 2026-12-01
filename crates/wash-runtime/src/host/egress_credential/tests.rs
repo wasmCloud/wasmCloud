@@ -1085,3 +1085,119 @@ fn decoded_response_metadata_is_checked_against_the_sent_basic_token() {
     done.revert(&mut fields);
     assert!(fields.is_empty());
 }
+
+/// Run with `cargo test -p wash-runtime --release --lib benchmark_response_header_revert
+/// -- --ignored --nocapture`. Kept here so `revert` stays crate-private.
+#[test]
+#[ignore = "Criterion response-header benchmark"]
+fn benchmark_response_header_revert() {
+    use std::hint::black_box;
+    use std::time::Duration;
+
+    use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
+
+    let mut req = request("https://api.example.com/", &[bearer()]);
+    let done = substitute(&mut req, &[api_secret(Some(b"host-secret-0123456789"))]).unwrap();
+    let mut criterion = Criterion::default()
+        .sample_size(10)
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(2));
+    let mut group = criterion.benchmark_group("response_header_revert");
+    for size in [1024_usize, 16 * 1024, 64 * 1024] {
+        let mut text = "basic+".repeat(size.div_ceil(6));
+        text.truncate(size);
+        let value = HeaderValue::from_str(&text).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-echo", value);
+        group.throughput(Throughput::Bytes(size as u64));
+        group.bench_with_input(
+            BenchmarkId::from_parameter(size),
+            &headers,
+            |bench, headers| {
+                bench.iter_batched(
+                    || headers.clone(),
+                    |mut headers| {
+                        done.revert(black_box(&mut headers));
+                        black_box(headers);
+                    },
+                    BatchSize::SmallInput,
+                );
+            },
+        );
+    }
+    group.finish();
+    criterion.final_summary();
+}
+
+#[test]
+fn response_redaction_drops_pathological_basic_values() {
+    let mut req = request("https://api.example.com/", &[bearer()]);
+    let done = substitute(&mut req, &[api_secret(Some(b"host-secret-0123456789"))]).unwrap();
+    for token in ["basic+", "Basic ", "%62asic%2b"] {
+        let value = token.repeat((64_usize * 1024).div_ceil(token.len()));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-echo", HeaderValue::from_str(&value).unwrap());
+        headers.insert("x-other", HeaderValue::from_static("untouched"));
+        let start = std::time::Instant::now();
+        done.revert(&mut headers);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!headers.contains_key("x-echo"));
+        assert_eq!(headers["x-other"], "untouched");
+    }
+}
+
+#[test]
+fn response_redaction_fails_closed_past_basic_scan_caps() {
+    let password = b"host-secret-0123456789";
+    let mut req = request("https://api.example.com/", &[bearer()]);
+    let done = substitute(&mut req, &[api_secret(Some(password))]).unwrap();
+    let encoded = STANDARD.encode([b"different-user:", password.as_slice()].concat());
+    let long_user = format!(
+        "{}:{}",
+        "u".repeat(4096),
+        std::str::from_utf8(password).unwrap()
+    );
+    for value in [
+        format!("{} Basic {encoded}", "basic+".repeat(16)),
+        format!("{} Basic {encoded}", "Basic YTpi; ".repeat(16)),
+        format!("Basic {}", STANDARD.encode(long_user)),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-echo", HeaderValue::from_str(&value).unwrap());
+        done.revert(&mut headers);
+        assert!(headers.is_empty());
+    }
+}
+
+#[test]
+fn response_redaction_shares_the_basic_budget_across_spellings() {
+    let mut req = request("https://api.example.com/", &[bearer()]);
+    let done = substitute(&mut req, &[api_secret(Some(b"host-secret-0123456789"))]).unwrap();
+    // Percent decoding visits these candidates a second time. Eight total
+    // candidates are allowed; the ninth must drop the whole field.
+    for (count, kept) in [(4, true), (5, false)] {
+        let value = format!("{}%20", "Basic YTpi;".repeat(count));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-echo", HeaderValue::from_str(&value).unwrap());
+        done.revert(&mut headers);
+        assert_eq!(headers.contains_key("x-echo"), kept);
+        if kept {
+            assert_eq!(headers["x-echo"], value);
+        }
+    }
+}
+
+#[test]
+fn response_redaction_checks_overlapping_basic_candidates() {
+    let password = b"host-secret-0123456789";
+    let mut req = request("https://api.example.com/", &[bearer()]);
+    let done = substitute(&mut req, &[api_secret(Some(password))]).unwrap();
+    let encoded = STANDARD.encode([b"different-user:", password.as_slice()].concat());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-echo",
+        HeaderValue::from_str(&format!("Basic+basic+{encoded}")).unwrap(),
+    );
+    done.revert(&mut headers);
+    assert!(headers.is_empty());
+}
