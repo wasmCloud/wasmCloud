@@ -1,9 +1,7 @@
 //! Typed payload adapters for cross-store streams and futures.
 //!
-//! Wasmtime requires `Lift`/`Lower` implementations to read a stream's items.
-//! Embedders can register their generated WIT types here without making the
-//! runtime depend on an application's WIT package. Scalar, string, and error-context payloads
-//! are supported without registration.
+//! Embedders can select a generated Rust type for a portable payload.
+//! Unregistered payloads use the guest's runtime component type.
 
 use std::sync::RwLock;
 
@@ -66,16 +64,6 @@ impl StreamPayloads {
             future: relocate::bridge_future::<T>,
         });
         Ok(())
-    }
-
-    pub(crate) fn supports(&self, ty: &Type) -> bool {
-        relocate::bridgeable_element_type(ty)
-            || self
-                .0
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .any(|entry| entry.ty == *ty)
     }
 
     pub(crate) fn stream(&self, ty: &Type) -> Option<StreamFactory> {

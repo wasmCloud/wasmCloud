@@ -9,20 +9,27 @@ use wasmtime::{AsContextMut, StoreContextMut};
 use crate::engine::ctx::SharedCtx;
 
 pub(crate) fn carries_resource(ty: &Type) -> bool {
+    contains_resource(ty, true)
+}
+
+pub(crate) fn resource_in_payload(ty: &Type) -> bool {
+    contains_resource(ty, false)
+}
+
+fn contains_resource(ty: &Type, direct: bool) -> bool {
+    let nested = |ty: Type| contains_resource(&ty, direct);
     match ty {
-        Type::Own(_) | Type::Borrow(_) => true,
-        Type::List(list) => carries_resource(&list.ty()),
-        Type::FixedLengthList(list) => carries_resource(&list.ty()),
-        Type::Record(record) => record.fields().any(|field| carries_resource(&field.ty)),
-        Type::Tuple(tuple) => tuple.types().any(|ty| carries_resource(&ty)),
-        Type::Variant(variant) => variant
-            .cases()
-            .any(|case| case.ty.is_some_and(|ty| carries_resource(&ty))),
-        Type::Option(option) => carries_resource(&option.ty()),
-        Type::Result(result) => {
-            result.ok().is_some_and(|ty| carries_resource(&ty))
-                || result.err().is_some_and(|ty| carries_resource(&ty))
-        }
+        Type::Own(_) | Type::Borrow(_) => direct,
+        Type::Stream(stream) => stream.ty().is_some_and(|ty| carries_resource(&ty)),
+        Type::Future(future) => future.ty().is_some_and(|ty| carries_resource(&ty)),
+        Type::List(list) => nested(list.ty()),
+        Type::FixedLengthList(list) => nested(list.ty()),
+        Type::Map(map) => nested(map.key()) || nested(map.value()),
+        Type::Record(record) => record.fields().any(|f| nested(f.ty)),
+        Type::Tuple(tuple) => tuple.types().any(nested),
+        Type::Variant(variant) => variant.cases().any(|c| c.ty.is_some_and(nested)),
+        Type::Option(option) => nested(option.ty()),
+        Type::Result(result) => result.ok().is_some_and(nested) || result.err().is_some_and(nested),
         _ => false,
     }
 }

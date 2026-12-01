@@ -39,23 +39,25 @@ Library start functions therefore run when the callee first instantiates,
 rather than merely because a caller imports its interface.
 Applications that need startup side effects should call an explicit initialization export.
 
-Streams and futures use the existing channel pumps when crossing a companion boundary.
-Scalar, string, error-context, and payload-free stream/future values are supported directly;
-structured payloads require the existing `Engine::stream_payloads()` registration.
-The pumps preserve incremental delivery and backpressure.
-A pinned Wasmtime 51 patch snapshots host error-context messages and creates independent guest references
-when lowering them into another store.
-This preserves repeated use after the source guest handle and source store have been destroyed.
-The experimental async engine configuration also enables the error-context proposal.
+Streams and futures cross stores incrementally, including records and other application-defined shapes.
+The bridge reads each unregistered payload using the writing guest's canonical ABI,
+transfers store-bound handles recursively, and lowers the value using the receiving guest's ABI.
+For example, a service can send a stream of records and receive a future of another stream of those records.
+Typed adapters registered through `Engine::stream_payloads()` remain available.
+A native Rust consumer of an unregistered guest payload can use the dynamic value reader.
+Native producers passed through a guest without a read retain their Rust item type
+when the item contains only portable values.
+Native Rust payloads containing store-bound handles require a producer that uses dynamic values.
+A nested reader keeps its producer alive after the outer reader finishes.
+Consuming or dropping the last reader releases the producer.
+Error-context values own their messages and can outlive their source store.
 
-Async coverage is still incomplete for arbitrary unregistered structured payloads
-and payloads that themselves carry resources, streams, or futures.
-These shapes need a dynamic payload bridge; Wasmtime 51 exposes typed payload readers and writers.
-For component-to-component calls, unsupported async shapes still use shared-store routing
-and can keep their callees resident for the service lifetime.
-Companion-hosted paths reject payloads that cannot be relocated.
-External cross-store calls reject these unsupported signatures during deployment.
-This remains a blocker to claiming universal async support or universal service scale-to-zero.
+Owned guest resources in async payloads follow the same companion ownership rules as direct handles.
+When returning a resource to its owner the bridge restores the original handle.
+Other stores receive a proxy, whose destructor routes back to the owning instance.
+The payload type is taken from the receiving instance so Wasmtime can check nominal resource identities.
+The reverse host-plugin dispatch route (plugin calling into a workload) still requires a signature
+without guest resources because that route has no resource owner or destructor proxy.
 
 ## HTTP, sockets, and async execution
 
@@ -90,8 +92,8 @@ use the reexported dependency types consistently.
 The wasi-gfx Wasmtime compatibility change has been merged and published as 0.7.0.
 The wasi-gfx packages come from the registry.
 Wasmtime itself is temporarily patched to
-[`cb0e711ac`](https://github.com/ricochet/wasmtime/commit/cb0e711ac8014faf98b9e0a9e0af8a60c360a5c1)
-for portable host error contexts.
+[`90553621d`](https://github.com/ricochet/wasmtime/commit/90553621d7a6bd13143fb3ad14d969b9754e10b4)
+for portable host error contexts and dynamic stream and future payloads.
 The fork remains based on 51.0.0; replace the pin with an upstream 51 patch release once available.
 Embedders consuming `wash-runtime` as a path or Git dependency must repeat the
 `patch.crates-io.wasmtime` override in their top-level workspace manifest.

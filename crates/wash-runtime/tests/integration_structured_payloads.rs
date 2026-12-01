@@ -179,7 +179,7 @@ async fn structured_stream_and_future_cross_component_plugin_stores() -> Result<
 }
 
 #[tokio::test]
-async fn missing_payload_adapter_is_rejected() -> Result<()> {
+async fn unregistered_native_records_cross_plugin_stores() -> Result<()> {
     exercise(Registration::Missing).await
 }
 
@@ -231,11 +231,13 @@ async fn exercise(registration: Registration) -> Result<()> {
         let Some(Type::Future(future)) = reply.types().nth(1) else {
             anyhow::bail!("missing future");
         };
-        engine.stream_payloads().register::<Result<Entry, String>>(
-            future
-                .ty()
-                .ok_or_else(|| anyhow::anyhow!("missing outcome"))?,
-        )?;
+        if !matches!(registration, Registration::Missing) {
+            engine.stream_payloads().register::<Result<Entry, String>>(
+                future
+                    .ty()
+                    .ok_or_else(|| anyhow::anyhow!("missing outcome"))?,
+            )?;
+        }
 
         let native: Arc<dyn HostPlugin> = Arc::new(Native);
         let plugin = Arc::new(
@@ -351,13 +353,7 @@ async fn exercise(registration: Registration) -> Result<()> {
         resolved.unbind_all_plugins().await?;
         plugin.stop().await?;
         match registration {
-            Registration::Valid => result?,
-            Registration::Missing => {
-                let Err(error) = result else {
-                    anyhow::bail!("unregistered payload crossed stores");
-                };
-                assert!(format!("{error:#}").contains("unregistered stream payload"));
-            }
+            Registration::Valid | Registration::Missing => result?,
             Registration::Mismatched => {
                 let Err(error) = result else {
                     anyhow::bail!("mismatched Rust payload type crossed stores");

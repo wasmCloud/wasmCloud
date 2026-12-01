@@ -10,7 +10,7 @@
 //!
 //! - Callees without synchronous handle-bearing imports use ephemeral stores
 //!   for plain-value linked calls, dropped after each call.
-//! - Only callees with non-ephemeral sync imports run in a companion store,
+//! - Callees with handle-bearing sync imports or resource-bearing async imports run in a companion store,
 //!   created lazily on first use in a [`CompanionGroup`] owned by the root
 //!   caller's [`SharedCtx`]. Dropping the root store drops the group and tears
 //!   down every companion store immediately.
@@ -139,6 +139,63 @@ impl CompanionGroup {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct PayloadOwner {
+    id: Arc<str>,
+    endpoint: Weak<CompanionEndpoint>,
+    resources: Arc<Mutex<HashMap<u64, ResourceAny>>>,
+    sequence: Arc<AtomicU64>,
+}
+
+impl PayloadOwner {
+    pub(super) fn retain_pumps(
+        &self,
+        pumps: Vec<super::store::stream_pump::Done>,
+    ) -> wasmtime::Result<()> {
+        let endpoint = self
+            .endpoint
+            .upgrade()
+            .context("companion retired during argument transfer")?;
+        for pump in pumps {
+            endpoint.retain_until(pump);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn take_payload_resource(
+    mut store: StoreContextMut<'_, SharedCtx>,
+    any: ResourceAny,
+    ty: &Type,
+) -> wasmtime::Result<super::store::relocate::ValFactory> {
+    let value = values::extract_val(&mut store, &Val::Resource(any), ty)?;
+    match value {
+        CompanionVal::OwnResource(guard) => {
+            Ok(Box::new(move |store| put_payload_resource(store, guard)))
+        }
+        _ => wasmtime::bail!("async payload resource must be owned"),
+    }
+}
+
+fn put_payload_resource(
+    mut store: StoreContextMut<'_, SharedCtx>,
+    guard: OwnedEntryGuard,
+) -> wasmtime::Result<Val> {
+    let value = CompanionVal::OwnResource(guard);
+    if let Some(owner) = store.data().payload_owner.clone() {
+        values::inject_param_into_callee(
+            &mut store,
+            &owner.id,
+            &owner.resources,
+            value,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+    } else {
+        values::inject_result_val(&mut store, value)
+    }
+}
+
 impl CompanionEndpoint {
     fn start(
         mut store: wasmtime::Store<SharedCtx>,
@@ -151,10 +208,24 @@ impl CompanionEndpoint {
             let task = AbortOnDropHandle::new(tokio::spawn(async move {
                 let owned_resources = Arc::new(Mutex::new(HashMap::new()));
                 let next_resource_id = Arc::new(AtomicU64::new(1));
+                store.data_mut().payload_owner = Some(PayloadOwner {
+                    id: callee_id.clone(),
+                    endpoint: owner.clone(),
+                    resources: owned_resources.clone(),
+                    sequence: next_resource_id.clone(),
+                });
                 let _ = store
                     .run_concurrent(async move |accessor| {
                         while let Some(command) = rx.recv().await {
                             match command {
+                                CompanionCommand::Signature(index, reply) => {
+                                    let signature = accessor.with(|mut access| {
+                                        instance
+                                            .get_func(&mut access, index)
+                                            .map(|func| func.ty(&access))
+                                    });
+                                    let _ = reply.send(signature);
+                                }
                                 CompanionCommand::Call(command) => {
                                     let resources = Arc::clone(&owned_resources);
                                     let sequence = Arc::clone(&next_resource_id);
@@ -202,6 +273,10 @@ impl CompanionEndpoint {
 }
 
 enum CompanionCommand {
+    Signature(
+        ComponentExportIndex,
+        oneshot::Sender<Option<wasmtime::component::types::ComponentFunc>>,
+    ),
     Call(CompanionCallCommand),
     DropResource {
         resource_id: u64,
@@ -369,6 +444,31 @@ enum CompanionVal {
     BorrowResource(Arc<CompanionResourceEntry>, BorrowGuard),
 }
 
+async fn argument_types(
+    endpoint: &CompanionEndpoint,
+    inv: &LinkedExportInvocation,
+    target: &CompanionTarget,
+) -> wasmtime::Result<Arc<[Type]>> {
+    if !target
+        .param_tys
+        .iter()
+        .any(super::value::resource_in_payload)
+    {
+        return Ok(target.param_tys.clone());
+    }
+    // A stream's nominal resource type must come from its receiving instance.
+    let (tx, rx) = oneshot::channel();
+    endpoint
+        .tx
+        .send(CompanionCommand::Signature(inv.func_idx, tx))
+        .map_err(|_| wasmtime::format_err!("companion stopped before type lookup"))?;
+    let signature = rx
+        .await
+        .context("companion stopped during type lookup")?
+        .context("missing companion export")?;
+    Ok(signature.params().map(|(_, ty)| ty).collect())
+}
+
 /// Invoke a companion-hosted export from a sync (`func_new_async`) host call.
 pub(crate) async fn invoke_companion_sync_export(
     mut store: StoreContextMut<'_, SharedCtx>,
@@ -381,8 +481,10 @@ pub(crate) async fn invoke_companion_sync_export(
         .data_mut()
         .companion_group()
         .map_err(|e| wasmtime::format_err!("{e:#}"))?;
-    let args = extract_params(&mut store, params, &target.param_tys)?;
-    let out = send_companion_call(&group, inv, target, args).await?;
+    let endpoint = group.get_or_start(&target.call).await?;
+    let tys = argument_types(&endpoint, inv, target).await?;
+    let args = extract_params(&mut store, params, &tys)?;
+    let out = send_companion_call(&endpoint, inv, target, args).await?;
     inject_results(&mut store, out, results)
 }
 
@@ -394,20 +496,19 @@ pub(crate) async fn invoke_companion_async_export(
     inv: &LinkedExportInvocation,
     target: &CompanionTarget,
 ) -> wasmtime::Result<()> {
-    let (group, args) = accessor.with(|mut access| -> wasmtime::Result<_> {
-        let group = access
-            .data_mut()
-            .companion_group()
-            .map_err(|e| wasmtime::format_err!("{e:#}"))?;
-        let args = extract_params(&mut access.as_context_mut(), params, &target.param_tys)?;
-        Ok((group, args))
-    })?;
-    let out = send_companion_call(&group, inv, target, args).await?;
+    let group = accessor
+        .with(|mut access| access.data_mut().companion_group())
+        .map_err(|e| wasmtime::format_err!("{e:#}"))?;
+    let endpoint = group.get_or_start(&target.call).await?;
+    let tys = argument_types(&endpoint, inv, target).await?;
+    let args =
+        accessor.with(|mut access| extract_params(&mut access.as_context_mut(), params, &tys))?;
+    let out = send_companion_call(&endpoint, inv, target, args).await?;
     accessor.with(|mut access| inject_results(&mut access.as_context_mut(), out, results))
 }
 
 async fn send_companion_call(
-    group: &Arc<CompanionGroup>,
+    endpoint: &Arc<CompanionEndpoint>,
     inv: &LinkedExportInvocation,
     target: &CompanionTarget,
     args: Vec<CompanionVal>,
@@ -418,7 +519,6 @@ async fn send_companion_call(
         callee = %inv.plugin_component_id,
         "invoking companion export"
     );
-    let endpoint = group.get_or_start(&target.call).await?;
     let (reply, reply_rx) = oneshot::channel();
     endpoint
         .tx
@@ -658,7 +758,7 @@ mod tests {
         drop(b2);
         match rx.try_recv().unwrap() {
             CompanionCommand::DropResource { resource_id, .. } => assert_eq!(resource_id, 7),
-            CompanionCommand::Call(_) => panic!("expected DropResource"),
+            _ => panic!("expected DropResource"),
         }
         assert!(
             entry.acquire_borrow().is_err(),
@@ -678,7 +778,7 @@ mod tests {
         drop(guard);
         match rx.try_recv().unwrap() {
             CompanionCommand::DropResource { resource_id, .. } => assert_eq!(resource_id, 11),
-            CompanionCommand::Call(_) => panic!("expected DropResource"),
+            _ => panic!("expected DropResource"),
         }
     }
 
@@ -717,7 +817,7 @@ mod tests {
         entry.release_owner();
         match rx.try_recv().unwrap() {
             CompanionCommand::DropResource { resource_id, .. } => assert_eq!(resource_id, 13),
-            CompanionCommand::Call(_) => panic!("expected DropResource"),
+            _ => panic!("expected DropResource"),
         }
     }
 }

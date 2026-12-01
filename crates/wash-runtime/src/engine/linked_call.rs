@@ -238,69 +238,18 @@ pub(crate) fn func_is_ephemeral_safe(func_ty: &ComponentFunc) -> bool {
         && func_ty.results().all(|ty| type_is_ephemeral_safe(&ty))
 }
 
-/// Whether a type can cross an ephemeral-store boundary via [`relocate`].
-///
-/// True when the type is either:
-/// - handle-free, or
-/// - carrying only `stream<T>`/`future<T>` handles whose element type is
-///   relocatable (nested anywhere in aggregates).
-///
-/// `resource` (`own`/`borrow`) handles are not relocatable between two
-/// ephemeral-call stores, so a type carrying a resource is not bridge-safe.
-/// (A `resource` crosses only the host-component-plugin bridge,
-/// where a plugin-side registry exists — see
-/// [`crate::engine::store::resource_bridge`].)
-fn type_is_bridge_safe(ty: &Type, payloads: &super::stream_payload::StreamPayloads) -> bool {
-    if !carries_cross_store_handle(ty) {
-        return true;
-    }
-    match ty {
-        Type::Stream(st) => st.ty().is_none_or(|e| payloads.supports(&e)),
-        Type::Future(ft) => ft.ty().is_none_or(|e| payloads.supports(&e)),
-        Type::List(t) => type_is_bridge_safe(&t.ty(), payloads),
-        Type::FixedLengthList(t) => type_is_bridge_safe(&t.ty(), payloads),
-        Type::Option(t) => type_is_bridge_safe(&t.ty(), payloads),
-        Type::Tuple(t) => t.types().all(|t| type_is_bridge_safe(&t, payloads)),
-        Type::Record(t) => t.fields().all(|f| type_is_bridge_safe(&f.ty, payloads)),
-        Type::Variant(t) => t
-            .cases()
-            .all(|c| c.ty.is_none_or(|t| type_is_bridge_safe(&t, payloads))),
-        Type::Result(t) => {
-            t.ok().is_none_or(|t| type_is_bridge_safe(&t, payloads))
-                && t.err().is_none_or(|t| type_is_bridge_safe(&t, payloads))
-        }
-        Type::Map(t) => {
-            type_is_bridge_safe(&t.key(), payloads) && type_is_bridge_safe(&t.value(), payloads)
-        }
-        // Resource ownership requires a companion or plugin resource registry.
-        _ => false,
-    }
-}
-
-/// Whether every one of `tys` is [`type_is_bridge_safe`]. The type-list form of
-/// [`func_is_bridge_safe`], for a caller holding params and results separately
-/// rather than as one [`ComponentFunc`].
+/// A separate ephemeral store can receive any payload that does not
+/// require an owner for a guest resource.
 #[cfg(feature = "host-component-plugins")]
-pub(crate) fn types_are_bridge_safe(
-    tys: &[Type],
-    payloads: &super::stream_payload::StreamPayloads,
-) -> bool {
-    tys.iter().all(|ty| type_is_bridge_safe(ty, payloads))
+pub(crate) fn types_are_bridge_safe(tys: &[Type]) -> bool {
+    !tys.iter().any(super::value::carries_resource)
 }
 
-/// Whether every param/result of `func_ty` is [`type_is_bridge_safe`], so a call
-/// carrying a `stream<T>`/`future<T>` can still run in an ephemeral store (with
-/// relocation) instead of being pinned to the shared store.
-pub(crate) fn func_is_bridge_safe(
-    func_ty: &ComponentFunc,
-    payloads: &super::stream_payload::StreamPayloads,
-) -> bool {
-    func_ty
+pub(crate) fn func_is_bridge_safe(func: &ComponentFunc) -> bool {
+    !func
         .params()
-        .all(|(_, ty)| type_is_bridge_safe(&ty, payloads))
-        && func_ty
-            .results()
-            .all(|ty| type_is_bridge_safe(&ty, payloads))
+        .any(|(_, ty)| super::value::carries_resource(&ty))
+        && !func.results().any(|ty| super::value::carries_resource(&ty))
 }
 
 /// Copy a component's manifest environment into a WASI CLI context.
@@ -652,6 +601,26 @@ pub(crate) enum LinkedTarget {
     Service(Arc<ServiceExportCall>),
 }
 
+impl LinkedExportInvocation {
+    pub(super) fn for_caller(&self, signature: &ComponentFunc) -> Self {
+        let mut invocation = self.clone();
+        if let LinkedTarget::Companion(target) = &self.target
+            && target
+                .result_tys
+                .iter()
+                .any(super::value::resource_in_payload)
+        {
+            invocation.target =
+                LinkedTarget::Companion(Arc::new(super::companion::CompanionTarget {
+                    call: target.call.clone(),
+                    param_tys: target.param_tys.clone(),
+                    result_tys: signature.results().collect(),
+                }));
+        }
+        invocation
+    }
+}
+
 pub(crate) async fn invoke_linked_async_export(
     accessor: &Accessor<SharedCtx>,
     params: &[Val],
@@ -731,10 +700,15 @@ async fn invoke_ephemeral_relocated(
     // a signature carrying a `stream` or `future` is not a reason for a call to
     // be missing from the histogram.
     let attributes = linked_attributes(ephemeral_call, inv).await;
-    // Extract args in the caller store: source-stream pumps run under the
-    // caller's (long-lived) runtime, so their drain signals are dropped here.
-    let args = accessor.with(|mut access| {
-        extract_all(access.as_context_mut(), params, &param_tys, &mut Vec::new())
+    let args = accessor.with(|mut access| -> wasmtime::Result<_> {
+        let mut pumps = Vec::new();
+        let args = extract_all(access.as_context_mut(), params, &param_tys, &mut pumps)?;
+        // A callee can return an argument reader while its producer still has
+        // work to do. Keep a companion caller alive until that reader drains.
+        if let Some(owner) = &access.as_context().data().payload_owner {
+            owner.retain_pumps(pumps)?;
+        }
+        Ok(args)
     })?;
 
     let (ready_tx, ready_rx) =
