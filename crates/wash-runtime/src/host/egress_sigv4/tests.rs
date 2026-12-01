@@ -204,6 +204,18 @@ fn revoked_credentials_refuse_the_request() {
         resign(&mut req, &secrets, at()).unwrap_err().error,
         CredentialError::Unavailable
     );
+
+    // A refresh that was mid-flight when the credentials were revoked.
+    source.renew(
+        AwsCredentials::new("ASIAREFRESHED".into(), SecretString::new("secret")),
+        std::time::Duration::from_secs(600),
+    );
+    let mut req = request(URI, PLACEHOLDER, Some(EMPTY_SHA256));
+    assert_eq!(
+        resign(&mut req, &secrets, at()).unwrap_err().error,
+        CredentialError::Unavailable,
+        "revocation is permanent"
+    );
 }
 
 #[test]
@@ -554,4 +566,65 @@ fn placeholder_scanning_uses_the_full_shape_and_multiple_decode_rounds() {
         "AWS4-HMAC-SHA256 Credential=wash_ph_short/20200101/us-east-1/s3/aws4_request",
     );
     assert!(!names_placeholder(&value));
+}
+
+#[test]
+fn cross_object_headers_are_refused_unless_granted() {
+    for (name, value) in [
+        ("x-amz-copy-source", "/other-bucket/secret.csv"),
+        ("x-amz-copy-source-range", "bytes=0-9"),
+        ("x-amz-acl", "public-read"),
+        (
+            "x-amz-grant-read",
+            "uri=\"http://acs.amazonaws.com/groups/global/AllUsers\"",
+        ),
+        ("x-amz-website-redirect-location", "https://example.com/"),
+    ] {
+        let mut req = request(URI, PLACEHOLDER, Some(EMPTY_SHA256));
+        req.headers_mut().insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+        assert_eq!(
+            resign(&mut req, &[secret(credentials(None))], at())
+                .unwrap_err()
+                .error,
+            CredentialError::Route,
+            "{name}"
+        );
+
+        let mut req = request(URI, PLACEHOLDER, Some(EMPTY_SHA256));
+        req.headers_mut().insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+        let granted = secret(credentials(None)).allowing_cross_object_headers();
+        assert!(resign(&mut req, &[granted], at()).is_ok(), "{name}");
+    }
+}
+
+#[test]
+fn routes_narrow_what_is_signed() {
+    let scoped = || {
+        secret(credentials(None))
+            .for_routes([SecretRoute::new(None, "/reports").unwrap()])
+            .unwrap()
+    };
+    let mut req = request(URI, PLACEHOLDER, Some(EMPTY_SHA256));
+    assert!(resign(&mut req, &[scoped()], at()).is_ok());
+
+    for uri in [
+        "https://bucket.s3.us-east-1.amazonaws.com/payroll/q3.csv",
+        "https://bucket.s3.us-east-1.amazonaws.com/reportsx/q3.csv",
+        "https://bucket.s3.us-east-1.amazonaws.com/reports/../payroll/q3.csv",
+        "https://bucket.s3.us-east-1.amazonaws.com/",
+    ] {
+        let mut req = request(uri, PLACEHOLDER, Some(EMPTY_SHA256));
+        assert_eq!(
+            resign(&mut req, &[scoped()], at()).unwrap_err().error,
+            CredentialError::Route,
+            "{uri}"
+        );
+    }
+    assert!(secret(credentials(None)).for_routes([]).is_err());
 }

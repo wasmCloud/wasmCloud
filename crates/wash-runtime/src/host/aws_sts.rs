@@ -203,12 +203,12 @@ fn secret_text(body: bytes::Bytes) -> Zeroizing<String> {
     text
 }
 
-/// Close the lease even if the executor drops the refresh before its first poll.
+/// Revoke the lease even if the executor drops the refresh before its first poll.
 struct RefreshLease(Arc<LeasedAwsCredentials>);
 
 impl Drop for RefreshLease {
     fn drop(&mut self) {
-        self.0.close();
+        self.0.revoke();
     }
 }
 

@@ -2,11 +2,13 @@
 //!
 //! S3 echoes what it was sent in its 400 and 403 errors: the access key ID,
 //! the session token, and the whole canonical request, in hex as well as
-//! plain. Scrubbing every spelling of that is not practical, so those bodies
-//! are replaced with a few fields known not to carry it. Any other body has
-//! each value masked as it streams, with a mask of the same length so the
-//! framing the server sent still holds. That masking also alters an object
-//! that legitimately contains the access key ID or session token.
+//! plain. Scrubbing every spelling of that is not practical, and S3-compatible
+//! servers report the same errors under other statuses and encodings, so
+//! every error body is replaced with a few fields known not to carry it. Any
+//! other body has each value masked as it streams, with a mask of the same
+//! length so the framing the server sent still holds. That masking also
+//! alters an object that legitimately contains the access key ID or session
+//! token.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -55,10 +57,7 @@ where
     if !done.scrubs_body(response.status()) {
         return response.map(BodyExt::boxed_unsync);
     }
-    if matches!(
-        response.status(),
-        http::StatusCode::BAD_REQUEST | http::StatusCode::FORBIDDEN
-    ) {
+    if response.status().is_client_error() || response.status().is_server_error() {
         let headers = response.headers_mut();
         headers.remove(http::header::CONTENT_LENGTH);
         headers.remove(http::header::CONTENT_ENCODING);
@@ -424,19 +423,33 @@ mod tests {
         assert!(!std::str::from_utf8(&frame).unwrap().contains("PastLimit"));
     }
 
+    /// Whatever status a server reports an error under, and however it
+    /// spells what it echoes, the body is replaced.
     #[tokio::test]
-    async fn other_errors_are_masked_not_replaced() {
+    async fn every_error_body_is_replaced() {
+        for status in [401, 404, 409, 500, 503] {
+            let (framed, body) = error(
+                status,
+                b"<Error><Code>NoSuchKey</Code><Key>QVNJQVJFQUwxMjM0</Key></Error>",
+                done(&[b"ASIAREAL1234"]),
+            )
+            .await;
+            assert!(!framed, "{status}");
+            assert!(body.contains("<Code>NoSuchKey</Code>"), "{status}: {body}");
+            assert!(!body.contains("QVNJQVJFQUwxMjM0"), "{status}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_body_is_masked_not_replaced() {
         let (framed, body) = error(
-            404,
-            b"<Error><Code>NoSuchKey</Code><Key>ASIAREAL1234</Key></Error>",
+            200,
+            b"<Result><Key>ASIAREAL1234</Key></Result>",
             done(&[b"ASIAREAL1234"]),
         )
         .await;
         assert!(framed, "masking keeps the length");
-        assert_eq!(
-            body,
-            "<Error><Code>NoSuchKey</Code><Key>************</Key></Error>"
-        );
+        assert_eq!(body, "<Result><Key>************</Key></Result>");
     }
 
     #[tokio::test]
