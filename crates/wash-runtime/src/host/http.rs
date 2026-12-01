@@ -3974,7 +3974,7 @@ async fn run_http_server<T: Router>(
                         // The configuration current at accept time; a reload
                         // applies to connections accepted after it.
                         let tls_acceptor = tls.as_ref().map(|tls| tls.acceptor());
-                        let tls = tls.clone();
+                        let gateway_identities = tls.as_ref().and_then(|tls| tls.gateway_identities());
                         let handler_clone = handler.clone();
                         let guest_meter = guest_meter.clone();
                         // What a guest is told it was reached over: this
@@ -4054,7 +4054,7 @@ async fn run_http_server<T: Router>(
                                             client_addr,
                                             tls_stream.get_ref().1.peer_certificates().and_then(|chain| chain.first()),
                                         );
-                                        let trusts_workload_id = tls.as_ref().is_some_and(|tls| tls.trusts_workload_id(&peer));
+                                        let trusts_workload_id = peer.trusts_workload_id(gateway_identities.as_deref());
                                         builder
                                             .serve_connection_with_upgrades(TokioIo::new(tls_stream), service(peer, trusts_workload_id))
                                             .await
@@ -7220,6 +7220,73 @@ mod tests {
             ["forged-workload", "another-forged-workload"]
         );
         assert_eq!(headers[0]["x-application-header"], "preserved");
+    }
+
+    #[tokio::test]
+    async fn a_live_connection_does_not_keep_ingress_tls_reloading() -> anyhow::Result<()> {
+        use crate::host::ingress_tls::test_pki::TestPki;
+
+        let dir = tempfile::tempdir()?;
+        let pki = TestPki::new(dir.path());
+        let router = PeerSpyRouter::default();
+        let ingress = Ingress::builder(router.clone(), "127.0.0.1:0".parse()?)
+            .tls(
+                TlsConfig::new(&pki.cert_path, &pki.key_path)
+                    .with_ca(&pki.ca_path)
+                    .with_gateway_identities(vec!["gateway".to_string()])
+                    .with_reload_interval(Duration::from_secs(1))?,
+            )
+            .build()
+            .await?;
+        let tls = Arc::downgrade(ingress.tls.as_ref().context("missing ingress TLS")?);
+        ingress.start().await?;
+
+        let stream = TcpStream::connect(ingress.addr()).await?;
+        let stream = tokio_rustls::TlsConnector::from(pki.client_config(Some(&pki)))
+            .connect(TestPki::server_name(), stream)
+            .await?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        let _driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(conn));
+        let request = || {
+            hyper::Request::get("/")
+                .header(hyper::header::HOST, "example.test")
+                .header(WORKLOAD_ID_HEADER, "gateway-workload")
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+        };
+        sender
+            .send_request(request()?)
+            .await?
+            .into_body()
+            .collect()
+            .await?;
+
+        ingress.stop().await?;
+        ingress.stopped().await;
+        drop(ingress);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tls.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("an established connection kept the ingress TLS reload task alive")?;
+
+        sender
+            .send_request(request()?)
+            .await?
+            .into_body()
+            .collect()
+            .await?;
+        let headers = router
+            .headers
+            .lock()
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        assert_eq!(headers.len(), 2);
+        for headers in headers.iter() {
+            assert_eq!(headers[WORKLOAD_ID_HEADER], "gateway-workload");
+        }
+        Ok(())
     }
 
     /// Clients sharing a CA still need a gateway SAN to assert workload IDs.

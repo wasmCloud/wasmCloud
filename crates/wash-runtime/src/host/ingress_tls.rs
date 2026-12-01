@@ -31,7 +31,7 @@ pub struct TlsConfig {
     cert_path: PathBuf,
     key_path: PathBuf,
     ca_path: Option<PathBuf>,
-    gateway_identities: Option<Vec<String>>,
+    gateway_identities: Option<Arc<[String]>>,
     reload_interval: Option<Duration>,
 }
 
@@ -68,7 +68,7 @@ impl TlsConfig {
     /// client may supply the header. Other clients can still send requests,
     /// but their `X-Workload-Id` headers are removed before routing.
     pub fn with_gateway_identities(mut self, identities: Vec<String>) -> Self {
-        self.gateway_identities = Some(identities);
+        self.gateway_identities = Some(identities.into());
         self
     }
 
@@ -151,6 +151,32 @@ impl IngressPeer {
     /// without a CA.
     pub fn client_certificate(&self) -> Option<&[u8]> {
         self.client_certificate.as_deref()
+    }
+
+    /// Authorize routing headers separately from TLS client authentication.
+    pub(crate) fn trusts_workload_id(&self, identities: Option<&[String]>) -> bool {
+        let Some(der) = self.client_certificate() else {
+            return false;
+        };
+        let Some(identities) = identities else {
+            return true;
+        };
+        let Ok((remaining, cert)) = x509_parser::parse_x509_certificate(der) else {
+            return false;
+        };
+        if !remaining.is_empty() {
+            return false;
+        }
+        let Ok(Some(san)) = cert.subject_alternative_name() else {
+            return false;
+        };
+        san.value.general_names.iter().any(|name| {
+            use x509_parser::extensions::GeneralName;
+            let (GeneralName::DNSName(name) | GeneralName::URI(name)) = name else {
+                return false;
+            };
+            !name.is_empty() && identities.iter().any(|identity| identity == name)
+        })
     }
 }
 
@@ -252,30 +278,9 @@ impl IngressTls {
         self.state.current.load().acceptor.clone()
     }
 
-    /// Authorize routing headers separately from TLS client authentication.
-    pub(crate) fn trusts_workload_id(&self, peer: &IngressPeer) -> bool {
-        let Some(der) = peer.client_certificate() else {
-            return false;
-        };
-        let Some(identities) = &self.state.config.gateway_identities else {
-            return true;
-        };
-        let Ok((remaining, cert)) = x509_parser::parse_x509_certificate(der) else {
-            return false;
-        };
-        if !remaining.is_empty() {
-            return false;
-        }
-        let Ok(Some(san)) = cert.subject_alternative_name() else {
-            return false;
-        };
-        san.value.general_names.iter().any(|name| {
-            use x509_parser::extensions::GeneralName;
-            let (GeneralName::DNSName(name) | GeneralName::URI(name)) = name else {
-                return false;
-            };
-            !name.is_empty() && identities.iter().any(|identity| identity == name)
-        })
+    /// The immutable header policy, independent of the reload task's lifetime.
+    pub(crate) fn gateway_identities(&self) -> Option<Arc<[String]>> {
+        self.state.config.gateway_identities.clone()
     }
 }
 
@@ -736,13 +741,16 @@ mod tests {
         )
         .await?;
         let addr = "127.0.0.1:1234".parse()?;
-        assert!(!tls.trusts_workload_id(&IngressPeer::new(addr, None)));
+        let identities = tls.gateway_identities();
+        assert!(!IngressPeer::new(addr, None).trusts_workload_id(identities.as_deref()));
         let malformed = CertificateDer::from(vec![0, 1, 2]);
-        assert!(!tls.trusts_workload_id(&IngressPeer::new(addr, Some(&malformed))));
+        assert!(
+            !IngressPeer::new(addr, Some(&malformed)).trusts_workload_id(identities.as_deref())
+        );
         let mut trailing = pki.client_cert.as_ref().to_vec();
         trailing.push(0);
         let trailing = CertificateDer::from(trailing);
-        assert!(!tls.trusts_workload_id(&IngressPeer::new(addr, Some(&trailing))));
+        assert!(!IngressPeer::new(addr, Some(&trailing)).trusts_workload_id(identities.as_deref()));
         Ok(())
     }
 
