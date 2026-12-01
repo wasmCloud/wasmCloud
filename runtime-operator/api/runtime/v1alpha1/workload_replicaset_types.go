@@ -8,6 +8,7 @@ import (
 	"hash/fnv"
 
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -64,6 +65,12 @@ type ReplicaSetStatus struct {
 
 // WorkloadReplicaSetStatus defines the observed state of WorkloadReplicaSet.
 type WorkloadReplicaSetStatus struct {
+	// ReplacesReplicaSetUID is recorded by the deployment controller on the
+	// object returned by Create. The status subresource is cleared on create,
+	// so a same-name replacement cannot inherit this receipt.
+	// +kubebuilder:validation:Optional
+	ReplacesReplicaSetUID types.UID `json:"replacesReplicaSetUID,omitempty"`
+
 	condition.ConditionedStatus `json:",inline"`
 	// +kubebuilder:validation:Optional
 	Replicas *ReplicaSetStatus `json:"replicas,omitempty"`

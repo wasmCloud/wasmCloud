@@ -812,6 +812,12 @@ spec:
                   .status.replicas.current as a flat int.
                 format: int32
                 type: integer
+              replacesReplicaSetUID:
+                description: |-
+                  ReplacesReplicaSetUID is recorded by the deployment controller on the
+                  object returned by Create. The status subresource is cleared on create,
+                  so a same-name replacement cannot inherit this receipt.
+                type: string
               replicas:
                 properties:
                   current:
