@@ -155,6 +155,7 @@ func NewEmbeddedOperator(
 		OperatorNamespace:    cfg.Namespace,
 		AllowSharedHosts:     cfg.AllowSharedHosts,
 		EvictionLimiter:      runtime_controllers.NewEvictionLimiter(),
+		RetiredHosts:         retiredHosts,
 	}).SetupWithManager(mgr); err != nil {
 		return nil, err
 	}

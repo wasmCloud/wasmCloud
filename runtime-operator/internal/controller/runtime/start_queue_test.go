@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
 	"k8s.io/apimachinery/pkg/types"
@@ -81,8 +82,16 @@ func TestSharedHostStartAdmissionRotatesAndPreventsBarging(t *testing.T) {
 	r.busyWaits.done(startRequest(otherTenant, "second").String())
 	release = acquire(testTenant, "later", true)
 	release()
-	if len(r.busyWaits.waiting) != 0 || len(r.busyWaits.hostOf) != 0 || len(r.busyWaits.lastNamespace) != 0 {
-		t.Fatal("completed start admissions leaked waiters or namespace history")
+	if len(r.busyWaits.waiting) != 0 || len(r.busyWaits.hostOf) != 0 {
+		t.Fatal("completed start admissions leaked waiters")
+	}
+	// Rotation survives a short gap between bursts, then is pruned.
+	if r.busyWaits.rotation[pool].namespace != testTenant {
+		t.Fatal("rotation was reset as soon as the waiters drained")
+	}
+	r.busyWaits.pruneRotation(time.Now().Add(startRotationTTL))
+	if len(r.busyWaits.rotation) != 0 {
+		t.Fatal("idle hosts' namespace history was not pruned")
 	}
 }
 
@@ -117,11 +126,19 @@ func TestLivePassPersistsHostSelectionWithoutSendingStart(t *testing.T) {
 }
 
 func TestStartAdmissionWakesNextWaiterBeforeItsRPCFinishes(t *testing.T) {
+	for _, shared := range []bool{true, false} {
+		t.Run(fmt.Sprintf("shared=%t", shared), func(t *testing.T) {
+			testStartAdmissionWakesNextWaiter(t, shared)
+		})
+	}
+}
+
+func testStartAdmissionWakesNextWaiter(t *testing.T, shared bool) {
 	a, b := placedWorkload(), placedWorkload()
 	a.Namespace, b.Namespace = testTenant, otherTenant
 	a.Status.WorkloadID, b.Status.WorkloadID = "", ""
 	r := &WorkloadReconciler{Client: newWorkloadClient(t, a, b), HostConcurrency: 2,
-		AllowSharedHosts: true, startWake: make(chan event.GenericEvent, 1)}
+		AllowSharedHosts: shared, startWake: make(chan event.GenericEvent, 1)}
 	pool := "start/" + a.Status.HostID
 	for _, w := range []*runtimev1alpha1.Workload{a, b} {
 		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(w)}
@@ -188,5 +205,44 @@ func TestStartCannotUseAnotherHostsBudgetAfterCacheAdvances(t *testing.T) {
 	}
 	if len(bus.requests) != 1 || bus.requests[0].Subject != startSubject {
 		t.Fatal("did not retry with the current host's budget")
+	}
+}
+
+func TestFreeStartSlotIsNotHeldForAnIdleHead(t *testing.T) {
+	r := &WorkloadReconciler{HostConcurrency: 1, startWake: make(chan event.GenericEvent, 1)}
+	const host, pool = "shared", "start/shared"
+	head, other := startRequest(testTenant, "head"), startRequest(testTenant, "other")
+	r.busyWaits.retry(pool, head.String(), head, 1)
+	time.Sleep(time.Millisecond)
+	r.startWake <- event.GenericEvent{} // the head's wake is dropped
+	if _, _, ok := r.acquireStart(host, pool, other.String(), other); ok {
+		t.Fatal("a later waiter took the slot while the head had no chance to claim it")
+	}
+	if w := r.busyWaits.waiting[pool][head.String()]; !w.woken.IsZero() {
+		t.Fatal("a dropped wake was recorded as sent")
+	}
+	<-r.startWake
+	if _, _, ok := r.acquireStart(host, pool, other.String(), other); ok {
+		t.Fatal("a later waiter took the slot before the head was woken")
+	}
+	select {
+	case e := <-r.startWake:
+		if e.Object.GetName() != head.Name {
+			t.Fatalf("woke %s instead of the head", e.Object.GetName())
+		}
+	default:
+		t.Fatal("a free slot did not wake the idle head")
+	}
+	if _, _, ok := r.acquireStart(host, pool, other.String(), other); ok {
+		t.Fatal("the woken head lost its slot inside the grace period")
+	}
+	r.busyWaits.markWoken(pool, head.String(), time.Now().Add(-startHeadGrace))
+	release, _, ok := r.acquireStart(host, pool, other.String(), other)
+	if !ok {
+		t.Fatal("a free slot stayed idle after the woken head did not claim it")
+	}
+	release()
+	if _, ok := r.busyWaits.waiting[pool][head.String()]; !ok {
+		t.Fatal("the head lost its place to the waiter that took the slot")
 	}
 }

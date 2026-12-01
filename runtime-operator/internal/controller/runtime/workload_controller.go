@@ -77,6 +77,7 @@ type WorkloadReconciler struct {
 	liveWake             chan event.GenericEvent
 	cleanupWake          chan event.GenericEvent
 	startWake            chan event.GenericEvent
+	replayWake           chan event.GenericEvent
 	cleanupStalls        stalledHosts
 	Bus                  wasmbus.Bus
 	Recorder             events.EventRecorder
@@ -92,6 +93,9 @@ type WorkloadReconciler struct {
 	// EvictionLimiter paces stopping workloads placed outside the
 	// Environment they may run in. Nil stops them all as they are found.
 	EvictionLimiter *rate.Limiter
+	// RetiredHosts names hosts whose Pod was removed. Their processes are
+	// gone, so no stop is kept pending for them.
+	RetiredHosts *RetiredHosts
 	// stalledHosts, pinnedWaits and startWaits are this process's memory only.
 	// A restart or a new leader starts them empty: each stalled host gets one
 	// fresh stop attempt, each pinned wait still under way is recorded once
@@ -362,6 +366,10 @@ func (r *WorkloadReconciler) evictOutsideEnvironment(ctx context.Context, worklo
 		// spend its timeout to give up on it again.
 		ctrl.LoggerFrom(ctx).Info("dropping a workload from a failed host that did not answer a stop",
 			"hostID", hostID, "workloadID", string(workload.GetUID()))
+		// A failed host can recover still running it: keep the stop pending.
+		if err := r.recordPendingStop(ctx, workload); err != nil {
+			return err
+		}
 	default:
 		answered, err := r.stopOnHost(ctx, workload, workloadEvictionStopTimeout, hostFailed)
 		if answered {
@@ -371,6 +379,12 @@ func (r *WorkloadReconciler) evictOutsideEnvironment(ctx context.Context, worklo
 		}
 		if err != nil {
 			return err
+		}
+		if !answered {
+			// stopOnHost gave up on a failed host; keep the stop pending.
+			if err := r.recordPendingStop(ctx, workload); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1179,7 +1193,8 @@ func (r *WorkloadReconciler) newReconciler() *condition.ConditionedReconciler[*r
 // +kubebuilder:rbac:groups=runtime.wasmcloud.dev,resources=workloads,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=runtime.wasmcloud.dev,resources=workloads/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=runtime.wasmcloud.dev,resources=workloads/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",namespace=system,resources=configmaps,verbs=create;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;get;list;patch;update;watch
 
@@ -1195,6 +1210,7 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.liveWake = make(chan event.GenericEvent, slotWakeBuffer)
 	r.cleanupWake = make(chan event.GenericEvent, slotWakeBuffer)
 	r.startWake = make(chan event.GenericEvent, slotWakeBuffer)
+	r.replayWake = make(chan event.GenericEvent, slotWakeBuffer)
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &runtimev1alpha1.Workload{}, statusBucketIndex, statusBucketValue); err != nil {
 		return err
 	}
