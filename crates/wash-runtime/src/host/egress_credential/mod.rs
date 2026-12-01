@@ -320,53 +320,60 @@ pub trait EgressCredentialSource: Send + Sync + 'static {
 /// bounds how long a revoked secret can outlive its revocation.
 #[derive(Default)]
 pub struct LeasedSource {
-    held: Mutex<Lease>,
-}
-
-#[derive(Default)]
-struct Lease {
-    value: Option<(SecretBytes, Instant)>,
-    closed: bool,
+    held: Mutex<Option<(SecretBytes, Instant)>>,
+    closed: tokio_util::sync::CancellationToken,
 }
 
 impl LeasedSource {
+    pub(super) fn with_revocation(parent: Option<tokio_util::sync::CancellationToken>) -> Self {
+        Self {
+            closed: parent.map(|token| token.child_token()).unwrap_or_default(),
+            held: Mutex::default(),
+        }
+    }
+
     /// `valid_for` is capped at [`MAX_LEASE`]. A no-op once closed.
     pub fn renew(&self, value: SecretBytes, valid_for: Duration) {
         let now = Instant::now();
         let until = now.checked_add(valid_for.min(MAX_LEASE)).unwrap_or(now);
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        if !held.closed {
-            held.value = Some((value, until));
+        if !self.closed.is_cancelled() {
+            *held = Some((value, until));
         }
     }
 
     pub fn revoke(&self) {
-        self.held
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .value
-            .take();
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
     /// Revoke for good: a later [`Self::renew`], such as one from a refresh
     /// that was mid-flight, serves nothing.
     pub fn close(&self) {
-        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        held.value.take();
-        held.closed = true;
+        self.closed.cancel();
+        self.revoke();
     }
 }
 
 impl EgressCredentialSource for LeasedSource {
     fn current(&self) -> Result<SecretBytes, CredentialError> {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        match &held.value {
-            Some((value, until)) if Instant::now() < *until => Ok(value.clone()),
+        match &*held {
+            Some((value, until)) if !self.closed.is_cancelled() && Instant::now() < *until => {
+                Ok(value.clone())
+            }
             _ => {
-                held.value.take();
+                held.take();
                 Err(CredentialError::Unavailable)
             }
         }
+    }
+
+    fn revocation(&self) -> Option<tokio_util::sync::CancellationToken> {
+        Some(self.closed.child_token())
+    }
+
+    fn is_revoked(&self) -> bool {
+        self.closed.is_cancelled()
     }
 }
 

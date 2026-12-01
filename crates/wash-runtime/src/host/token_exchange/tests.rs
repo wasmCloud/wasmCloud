@@ -440,7 +440,12 @@ async fn the_refresh_task_leases_the_token_it_was_issued() {
     }
     assert_eq!(exchange.current().unwrap().as_bytes(), b"at-1");
     assert_eq!(exchange.token_type(), Some(TokenType::Bearer));
+    let derived = exchange.revocation().unwrap();
     drop(task);
+    assert!(
+        derived.is_cancelled(),
+        "closing the exchange revokes derived credentials"
+    );
     assert!(
         exchange.current().is_err(),
         "dropping the refresh forgets the token"
