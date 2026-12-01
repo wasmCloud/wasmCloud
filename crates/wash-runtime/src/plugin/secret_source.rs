@@ -301,6 +301,18 @@ pub(crate) fn validate_plugin_config_sources(
             "{place}: `{key}` is a ceiling, checked against the value declared at host start, so \
              secret `{source}` cannot supply it"
         );
+        if let WorkloadGrant::Only(selectors) = &secret.grant {
+            anyhow::ensure!(
+                !selectors.is_empty(),
+                "{place}: secret `{source}` grants no workload; name at least one namespace, or \
+                 write `all`"
+            );
+            for selector in selectors {
+                selector
+                    .check()
+                    .with_context(|| format!("{place}: secret `{source}`"))?;
+            }
+        }
     }
     Ok(())
 }
@@ -1065,6 +1077,39 @@ mod tests {
             ("wasmcloud-postgres", "database", "vault", "ceiling"),
         ] {
             let err = check(id, key, plugin).unwrap_err();
+            assert!(err.contains(expect) && err.contains("`app-db`"), "{err}");
+        }
+        for (grant, expect) in [
+            (WorkloadGrant::Only(Vec::new()), "grants no workload"),
+            (
+                WorkloadGrant::Only(vec![WorkloadSelector {
+                    kind: Some("WorkloadDeployment".into()),
+                    ..WorkloadSelector::namespace("billing")
+                }]),
+                "needs the owner's `name`",
+            ),
+            (
+                WorkloadGrant::Only(vec![WorkloadSelector {
+                    uid: Some("u".into()),
+                    ..WorkloadSelector::workload("billing", "api")
+                }]),
+                "needs the owner's `kind` and `name`",
+            ),
+            (
+                WorkloadGrant::Only(vec![WorkloadSelector::namespace("")]),
+                "cannot be empty",
+            ),
+        ] {
+            let mut r = secret("s", "k");
+            r.grant = grant;
+            let set = PluginBindingSet::new("wasmcloud-postgres")
+                .with_binding("app-db", Default::default())
+                .with_binding_secrets("app-db", HashMap::from([("url".to_string(), r)]));
+            let err = format!(
+                "{:#}",
+                validate_plugin_config_sources("wasmcloud-postgres", &set, &schema, &plugins)
+                    .unwrap_err()
+            );
             assert!(err.contains(expect) && err.contains("`app-db`"), "{err}");
         }
     }
