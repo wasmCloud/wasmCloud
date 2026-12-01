@@ -564,6 +564,10 @@ func (r *WorkloadReconciler) workloadsForHost(ctx context.Context, obj client.Ob
 		if err != nil || (filter != "" && filter != host.Environment) {
 			continue
 		}
+		// Placement would refuse this host for an identity workload.
+		if !supportsIdentity(host, &workload.Spec) {
+			continue
+		}
 		requests = append(requests, reconcile.Request{
 			NamespacedName: types.NamespacedName{Namespace: workload.Namespace, Name: workload.Name},
 		})
