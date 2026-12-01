@@ -1,5 +1,5 @@
 #![cfg(feature = "wasm_component_model_implements")]
-//! A real P3 guest reaching out only through `wasmcloud:secrets` broker imports, one
+//! A real P3 guest reaching out only through credential-broker and crypto imports, one
 //! per credential, with every key and token held by the host.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -286,12 +286,12 @@ impl BrokerPolicy for Policy {
     }
 }
 
-fn broker_import(interface: &str, label: &str) -> WitInterface {
+fn broker_import(package: &str, interface: &str, label: &str) -> WitInterface {
     WitInterface {
         namespace: "wasmcloud".to_string(),
-        package: "secrets".to_string(),
+        package: package.to_string(),
         interfaces: [interface.to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("2.2.0").unwrap()),
+        version: Some(semver::Version::new(0, 1, 0)),
         config: Default::default(),
         name: Some(label.to_string()),
     }
@@ -324,9 +324,9 @@ fn workload() -> WorkloadStartRequest {
         ],
         vec![
             http_incoming_handler_interface("broker", None),
-            broker_import("http-client", "github"),
-            broker_import("signer", "release"),
-            broker_import("verifier", "webhook"),
+            broker_import("credential-broker", "http-client", "github"),
+            broker_import("crypto", "signer", "release"),
+            broker_import("crypto", "verifier", "webhook"),
         ],
     )
 }
@@ -344,7 +344,7 @@ fn p2_workload() -> WorkloadStartRequest {
         )],
         vec![
             http_incoming_handler_interface("broker", None),
-            broker_import("signer", "release"),
+            broker_import("crypto", "signer", "release"),
         ],
     )
 }

@@ -12,6 +12,8 @@ These are the interfaces wasmCloud exposes to users, operators and other softwar
 | `wasmcloud:blobstore` | [`wit/blobstore`](wit/blobstore/wit/) |
 | `wasmcloud:nats` | [`wit/nats`](wit/nats/wit/) |
 | `wasmcloud:postgres` | [`wit/postgres`](wit/postgres/wit/) |
+| `wasmcloud:credential-broker` | [`wit/credential-broker`](wit/credential-broker/wit/) |
+| `wasmcloud:crypto` | [`wit/crypto`](wit/crypto/wit/) |
 | `wasmcloud:secrets` | [`wit/secrets`](wit/secrets/wit/) |
 
 ## For plugin authors and embedders

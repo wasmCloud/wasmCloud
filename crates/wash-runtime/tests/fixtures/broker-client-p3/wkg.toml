@@ -5,5 +5,6 @@
 "wasi:http" = { path = "../p3-wit-deps/wasi-http-0.3.2" }
 "wasi:random" = { path = "../p3-wit-deps/wasi-random-0.3.2" }
 "wasi:sockets" = { path = "../p3-wit-deps/wasi-sockets-0.3.2" }
-"wasmcloud:secrets" = { path = "../p3-wit-deps/wasmcloud-secrets-2.2.0" }
+"wasmcloud:credential-broker" = { path = "../p3-wit-deps/wasmcloud-credential-broker-0.1.0" }
+"wasmcloud:crypto" = { path = "../../../../../wit/crypto/wit" }
 "wasmcloud:broker-test" = { path = "../broker-test-wit" }

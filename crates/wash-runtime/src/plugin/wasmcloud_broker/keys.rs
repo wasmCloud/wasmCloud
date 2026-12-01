@@ -20,8 +20,8 @@ use aws_lc_rs::signature::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wasmtime::component::{Accessor, HasData, Source, StreamConsumer, StreamReader, StreamResult};
 
-use super::bindings::wasmcloud::secrets::signer::{Algorithm, KeyInfo};
-use super::bindings::wasmcloud::secrets::types::{DeniedReason, ErrorCode};
+use super::bindings::wasmcloud::crypto::signer::{Algorithm, KeyInfo};
+use super::bindings::wasmcloud::crypto::types::ErrorCode;
 
 /// Default bound on one signed or verified message.
 pub const DEFAULT_MAX_MESSAGE: usize = 16 * 1024 * 1024;
@@ -92,7 +92,7 @@ impl Limits {
 
     /// A slot to work in, or why there is none.
     fn admit(&self) -> Result<Option<OwnedSemaphorePermit>, ErrorCode> {
-        let budget = || ErrorCode::Denied(DeniedReason::BudgetExceeded);
+        let budget = || ErrorCode::BudgetExceeded;
         let permit = match &self.in_flight {
             Some(slots) => Some(
                 Arc::clone(slots)
@@ -483,15 +483,15 @@ impl<D> StreamConsumer<D> for Absorb {
         this.progress.notify_one();
         this.seen = this.seen.saturating_add(n);
         let refused = if this.seen > this.limit {
-            Some(DeniedReason::BudgetExceeded)
+            Some(ErrorCode::BudgetExceeded)
         } else {
             this.head = this.head.and_then(|matched| labelled(matched, bytes));
-            (this.head == Some(CONTEXT_LABEL.len())).then_some(DeniedReason::OperationNotAllowed)
+            (this.head == Some(CONTEXT_LABEL.len())).then_some(ErrorCode::OperationNotAllowed)
         };
         if let Some(reason) = refused {
             this.hasher.take();
             if let Some(tx) = this.done.take() {
-                let _ = tx.send(Err(ErrorCode::Denied(reason)));
+                let _ = tx.send(Err(reason));
             }
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
@@ -540,10 +540,7 @@ mod tests {
                             .await?
                             .unwrap_err()
                     };
-                    assert!(matches!(
-                        denied,
-                        ErrorCode::Denied(DeniedReason::BudgetExceeded)
-                    ));
+                    assert!(matches!(denied, ErrorCode::BudgetExceeded));
                     assert_eq!(Arc::strong_count(&payload), 1);
                 }
                 Ok(())
@@ -640,10 +637,7 @@ mod tests {
         let binding = limited.limits();
         assert!(binding.admit().is_ok());
         assert!(binding.admit().is_ok());
-        assert!(matches!(
-            binding.admit(),
-            Err(ErrorCode::Denied(DeniedReason::BudgetExceeded))
-        ));
+        assert!(matches!(binding.admit(), Err(ErrorCode::BudgetExceeded)));
         assert!(
             limited.limits().admit().is_ok(),
             "another binding is unspent"

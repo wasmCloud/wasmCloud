@@ -1,8 +1,8 @@
-//! # The brokered interfaces of `wasmcloud:secrets@2.2.0`
+//! # The `wasmcloud:credential-broker` and `wasmcloud:crypto` interfaces
 //!
 //! Effects performed with a credential the guest is never handed. A component
 //! imports `http-client`, `signer` or `verifier` once per credential, under a label
-//! (`import github: wasmcloud:secrets/http-client@2.2.0;`), and a [`BrokerPolicy`]
+//! (`import github: wasmcloud:credential-broker/http-client@0.1.0;`), and a [`BrokerPolicy`]
 //! decides at bind which credential, if any, stands behind each label. A label
 //! with nothing behind it fails the bind, so there is no name a guest can
 //! forge at run time.
@@ -42,9 +42,9 @@ mod bindings {
         world: "broker",
         imports: { default: async | store | trappable | tracing },
         named_imports: {
-            "wasmcloud:secrets/http-client": crate::plugin::wasmcloud_broker::BoundClient,
-            "wasmcloud:secrets/signer": crate::plugin::wasmcloud_broker::BoundSigner,
-            "wasmcloud:secrets/verifier": crate::plugin::wasmcloud_broker::BoundVerifier,
+            "wasmcloud:credential-broker/http-client": crate::plugin::wasmcloud_broker::BoundClient,
+            "wasmcloud:crypto/signer": crate::plugin::wasmcloud_broker::BoundSigner,
+            "wasmcloud:crypto/verifier": crate::plugin::wasmcloud_broker::BoundVerifier,
         },
         with: {
             "wasi:http/types@0.3.0": wasmtime_wasi_http::p3::bindings::http::types,
@@ -53,7 +53,8 @@ mod bindings {
     });
 }
 
-use bindings::wasmcloud::secrets::types::{DeniedReason, ErrorCode};
+use bindings::wasmcloud::credential_broker::types::DeniedReason;
+use bindings::wasmcloud::crypto::types::ErrorCode;
 
 pub const WASMCLOUD_BROKER_ID: &str = "wasmcloud-broker";
 
@@ -190,7 +191,8 @@ pub type BoundVerifier = Arc<Bound<VerifierKey>>;
 fn key_outcome<T>(result: &wasmtime::Result<Result<T, ErrorCode>>) -> BrokerOutcome<'static> {
     match result {
         Ok(Ok(_)) => BrokerOutcome::Completed,
-        Ok(Err(ErrorCode::Denied(reason))) => BrokerOutcome::Denied(reason_name(reason)),
+        Ok(Err(ErrorCode::OperationNotAllowed)) => BrokerOutcome::Denied("operation-not-allowed"),
+        Ok(Err(ErrorCode::BudgetExceeded)) => BrokerOutcome::Denied("budget-exceeded"),
         Ok(Err(_)) => BrokerOutcome::Failed("the key operation failed"),
         Err(_) => BrokerOutcome::Failed("the key operation trapped"),
     }
@@ -218,38 +220,28 @@ const BYPASSES: &[(&str, &str, Option<&str>)] = &[
     ("wasmcloud", "secrets", Some("reveal")),
 ];
 
-/// The `wasmcloud:secrets` interfaces this plugin serves. The rest of the
-/// package is the secrets plugin's.
-const BROKER_INTERFACES: &[&str] = &["types", "http-client", "signer", "verifier"];
-
-/// The interfaces that act with a credential, so each import names one.
-const OPERATION_INTERFACES: &[&str] = &["http-client", "signer", "verifier"];
-
-/// An unlabeled operation import names no credential. Only `types` may be
-/// imported plainly.
+/// Only operations require a label. The shared types carry no credential.
 fn refuse_unlabeled(world: &WitWorld) -> anyhow::Result<()> {
-    let unlabeled = world.imports.iter().any(|import| {
-        import.namespace == "wasmcloud"
-            && import.package == "secrets"
-            && import.name.is_none()
-            && OPERATION_INTERFACES
-                .iter()
-                .any(|i| import.interfaces.contains(*i))
-    });
-    anyhow::ensure!(
-        !unlabeled,
-        "a `wasmcloud:secrets` broker import must be labeled with the credential it uses, \
-         as in `import github: wasmcloud:secrets/http-client@2.2.0;`"
-    );
-    Ok(())
-}
-
-fn names_only_broker_interfaces(interface: &WitInterface) -> bool {
-    !interface.interfaces.is_empty()
-        && interface
-            .interfaces
+    for import in &world.imports {
+        if import.namespace != "wasmcloud" || import.name.is_some() {
+            continue;
+        }
+        let operations: &[&str] = match import.package.as_str() {
+            "credential-broker" => &["http-client"],
+            "crypto" => &["signer", "verifier"],
+            _ => continue,
+        };
+        if let Some(operation) = operations
             .iter()
-            .all(|i| BROKER_INTERFACES.contains(&i.as_str()))
+            .find(|op| import.interfaces.contains(**op))
+        {
+            anyhow::bail!(
+                "the wasmcloud:{}/{operation} import must be labeled with the credential it uses",
+                import.package
+            );
+        }
+    }
+    Ok(())
 }
 
 fn refuse_bypasses(world: &WitWorld) -> anyhow::Result<()> {
@@ -260,7 +252,7 @@ fn refuse_bypasses(world: &WitWorld) -> anyhow::Result<()> {
                 && interface.is_none_or(|i| import.interfaces.contains(i))
             {
                 anyhow::bail!(
-                    "a component importing a `wasmcloud:secrets` broker interface cannot also import \
+                    "a component importing a broker operation cannot also import \
                      `{namespace}:{package}{}`, which would reach out without its binding",
                     interface.map(|i| format!("/{i}")).unwrap_or_default()
                 );
@@ -287,7 +279,7 @@ pub(crate) fn check_overrides(overrides: &WitWorld) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Serves the brokered `wasmcloud:secrets` imports with credentials a [`BrokerPolicy`]
+/// Serves the HTTP and crypto imports with credentials a [`BrokerPolicy`]
 /// binds per label.
 pub struct WasmcloudBroker {
     policy: Arc<dyn BrokerPolicy>,
@@ -323,17 +315,12 @@ impl HostPlugin for WasmcloudBroker {
 
     fn world(&self) -> WitWorld {
         WitWorld {
-            imports: HashSet::from([WitInterface::from(
-                "wasmcloud:secrets/types,http-client,signer,verifier@2.2.0",
-            )]),
+            imports: HashSet::from([
+                WitInterface::from("wasmcloud:credential-broker/types,http-client@0.1.0"),
+                WitInterface::from("wasmcloud:crypto/types,signer,verifier@0.1.0"),
+            ]),
             ..Default::default()
         }
-    }
-
-    /// Only an entry naming broker interfaces. One naming none stands for all of
-    /// `wasmcloud:secrets`, which the secrets plugin serves.
-    fn claims(&self, interface: &WitInterface) -> bool {
-        names_only_broker_interfaces(interface)
     }
 
     fn supports_named_instances(&self) -> bool {
@@ -351,7 +338,9 @@ impl HostPlugin for WasmcloudBroker {
         item: &mut WorkloadItem<'a>,
         interfaces: WitInterfaces<'_>,
     ) -> anyhow::Result<()> {
-        if !interfaces.contains("wasmcloud", "secrets", &[]) {
+        if !interfaces.contains("wasmcloud", "credential-broker", &[])
+            && !interfaces.contains("wasmcloud", "crypto", &[])
+        {
             return Ok(());
         }
         let world = item.world();
@@ -379,11 +368,18 @@ impl HostPlugin for WasmcloudBroker {
             )
         };
 
-        bindings::wasmcloud::secrets::types::add_to_linker::<_, SharedCtx>(
+        bindings::wasmcloud::crypto::types::add_to_linker::<_, SharedCtx>(
             linker,
             extract_active_ctx,
         )?;
-        bindings::named_imports::wasmcloud::secrets::http_client::add_to_linker::<_, SharedCtx>(
+        bindings::wasmcloud::credential_broker::types::add_to_linker::<_, SharedCtx>(
+            linker,
+            extract_active_ctx,
+        )?;
+        bindings::named_imports::wasmcloud::credential_broker::http_client::add_to_linker::<
+            _,
+            SharedCtx,
+        >(
             linker,
             &component,
             |label| {
@@ -395,7 +391,7 @@ impl HostPlugin for WasmcloudBroker {
             },
             extract_active_ctx,
         )?;
-        bindings::named_imports::wasmcloud::secrets::signer::add_to_linker::<_, SharedCtx>(
+        bindings::named_imports::wasmcloud::crypto::signer::add_to_linker::<_, SharedCtx>(
             linker,
             &component,
             |label| {
@@ -408,7 +404,7 @@ impl HostPlugin for WasmcloudBroker {
             },
             extract_active_ctx,
         )?;
-        bindings::named_imports::wasmcloud::secrets::verifier::add_to_linker::<_, SharedCtx>(
+        bindings::named_imports::wasmcloud::crypto::verifier::add_to_linker::<_, SharedCtx>(
             linker,
             &component,
             |label| {
@@ -425,12 +421,13 @@ impl HostPlugin for WasmcloudBroker {
     }
 }
 
-impl bindings::wasmcloud::secrets::types::Host for ActiveCtx<'_> {}
-impl bindings::named_imports::wasmcloud::secrets::http_client::Host for ActiveCtx<'_> {}
-impl bindings::named_imports::wasmcloud::secrets::signer::Host for ActiveCtx<'_> {}
-impl bindings::named_imports::wasmcloud::secrets::verifier::Host for ActiveCtx<'_> {}
+impl bindings::wasmcloud::crypto::types::Host for ActiveCtx<'_> {}
+impl bindings::wasmcloud::credential_broker::types::Host for ActiveCtx<'_> {}
+impl bindings::named_imports::wasmcloud::credential_broker::http_client::Host for ActiveCtx<'_> {}
+impl bindings::named_imports::wasmcloud::crypto::signer::Host for ActiveCtx<'_> {}
+impl bindings::named_imports::wasmcloud::crypto::verifier::Host for ActiveCtx<'_> {}
 
-impl bindings::named_imports::wasmcloud::secrets::signer::HostWithStore<SharedCtx> for SharedCtx {
+impl bindings::named_imports::wasmcloud::crypto::signer::HostWithStore<SharedCtx> for SharedCtx {
     async fn sign(
         accessor: &Accessor<SharedCtx, Self>,
         bound: BoundSigner,
@@ -446,7 +443,7 @@ impl bindings::named_imports::wasmcloud::secrets::signer::HostWithStore<SharedCt
     async fn get_key_info(
         _accessor: &Accessor<SharedCtx, Self>,
         bound: BoundSigner,
-    ) -> wasmtime::Result<bindings::wasmcloud::secrets::signer::KeyInfo> {
+    ) -> wasmtime::Result<bindings::wasmcloud::crypto::signer::KeyInfo> {
         let audit_id = crate::ids::now_v7().to_string();
         bound.audit(
             &audit_id,
@@ -457,7 +454,7 @@ impl bindings::named_imports::wasmcloud::secrets::signer::HostWithStore<SharedCt
     }
 }
 
-impl bindings::named_imports::wasmcloud::secrets::verifier::HostWithStore<SharedCtx> for SharedCtx {
+impl bindings::named_imports::wasmcloud::crypto::verifier::HostWithStore<SharedCtx> for SharedCtx {
     async fn verify(
         accessor: &Accessor<SharedCtx, Self>,
         bound: BoundVerifier,
@@ -472,7 +469,7 @@ impl bindings::named_imports::wasmcloud::secrets::verifier::HostWithStore<Shared
     }
 }
 
-impl bindings::named_imports::wasmcloud::secrets::http_client::HostWithStore<SharedCtx>
+impl bindings::named_imports::wasmcloud::credential_broker::http_client::HostWithStore<SharedCtx>
     for SharedCtx
 {
     async fn send(
@@ -482,7 +479,7 @@ impl bindings::named_imports::wasmcloud::secrets::http_client::HostWithStore<Sha
     ) -> wasmtime::Result<
         Result<
             wasmtime::component::Resource<wasmtime_wasi_http::p3::Response>,
-            bindings::wasmcloud::secrets::http_client::ErrorCode,
+            bindings::wasmcloud::credential_broker::http_client::ErrorCode,
         >,
     > {
         client::send(accessor, &bound, request).await
@@ -545,16 +542,6 @@ mod tests {
     }
 
     #[test]
-    fn only_entries_naming_broker_interfaces_are_claimed() {
-        let claimed = |iface: &str| names_only_broker_interfaces(&WitInterface::from(iface));
-        assert!(claimed("wasmcloud:secrets/http-client@2.2.0"));
-        assert!(claimed("wasmcloud:secrets/types,signer,verifier@2.2.0"));
-        assert!(!claimed("wasmcloud:secrets@2.2.0"));
-        assert!(!claimed("wasmcloud:secrets/secret@2.2.0"));
-        assert!(!claimed("wasmcloud:secrets/store,http-client@2.2.0"));
-    }
-
-    #[test]
     fn an_unlabeled_operation_import_is_refused_but_types_is_not() {
         let world = |name: Option<&str>, iface: &str| {
             let mut import = WitInterface::from(iface);
@@ -564,11 +551,19 @@ mod tests {
                 ..Default::default()
             }
         };
-        assert!(refuse_unlabeled(&world(None, "wasmcloud:secrets/http-client@2.2.0")).is_err());
-        assert!(refuse_unlabeled(&world(None, "wasmcloud:secrets/signer@2.2.0")).is_err());
-        assert!(refuse_unlabeled(&world(None, "wasmcloud:secrets/types@2.2.0")).is_ok());
-        assert!(
-            refuse_unlabeled(&world(Some("gh"), "wasmcloud:secrets/http-client@2.2.0")).is_ok()
-        );
+        for operation in [
+            "wasmcloud:credential-broker/http-client@0.1.0",
+            "wasmcloud:crypto/signer@0.1.0",
+            "wasmcloud:crypto/verifier@0.1.0",
+        ] {
+            assert!(refuse_unlabeled(&world(None, operation)).is_err());
+            assert!(refuse_unlabeled(&world(Some("grant"), operation)).is_ok());
+        }
+        for types in [
+            "wasmcloud:credential-broker/types@0.1.0",
+            "wasmcloud:crypto/types@0.1.0",
+        ] {
+            assert!(refuse_unlabeled(&world(None, types)).is_ok());
+        }
     }
 }
