@@ -553,7 +553,7 @@ impl SecretSource {
         out.extend(self.inline.clone());
 
         if let Some(file) = self.file.as_ref() {
-            let (handle, resolved_path) = open_secret_file(file, project_dir)
+            let (handle, resolved_path) = open_secret_file_or_pipe(file, project_dir)
                 .with_context(|| format!("could not open `file:` for secret source '{name}'"))?;
             warn_if_in_repo(&resolved_path, repo_root, name);
             let parsed = parse_env_file(handle, &resolved_path)
@@ -661,34 +661,74 @@ pub fn source_file_path(path: &Path, project_dir: &Path) -> PathBuf {
     project_dir.join(expand_tilde(path))
 }
 
-/// Open a regular secret file for reading. Relative paths must stay
-/// within the project. Unix permissions are checked on the open descriptor.
-/// The canonical path is returned for diagnostics and repository warnings.
+/// Open a regular secret file for reading, without blocking. Relative paths
+/// must stay within the project. Unix permissions are checked on the open
+/// descriptor. The canonical path is returned for diagnostics and repository
+/// warnings.
 pub fn open_secret_file(path: &Path, project_dir: &Path) -> Result<(File, PathBuf)> {
-    use cap_fs_ext::{FollowSymlinks, OpenOptions, OpenOptionsFollowExt as _};
+    open_contained(path, project_dir, false)
+}
 
+/// Like [`open_secret_file`], but also accepts a named pipe, such as a password
+/// manager's mounted `.env`, and waits for its writer.
+fn open_secret_file_or_pipe(path: &Path, project_dir: &Path) -> Result<(File, PathBuf)> {
+    open_contained(path, project_dir, true)
+}
+
+fn open_contained(path: &Path, project_dir: &Path, pipe: bool) -> Result<(File, PathBuf)> {
     let canonical = resolve_contained_path(path, project_dir)?;
-    let parent = canonical.parent().context("expected a secret file")?;
-    let name = canonical.file_name().context("expected a secret file")?;
-    let dir = crate::engine::volumes::open_canonical_dir(parent)
-        .with_context(|| format!("could not open `{}`", parent.display()))?;
-    let mut options = OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
-    #[cfg(unix)]
-    {
-        use cap_fs_ext::OpenOptionsExt as _;
-        use rustix::fs::OFlags;
-        options.custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32);
-    }
-    let file = cap_primitives::fs::open(&dir, Path::new(name), &options)
+    let file = open_nofollow(&canonical, !pipe)
         .with_context(|| format!("could not open `{}`", canonical.display()))?;
+    let kind = file.metadata()?.file_type();
+    #[cfg(unix)]
+    let is_pipe = pipe && std::os::unix::fs::FileTypeExt::is_fifo(&kind);
+    #[cfg(not(unix))]
+    let is_pipe = false;
     anyhow::ensure!(
-        file.metadata()?.is_file(),
+        kind.is_file() || is_pipe,
         "`{}` is not a regular file",
         canonical.display()
     );
     check_secret_file_perms(&file, &canonical)?;
     Ok((file, canonical))
+}
+
+/// Open `canonical` without following links, walking its ancestors by handle.
+#[cfg(unix)]
+fn open_nofollow(canonical: &Path, nonblocking: bool) -> std::io::Result<File> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptions, OpenOptionsExt as _, OpenOptionsFollowExt as _};
+    use rustix::fs::OFlags;
+
+    let (Some(parent), Some(name)) = (canonical.parent(), canonical.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let mut flags = OFlags::NOCTTY;
+    if nonblocking {
+        flags |= OFlags::NONBLOCK;
+    }
+    match crate::engine::volumes::open_canonical_dir(parent) {
+        Ok(dir) => {
+            let mut options = OpenOptions::new();
+            options.read(true).follow(FollowSymlinks::No);
+            options.custom_flags(flags.bits() as i32);
+            cap_primitives::fs::open(&dir, Path::new(name), &options)
+        }
+        // Without `O_PATH` (macOS), the walk needs read access to every
+        // ancestor. Fall back to refusing a link at the last component only.
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags((flags | OFlags::NOFOLLOW).bits() as i32)
+                .open(canonical)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_nofollow(canonical: &Path, _nonblocking: bool) -> std::io::Result<File> {
+    File::open(canonical)
 }
 
 /// Canonicalizes `path` (resolving symlinks) and rejects anything that
@@ -1176,6 +1216,43 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(err.to_string().contains("regular file"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workload_secret_file_may_be_a_named_pipe() {
+        let dir = TempDir::new().unwrap();
+        let pipe = dir.path().join("secrets.env");
+        let made = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let writer = std::thread::spawn(move || std::fs::write(pipe, "TOKEN=synthetic\n"));
+        let source = SecretSource {
+            file: Some("secrets.env".into()),
+            ..Default::default()
+        };
+        let resolved = source.resolve("piped", dir.path(), None).unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(resolved["TOKEN"], "synthetic");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_opens_under_a_search_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let token = locked.join("token");
+        std::fs::write(&token, "TOKEN=synthetic\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let result = open_secret_file(Path::new("locked/token"), dir.path());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
     }
 
     #[cfg(unix)]
