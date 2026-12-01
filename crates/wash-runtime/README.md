@@ -112,6 +112,9 @@ Use `None` for a workload without a verified owner.
 For an owner-qualified grant, use `WorkloadSelector::owner` and match the caller's
 owner kind, name and UID. A workload's grouping name can be shared by several controllers.
 Use `CtxBuilder::with_workload_owner` when building the caller context.
+For HTTP secret and signer grants, match the verified owner and namespace at workload start.
+Bind the resulting grant to the workload ID passed to the router.
+Remove it in `Router::on_workload_unbind` so a reused ID needs a new grant.
 
 ### Host heartbeat start time
 

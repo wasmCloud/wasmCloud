@@ -6786,15 +6786,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_claimed_name_cannot_access_another_workloads_secret() {
+    async fn a_shared_owner_cannot_access_another_workloads_instance_grant() {
         let (server, spy) = credential_ingress(CredentialRouter::with(api_secret(Some(
             b"host-secret-0123456789",
         ))))
         .await;
 
+        let owner =
+            crate::types::WorkloadOwner::new("WorkloadDeployment", "billing-agent", "uid").unwrap();
         for workload_id in ["wl", "impostor"] {
-            let caller =
-                EgressCaller::new(workload_id, "default", "billing-agent", Some("billing"));
+            let caller = EgressCaller::new(workload_id, "default", Some(&owner), Some("billing"));
             let result = Box::into_pin(server.outgoing_request_from(
                 caller,
                 with_placeholder(build_request("https://api.example.com/")),
