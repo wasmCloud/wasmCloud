@@ -195,8 +195,8 @@ fn substitute_uri<B>(
         }
         let (raw_name, raw_value) = piece.split_once('=').unwrap_or((piece, ""));
         let Some((name, value)) = url::form_urlencoded::parse(piece.as_bytes()).next() else {
-            pieces.push(Zeroizing::new(piece.to_string()));
-            continue;
+            refuse_any_placeholder(piece.as_bytes(), secrets)?;
+            return Err(CredentialError::Unknown.into());
         };
         refuse_any_placeholder(name.as_bytes(), secrets)?;
         let placed = secrets.iter().find(|s| {
@@ -204,15 +204,15 @@ fn substitute_uri<B>(
         });
         let Some(secret) = placed else {
             refuse_any_placeholder(value.as_bytes(), secrets)?;
-            pieces.push(Zeroizing::new(piece.to_string()));
-            continue;
+            refuse_any_placeholder(piece.as_bytes(), secrets)?;
+            return Err(CredentialError::Unknown.into());
         };
 
-        // Refuse duplicate query parameters with the same name so a guest
-        // cannot splice guest-chosen text alongside the secret via HTTP
-        // parameter pollution.
+        // Refuse duplicate query parameters with the same name (across both
+        // `&` and `;` delimiters) so a guest cannot splice guest-chosen text
+        // alongside the secret via HTTP parameter pollution.
         let param_occurrences = query
-            .split('&')
+            .split(['&', ';'])
             .filter(|candidate| {
                 url::form_urlencoded::parse(candidate.as_bytes())
                     .next()
@@ -314,7 +314,7 @@ fn substitute_headers<B>(
             if let Some(decoded) = &basic_credentials(name, value) {
                 refuse_any_placeholder(decoded, secrets)?;
             }
-            continue;
+            return Err(CredentialError::Unknown.into());
         };
         // Refuse duplicate occurrences of any header carrying a secret so
         // proxies or servers cannot join guest-chosen values with the secret.
@@ -501,6 +501,7 @@ fn basic_credentials(name: &HeaderName, value: &HeaderValue) -> Option<Zeroizing
 }
 
 fn decode_basic(value: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let value = value.trim_ascii();
     let [scheme @ .., separator] = value.get(..6)? else {
         return None;
     };
@@ -520,7 +521,11 @@ fn contains_basic_credential(value: &[u8], contains_secret: impl Fn(&[u8]) -> bo
         let [scheme @ .., separator] = prefix else {
             return false;
         };
-        if !scheme.eq_ignore_ascii_case(b"basic") || !separator.is_ascii_whitespace() {
+        // Accept `+` as a separator too so form-encoded `Basic+<base64>`
+        // still decodes when `<base64>` itself contains `+`.
+        if !scheme.eq_ignore_ascii_case(b"basic")
+            || (!separator.is_ascii_whitespace() && *separator != b'+')
+        {
             return false;
         }
         let Some(payload) = value.get(offset + prefix.len()..) else {

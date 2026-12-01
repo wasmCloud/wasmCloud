@@ -225,7 +225,9 @@ impl std::fmt::Display for CredentialError {
             Self::NotTls => "secret refused for a request that is not https",
             Self::Destination => "secret is not for this destination",
             Self::Route => "secret is not for this method or path",
-            Self::Overridden => "request sets a header that overrides its method, path or host",
+            Self::Overridden => {
+                "request sets a header or parameter that overrides its method, path or host"
+            }
             Self::Misplaced => "placeholder is somewhere the host does not substitute",
             Self::Unknown => "placeholder is not one this workload holds",
             Self::InvalidValue => "secret is too short or not a valid value where it is placed",
@@ -311,12 +313,14 @@ impl SecretDestination {
     /// any name under it, including one it controls.
     pub fn new(host: &str, port: u16) -> anyhow::Result<Self> {
         let named = !host.is_empty()
-            && !host.starts_with(['.', '-'])
-            && !host.ends_with(['.', '-'])
-            && !host.contains("..")
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
         let ipv6 = host
             .strip_prefix('[')
             .and_then(|h| h.strip_suffix(']'))
@@ -358,7 +362,7 @@ impl FromStr for SecretDestination {
 
     fn from_str(s: &str) -> anyhow::Result<Self> {
         let rest = match s.split_once("://") {
-            Some(("https", rest)) => rest,
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => rest,
             Some(_) => anyhow::bail!("a secret's destination must be https"),
             None => s,
         };
