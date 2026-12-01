@@ -50,6 +50,7 @@ jobs:
           {"key": "http-handler",                         "workdir": "templates/http-handler"},
           {"key": "http-hello-world",                     "workdir": "templates/http-hello-world"},
           {"key": "http-kv-handler",                      "workdir": "templates/http-kv-handler"},
+          {"key": "s3-credential-broker",                 "workdir": "templates/s3-credential-broker"},
           {"key": "service-tcp",                          "workdir": "templates/service-tcp"}
         ]
       # When these change, every template rebuilds.

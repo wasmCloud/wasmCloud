@@ -1,0 +1,6 @@
+package wasmcloud:templates@0.1.0;
+
+// wstd's http_server macro exports wasi:http/incoming-handler.
+world rust-s3-credential-broker {
+  import wasi:blobstore/blobstore@0.2.0-draft;
+}
