@@ -88,6 +88,8 @@ pub const ACCESS_SUBRESOURCES: &[&str] = &[
     "inventory",
     "analytics",
     "metrics",
+    "metadataConfiguration",
+    "metadataTable",
     "intelligent-tiering",
     "accelerate",
 ];

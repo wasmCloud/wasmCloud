@@ -1192,8 +1192,8 @@ async fn presented_until(entry: std::sync::Weak<Entry>, not_after: SystemTime) {
         let lease_changed = Arc::clone(&held.lease_changed);
         let renewed = lease_changed.notified();
         tokio::pin!(renewed);
-        // Registered before the lease is read, so a renewal in between still
-        // wakes it: `notify_waiters` stores no permit for a later poll.
+        // `notify_waiters` wakes a `Notified` from its creation, so one made
+        // before the lease is read still wakes on a renewal in between.
         renewed.as_mut().enable();
         let until = not_after.min(held.lease_expires_at());
         drop(held);
