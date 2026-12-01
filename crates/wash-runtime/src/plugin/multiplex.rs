@@ -239,10 +239,17 @@ impl<Id: Clone + Send + Sync + 'static> Multiplexer<Id> {
         if declared.binding_names().any(|name| name == unnamed) {
             return true;
         }
-        declared
-            .host_layer(unnamed)
-            .value(BACKEND_CONFIG_KEY)
-            .is_some()
+
+        // Routing precedes secret resolution. A pending backend still
+        // selects this plugin, whose bind will resolve and validate it.
+        let pending_backend = declared
+            .pending_secret_keys(unnamed, &crate::plugin::BindingSchema::empty())
+            .contains(BACKEND_CONFIG_KEY);
+        pending_backend
+            || declared
+                .host_layer(unnamed)
+                .value(BACKEND_CONFIG_KEY)
+                .is_some()
             || interface.config.value(BACKEND_CONFIG_KEY).is_some()
     }
 
@@ -802,6 +809,33 @@ mod tests {
             other.package = "blobstore".to_string();
             assert!(!mux.routes_unnamed(&other, routed));
         }
+    }
+
+    #[test]
+    fn a_pending_backend_secret_selects_the_default_route() {
+        use crate::plugin::{PluginBindingSet, WorkloadGrant, bindings::PluginSecretRef};
+
+        let declared = PluginBindingSet::new("kv").with_base_secrets(HashMap::from([(
+            BACKEND_CONFIG_KEY.to_string(),
+            PluginSecretRef {
+                source: "storage".into(),
+                plugin: "vault".into(),
+                key: "backend".into(),
+                grant: WorkloadGrant::All,
+            },
+        )]));
+        assert!(mux().routes_unnamed(&plain(None, &[]), &declared));
+
+        let address_only = PluginBindingSet::new("kv").with_base_secrets(HashMap::from([(
+            "url".to_string(),
+            PluginSecretRef {
+                source: "storage".into(),
+                plugin: "vault".into(),
+                key: "url".into(),
+                grant: WorkloadGrant::All,
+            },
+        )]));
+        assert!(!mux().routes_unnamed(&plain(None, &[]), &address_only));
     }
 
     #[test]
