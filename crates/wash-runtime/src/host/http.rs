@@ -491,8 +491,13 @@ pub trait Router: Send + Sync + 'static {
     /// The placeholder AWS access key IDs a caller's requests are re-signed
     /// for, asked alongside [`Self::egress_secrets`] with the same rules. The
     /// host substitutes the request's other placeholders first, then re-signs,
-    /// so the signature covers what is sent. Default: none.
-    fn egress_signers(&self, _caller: EgressCaller<'_>) -> anyhow::Result<Arc<[SigV4Secret]>> {
+    /// so the signature covers what is sent. Bind and remove grants on the same
+    /// workload lifecycle as [`Self::egress_secrets`]. Default: none.
+    fn egress_signers(
+        &self,
+        _workload_id: &str,
+        _component_id: Option<&str>,
+    ) -> anyhow::Result<Arc<[SigV4Secret]>> {
         Ok(Arc::from([]))
     }
 
@@ -3444,9 +3449,15 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                 Some(Substituted::default())
             } else {
                 let decided = if self.outgoing_handler.accepts_secrets() {
+                    let component_id = caller.component_id();
                     self.router
-                        .egress_secrets(caller.workload_id(), caller.component_id())
-                        .and_then(|secrets| Ok((secrets, self.router.egress_signers(caller)?)))
+                        .egress_secrets(workload_id, component_id)
+                        .and_then(|secrets| {
+                            Ok((
+                                secrets,
+                                self.router.egress_signers(workload_id, component_id)?,
+                            ))
+                        })
                         .map_err(|_| CredentialError::Undecided)
                 } else {
                     Err(CredentialError::Unsupported)
