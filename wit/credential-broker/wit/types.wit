@@ -1,0 +1,28 @@
+package wasmcloud:credential-broker@0.1.0;
+
+/// Reasons a credential-bound request can be refused.
+@since(version = 0.1.0)
+interface types {
+  /// Why an operation was refused before anything left the implementer.
+  @since(version = 0.1.0)
+  variant denied-reason {
+    /// The implementer's policy refused this caller this operation.
+    not-entitled,
+    /// The scheme, host or port is not one the binding allows.
+    destination-not-allowed,
+    /// The destination resolved to an address the implementer refuses.
+    resolved-address-not-allowed,
+    /// The method or route is not one the binding allows.
+    operation-not-allowed,
+    /// The request set a header, trailer or URL part the implementer owns.
+    reserved-header,
+    /// The credential could not be obtained or has expired.
+    credential-unavailable,
+    /// A size, rate or concurrency limit on the binding was reached.
+    budget-exceeded,
+    /// The implementer cannot perform this kind of operation at all.
+    not-supported,
+    /// A reason not listed here, with detail when there is any.
+    other(option<string>),
+  }
+}
