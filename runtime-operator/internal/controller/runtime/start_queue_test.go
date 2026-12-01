@@ -120,6 +120,15 @@ func TestLivePassPersistsHostSelectionWithoutSendingStart(t *testing.T) {
 	if _, err := start.Reconcile(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
+	if err := r.Get(t.Context(), req.NamespacedName, workload); err != nil {
+		t.Fatal(err)
+	}
+	if workload.Status.StableName != workload.Name || len(bus.requests) != 0 {
+		t.Fatalf("start worker must persist the stable name before sending an RPC: name=%q RPCs=%d", workload.Status.StableName, len(bus.requests))
+	}
+	if _, err := start.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
 	if len(bus.requests) != 1 || bus.requests[0].Subject != startSubject {
 		t.Fatalf("start worker sent %v", bus.requests)
 	}
