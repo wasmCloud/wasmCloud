@@ -2408,6 +2408,17 @@ impl HostBuilder {
             // rather than as whatever the plugin's parser makes of a config
             // missing the key they meant to set.
             declared.reject_unknown_keys(&plugin.binding_schema())?;
+            if declared.workload_config() == crate::plugin::WorkloadConfigPolicy::Deny
+                && declared.named_binding_names().next().is_none()
+                && declared.unnamed_binding_restricts(&plugin.binding_schema())
+            {
+                warn!(
+                    plugin_id = id,
+                    "the <unnamed> binding carries restrictions; undeclared labels will be \
+                     refused under workloadConfig: deny. Declare served labels explicitly or \
+                     move restrictions for every binding to base (the entry's config)"
+                );
+            }
             plugin
                 .validate_bindings(&declared)
                 .with_context(|| format!("invalid `host.plugins` declaration for '{id}'"))?;

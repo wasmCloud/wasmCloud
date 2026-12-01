@@ -48,7 +48,15 @@ A binding with no effective creation grant does not need a creation budget.
 | `cache` | `*` | Reject deployment | — |
 
 Named bindings use their own operator layer over the base.
-An unnamed binding, or an undeclared label where labels are permitted, uses the base's requirements.
+The unnamed binding uses the base plus its own `bindings[""]` layer.
+An undeclared label uses only the base where labels are permitted.
+Under `deny`, named bindings close the list of labels.
+The unnamed binding also closes it if its layer sets a host-owned key, a ceiling,
+or any value different from the base, including a value absent from the base.
+An empty unnamed layer, or one that only repeats workload-owned defaults from the base, leaves labels open.
+`warn` reports the same findings while permitting the label.
+Declare each label you serve, or move restrictions meant to apply to every binding into `base`
+(the entry's `config` in `host.plugins`).
 The requirement survives partial validation of other bindings.
 
 ## Resource limits and account isolation

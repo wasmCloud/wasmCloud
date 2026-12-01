@@ -502,8 +502,13 @@ pub struct HostPluginConfig {
     ///
     /// `deny` makes this entry the whole allowlist: a workload that sets a
     /// host-owned key, that widens a grant the operator declared, or that names
-    /// a binding absent from `bindings` once any binding is declared, fails to
-    /// deploy. `allow` layers a workload's config over the operator's instead,
+    /// a label absent from `bindings` once a named binding or a restricting
+    /// unnamed binding is declared, fails to deploy. An unnamed layer restricts
+    /// when it sets a host-owned key, a ceiling, or a value different from the
+    /// base, including a value absent from the base. An empty layer or repeated
+    /// workload-owned defaults leave labels open. Declare served labels
+    /// explicitly, or move restrictions for every binding to the base `config`.
+    /// `allow` layers a workload's config over the operator's instead,
     /// and `warn` is `allow` with everything `deny` would refuse logged.
     ///
     /// Omitted takes the front end's default: `deny` under `wash host`, `allow`
