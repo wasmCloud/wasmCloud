@@ -2503,6 +2503,25 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
         self.connections.clone()
     }
 
+    /// Select the host-credential transport before dispatch. A handler with a
+    /// workload pool must also supply its quota-bound pool for credentialed RPCs.
+    fn credential_grpc_transport<B>(
+        &self,
+        workload_id: &str,
+        request: &hyper::Request<B>,
+    ) -> Result<Option<crate::host::http_client::PooledClient>, CredentialError> {
+        if !is_grpc_request(request) {
+            return Ok(None);
+        }
+        let transport = self
+            .outgoing_handler
+            .grpc_transport_carrying_secret(workload_id);
+        if transport.is_none() && self.outgoing_handler.grpc_transport(workload_id).is_some() {
+            return Err(CredentialError::Unsupported);
+        }
+        Ok(transport)
+    }
+
     /// Egress `request` over the network, bypassing same-host routing.
     fn send_over_network(
         &self,
@@ -3503,7 +3522,12 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
         }
         let inner: SendFuture = if brokered {
             if self.outgoing_handler.accepts_secrets() {
-                self.send_over_network(workload_id, request, options, fut)
+                match self.credential_grpc_transport(workload_id, &request) {
+                    Ok(transport) => {
+                        self.send_over_network(workload_id, request, options, fut, transport)
+                    }
+                    Err(_) => deny_request(request),
+                }
             } else {
                 warn!(
                     workload_id,
@@ -3549,17 +3573,8 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                         )
                     })
                     .and_then(|done| {
-                        if !done.used.is_empty() && is_grpc_request(&request) {
-                            secret_grpc = self
-                                .outgoing_handler
-                                .grpc_transport_carrying_secret(workload_id);
-                            // A pool may enforce a workload-specific quota. Falling back to
-                            // a direct connection here would silently discard that quota.
-                            if secret_grpc.is_none()
-                                && self.outgoing_handler.grpc_transport(workload_id).is_some()
-                            {
-                                return Err(CredentialError::Unsupported.into());
-                            }
+                        if !done.used.is_empty() {
+                            secret_grpc = self.credential_grpc_transport(workload_id, &request)?;
                         }
                         Ok(done)
                     });
