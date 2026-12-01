@@ -362,8 +362,11 @@ func (r *WorkloadDaemonSetReconciler) matchingHosts(ctx context.Context, namespa
 		host := &hostList.Items[i]
 		switch {
 		case host.HostID == "":
-		case isSchedulable(host):
+		case isSchedulable(host) && supportsIdentity(host, spec):
 			desired[host.HostID] = host.Status.GetCondition(condition.TypeReady).LastTransitionTime.Time
+		// A host that would ignore the template's identityRef gets no
+		// instances, and loses any it has.
+		case isSchedulable(host):
 		case host.DeletionTimestamp.IsZero():
 			retained[host.HostID] = true
 		}
@@ -652,6 +655,7 @@ var hostPlacementChanged = predicate.Funcs{
 		return isSchedulable(oldHost) != isSchedulable(newHost) ||
 			oldHost.HostID != newHost.HostID ||
 			oldHost.Environment != newHost.Environment ||
+			oldHost.Status.WorkloadIdentity != newHost.Status.WorkloadIdentity ||
 			!maps.Equal(oldHost.Labels, newHost.Labels)
 	},
 }

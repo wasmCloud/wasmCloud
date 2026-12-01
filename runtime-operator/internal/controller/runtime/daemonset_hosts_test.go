@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -62,6 +63,27 @@ func TestDaemonSetSchedule_UnregisteredHostGetsNothing(t *testing.T) {
 	r := newDaemonSetReconciler(t, ds, defaultGroupHost(dsHostA), unregistered)
 	schedule(t, r, ds)
 	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostA: 1})
+}
+
+// A template with an identityRef runs only on hosts that enforce identity.
+func TestDaemonSetSchedule_IdentityNeedsHostSupport(t *testing.T) {
+	ds := testDaemonSet(1)
+	ds.Spec.Template.Spec.IdentityRef = &corev1.LocalObjectReference{Name: testIdentityRef}
+	supported := defaultGroupHost(dsHostA)
+	supported.Status.WorkloadIdentity = true
+	r := newDaemonSetReconciler(t, ds, supported, defaultGroupHost(dsHostB))
+	schedule(t, r, ds)
+	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostA: 1})
+}
+
+// A host gaining identity support can change where an identity DaemonSet runs.
+func TestHostPlacementChangedOnIdentitySupport(t *testing.T) {
+	host := defaultGroupHost(dsHostA)
+	upgraded := host.DeepCopy()
+	upgraded.Status.WorkloadIdentity = true
+	if !hostPlacementChanged.Update(event.UpdateEvent{ObjectOld: host, ObjectNew: upgraded}) {
+		t.Fatal("a host gaining identity support was filtered out")
+	}
 }
 
 // A Host being deleted is not retained like one that is merely not Ready: its
