@@ -665,30 +665,22 @@ pub fn source_file_path(path: &Path, project_dir: &Path) -> PathBuf {
 /// within the project. Unix permissions are checked on the open descriptor.
 /// The canonical path is returned for diagnostics and repository warnings.
 pub fn open_secret_file(path: &Path, project_dir: &Path) -> Result<(File, PathBuf)> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptions, OpenOptionsFollowExt as _};
+
     let canonical = resolve_contained_path(path, project_dir)?;
+    let parent = canonical.parent().context("expected a secret file")?;
+    let name = canonical.file_name().context("expected a secret file")?;
+    let dir = crate::engine::volumes::open_canonical_dir(parent)
+        .with_context(|| format!("could not open `{}`", parent.display()))?;
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
-    let file = {
-        use rustix::fs::{Mode, OFlags, openat};
-        let parent = canonical.parent().context("expected a secret file")?;
-        let name = canonical.file_name().context("expected a secret file")?;
-        let dir = crate::engine::volumes::open_canonical_dir(parent)
-            .with_context(|| format!("could not open `{}`", parent.display()))?;
-        File::from(
-            openat(
-                &dir,
-                name,
-                OFlags::RDONLY
-                    | OFlags::CLOEXEC
-                    | OFlags::NOFOLLOW
-                    | OFlags::NONBLOCK
-                    | OFlags::NOCTTY,
-                Mode::empty(),
-            )
-            .with_context(|| format!("could not open `{}`", canonical.display()))?,
-        )
-    };
-    #[cfg(not(unix))]
-    let file = open_file_secure(&canonical)
+    {
+        use cap_fs_ext::OpenOptionsExt as _;
+        use rustix::fs::OFlags;
+        options.custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32);
+    }
+    let file = cap_primitives::fs::open(&dir, Path::new(name), &options)
         .with_context(|| format!("could not open `{}`", canonical.display()))?;
     anyhow::ensure!(
         file.metadata()?.is_file(),

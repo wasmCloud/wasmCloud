@@ -125,13 +125,18 @@ fn watch_file(
             let mut readable = true;
             loop {
                 std::thread::sleep(every);
-                let Some(source) = watched.upgrade() else {
+                if watched.strong_count() == 0 {
                     return;
-                };
+                }
                 // Retry once: a symlink repointed, and its old target removed,
                 // between resolving the path and opening it is a rotation,
                 // not an unreadable file.
-                match read().or_else(|_| read()) {
+                let refreshed = read().or_else(|_| read());
+                // A stalled read must not keep the old credential alive after shutdown.
+                let Some(source) = watched.upgrade() else {
+                    return;
+                };
+                match refreshed {
                     Ok(value) => {
                         source.renew(value);
                         readable = true;
@@ -267,26 +272,27 @@ fn secret(entry: ParsedSecret<'_>, project_dir: &Path) -> anyhow::Result<EgressS
 mod tests {
     use super::*;
 
-    /// Set only by these tests, so the value is known and long enough.
-    const TEST_VAR: &str = "WASH_DEV_SECRETS_TEST_VALUE";
     const TEST_VALUE: &str = "synthetic-credential-0123456789";
 
-    #[allow(unsafe_code)]
     fn entry() -> DevSecret {
-        static SET: std::sync::Once = std::sync::Once::new();
-        // SAFETY: nothing else reads or writes this variable.
-        SET.call_once(|| unsafe { std::env::set_var(TEST_VAR, TEST_VALUE) });
         DevSecret {
             env: "API_TOKEN".into(),
-            from_env: Some(TEST_VAR.into()),
+            from_file: Some("token".into()),
             destinations: vec!["https://api.github.com".into()],
             ..Default::default()
         }
     }
 
+    fn project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        write_secret(&dir.path().join("token"), TEST_VALUE);
+        dir
+    }
+
     #[test]
     fn the_component_gets_a_placeholder_not_the_value() {
-        let minted = mint(&[entry()], Path::new(".")).unwrap();
+        let project = project();
+        let minted = mint(&[entry()], project.path()).unwrap();
         let mut environment = HashMap::new();
         deliver(&minted, &mut environment).unwrap();
 
@@ -297,14 +303,16 @@ mod tests {
 
     #[test]
     fn a_workload_cannot_also_set_the_variable() {
-        let minted = mint(&[entry()], Path::new(".")).unwrap();
+        let project = project();
+        let minted = mint(&[entry()], project.path()).unwrap();
         let mut environment = HashMap::from([("API_TOKEN".to_string(), "x".to_string())]);
         assert!(deliver(&minted, &mut environment).is_err());
     }
 
     #[test]
     fn a_component_cannot_replace_the_placeholder() {
-        let minted = mint(&[entry()], Path::new(".")).unwrap();
+        let project = project();
+        let minted = mint(&[entry()], project.path()).unwrap();
         let mut workload = HashMap::new();
         deliver(&minted, &mut workload).unwrap();
 
@@ -318,22 +326,23 @@ mod tests {
 
     #[test]
     fn entries_are_checked_before_the_session_starts() {
+        let project = project();
         let refused = [
             DevSecret {
                 destinations: vec!["*.github.com".into()],
                 ..entry()
             },
             DevSecret {
-                from_env: None,
+                from_file: None,
                 ..entry()
             },
             DevSecret {
-                from_env: None,
                 from_file: Some("missing".into()),
                 ..entry()
             },
             DevSecret {
                 from_env: Some("WASH_DEV_SECRET_THAT_IS_NOT_SET".into()),
+                from_file: None,
                 ..entry()
             },
             DevSecret {
@@ -353,19 +362,19 @@ mod tests {
                         env: name.into(),
                         ..entry()
                     }],
-                    Path::new(".")
+                    project.path()
                 )
                 .is_err()
             );
         }
         for secret in refused {
             assert!(
-                mint(std::slice::from_ref(&secret), Path::new(".")).is_err(),
+                mint(std::slice::from_ref(&secret), project.path()).is_err(),
                 "{secret:?}"
             );
         }
         assert!(
-            mint(&[entry(), entry()], Path::new(".")).is_err(),
+            mint(&[entry(), entry()], project.path()).is_err(),
             "duplicate env"
         );
     }
@@ -413,6 +422,7 @@ mod tests {
         let err = mint(
             &[DevSecret {
                 from_env: Some("WASH_DEV_SECRET_THAT_IS_NOT_SET".into()),
+                from_file: None,
                 ..entry()
             }],
             Path::new("."),
@@ -528,7 +538,11 @@ mod tests {
         );
         assert!(
             ensure_not_mounted(
-                &[entry()],
+                &[DevSecret {
+                    from_env: Some("TOKEN".into()),
+                    from_file: None,
+                    ..entry()
+                }],
                 &[volume(project.path().to_owned())],
                 project.path()
             )
@@ -539,13 +553,14 @@ mod tests {
 
     #[test]
     fn prefixes_and_routes_are_honoured() {
+        let project = project();
         let minted = mint(
             &[DevSecret {
                 placeholder_prefix: Some("ghp_".into()),
                 routes: vec!["GET /repos".into(), "/search".into()],
                 ..entry()
             }],
-            Path::new("."),
+            project.path(),
         )
         .unwrap();
         assert!(minted[0].secret.placeholder().starts_with("ghp_wash_ph_"));
