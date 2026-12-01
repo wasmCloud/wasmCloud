@@ -330,8 +330,7 @@ func (r *WorkloadReconciler) findFreeHost(ctx context.Context, workload *runtime
 	return nil, fmt.Errorf("no suitable host found")
 }
 
-// startSpec is the workload to send host, once the stable name it runs
-// under is reserved.
+// startSpec prepares a workload for a compatible host after recording its verified owner.
 func (r *WorkloadReconciler) startSpec(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) (*runtimev2.Workload, error) {
 	spec, err := r.materializeWorkload(ctx, workload)
 	if err != nil {
@@ -344,7 +343,8 @@ func (r *WorkloadReconciler) startSpec(ctx context.Context, workload *runtimev1a
 	if err != nil {
 		return nil, err
 	}
-	if err := r.reserveStableName(ctx, workload, stableName(spec.Annotations, spec.Name)); err != nil {
+	spec.Owner, err = r.placementOwnerForHost(ctx, workload, host)
+	if err != nil {
 		return nil, err
 	}
 	return spec, nil
@@ -761,10 +761,6 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 		return err
 	}
 	spec, err := r.startSpec(ctx, workload, host)
-	if err != nil {
-		return err
-	}
-	spec.Owner, err = r.placementOwnerForHost(ctx, workload, host)
 	if err != nil {
 		return err
 	}

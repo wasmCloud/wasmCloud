@@ -120,7 +120,7 @@ func identityWorkload(ref *corev1.LocalObjectReference) *runtimev1alpha1.Workloa
 			Components:  []runtimev1alpha1.WorkloadComponent{{Name: "web", Image: "example.com/web:1"}},
 			IdentityRef: ref,
 		},
-		Status: runtimev1alpha1.WorkloadStatus{HostID: testHeartbeatHostID, StableName: testIdentityWorkload},
+		Status: runtimev1alpha1.WorkloadStatus{HostID: testHeartbeatHostID},
 	}
 }
 
