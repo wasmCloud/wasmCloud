@@ -178,7 +178,12 @@ func (r *WorkloadReconciler) acquireStart(host, pool, key string, req reconcile.
 	if b.rotation == nil {
 		b.rotation = make(map[string]rotation)
 	}
-	b.rotation[pool] = rotation{namespace: req.Namespace, at: now}
+	last := rotation{namespace: req.Namespace, at: now}
+	if headKey != key {
+		// The woken head's namespace keeps its turn.
+		last.namespace = b.rotation[pool].namespace
+	}
+	b.rotation[pool] = last
 	b.pruneRotation(now)
 	b.mu.Unlock()
 	return release, reconcile.Result{}, true

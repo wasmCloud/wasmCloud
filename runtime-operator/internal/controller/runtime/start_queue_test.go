@@ -242,6 +242,9 @@ func TestFreeStartSlotIsNotHeldForAnIdleHead(t *testing.T) {
 		t.Fatal("a free slot stayed idle after the woken head did not claim it")
 	}
 	release()
+	if r.busyWaits.rotation[pool].namespace != "" {
+		t.Fatal("the waiter that took the slot moved the woken head's turn")
+	}
 	if _, ok := r.busyWaits.waiting[pool][head.String()]; !ok {
 		t.Fatal("the head lost its place to the waiter that took the slot")
 	}

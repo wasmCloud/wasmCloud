@@ -80,6 +80,8 @@ func TestDeletionRecordsUnconfirmedStopsAndReplaysAfterRestart(t *testing.T) {
 			if _, err := r.replayStop(t.Context(), replayReq); err == nil || len(pendingStopRecords(t, r)) != 1 {
 				t.Fatal("failed replay lost its record")
 			}
+			// The unanswered stop stalled the host (TestReplayWaitsOutAStalledHost).
+			r.cleanupStalls.answered(w.Status.HostID)
 			replayBus.err = nil
 			for _, state := range []runtimev2.WorkloadState{
 				runtimev2.WorkloadState_WORKLOAD_STATE_ERROR, runtimev2.WorkloadState_WORKLOAD_STATE_RUNNING,
@@ -193,11 +195,9 @@ func TestDeletionRetainsResponsibilityWhenHostRejectsStop(t *testing.T) {
 
 func TestPendingStopForGoneHostIsBounded(t *testing.T) {
 	record := func(name string, created time.Time) *corev1.ConfigMap {
-		return &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, CreationTimestamp: metav1.NewTime(created),
-				Labels: map[string]string{pendingStopLabel: pendingStopValue}},
-			Data: map[string]string{"hostID": name, "workloadID": "uid"},
-		}
+		record := pendingStopRecord(name, name, "uid")
+		record.CreationTimestamp = metav1.NewTime(created)
+		return record
 	}
 	recent, stale, retired := record("recent", time.Now()), record("stale", time.Now().Add(-pendingStopRetention)), record("retired", time.Now())
 	retiredHosts := &RetiredHosts{}
@@ -235,13 +235,22 @@ func TestPendingStopForGoneHostIsBounded(t *testing.T) {
 	}
 }
 
-func TestStopReplayQueuesWithCleanupWaiters(t *testing.T) {
-	host := &runtimev1alpha1.Host{ObjectMeta: metav1.ObjectMeta{Name: "host", Namespace: testNamespace}, HostID: testHeartbeatHostID}
+// replayFixture is an available host and a pending stop for it.
+func replayFixture() (*runtimev1alpha1.Host, *corev1.ConfigMap) {
+	host := &runtimev1alpha1.Host{ObjectMeta: metav1.ObjectMeta{Name: "replay-host", Namespace: testNamespace}, HostID: testHeartbeatHostID}
 	host.Status.SetConditions(condition.ReadyCondition(condition.TypeReady))
-	stop := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "stop", Namespace: testNamespace, Labels: map[string]string{pendingStopLabel: pendingStopValue}},
-		Data:       map[string]string{"hostID": testHeartbeatHostID, "workloadID": string(testWorkloadUID)},
+	return host, pendingStopRecord("stop", testHeartbeatHostID, string(testWorkloadUID))
+}
+
+func pendingStopRecord(name, hostID, workloadID string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, Labels: map[string]string{pendingStopLabel: pendingStopValue}},
+		Data:       map[string]string{"hostID": hostID, "workloadID": workloadID},
 	}
+}
+
+func TestStopReplayQueuesWithCleanupWaiters(t *testing.T) {
+	host, stop := replayFixture()
 	bus := &mockBus{reply: stopReplayReply(t, string(testWorkloadUID), runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND)}
 	r := &WorkloadReconciler{Client: newWorkloadClient(t, host, stop), Bus: bus, OperatorNamespace: testNamespace, HostConcurrency: 1,
 		cleanupWake: make(chan event.GenericEvent, 1), replayWake: make(chan event.GenericEvent, 1)}
@@ -265,7 +274,7 @@ func TestStopReplayQueuesWithCleanupWaiters(t *testing.T) {
 	}
 
 	// A finished replay hands its slot to a queued deletion.
-	deletion := reconcile.Request{NamespacedName: client.ObjectKey{Namespace: testTenant, Name: "deleting"}}
+	deletion := reconcile.Request{NamespacedName: client.ObjectKey{Namespace: testTenant, Name: "queued-deletion"}}
 	r.busyWaits.retry(pool, "cleanup/"+deletion.String(), deletion, 1)
 	if _, err := r.replayStop(t.Context(), req); err != nil {
 		t.Fatal(err)
@@ -297,7 +306,7 @@ func TestStopReplayWatchFollowsAvailability(t *testing.T) {
 }
 
 func TestPendingStopIsNotReplayedOverARestart(t *testing.T) {
-	host := &runtimev1alpha1.Host{ObjectMeta: metav1.ObjectMeta{Name: "host", Namespace: testNamespace}, HostID: testHeartbeatHostID}
+	host := &runtimev1alpha1.Host{ObjectMeta: metav1.ObjectMeta{Name: "replay-host", Namespace: testNamespace}, HostID: testHeartbeatHostID}
 	host.Status.SetConditions(condition.ReadyCondition(condition.TypeReady))
 	w := placedWorkload()
 	w.Namespace = testTenant
@@ -334,5 +343,24 @@ func TestPendingStopIsNotReplayedOverARestart(t *testing.T) {
 	}
 	if err := r.clearPendingStop(t.Context(), w); err != nil || len(pendingStopRecords(t, r)) != 0 {
 		t.Fatalf("start left the pending stop: %v", err)
+	}
+}
+
+func TestReplayWaitsOutAStalledHost(t *testing.T) {
+	host, stop := replayFixture()
+	bus := &mockBus{err: errors.New("nats: timeout")}
+	r := &WorkloadReconciler{Client: newWorkloadClient(t, host, stop), Bus: bus, OperatorNamespace: testNamespace}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(stop)}
+	if _, err := r.replayStop(t.Context(), req); err == nil || !r.cleanupStalls.stalled(testHeartbeatHostID) {
+		t.Fatalf("an unanswered replay did not stall the host: %v", err)
+	}
+	sent := len(bus.requests)
+	if result, err := r.replayStop(t.Context(), req); err != nil || result.RequeueAfter == 0 || len(bus.requests) != sent {
+		t.Fatalf("replay on a stalled host: result=%+v err=%v", result, err)
+	}
+	bus.err, bus.reply = nil, stopReplayReply(t, string(testWorkloadUID), runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND)
+	r.cleanupStalls.answered(testHeartbeatHostID)
+	if _, err := r.replayStop(t.Context(), req); err != nil || len(pendingStopRecords(t, r)) != 0 {
+		t.Fatalf("replay after the stall: %v", err)
 	}
 }
