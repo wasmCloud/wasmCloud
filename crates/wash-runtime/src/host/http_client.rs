@@ -2194,7 +2194,8 @@ fn classify_client_error(err: &hyper_util::client::legacy::Error) -> HttpError {
     if let Some(hyper_err) = find_in_chain::<hyper::Error>(err)
         && hyper_err.is_timeout()
     {
-        return HttpError::ConnectionTimeout;
+        // A timeout on an established connection can follow a successful write.
+        return HttpError::HttpResponseTimeout;
     }
     warn!(err = %format!("{err:?}"), "outbound HTTP protocol error");
     HttpError::HttpProtocolError
