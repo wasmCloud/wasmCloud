@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -55,6 +55,7 @@ struct Echo {
     sent: Arc<Mutex<Vec<Sent>>>,
     proofs: Arc<Mutex<Vec<Option<String>>>>,
     challenges: Arc<AtomicUsize>,
+    challenge_slot: Arc<Mutex<Weak<()>>>,
 }
 
 impl OutgoingHandler for Echo {
@@ -75,6 +76,10 @@ impl OutgoingHandler for Echo {
                 .get(name)
                 .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
         };
+        let mut outstanding = self.challenge_slot.lock().unwrap();
+        if outstanding.upgrade().is_some() {
+            return Box::new(async { Err(wasmtime_wasi_http::Error::ConnectionLimitReached) });
+        }
         let authorization = header("authorization");
         self.proofs.lock().unwrap().push(header("dpop"));
         self.sent
@@ -85,6 +90,11 @@ impl OutgoingHandler for Echo {
             .challenges
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
+        let challenge_slot = challenged.then(|| {
+            let slot = Arc::new(());
+            *outstanding = Arc::downgrade(&slot);
+            slot
+        });
         Box::new(async move {
             let body = request
                 .into_body()
@@ -96,11 +106,14 @@ impl OutgoingHandler for Echo {
                 .map_err(|never| match never {})
                 .boxed_unsync();
             let mut response = hyper::Response::builder().status(201);
-            if challenged {
+            if let Some(slot) = challenge_slot {
                 response = response
+                    .extension(slot)
                     .status(401)
                     .header("www-authenticate", r#"DPoP error="use_dpop_nonce""#)
                     .header("dpop-nonce", "n1");
+            } else {
+                response = response.header("dpop-nonce", "n2");
             }
             if let Some(authorization) = &authorization {
                 let token = authorization.split_once(' ').map_or("", |(_, t)| t);
@@ -735,8 +748,8 @@ async fn a_resource_server_nonce_challenge_is_answered_once() -> Result<()> {
     assert_eq!(proofs.len(), 3);
     assert_eq!(
         proof_nonce(proofs[2].as_deref().unwrap()).as_deref(),
-        Some("n1"),
-        "the cached nonce is used"
+        Some("n2"),
+        "the successful replay supplied a new nonce"
     );
     assert_eq!(
         running.policy.uses.lock().unwrap().clone(),

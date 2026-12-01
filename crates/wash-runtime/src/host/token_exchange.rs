@@ -20,7 +20,7 @@ use serde::Deserialize;
 use tracing::warn;
 use zeroize::Zeroizing;
 
-use crate::host::dpop::{DPOP, DpopKey};
+use crate::host::dpop::{DPOP, DPOP_NONCE, DpopKey};
 use crate::host::egress_credential::{
     CredentialError, EgressCredentialSource, LeasedSource, SecretBytes,
 };
@@ -71,6 +71,8 @@ pub struct TokenExchange {
     max_lifetime: Duration,
     default_lifetime: Duration,
     dpop: Option<Arc<DpopKey>>,
+    // Issued by this token endpoint, independently of any resource server.
+    endpoint_nonce: Mutex<Option<String>>,
     tls: Arc<rustls::ClientConfig>,
     held: LeasedSource,
     token_type: Mutex<Option<TokenType>>,
@@ -128,6 +130,7 @@ impl TokenExchange {
             max_lifetime: Duration::from_secs(24 * 3600),
             default_lifetime: Duration::from_secs(300),
             dpop: None,
+            endpoint_nonce: Mutex::default(),
             tls,
             held: LeasedSource::default(),
             token_type: Mutex::default(),
@@ -228,13 +231,10 @@ impl TokenExchange {
     /// Exchange the current SVID for a token, without leasing it.
     pub async fn exchange(&self) -> anyhow::Result<IssuedToken> {
         let mut sent = Instant::now();
-        let (mut status, headers, mut response) = self.attempt().await?;
+        let (mut status, nonce_received, mut response) = self.attempt().await?;
         let retry = status == http::StatusCode::BAD_REQUEST
             && response.error.as_deref() == Some("use_dpop_nonce")
-            && self
-                .dpop
-                .as_ref()
-                .is_some_and(|key| key.observe(&self.endpoint, &headers));
+            && nonce_received;
         if retry {
             sent = Instant::now();
             (status, _, response) = self.attempt().await?;
@@ -244,7 +244,7 @@ impl TokenExchange {
 
     /// One post with the SVID read afresh, so a retry carries whatever the
     /// identity source serves now rather than a replay of the last assertion.
-    async fn attempt(&self) -> anyhow::Result<(http::StatusCode, http::HeaderMap, TokenResponse)> {
+    async fn attempt(&self) -> anyhow::Result<(http::StatusCode, bool, TokenResponse)> {
         let svid = self
             .subject
             .current()
@@ -288,10 +288,7 @@ impl TokenExchange {
         crate::host::aws_sts::form(&pairs)
     }
 
-    async fn post(
-        &self,
-        body: &str,
-    ) -> anyhow::Result<(http::StatusCode, http::HeaderMap, TokenResponse)> {
+    async fn post(&self, body: &str) -> anyhow::Result<(http::StatusCode, bool, TokenResponse)> {
         let mut request = http::Request::post(self.endpoint.clone())
             .header(
                 http::header::CONTENT_TYPE,
@@ -302,7 +299,12 @@ impl TokenExchange {
                 body.as_bytes().to_vec(),
             ))))?;
         if let Some(key) = &self.dpop {
-            let proof = key.proof(&http::Method::POST, &self.endpoint, None)?;
+            let nonce = self
+                .endpoint_nonce
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let proof = key.proof_with_nonce(&http::Method::POST, &self.endpoint, None, nonce)?;
             request.headers_mut().insert(DPOP, proof);
         }
         let client =
@@ -310,9 +312,19 @@ impl TokenExchange {
                 .build(https_connector(&self.tls, Alpn::Http1));
         let response = client.request(request).await?;
         let (parts, body) = response.into_parts();
-        if let Some(key) = &self.dpop {
-            key.observe(&self.endpoint, &parts.headers);
-        }
+        let nonce = parts
+            .headers
+            .get(DPOP_NONCE)
+            .and_then(|value| value.to_str().ok());
+        let nonce_received = if let (Some(_), Some(nonce)) = (&self.dpop, nonce) {
+            *self
+                .endpoint_nonce
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(nonce.to_owned());
+            true
+        } else {
+            false
+        };
         let mut body = std::pin::pin!(Limited::new(body, MAX_RESPONSE));
         let mut read = Zeroizing::new(Vec::with_capacity(MAX_RESPONSE));
         while let Some(frame) = body.frame().await {
@@ -327,7 +339,7 @@ impl TokenExchange {
         let parsed: TokenResponse = serde_json::from_slice(&body).map_err(|_| {
             anyhow::anyhow!("the token endpoint answered {} without JSON", parts.status)
         })?;
-        Ok((parts.status, parts.headers, parsed))
+        Ok((parts.status, nonce_received, parsed))
     }
 
     fn check(

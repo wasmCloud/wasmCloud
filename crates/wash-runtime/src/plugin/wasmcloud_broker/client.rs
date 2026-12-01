@@ -692,10 +692,16 @@ pub(super) async fn send(
             .allow(&request)
             .and_then(|()| binding.present(&mut request))
         {
+            // An unread challenge body can hold the only connection slot.
+            drop(outcome);
+            drop(attempt.response_tx);
             scrub = presented;
             attempt = issuer.issue(request);
             retried = true;
             outcome = Box::into_pin(attempt.send).await;
+            if let (Some(key), Ok((response, _))) = (binding.dpop_key(), &outcome) {
+                key.observe(&uri, response.headers());
+            }
         }
     }
 
