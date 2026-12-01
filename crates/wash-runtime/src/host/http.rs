@@ -3985,7 +3985,7 @@ async fn run_http_server<T: Router>(
                         let service_handlers_clone = service_handlers.clone();
                         // The configuration current at accept time; a reload
                         // applies to connections accepted after it.
-                        let tls_acceptor = tls.as_ref().map(|tls| tls.acceptor());
+                        let tls_acceptor = tls.as_ref().map(|tls| (tls.acceptor(), tls.requires_client_certificate()));
                         let handler_clone = handler.clone();
                         let guest_meter = guest_meter.clone();
                         let identity = Arc::clone(&identity);
@@ -4054,13 +4054,13 @@ async fn run_http_server<T: Router>(
                                 .keep_alive_interval(Some(Duration::from_secs(20)));
 
                             let serve = async {
-                            if let Some(acceptor) = tls_acceptor {
+                            if let Some((acceptor, require_listener_ca)) = tls_acceptor {
                                 // Handle HTTPS connection. Bounded, because a
                                 // handshake nobody finishes holds a connection
                                 // slot that no request will ever release.
                                 let handshake = tokio::time::timeout(
                                     TLS_HANDSHAKE_TIMEOUT,
-                                    crate::host::ingress_identity::accept(&acceptor, &identity, client),
+                                    crate::host::ingress_identity::accept(&acceptor, require_listener_ca, &identity, client),
                                 );
                                 match handshake.await {
                                     Err(_) => {
@@ -4073,7 +4073,7 @@ async fn run_http_server<T: Router>(
                                         }
                                         let peer = IngressPeer::new(
                                             client_addr,
-                                            tls_stream.get_ref().1.peer_certificates().and_then(|chain| chain.first()),
+                                            tls_stream.get_ref().1.peer_certificates().filter(|_| require_listener_ca).and_then(|chain| chain.first()),
                                         );
                                         builder
                                             .serve_connection_with_upgrades(TokioIo::new(tls_stream), service(peer))

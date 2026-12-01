@@ -6,7 +6,9 @@
 //! an X.509-SVID that verifies against the host's trust bundles, or the
 //! handshake fails; a client may present none. A request without one may
 //! instead carry a JWT-SVID as a bearer token whose audience is the routed
-//! workload's own SPIFFE ID.
+//! workload's own SPIFFE ID. When the listener requires a client CA, every
+//! connection must authenticate against that CA, including workload SNI.
+//! The current trust bundle separately verifies a client’s SPIFFE identity.
 //!
 //! The verified caller reaches the guest in [`PEER_ID_HEADER`] and
 //! [`PEER_SVID_HEADER`], which the ingress strips from every inbound request
@@ -57,7 +59,8 @@ pub(crate) struct IngressConnection {
     /// The SPIFFE ID whose X.509-SVID this connection was served with.
     served_as: Option<String>,
     /// The client's X.509-SVID chain, taken only from a handshake the
-    /// bundles verified.
+    /// listener or bundle verified. SPIFFE identity is checked against the
+    /// current bundle before a request receives peer headers.
     peer: Option<Vec<CertificateDer<'static>>>,
     verified: Mutex<Option<Verified>>,
 }
@@ -83,12 +86,22 @@ impl ResolvesServerCert for FixedCert {
 /// verified against the bundles as they are now.
 fn served_config(
     default: &ServerConfig,
+    require_listener_ca: bool,
     credentials: &WorkloadCredentials,
     key: Arc<CertifiedKey>,
 ) -> Arc<ServerConfig> {
-    let mut config = ServerConfig::builder()
-        .with_client_cert_verifier(credentials.trust_bundles().client_verifier())
-        .with_cert_resolver(Arc::new(FixedCert(key)));
+    let resolver = Arc::new(FixedCert(key));
+    // A workload can select its serving identity. The listener still owns
+    // the client CA policy for every connection accepted on its socket.
+    let mut config = if require_listener_ca {
+        let mut config = default.clone();
+        config.cert_resolver = resolver;
+        config
+    } else {
+        ServerConfig::builder()
+            .with_client_cert_verifier(credentials.trust_bundles().client_verifier())
+            .with_cert_resolver(resolver)
+    };
     config.alpn_protocols = default.alpn_protocols.clone();
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     config.send_tls13_tickets = 0;
@@ -99,6 +112,7 @@ fn served_config(
 /// names one of its ingress hosts and `default` otherwise.
 pub(crate) async fn accept(
     default: &tokio_rustls::TlsAcceptor,
+    require_listener_ca: bool,
     identity: &IdentitySlot,
     stream: TcpStream,
 ) -> std::io::Result<(TlsStream<TcpStream>, Option<Arc<IngressConnection>>)> {
@@ -112,7 +126,10 @@ pub(crate) async fn accept(
         .server_name()
         .and_then(|name| credentials.ingress_svid(name));
     let (config, served_as) = match served {
-        Some((id, key)) => (served_config(default.config(), credentials, key), Some(id)),
+        Some((id, key)) => (
+            served_config(default.config(), require_listener_ca, credentials, key),
+            Some(id),
+        ),
         None => (Arc::clone(default.config()), None),
     };
     let tls = start.into_stream(config).await?;

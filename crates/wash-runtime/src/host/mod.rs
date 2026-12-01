@@ -80,8 +80,8 @@ pub mod egress_sigv4;
 pub mod http;
 pub mod http_client;
 pub mod http_p3;
-mod ingress_tls;
 pub mod ingress_identity;
+mod ingress_tls;
 #[cfg(feature = "host-component-plugins")]
 pub(crate) mod job_registry;
 pub mod token_exchange;
