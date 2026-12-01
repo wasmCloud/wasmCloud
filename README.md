@@ -187,6 +187,7 @@ Run `wash --help` or `wash help <command>` for detailed usage.
 
 Workload `emptyDir` volumes use a private scratch root at `wasmcloud/scratch` under the host user's cache directory.
 Set `wash host --scratch-root <path>` or `WASH_SCRATCH_ROOT` to choose another location.
+The scratch root remains reserved: `hostPath` volumes containing the cache directory (such as `$HOME`) are now refused where `/tmp` was with the old default.
 On Unix, an existing root must belong to the host user with private permissions (`0700`),
 and the root itself cannot be a symlink.
 An unsafe root disables `emptyDir` volumes; the host logs the reason.

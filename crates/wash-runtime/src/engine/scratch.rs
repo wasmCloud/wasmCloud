@@ -320,7 +320,12 @@ fn sweep(root: &Path) {
 /// Whether the host that owns `dir` has exited: only when its lock can be
 /// taken. Anything else, a missing lock file included, keeps the directory.
 fn owner_is_gone(dir: &Path) -> bool {
-    let Ok(lock) = File::open(dir.join(LOCK_FILE)) else {
+    // Linux NFS requires write access for an exclusive lock.
+    let Ok(lock) = File::options()
+        .read(true)
+        .write(true)
+        .open(dir.join(LOCK_FILE))
+    else {
         return false;
     };
     // Dropping `lock` releases it again before the directory is removed.
@@ -571,6 +576,26 @@ mod tests {
         let _scratch = ScratchRoot::open(root.path()).unwrap();
         assert!(unlocked.exists());
         assert!(foreign.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_keeps_a_host_when_its_lock_cannot_be_opened_for_writing() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+        let root = test_root()?;
+        let host = root.path().join("host-readonly-lock");
+        std::fs::create_dir(&host)?;
+        let lock = host.join(LOCK_FILE);
+        File::create(&lock)?;
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o400))?;
+
+        sweep(root.path());
+        assert!(host.exists());
+        Ok(())
     }
 
     /// Hosts starting together on one root each sweep while the others are
