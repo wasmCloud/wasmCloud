@@ -304,6 +304,29 @@ pub enum SecretForm {
     Query(String),
 }
 
+impl SecretForm {
+    /// Check whether this header or query parameter may carry a secret.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        match self {
+            SecretForm::Header(name) => {
+                anyhow::ensure!(
+                    !RESERVED.contains(name) && !is_override(name, &[]),
+                    "`{name}` cannot carry a secret"
+                );
+            }
+            SecretForm::Query(name) => {
+                anyhow::ensure!(!name.is_empty(), "a query parameter needs a name");
+                anyhow::ensure!(
+                    !name.eq_ignore_ascii_case(METHOD_OVERRIDE_PARAM),
+                    "`{name}` cannot carry a secret"
+                );
+            }
+            SecretForm::Bearer | SecretForm::BasicPassword => {}
+        }
+        Ok(())
+    }
+}
+
 /// An exact https host and port a secret may be sent to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecretDestination {
@@ -446,12 +469,8 @@ pub struct EgressSecret {
     source: Arc<dyn EgressCredentialSource>,
 }
 
-/// A new placeholder: `prefix`, the marker, then random alphanumerics, padded
-/// to `len` characters when that is longer than the minimum.
-///
-/// The prefix lets a placeholder pass an SDK that checks a key's shape before
-/// sending it, such as `sk-` or `ghp_`.
-pub fn mint_placeholder(prefix: &str, len: usize) -> anyhow::Result<String> {
+/// Validate the SDK prefix before minting a placeholder.
+pub fn validate_placeholder_prefix(prefix: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         prefix
             .bytes()
@@ -459,6 +478,16 @@ pub fn mint_placeholder(prefix: &str, len: usize) -> anyhow::Result<String> {
             && !prefix.contains(PLACEHOLDER_MARKER),
         "a placeholder prefix uses only [A-Za-z0-9_-] and does not contain `{PLACEHOLDER_MARKER}`"
     );
+    Ok(())
+}
+
+/// A new placeholder: `prefix`, the marker, then random alphanumerics, padded
+/// to `len` characters when that is longer than the minimum.
+///
+/// The prefix lets a placeholder pass an SDK that checks a key's shape before
+/// sending it, such as `sk-` or `ghp_`.
+pub fn mint_placeholder(prefix: &str, len: usize) -> anyhow::Result<String> {
+    validate_placeholder_prefix(prefix)?;
     let fixed = prefix.len() + PLACEHOLDER_MARKER.len();
     let target = fixed + len.saturating_sub(fixed).max(MIN_RANDOM);
     let mut placeholder = format!("{prefix}{PLACEHOLDER_MARKER}");
@@ -501,22 +530,7 @@ impl EgressSecret {
             "a placeholder is an optional [A-Za-z0-9_-] prefix, `{PLACEHOLDER_MARKER}`, then at \
              least {MIN_RANDOM} alphanumerics"
         );
-        match &form {
-            SecretForm::Header(name) => {
-                anyhow::ensure!(
-                    !RESERVED.contains(name) && !is_override(name, &[]),
-                    "`{name}` cannot carry a secret"
-                );
-            }
-            SecretForm::Query(name) => {
-                anyhow::ensure!(!name.is_empty(), "a query parameter needs a name");
-                anyhow::ensure!(
-                    !name.eq_ignore_ascii_case(METHOD_OVERRIDE_PARAM),
-                    "`{name}` cannot carry a secret"
-                );
-            }
-            SecretForm::Bearer | SecretForm::BasicPassword => {}
-        }
+        form.validate()?;
         Ok(Self {
             placeholder,
             form,
