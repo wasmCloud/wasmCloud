@@ -66,7 +66,7 @@ use wasmtime_wasi::runtime::AbortOnDropJoinHandle;
 use wasmtime_wasi_http::{Error as HttpError, RequestOptions, WasiBody};
 
 use crate::host::egress_policy::{EgressAddressGate, EgressRefused};
-use crate::host::http::{RequestIoFuture, SendResult};
+use crate::host::http::{BrokeredRequest, RequestIoFuture, SendResult};
 
 /// Error type carried by the request body handed to the pooled client.
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -877,7 +877,7 @@ impl PooledClient {
         options: Option<RequestOptions>,
     ) -> SendResult {
         let (parts, body) = request.into_parts();
-        let (body, upload_rx) = UploadProbe::new(body);
+        let (body, upload_rx) = UploadProbe::for_network(&parts, body, true);
         let body = if http1_sends_no_body(&parts, &body) {
             // hyper would drop the body unwritten, closing it under a guest
             // that has yet to finish it.
@@ -910,7 +910,7 @@ impl PooledClient {
         } else {
             body
         };
-        let (body, upload_rx) = UploadProbe::new(body);
+        let (body, upload_rx) = UploadProbe::for_network(&parts, body, false);
         let request = hyper::Request::from_parts(parts, client_body(body));
         let (response, io) = self.send(&pool, request, upload_rx, options).await?;
         let response = if streaming {
@@ -1912,6 +1912,10 @@ impl Connection for PermittedStream {
 /// error from it, whether the request failed before the head or after it.
 pub(crate) struct UploadProbe {
     inner: WasiBody,
+    require_complete: bool,
+    // HTTP/1 can stop polling after exactly the framed Content-Length.
+    remaining: Option<u64>,
+    saw_trailers: bool,
     done: Option<tokio::sync::oneshot::Sender<Result<(), HttpError>>>,
 }
 
@@ -1927,18 +1931,62 @@ impl UploadProbe {
         (
             Self {
                 inner,
+                require_complete: false,
+                remaining: None,
+                saw_trailers: false,
                 done: Some(done),
             },
             outcome,
         )
     }
+    fn for_network(
+        parts: &http::request::Parts,
+        body: WasiBody,
+        http1: bool,
+    ) -> (Self, UploadOutcome) {
+        use hyper::body::Body as _;
+        let (mut probe, outcome) = Self::new(body);
+        probe.require_complete = parts.extensions.get::<BrokeredRequest>().is_some();
+        if probe.require_complete
+            && http1
+            && !parts.headers.contains_key(http::header::TRANSFER_ENCODING)
+        {
+            probe.remaining = match parts.headers.get(http::header::CONTENT_LENGTH) {
+                Some(length) => length.to_str().ok().and_then(|n| n.parse().ok()),
+                None => probe.inner.size_hint().exact(),
+            };
+        }
+        (probe, outcome)
+    }
+}
+
+impl Drop for UploadProbe {
+    fn drop(&mut self) {
+        use hyper::body::Body as _;
+        if (!self.require_complete
+            || self.inner.is_end_stream()
+            || self.saw_trailers
+            || self.remaining == Some(0))
+            && let Some(done) = self.done.take()
+        {
+            let _ = done.send(Ok(()));
+        }
+        // An unfinished broker upload closes the channel. Only a received
+        // response head turns that into an indeterminate upload; a connect
+        // failure still reports the transport's original reason.
+    }
 }
 
 /// The guest's request-error future for a body wrapped by [`UploadProbe`]. A
-/// body dropped before completing, e.g. by a server that responded without
-/// draining it, is not a guest-visible failure.
+/// brokered body dropped before completing makes the send indeterminate.
 pub(crate) fn upload_io(outcome: UploadOutcome) -> RequestIoFuture {
-    Box::new(async move { outcome.await.unwrap_or(Ok(())) })
+    Box::new(async move {
+        outcome.await.unwrap_or_else(|_| {
+            Err(HttpError::InternalError(Some(
+                "the request body was not fully sent".into(),
+            )))
+        })
+    })
 }
 
 impl hyper::body::Body for UploadProbe {
@@ -1970,7 +2018,14 @@ impl hyper::body::Body for UploadProbe {
                     None => Poll::Ready(Some(Err(err))),
                 }
             }
-            other => other,
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(remaining), Some(data)) = (&mut self.remaining, frame.data_ref()) {
+                    *remaining = remaining.saturating_sub(data.len() as u64);
+                }
+                self.saw_trailers = frame.is_trailers();
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -2021,6 +2076,9 @@ fn drain_unsent(mut body: UploadProbe) {
         let mut discarded = 0;
         while let Some(Ok(frame)) = body.frame().await {
             discarded += frame.data_ref().map_or(0, Bytes::len);
+            if body.require_complete && (discarded > 0 || frame.is_trailers()) {
+                body.done.take();
+            }
             if discarded > UNSENT_BODY_DRAIN_LIMIT {
                 return;
             }
@@ -3125,6 +3183,42 @@ pub(crate) mod tests {
         let (probe, outcome) = UploadProbe::new(empty);
         drop(probe);
         assert!(Box::into_pin(upload_io(outcome)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn broker_uploads_distinguish_abandonment_from_http_framing_completion() {
+        for (http1, length, complete) in [(true, 5, false), (true, 2, true), (false, 2, false)] {
+            let (mut parts, ()) = http::Request::post("https://example.test/")
+                .header(http::header::CONTENT_LENGTH, length)
+                .body(())
+                .unwrap()
+                .into_parts();
+            parts.extensions.insert(BrokeredRequest::new());
+            let (writer, body) = tokio::sync::mpsc::channel(1);
+            writer.send(Bytes::from_static(b"hi")).await.unwrap();
+            let (mut probe, outcome) =
+                UploadProbe::for_network(&parts, ChannelBody(body).boxed_unsync(), http1);
+            assert!(probe.frame().await.unwrap().unwrap().is_data());
+            drop(probe); // The server responded while the guest still held the writer.
+            assert_eq!(Box::into_pin(upload_io(outcome)).await.is_ok(), complete);
+        }
+    }
+
+    #[tokio::test]
+    async fn broker_reports_a_discarded_get_body_as_incomplete() {
+        let (mut parts, ()) = http::Request::get("https://example.test/")
+            .body(())
+            .unwrap()
+            .into_parts();
+        parts.extensions.insert(BrokeredRequest::new());
+        let (writer, body) = tokio::sync::mpsc::channel(1);
+        let (probe, outcome) =
+            UploadProbe::for_network(&parts, ChannelBody(body).boxed_unsync(), true);
+        assert!(http1_sends_no_body(&parts, &probe));
+        drain_unsent(probe);
+        writer.send(Bytes::from_static(b"unsent")).await.unwrap();
+        drop(writer);
+        assert!(Box::into_pin(upload_io(outcome)).await.is_err());
     }
 
     /// The shape of wasmtime's p2 outgoing body: a channel the guest writes,
