@@ -42,6 +42,7 @@ async fn service_reclaims_resource_components_between_requests() -> Result<()> {
         workload: Workload {
             namespace: "test".into(),
             name: "idle-companions".into(),
+            owner: None,
             service: Some(Service {
                 bytes: bytes::Bytes::from_static(CALLER),
                 max_restarts: 0,

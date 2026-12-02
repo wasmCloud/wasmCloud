@@ -434,6 +434,7 @@ mod external_calls {
         let workload = crate::types::Workload {
             namespace: "test".into(),
             name: "typed".into(),
+            owner: None,
             service: None,
             components: vec![
                 fixture(
