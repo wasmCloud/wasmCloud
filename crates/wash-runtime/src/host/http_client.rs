@@ -851,7 +851,12 @@ impl PooledClient {
         // break that, whatever the protocol.
         let client = pool().build(connector(Alpn::Http1));
         let grpc = if idle_per_authority == 0 {
-            GrpcPool::Active(ActivePools::new(connector(Alpn::H2)))
+            // The same timer and idle timeout as the persistent pools. One
+            // idle slot keeps a connection to share while the origin's pool
+            // lives, which is only as long as an RPC is using it.
+            let mut builder = pool();
+            builder.http2_only(true).pool_max_idle_per_host(1);
+            GrpcPool::Active(ActivePools::new(builder, connector(Alpn::H2)))
         } else {
             GrpcPool::Persistent(Arc::new(pool().http2_only(true).build(connector(Alpn::H2))))
         };
