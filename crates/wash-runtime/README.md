@@ -401,6 +401,28 @@ rejected because their handles belong to the source store.
 Native Rust plugins can use their generated typed bindings directly and need
 no cross-store registration.
 
+### Native resources across stores
+
+The resource bridge transfers registered native resources while preserving their
+concrete host types. Register store-independent owned values before loading
+plugins or resolving workloads:
+
+```rust,ignore
+engine.native_resources().register::<MyNativeResource>()?;
+```
+
+For values containing store-bound handles or child resources, use `register_with`.
+The typed adapter removes the owned source resource and returns a closure that
+rebuilds it in the destination table.
+Its captured state must be safe to drop if the call is abandoned.
+Registrations propagate to workload and plugin stores, including service and plugin restarts.
+Borrowed registered native resources are rejected without removing the source value.
+Unregistered plugin resources retain the existing proxy behavior.
+
+WASIp3 HTTP requests and responses use built-in adapters registered by the HTTP
+host implementation, preserving streaming bodies, backpressure, and trailers.
+The relocation code has no HTTP-specific dispatch.
+
 ### Cargo Features
 
 The crate supports the following cargo features:

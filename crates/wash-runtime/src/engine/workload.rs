@@ -952,6 +952,7 @@ impl DerefMut for WorkloadService {
 pub struct ResolvedWorkload {
     /// Engine-local adapters shared by linking and every store built for this workload.
     stream_payloads: Arc<super::stream_payload::StreamPayloads>,
+    native_resources: Arc<super::NativeResources>,
     /// The unique identifier of the workload, supplied by whoever starts it
     id: Arc<str>,
     /// The name of the workload
@@ -1028,6 +1029,7 @@ impl std::fmt::Debug for ResolvedWorkload {
 struct ServiceStoreRecipe {
     engine: wasmtime::Engine,
     stream_payloads: Arc<super::stream_payload::StreamPayloads>,
+    native_resources: Arc<super::NativeResources>,
     /// Weak, like the workload's own; the supervisor holds this recipe for as
     /// long as the service runs.
     http_handler: crate::host::HostRef,
@@ -1050,6 +1052,7 @@ impl ServiceStoreRecipe {
         let store = new_store_from_templates(
             &self.engine,
             &self.stream_payloads,
+            &self.native_resources,
             &self.http_handler,
             &self.active_template,
             &self.linked_templates,
@@ -2155,6 +2158,7 @@ impl ResolvedWorkload {
                                         invocation: self.invocation.clone(),
                                         engine: plugin_engine.clone(),
                                         stream_payloads: self.stream_payloads.clone(),
+                                        native_resources: self.native_resources.clone(),
                                         http_handler: self.http_handler.clone(),
                                         components: Arc::downgrade(&self.components),
                                         active_component_id: plugin_component_id.clone(),
@@ -2430,6 +2434,7 @@ impl ResolvedWorkload {
         let store = new_store_from_templates(
             &engine,
             &self.stream_payloads,
+            &self.native_resources,
             &self.http_handler,
             &active_template,
             &linked_templates,
@@ -2727,6 +2732,7 @@ impl ResolvedWorkload {
         Ok(ServiceStoreRecipe {
             engine: metadata.engine().clone(),
             stream_payloads: self.stream_payloads.clone(),
+            native_resources: self.native_resources.clone(),
             http_handler: self.http_handler.clone(),
             active_template,
             linked_templates,
@@ -2930,6 +2936,7 @@ impl ResolvedWorkload {
                         invocation: self.invocation.clone(),
                         engine: engine.clone(),
                         stream_payloads: self.stream_payloads.clone(),
+                        native_resources: self.native_resources.clone(),
                         http_handler: self.http_handler.clone(),
                         components: Arc::downgrade(&self.components),
                         active_component_id: Arc::clone(&component_id),
@@ -3130,6 +3137,7 @@ impl ResolvedWorkload {
 pub struct UnresolvedWorkload {
     /// Preserved through resolution so signature checks and stores use the same adapters.
     stream_payloads: Arc<super::stream_payload::StreamPayloads>,
+    native_resources: Arc<super::NativeResources>,
     /// The unique identifier of the workload, supplied by whoever starts it
     id: Arc<str>,
     /// The name of the workload
@@ -3370,6 +3378,7 @@ impl UnresolvedWorkload {
         let mut component_order = Vec::new();
         Self {
             stream_payloads: Arc::default(),
+            native_resources: Arc::default(),
             id: id.into(),
             name: name.into(),
             namespace: namespace.into(),
@@ -3403,6 +3412,13 @@ impl UnresolvedWorkload {
         stream_payloads: Arc<super::stream_payload::StreamPayloads>,
     ) -> Self {
         self.stream_payloads = stream_payloads;
+        self
+    }
+
+    /// Use the engine's native resource adapters when constructing stores.
+    /// [`super::Engine::initialize_workload`] sets this automatically.
+    pub fn with_native_resources(mut self, native_resources: Arc<super::NativeResources>) -> Self {
+        self.native_resources = native_resources;
         self
     }
 
@@ -4253,6 +4269,7 @@ impl UnresolvedWorkload {
         // Resolve the workload
         let mut resolved_workload = ResolvedWorkload {
             stream_payloads: self.stream_payloads,
+            native_resources: self.native_resources,
             id: self.id.clone(),
             name: self.name.clone(),
             namespace: self.namespace.clone(),

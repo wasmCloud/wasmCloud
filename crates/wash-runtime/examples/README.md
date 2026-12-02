@@ -19,8 +19,9 @@ and declares its WASI override with `with_wasi_overrides`.
 The application opts in by declaring `wasi:http/client@0.3.0` in `host_interfaces`.
 At runtime the host replaces that WASI client function with a call into the plugin's
 separate, persistent store.
-The host preserves the existing WASI HTTP resource types
-and transfers owned requests and responses between the stores with streaming bodies and trailers.
+The generic resource bridge preserves native resource types during ownership transfers.
+The HTTP host registers request and response adapters with `Engine::native_resources()`
+to transfer their store-bound bodies and trailers without buffering.
 The two Wasm binaries are never composed.
 
 The application has only standard WASI HTTP imports.
@@ -79,6 +80,8 @@ cargo test -p wash-runtime --features host-component-plugins --example http_cred
 
 The broker grant and audit identity belong to the Wasm plugin,
 whose store has a host-attested plugin identity.
+The host configures the plugin's owner explicitly through the component-plugin builder.
+The broker policy matches that owner, namespace, and component identity.
 The plugin decides which workloads may use that shared grant through its lifecycle export.
 The application receives no broker import of its own,
 and its ordinary egress allowlist remains empty.

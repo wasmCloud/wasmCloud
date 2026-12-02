@@ -86,6 +86,8 @@ impl wasmtime_wasi_tls::TlsProvider for SharedTlsProvider {
 pub struct SharedCtx {
     /// Typed adapters used when this store exchanges stream/future payloads.
     pub stream_payloads: Arc<super::stream_payload::StreamPayloads>,
+    /// Engine-local adapters for owned native resources crossing store boundaries.
+    pub(crate) native_resources: Arc<super::NativeResources>,
     /// Current active context
     pub active_ctx: Ctx,
     /// The resource table used to manage resources in the Wasmtime store.
@@ -258,6 +260,7 @@ impl SharedCtx {
             denied_egress: None,
             active_ctx: context,
             stream_payloads: Arc::default(),
+            native_resources: Arc::default(),
             table: ResourceTable::new(),
             contexts: Default::default(),
             exporter_instances: Default::default(),

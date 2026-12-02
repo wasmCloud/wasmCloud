@@ -25,7 +25,7 @@ use wash_runtime::{
             WasmcloudBroker,
         },
     },
-    types::{Component, Workload, WorkloadStartRequest, WorkloadState},
+    types::{Component, Workload, WorkloadOwner, WorkloadStartRequest, WorkloadState},
     wit::WitWorld,
 };
 use wasmtime_wasi_http::{RequestOptions, WasiBody};
@@ -37,7 +37,12 @@ const CALLER: &[u8] = include_bytes!("../tests/wasm/http_broker_caller.wasm");
 const PLUGIN: &[u8] = include_bytes!("../tests/wasm/http_broker_plugin.wasm");
 const WORKLOAD_ID: &str = "http-broker-demo";
 const PLUGIN_ID: &str = "brokered-wasi-http";
+const PLUGIN_OWNER_UID: &str = "demo-http-broker-plugin";
 const OVERRIDE: &str = "wasi:http/client@0.3.0";
+
+fn plugin_owner() -> Result<WorkloadOwner> {
+    WorkloadOwner::new("HostPlugin", PLUGIN_ID, PLUGIN_OWNER_UID)
+}
 
 /// The broker grant belongs to the host plugin's own component identity.
 struct Policy {
@@ -49,6 +54,10 @@ struct Policy {
 impl BrokerPolicy for Policy {
     fn client(&self, caller: &BrokerCaller, label: &str) -> Option<Arc<ClientBinding>> {
         if caller.workload_id.as_ref() == PLUGIN_ID
+            && caller.namespace.as_ref() == PLUGIN_ID
+            && caller.owner.kind() == "HostPlugin"
+            && caller.owner.name() == PLUGIN_ID
+            && caller.owner.uid() == PLUGIN_OWNER_UID
             && caller.component_id.as_ref() == PLUGIN_ID
             && caller.component_name.as_deref() == Some(PLUGIN_ID)
             && label == "backend"
@@ -152,6 +161,7 @@ fn workload(opted_in: bool) -> WorkloadStartRequest {
             namespace: "demo".into(),
             name: "http-broker".into(),
             annotations: HashMap::new(),
+            owner: None,
             service: None,
             volumes: vec![],
             host_interfaces,
@@ -239,6 +249,7 @@ async fn run_demo(opted_in: bool) -> Result<()> {
         .with_plugin(broker)?;
     let plugin = ComponentHostPlugin::builder()
         .id(PLUGIN_ID)
+        .owner(plugin_owner()?)
         .wasm(PLUGIN)
         .engine(engine)
         .native_plugins(builder.native_plugins())
@@ -367,6 +378,7 @@ async fn a_plugin_without_a_broker_grant_fails_to_load() -> Result<()> {
     })));
     let result = ComponentHostPlugin::builder()
         .id(PLUGIN_ID)
+        .owner(plugin_owner()?)
         .wasm(PLUGIN)
         .engine(Engine::builder().build()?)
         .native_plugins(HashMap::from([(broker.id(), broker)]))
@@ -377,6 +389,31 @@ async fn a_plugin_without_a_broker_grant_fails_to_load() -> Result<()> {
         .context("plugin loaded without a broker grant")?;
     ensure!(
         format!("{error:#}").contains("no broker credential is bound to `backend`"),
+        "unexpected bind failure: {error:#}"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_plugin_without_an_owner_fails_to_load() -> Result<()> {
+    let broker: Arc<dyn HostPlugin> = Arc::new(WasmcloudBroker::new(Arc::new(Policy {
+        binding: Some(Arc::new(ClientBinding::new(Presenter::Bearer(Arc::new(
+            LeasedSource::default(),
+        ))))),
+        completed: AtomicUsize::new(0),
+        denied: AtomicUsize::new(0),
+    })));
+    let result = ComponentHostPlugin::builder()
+        .id(PLUGIN_ID)
+        .wasm(PLUGIN)
+        .engine(Engine::builder().build()?)
+        .native_plugins(HashMap::from([(broker.id(), broker)]))
+        .build()
+        .await;
+    let error = result.err().context("plugin loaded without an owner")?;
+    ensure!(
+        format!("{error:#}").contains("control plane named no owner"),
         "unexpected bind failure: {error:#}"
     );
     Ok(())
@@ -399,6 +436,7 @@ async fn a_plugin_rejects_unexported_and_unsupported_overrides() -> Result<()> {
     ] {
         let plugin = ComponentHostPlugin::builder()
             .id(PLUGIN_ID)
+            .owner(plugin_owner()?)
             .wasm(PLUGIN)
             .engine(Engine::builder().build()?)
             .native_plugins(HashMap::from([(broker.id(), broker.clone())]))
