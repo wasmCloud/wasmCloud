@@ -184,7 +184,11 @@ For example:
 - **Native plugins resolve their own names.** For a native plugin, the host checks the endpoint the plugin declares, but cannot filter the addresses a hostname resolves to. Prefer IP or CIDR entries in a native plugin's `allowedHosts`.
 - **Wasm host component plugins are shared.** A bug in one is a cross-tenant bug. A plugin that fails restarts, but calls in flight at the time are lost.
 - **Guest output reaches host logs.** Treat log content written by a guest as untrusted.
-- **Workload IDs come from the control plane.** The host relies on each being unique. Reusing an ID would let a new workload inherit the old one's pooled connections.
+- **Workload IDs come from the control plane.** The host relies on each being unique. Reusing an ID would let a new workload inherit the old one's pooled connections, and code still running from the old run can reach the new run's plugin connections.
+- **Identity leases require a configured verifier.** Embedders that install workload credentials without a verifier trust control-plane identity grants and lease expiry. Configure signed identity leases as described above to authenticate those assignments. Restrict who may publish to `runtime.host.>`.
+- **Injected credentials can be echoed back.** The host scrubs a substituted or brokered credential from response headers and error bodies, but not from successful response bodies. A granted destination that echoes requests hands the credential to the workload. Grant credentials only to the routes that need them.
+- **Egress response scrubbing leaks timing.** The scrubber holds back a chunk tail that could begin the secret until the next chunk arrives, so release timing depends on how much of the tail matches. Exploiting this needs a cooperating destination and a quiet network; the secret's content never leaks.
+- **Broker signing keys sign what they are given.** A signer signs the bytes a component sends, framed by its signing context. Give every signer a context, and dedicate its key material to one binding.
 
 ## Operator responsibilities
 

@@ -633,6 +633,8 @@ fn access_changes_in_the_query_are_refused_unless_granted() {
         "requestPayment",
         "metadataConfiguration",
         "metadataTable",
+        "delete",
+        "restore",
         "uploads;acl",
     ] {
         let uri = format!("{URI}?{query}");

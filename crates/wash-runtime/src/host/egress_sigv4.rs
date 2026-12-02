@@ -63,7 +63,7 @@ pub const ACCESS_CHANGE_HEADERS: &[&str] = &[
 
 /// Query subresources that read or change a bucket's or object's access,
 /// protection or configuration rather than its data, or move data from
-/// another key. Refused on the same terms.
+/// another key, or act on keys named in the body. Refused on the same terms.
 pub const ACCESS_SUBRESOURCES: &[&str] = &[
     "renameObject",
     "abac",
@@ -92,6 +92,10 @@ pub const ACCESS_SUBRESOURCES: &[&str] = &[
     "metadataTable",
     "intelligent-tiering",
     "accelerate",
+    // DeleteObjects names its keys in the XML body, past any route prefix.
+    "delete",
+    // A SELECT restore writes its output to a location named in the body.
+    "restore",
 ];
 
 fn is_access_change_header(name: &str) -> bool {
@@ -102,9 +106,9 @@ fn is_access_change_header(name: &str) -> bool {
 
 /// Whether `request` asks S3 to change access, by header or by query.
 fn changes_access<B>(request: &hyper::Request<B>) -> bool {
+    // Split on `;` as well as `&`, as the method-override check does, since
+    // some S3-compatible servers accept either separator.
     let by_query = request.uri().query().is_some_and(|query| {
-        // Split on ';' too, as some S3-compatible servers do, and as the
-        // method-override check does.
         query.split(['&', ';']).any(|piece| {
             url::form_urlencoded::parse(piece.as_bytes()).any(|(name, _)| {
                 let name = name.to_ascii_lowercase();
