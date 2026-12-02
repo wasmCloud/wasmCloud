@@ -146,7 +146,7 @@ func TestLoadLocalSigningConfiguration(t *testing.T) {
 }
 
 func TestMintMatchesHostInteroperabilityVector(t *testing.T) {
-	encoded, err := os.ReadFile("../../../proto/testdata/workload-lease.json")
+	encoded, err := os.ReadFile("testdata/lease.json")
 	if err != nil {
 		t.Fatal(err)
 	}

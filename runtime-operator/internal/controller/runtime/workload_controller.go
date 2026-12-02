@@ -1406,7 +1406,7 @@ func (r *WorkloadReconciler) stopOnHost(ctx context.Context, workload *runtimev1
 func (r *WorkloadReconciler) newReconciler() *condition.ConditionedReconciler[*runtimev1alpha1.Workload] {
 	reconciler := condition.NewConditionedReconciler(r.Client, r.Scheme(), &runtimev1alpha1.Workload{}, workloadReconcileInterval)
 	readyInterval := r.ReadyRequeueInterval
-	if r.IdentityLeases != nil && (readyInterval == 0 || readyInterval > workloadidentity.RenewInterval) {
+	if r.IdentityLeases != nil && readyInterval > workloadidentity.RenewInterval {
 		readyInterval = workloadidentity.RenewInterval
 	}
 	reconciler.ReadyRequeueInterval(readyInterval)

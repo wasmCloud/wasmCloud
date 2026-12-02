@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
 	runtimev2 "go.wasmcloud.dev/runtime-operator/v2/pkg/rpc/wasmcloud/runtime/v2"
@@ -153,5 +154,51 @@ func TestIdentitySequenceReservationAllowsPlacementStatusToCommit(t *testing.T) 
 	if persisted.Status.WorkloadID != "w1" || persisted.Annotations[identityLeaseSequence] != "1" {
 		t.Fatalf("signed start could not commit placement status: id=%q seq=%q", persisted.Status.WorkloadID,
 			persisted.Annotations[identityLeaseSequence])
+	}
+}
+
+func TestIdentitySigningDoesNotLengthenHealthyPolling(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		interval time.Duration
+		want     time.Duration
+	}{
+		{name: "controller interval", want: workloadReconcileInterval},
+		{name: "short", interval: 10 * time.Second, want: 10 * time.Second},
+		{name: "long", interval: 10 * time.Minute, want: workloadidentity.RenewInterval},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			workload := identityWorkload(&corev1.LocalObjectReference{Name: testIdentityRef})
+			workload.UID = types.UID("w1")
+			workload.Finalizers = []string{workloadFinalizerName}
+			workload.InitializeConditionedStatus()
+			workload.Status.WorkloadID = "w1"
+			workload.Annotations = map[string]string{
+				identityLeaseSequence:   "1",
+				identityLeaseRenewAfter: strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10),
+			}
+			host := &runtimev1alpha1.Host{
+				ObjectMeta: metav1.ObjectMeta{Name: testHeartbeatHostID, Namespace: testNamespace},
+				HostID:     testHeartbeatHostID,
+				Status:     runtimev1alpha1.HostStatus{WorkloadIdentity: true},
+			}
+			kube := newWorkloadClient(t, workload, host)
+			bus := &mockBus{reply: &wasmbus.Message{Data: []byte(`{"workloadStatus":{"workloadId":"w1","workloadState":"WORKLOAD_STATE_RUNNING"}}`)}}
+			r := &WorkloadReconciler{Client: kube, APIReader: kube, Bus: bus, IdentityLeases: identitySigner(t),
+				OperatorNamespace: testNamespace, AllowSharedHosts: true, ReadyRequeueInterval: test.interval}
+			key := client.ObjectKeyFromObject(workload)
+			reconciler := r.newReconciler()
+			// The first pass records ready conditions. The second is healthy polling.
+			if _, err := reconciler.Reconcile(t.Context(), reconcile.Request{NamespacedName: key}); err != nil {
+				t.Fatal(err)
+			}
+			result, err := reconciler.Reconcile(t.Context(), reconcile.Request{NamespacedName: key})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.RequeueAfter != test.want {
+				t.Fatalf("healthy poll interval = %v, want %v", result.RequeueAfter, test.want)
+			}
+		})
 	}
 }
