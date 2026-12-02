@@ -343,7 +343,7 @@ func (r *WorkloadReconciler) startSpec(ctx context.Context, workload *runtimev1a
 		return nil, err
 	}
 	if !supportsIdentity(host, &workload.Spec, r.IdentityLeases != nil) {
-		return nil, condition.ErrStatusUnknown(fmt.Errorf("host %s does not report the required workload identity capabilities, so it is not sent a workload with an identityRef", workload.Status.HostID))
+		return nil, r.incompatibleIdentityHost(ctx, workload)
 	}
 	var names ownerAnnotations
 	spec.Owner, names, err = r.placementOwnerForHost(ctx, workload, host)
@@ -361,6 +361,33 @@ func (r *WorkloadReconciler) startSpec(ctx context.Context, workload *runtimev1a
 		}
 	}
 	return spec, nil
+}
+
+// An automatic assignment may already have dispatched a start whose reply was lost.
+func (r *WorkloadReconciler) incompatibleIdentityHost(ctx context.Context, workload *runtimev1alpha1.Workload) error {
+	hostID := workload.Status.HostID
+	if workload.Spec.HostID != "" {
+		return condition.ErrStatusUnknown(fmt.Errorf("pinned host %s does not report the required workload identity capabilities", hostID))
+	}
+	if workload.UID == "" {
+		return errors.New("cannot clear an identity placement without its workload UID")
+	}
+	stopCtx, cancel := context.WithTimeout(ctx, workloadEvictionStopTimeout)
+	defer cancel()
+	resp, err := NewWashHostClient(r.Bus, hostID).Stop(stopCtx, &runtimev2.WorkloadStopRequest{WorkloadId: string(workload.UID)})
+	if err != nil {
+		return err
+	}
+	if resp.GetWorkloadStatus().GetWorkloadState() != runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND {
+		return condition.ErrStatusUnknown(fmt.Errorf("waiting for workload to finish stopping on incompatible host %s", hostID))
+	}
+	workload.Status.HostID = ""
+	workload.Status.Environment = ""
+	r.startWaits.Delete(workload.UID)
+	condition.RequireOptimisticLock(ctx)
+	condition.ForceStatusUpdate(ctx)
+	condition.ForceRequeue(ctx)
+	return condition.ErrStatusUnknown(fmt.Errorf("selecting a host with workload identity capabilities after clearing host %s", hostID))
 }
 
 // supportsIdentity is whether host enforces spec's identityRef, if it has one.
