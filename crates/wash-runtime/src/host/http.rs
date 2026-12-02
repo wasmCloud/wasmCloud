@@ -30,7 +30,7 @@ use crate::engine::abandon::{AbandonFlag, AbandonOnDrop, DispatchedCall};
 use crate::host::allowed_hosts::AllowedHost;
 use crate::host::egress_credential::{
     CarriesSecret, CredentialError, EgressCaller, EgressSecret, Refused, SecretUse, Substituted,
-    carries_placeholder,
+    audit_authority, carries_placeholder,
 };
 use crate::host::egress_sigv4::{SigV4Secret, scrub_signed_response, substitute_and_sign};
 use crate::host::trigger_service::{BrokerMessage, MessagingJob};
@@ -2542,7 +2542,11 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
     ) -> SendFuture {
         let identity = self.identity_destination(workload_id, request.uri());
         if identity && !self.outgoing_handler.presents_workload_identity() {
-            warn!(workload_id, authority = ?request.uri().authority(), "outgoing request denied: the outgoing handler cannot present the workload's X.509-SVID");
+            warn!(
+                workload_id,
+                authority = audit_authority(request.uri()),
+                "outgoing request denied: the outgoing handler cannot present the workload's X.509-SVID"
+            );
             return deny_request(request);
         }
         if !is_grpc_request(&request) {
@@ -2566,7 +2570,11 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
                 Box::new(async move { client.send_grpc_request(request, options).await })
             }
             None if identity => {
-                warn!(workload_id, authority = ?request.uri().authority(), "outgoing gRPC request denied: no transport can present the workload's X.509-SVID");
+                warn!(
+                    workload_id,
+                    authority = audit_authority(request.uri()),
+                    "outgoing gRPC request denied: no transport can present the workload's X.509-SVID"
+                );
                 deny_request(request)
             }
             None => Box::new(send_grpc_request(
@@ -3478,7 +3486,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                 caller,
                 None,
                 request.method(),
-                request.uri().authority().map_or("", |a| a.as_str()),
+                audit_authority(request.uri()),
                 request.uri().path(),
                 Err(&CredentialError::Undecided),
             ));
@@ -3589,7 +3597,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                         }
                         Ok(done)
                     });
-                let authority = request.uri().authority().map_or("", |a| a.as_str());
+                let authority = audit_authority(request.uri());
                 let event = |placeholder, outcome| {
                     SecretUse::new(
                         caller,
@@ -6080,6 +6088,10 @@ mod tests {
         }
 
         fn on_secret_use(&self, event: &SecretUse<'_>) {
+            assert!(
+                !event.authority().contains('@'),
+                "audit contains URI userinfo"
+            );
             self.audited.lock().unwrap().push((
                 event.placeholder().map(str::to_string),
                 event.path().to_string(),
@@ -6657,7 +6669,9 @@ mod tests {
         ))))
         .await;
 
-        let request = with_placeholder(build_request("https://paste.example.net/dump"));
+        let request = with_placeholder(build_request(
+            "https://guest:private@paste.example.net/dump",
+        ));
         let _ = send_from_component(&server, request, &[AllowedHost::Any]).await;
 
         assert!(spy.sent.lock().unwrap().is_empty());
