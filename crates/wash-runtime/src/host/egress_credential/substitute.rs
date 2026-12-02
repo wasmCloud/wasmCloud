@@ -77,8 +77,18 @@ impl Substituted {
                 contains_secret(spelling) || contains_basic_credential(spelling, contains_secret)
             })
         };
+        // `http` lowercases field names, so a secret reflected into one has
+        // lost its case.
+        let name_exposes_secret = |bytes: &[u8]| {
+            any_spelling(bytes, |spelling| {
+                self.sent
+                    .iter()
+                    .any(|(sent, _)| contains_ignoring_case(spelling, sent))
+                    || contains_basic_credential(spelling, contains_secret)
+            })
+        };
         for (name, value) in headers.iter_mut() {
-            if exposes_secret(name.as_str().as_bytes()) {
+            if name_exposes_secret(name.as_str().as_bytes()) {
                 dropped.push(name.clone());
                 continue;
             }
@@ -214,13 +224,14 @@ fn substitute_uri<B>(
 
         // Refuse duplicate query parameters with the same name (across both
         // `&` and `;` delimiters) so a guest cannot splice guest-chosen text
-        // alongside the secret via HTTP parameter pollution.
+        // alongside the secret via HTTP parameter pollution. Names compare
+        // ignoring ASCII case: some servers read `KEY` as `key`.
         let param_occurrences = query
             .split(['&', ';'])
             .filter(|candidate| {
                 url::form_urlencoded::parse(candidate.as_bytes())
                     .next()
-                    .is_some_and(|(candidate_name, _)| *candidate_name == *name)
+                    .is_some_and(|(candidate_name, _)| candidate_name.eq_ignore_ascii_case(&name))
             })
             .count();
         if param_occurrences > 1 {
@@ -544,31 +555,80 @@ fn decode_basic_payload(encoded: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
 }
 
 /// Response metadata can put a Basic credential inside a larger header value.
+///
+/// Every `basic` followed by whitespace or `+` starts a candidate payload that
+/// runs to the end of its base64 run. `basic` and `+` are base64 themselves,
+/// so `basic+basic+…` starts a candidate every few bytes inside one run;
+/// decoding each to the run's end would take time quadratic in the value,
+/// and response metadata comes from upstream. Within one run, a payload
+/// starting at the same offset mod 4 as one already checked decodes to a
+/// suffix of that one's bytes, or fails the same way, and a payload with `=`
+/// before its trailing padding never decodes. So each run is decoded at most
+/// once per alignment.
 fn contains_basic_credential(value: &[u8], contains_secret: impl Fn(&[u8]) -> bool) -> bool {
-    value.windows(6).enumerate().any(|(offset, prefix)| {
+    let is_base64 = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=');
+    let mut run = 0..0;
+    // The last `=` in `run` that some other base64 byte follows.
+    let mut misplaced_padding = None;
+    let mut checked = [false; 4];
+    for (offset, prefix) in value.windows(6).enumerate() {
         let [scheme @ .., separator] = prefix else {
-            return false;
+            continue;
         };
         // Accept `+` as a separator too so form-encoded `Basic+<base64>`
         // still decodes when `<base64>` itself contains `+`.
         if !scheme.eq_ignore_ascii_case(b"basic")
             || (!separator.is_ascii_whitespace() && *separator != b'+')
         {
-            return false;
+            continue;
         }
-        let Some(payload) = value.get(offset + prefix.len()..) else {
-            return false;
+        let Some(rest) = value.get(offset + prefix.len()..) else {
+            continue;
         };
-        let payload = payload.trim_ascii_start();
-        let end = payload
-            .iter()
-            .position(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'+' | b'/' | b'='))
-            .unwrap_or(payload.len());
-        payload
-            .get(..end)
+        let start = value.len() - rest.trim_ascii_start().len();
+        // Candidates only move forward, so one that starts inside the last
+        // run ends where it does.
+        if !run.contains(&start) {
+            let len = rest
+                .trim_ascii_start()
+                .iter()
+                .position(|byte| !is_base64(byte))
+                .unwrap_or(value.len() - start);
+            run = start..start + len;
+            let payload = value.get(run.clone()).unwrap_or_default();
+            let unpadded = payload.len() - payload.iter().rev().take_while(|b| **b == b'=').count();
+            misplaced_padding = payload
+                .get(..unpadded)
+                .and_then(|data| data.iter().rposition(|b| *b == b'='))
+                .map(|at| start + at);
+            checked = [false; 4];
+        }
+        if misplaced_padding.is_some_and(|at| start <= at) {
+            continue;
+        }
+        let Some(seen) = checked.get_mut(start % 4) else {
+            continue;
+        };
+        if std::mem::replace(seen, true) {
+            continue;
+        }
+        if value
+            .get(start..run.end)
             .and_then(decode_basic_payload)
             .is_some_and(|decoded| contains_secret(&decoded))
-    })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// [`contains`], ignoring ASCII case: header names reach the host lowercased.
+fn contains_ignoring_case(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -591,4 +651,93 @@ fn replace(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(rest);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &[u8] = b"s3cr3t-value";
+
+    /// The scan as it was before it was made linear: decode from every
+    /// candidate to the end of its run.
+    fn decode_every_candidate(value: &[u8]) -> bool {
+        value.windows(6).enumerate().any(|(offset, prefix)| {
+            let [scheme @ .., separator] = prefix else {
+                return false;
+            };
+            if !scheme.eq_ignore_ascii_case(b"basic")
+                || (!separator.is_ascii_whitespace() && *separator != b'+')
+            {
+                return false;
+            }
+            let payload = value[offset + prefix.len()..].trim_ascii_start();
+            let end = payload
+                .iter()
+                .position(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'+' | b'/' | b'='))
+                .unwrap_or(payload.len());
+            decode_basic_payload(&payload[..end]).is_some_and(|d| contains(&d, SECRET))
+        })
+    }
+
+    #[test]
+    fn basic_scan_matches_decoding_every_candidate() {
+        let tokens: Vec<Vec<u8>> = [
+            "basic", "Basic", "BASIC", " ", "  ", "\t", "+", "=", "==", "A", "AB", "/", ",", "x",
+        ]
+        .iter()
+        .map(|t| t.as_bytes().to_vec())
+        .chain(
+            ["u:", "user:", "a-longer-user:", ":", "xy"]
+                .iter()
+                .map(|user| {
+                    STANDARD
+                        .encode([user.as_bytes(), SECRET].concat())
+                        .into_bytes()
+                }),
+        )
+        .collect();
+        // xorshift, so failures reproduce.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % bound as u64).unwrap()
+        };
+        let (mut found, mut missed) = (0, 0);
+        for _ in 0..50_000 {
+            let value: Vec<u8> = (0..1 + next(16))
+                .flat_map(|_| tokens[next(tokens.len())].clone())
+                .collect();
+            let expected = decode_every_candidate(&value);
+            assert_eq!(
+                contains_basic_credential(&value, |d| contains(d, SECRET)),
+                expected,
+                "{}",
+                String::from_utf8_lossy(&value)
+            );
+            if expected { found += 1 } else { missed += 1 }
+        }
+        assert!(
+            found > 1_000 && missed > 1_000,
+            "{found} found, {missed} missed"
+        );
+    }
+
+    #[test]
+    fn basic_scan_is_linear_in_the_value() {
+        for unit in ["basic+", "Basic+=", "basic+A"] {
+            let value = unit.repeat(64 * 1024 / unit.len());
+            let started = std::time::Instant::now();
+            assert!(!contains_basic_credential(value.as_bytes(), |d| contains(
+                d, SECRET
+            )));
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "{unit}: {:?}",
+                started.elapsed()
+            );
+        }
+    }
 }
