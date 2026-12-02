@@ -97,6 +97,7 @@ Verification is synchronous and must not perform network I/O.
 Generated Rust `WorkloadIdentity` and `WorkloadIdentityRenewRequest` struct literals must initialize `signed_lease` (or use `..Default::default()`).
 The operator sends `WorkloadIdentity.signed_lease` on starts and `WorkloadIdentityRenewRequest.signed_lease` on renewals.
 Native embedders use `SchedulingLease::new(...).with_signed_lease(jws_bytes)` and the signed integral Unix expiry.
+The operator and host limit the complete compact JWS to 65,536 bytes.
 The compact JWS has protected header `{"alg":"EdDSA","typ":"wasmcloud-lease+jwt","kid":"<configured key ID>"}`.
 Claims are `host_id`, `workload_id`, `namespace`, `identity_ref`, `owner`, `approved_digests`, `iat`, `exp`, and positive `seq`.
 The owner is an object with `kind`, `name`, and `uid`; it must match the actual start's owner.

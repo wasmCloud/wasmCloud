@@ -25,6 +25,9 @@ const LeaseTTL = 10 * time.Minute
 // RenewInterval bounds healthy workload polling when lease signing is enabled.
 const RenewInterval = 2 * time.Minute
 
+// maxSignedLeaseBytes is the compact JWS limit enforced by the runtime verifier.
+const maxSignedLeaseBytes = 64 * 1024
+
 // Policy is an operator-controlled identity grant, resolved within its namespace.
 // Approved digests identify uncompressed Wasm bytes, never OCI manifests.
 type Policy struct {
@@ -35,9 +38,9 @@ type Policy struct {
 // Signer holds a local Ed25519 key and fixed identity policy. Sequence numbers
 // must be durably reserved by the caller before a minted lease is published.
 type Signer struct {
-	keyID    string
-	key      ed25519.PrivateKey
-	policies map[string]*runtimev2.WorkloadIdentity
+	encodedHeader string
+	key           ed25519.PrivateKey
+	policies      map[string]*runtimev2.WorkloadIdentity
 }
 
 // NewSigner copies key and policy so callers cannot change grants after setup.
@@ -45,8 +48,16 @@ func NewSigner(keyID string, key ed25519.PrivateKey, policies []Policy) (*Signer
 	if keyID == "" || len(key) != ed25519.PrivateKeySize {
 		return nil, errors.New("lease signing requires a key ID and an Ed25519 private key")
 	}
+	header, err := json.Marshal(struct {
+		Algorithm string `json:"alg"`
+		Type      string `json:"typ"`
+		KeyID     string `json:"kid"`
+	}{"EdDSA", "wasmcloud-lease+jwt", keyID})
+	if err != nil {
+		return nil, err
+	}
 	signer := &Signer{
-		keyID: keyID, key: append(ed25519.PrivateKey(nil), key...),
+		encodedHeader: base64.RawURLEncoding.EncodeToString(header), key: append(ed25519.PrivateKey(nil), key...),
 		policies: make(map[string]*runtimev2.WorkloadIdentity),
 	}
 	for _, policy := range policies {
@@ -70,6 +81,11 @@ func NewSigner(keyID string, key ed25519.PrivateKey, policies []Policy) (*Signer
 		key := policy.Namespace + "/" + policy.Identity.IdentityRef
 		if _, exists := signer.policies[key]; exists {
 			return nil, fmt.Errorf("duplicate identity policy %s", key)
+		}
+		// Reject policies that cannot fit even before placement IDs are filled in.
+		if _, err := signer.signingInput(claims{Namespace: policy.Namespace,
+			IdentityRef: policy.Identity.IdentityRef, ApprovedDigests: policy.Identity.ApprovedDigests}); err != nil {
+			return nil, fmt.Errorf("identity policy %s: %w", key, err)
 		}
 		signer.policies[key] = proto.Clone(policy.Identity).(*runtimev2.WorkloadIdentity)
 	}
@@ -150,25 +166,29 @@ func (s *Signer) Mint(
 	if policy == nil {
 		return nil, fmt.Errorf("no identity policy for %s/%s", namespace, identityRef)
 	}
-	header, err := json.Marshal(struct {
-		Algorithm string `json:"alg"`
-		Type      string `json:"typ"`
-		KeyID     string `json:"kid"`
-	}{"EdDSA", "wasmcloud-lease+jwt", s.keyID})
-	if err != nil {
-		return nil, err
-	}
 	expires := now.Truncate(time.Second).Add(LeaseTTL).Unix()
-	payload, err := json.Marshal(claims{owner, hostID, workloadID, namespace, identityRef,
+	encoded, err := s.signingInput(claims{owner, hostID, workloadID, namespace, identityRef,
 		policy.ApprovedDigests, now.Unix(), expires, sequence})
 	if err != nil {
 		return nil, err
 	}
-	encoded := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload)
 	token := []byte(encoded + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(s.key, []byte(encoded))))
 	identity := proto.Clone(policy).(*runtimev2.WorkloadIdentity)
 	identity.SignedLease = token
 	identity.SchedulingLease = append([]byte(nil), token...)
 	identity.SchedulingLeaseExpiresAt = expires
 	return identity, nil
+}
+
+func (s *Signer) signingInput(c claims) (string, error) {
+	payload, err := json.Marshal(c)
+	if err != nil {
+		return "", err
+	}
+	enc := base64.RawURLEncoding
+	size := len(s.encodedHeader) + 2 + enc.EncodedLen(len(payload)) + enc.EncodedLen(ed25519.SignatureSize)
+	if size > maxSignedLeaseBytes {
+		return "", fmt.Errorf("signed lease needs %d bytes, exceeding the %d-byte host limit", size, maxSignedLeaseBytes)
+	}
+	return s.encodedHeader + "." + enc.EncodeToString(payload), nil
 }
