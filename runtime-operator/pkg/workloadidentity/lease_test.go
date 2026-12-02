@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,6 +37,23 @@ func testSigner(t *testing.T) (*Signer, ed25519.PublicKey) {
 	public := key.Public().(ed25519.PublicKey)
 	clear(key)
 	return signer, public
+}
+
+func TestSignedLeaseSizeLimit(t *testing.T) {
+	signer, _ := testSigner(t)
+	digests := make([]string, 700)
+	for i := range digests {
+		digests[i] = fmt.Sprintf("sha256:%064x", i)
+	}
+	_, err := NewSigner("operator", signer.key, []Policy{{Namespace: testNamespace,
+		Identity: &runtimev2.WorkloadIdentity{IdentityRef: testIdentity, ApprovedDigests: digests}}})
+	if err == nil || !strings.Contains(err.Error(), "65536-byte host limit") {
+		t.Fatalf("oversized policy: %v", err)
+	}
+	longHost := strings.Repeat("h", maxSignedLeaseBytes)
+	if _, err := signer.Mint(longHost, "w", testNamespace, testIdentity, nil, 1, time.Now()); err == nil {
+		t.Fatal("oversized placement received a lease")
+	}
 }
 
 func TestMintSignsAllPlacementClaims(t *testing.T) {
