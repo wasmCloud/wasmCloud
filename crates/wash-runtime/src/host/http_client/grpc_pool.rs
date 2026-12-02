@@ -19,7 +19,8 @@ pub(super) enum GrpcPool {
 }
 
 pub(super) struct ActivePools {
-    builder: Builder,
+    // Boxed: a `Builder` is large, and `GrpcPool` holds this inline.
+    builder: Box<Builder>,
     connector: BoundedConnector,
     origins: Mutex<HashMap<(Scheme, Authority), Weak<PoolClient>>>,
 }
@@ -30,7 +31,7 @@ impl ActivePools {
     /// share it.
     pub(super) fn new(builder: Builder, connector: BoundedConnector) -> Self {
         Self {
-            builder,
+            builder: Box::new(builder),
             connector,
             origins: Mutex::default(),
         }
