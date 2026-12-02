@@ -354,8 +354,8 @@ type WorkloadIdentity struct {
 	// Exact host names the host's HTTPS ingress presents the X.509-SVID for,
 	// picked by SNI. Requests on such a connection must route to this workload.
 	IngressHosts []string `protobuf:"bytes,7,rep,name=ingress_hosts,json=ingressHosts,proto3" json:"ingress_hosts,omitempty"`
-	// Compact Ed25519 JWS authenticating the host, workload, namespace, identity,
-	// approved digests, iat, exp and monotonically increasing seq.
+	// Compact Ed25519 JWS authenticating the host, workload, namespace,
+	// identity and owner, approved digests, iat, exp and increasing seq.
 	// Required by hosts with a lease verifier unless legacy leases are enabled.
 	SignedLease   []byte `protobuf:"bytes,8,opt,name=signed_lease,json=signedLease,proto3" json:"signed_lease,omitempty"`
 	unknownFields protoimpl.UnknownFields

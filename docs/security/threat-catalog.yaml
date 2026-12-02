@@ -422,10 +422,15 @@ threats:
       identity, extends its presentation lifetime, or replaces its issuer
       token with one that prevents real renewal. Embedders can configure
       WorkloadCredentials with a LeaseVerifier: starts and renewals then
-      authenticate the host, workload, namespace, identity and approved
-      digests, bounded issue and expiry times, and increasing sequences
+      authenticate the host, workload, namespace, identity, owner kind/name/UID,
+      approved digests, bounded issue and expiry times, and increasing sequences
       before storing anything. Refused renewals preserve presentation and
-      cannot consume a sequence or lock out the next valid renewal. OAuth
+      cannot consume a sequence or lock out the next valid renewal. Released
+      workload IDs retain their highest accepted sequence for one hour plus
+      60 seconds to refuse replayed starts. The lease covers identity only:
+      starts without identityRef receive no lease. Config, secret grants,
+      allowedHosts, volumes and identity presentation policy stay unsigned
+      control-plane grants. OAuth
       and STS credentials derived from the JWT-SVID stop serving at the
       shared lease deadline. Unsigned leases require an explicit migration
       setting with a verifier and retain trust in the control plane.

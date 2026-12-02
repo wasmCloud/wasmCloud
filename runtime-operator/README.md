@@ -35,10 +35,14 @@ Missing policy refuses placement; the operator never takes approved digests from
 Kubernetes RBAC and admission policy must restrict who can grant an identity through workload specs.
 Embedded operators can instead set `EmbeddedOperatorConfig.IdentityLeases` with `workloadidentity.NewSigner`.
 
-The operator signs a ten-minute compact JWS for the selected host and workload UID.
+The operator signs a ten-minute compact JWS for the selected host, workload UID, and verified owner's kind, name and UID.
+Signing requires a host that advertises support for verified workload owners.
+The host checks the signed owner against the start message and keeps that owner fixed during renewal.
 It reserves increasing sequences with optimistic Kubernetes writes before sending starts or renewals,
 and renews running workloads every two minutes, including when healthy polling is configured longer.
 Keep the `runtime.wasmcloud.dev/identity-lease-seq` annotation intact for a workload's lifetime.
+The host retains the highest accepted sequence for one hour plus 60 seconds after release to refuse replayed starts.
+A durable pending marker keeps a refused or interrupted renewal unhealthy during its retry delay; only a successful host acknowledgement clears it.
 A stopped, deleted or unsynced workload receives no further lease renewal.
 Grant policy is fixed at host bind time; changing approved digests or identity requires a new workload start.
 The issuer receives the authenticated JWS as its scheduling token and must support that format.
@@ -47,6 +51,12 @@ Configure matching public keys on the host's `Ed25519LeaseVerifier` before enabl
 Preload old and new public keys during rotation; the operator emits the configured `key_id` in the protected header.
 The shipped `wash` binary does not install workload credentials; this configuration serves embedding hosts that do.
 When signing is disabled, the existing identity-ref forwarding behavior is retained.
+
+The signed lease covers identity assignment only.
+Workloads without `spec.identityRef` receive no lease and retain the existing trust in control-plane NATS publishers.
+Config, secret grants, `allowedHosts`, volumes, JWT audiences, ingress hosts and mTLS destinations stay unsigned, including on identity-bearing starts.
+The lease contains no digest of those fields; it is not proof that the complete start specification is unchanged.
+Continue protecting NATS publishing credentials and enforcing RBAC and admission policy for these grants.
 
 ## NATS authentication
 

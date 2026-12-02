@@ -75,11 +75,18 @@ Every peer is untrusted, in both directions. The host parses HTTP, TLS, NATS and
 Rust embedders that install `WorkloadCredentials` can configure a `LeaseVerifier`.
 With a verifier, the host requires signed leases by default and authenticates each start and renewal before storing its identity grant or lease.
 The built-in verifier checks a compact Ed25519 JWS using locally configured public keys.
-Its claims bind the host ID, workload ID, namespace, `identity_ref`, and approved component digests,
+Its claims bind the host ID, workload ID, namespace, `identity_ref`, the owner's kind/name/UID, and approved component digests,
 with bounded issue and expiry times and a strictly increasing renewal sequence.
 A refused renewal changes neither the issuer token, sequence, lease expiry nor identity presentation.
 Publishing to the host's control subjects alone cannot mint an identity grant, extend its authenticated lease, or poison the issuer token.
 The authenticated JWS itself is presented to the issuer, which still decides whether to issue an SVID.
+Released workload IDs retain their highest accepted sequence for one hour plus 60 seconds after release, so a stopped workload's accepted lease cannot be replayed as a new start.
+
+This lease authenticates identity assignment only, not the complete workload specification.
+Config, secret grants, `allowedHosts`, volumes, JWT audiences, ingress hosts and mTLS destinations remain unsigned control-plane grants.
+Changing those fields does not invalidate the lease; restrict control-plane publishers and constrain workload specifications separately.
+In the operator integration, workloads without an `identityRef` carry no identity lease and their starts retain the existing trust in control-plane NATS publishers.
+Native embedders likewise authenticate only starts that use the identity-grant API; ordinary starts carry no such proof.
 
 Identity presentation and credentials derived through OAuth token exchange or AWS STS stop serving when the last authenticated lease expires, even without a stop or revocation.
 This is local enforcement; it does not revoke tokens already presented to external services.

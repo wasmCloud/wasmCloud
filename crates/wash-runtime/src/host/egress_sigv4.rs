@@ -231,16 +231,24 @@ impl AwsCredentialSource for LeasedAwsCredentials {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         match &held.credentials {
             Some((credentials, until))
-                if !held.source.as_ref().is_some_and(|source| {
-                    source.is_revoked()
-                        || source
-                            .lease_expires_at()
-                            .is_some_and(|expires| expires <= SystemTime::now())
-                }) && Instant::now() < *until
+                if !held
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.is_revoked())
+                    && Instant::now() < *until
                     && credentials
                         .expires_at
                         .is_none_or(|at| at > SystemTime::now()) =>
             {
+                // A lease lapse suspends access without retiring a valid STS
+                // session. A verified renewal can authorize that session again.
+                if held.source.as_ref().is_some_and(|source| {
+                    source
+                        .lease_expires_at()
+                        .is_some_and(|expires| expires <= SystemTime::now())
+                }) {
+                    return Err(CredentialError::Unavailable);
+                }
                 Ok(Arc::clone(credentials))
             }
             _ => {

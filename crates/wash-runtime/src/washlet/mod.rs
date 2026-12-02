@@ -2175,6 +2175,7 @@ async fn workload_start(
             &workload_id,
             reservation,
             &request.workload.namespace,
+            request.workload.owner.as_ref(),
             identity,
         )
     {
@@ -2204,6 +2205,7 @@ fn bind_identity(
     workload_id: &str,
     reservation: crate::host::Reservation,
     namespace: &str,
+    owner: Option<&crate::types::WorkloadOwner>,
     mut identity: types::v2::WorkloadIdentity,
 ) -> Result<(), String> {
     use crate::host::trust_bundle::SpiffePeer;
@@ -2242,7 +2244,7 @@ fn bind_identity(
         jwt_audiences: identity.jwt_audiences,
         ingress_hosts: identity.ingress_hosts,
     };
-    host.bind_reserved_identity(workload_id, reservation, grant)
+    host.bind_reserved_identity(workload_id, reservation, owner, grant)
         .map_err(|e| format!("{e:#}"))
 }
 

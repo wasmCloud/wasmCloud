@@ -65,8 +65,8 @@ message WorkloadIdentity {
   // Exact host names the host's HTTPS ingress presents the X.509-SVID for,
   // picked by SNI. Requests on such a connection must route to this workload.
   repeated string ingress_hosts = 7;
-  // Compact Ed25519 JWS authenticating the host, workload, namespace, identity,
-  // approved digests, iat, exp and monotonically increasing seq.
+  // Compact Ed25519 JWS authenticating the host, workload, namespace,
+  // identity and owner, approved digests, iat, exp and increasing seq.
   // Required by hosts with a lease verifier unless legacy leases are enabled.
   bytes signed_lease = 8;
 }
