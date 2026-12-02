@@ -275,19 +275,30 @@ fn an_x509_svid_must_name_exactly_one_spiffe_id_on_a_non_ca_leaf() {
 }
 
 #[test]
-fn a_partial_svid_eku_is_refused_for_both_roles() {
+fn a_single_role_svid_eku_is_verified_per_role() {
     let ca = authority();
     let bundles = store(vec![bundle("peer.test", vec![x509_jwk(&ca.der)])]);
     let client_only = vec![ca.leaf(&[PEER], &[ExtendedKeyUsagePurpose::ClientAuth])];
+    let server_only = vec![ca.leaf(&[PEER], &[ExtendedKeyUsagePurpose::ServerAuth])];
     let now = UnixTime::now();
     assert!(
         bundles
             .verify_x509_svid(&client_only, SvidUsage::Client, now)
-            .is_err()
+            .is_ok()
     );
     assert!(
         bundles
             .verify_x509_svid(&client_only, SvidUsage::Server, now)
+            .is_err()
+    );
+    assert!(
+        bundles
+            .verify_x509_svid(&server_only, SvidUsage::Server, now)
+            .is_ok()
+    );
+    assert!(
+        bundles
+            .verify_x509_svid(&server_only, SvidUsage::Client, now)
             .is_err()
     );
 }
