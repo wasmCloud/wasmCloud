@@ -491,16 +491,8 @@ func (r *WorkloadDeploymentReconciler) reconcileScale(ctx context.Context, deplo
 	// reconcile, Scale keeps saying what it said, so a replica change does not
 	// flicker it. A ReplicaSet with no conditions yet has never been
 	// reconciled, and falls through to the gate below.
-	if len(currentReplica.Status.Conditions) > 0 {
-		for _, ct := range []condition.ConditionType{
-			runtimev1alpha1.WorkloadReplicaSetConditionScaleUp,
-			runtimev1alpha1.WorkloadReplicaSetConditionScaleDown,
-			condition.TypeReady,
-		} {
-			if currentReplica.Status.GetCondition(ct).ObservedGeneration != currentReplica.Generation {
-				return condition.ErrNoop()
-			}
-		}
+	if !replicaSetCaughtUp(currentReplica) {
+		return condition.ErrNoop()
 	}
 
 	// Gate Scale on the active ReplicaSet actually being available, so
@@ -513,7 +505,9 @@ func (r *WorkloadDeploymentReconciler) reconcileScale(ctx context.Context, deplo
 			replicas.Ready, replicas.Unavailable, replicas.Expected))
 	}
 	// Verified for this spec; an ErrNoop above keeps the generation last verified.
-	condition.StampGeneration(ctx, deployment.Generation)
+	if err := r.stampVerifiedScale(ctx, deployment, currentReplica); err != nil {
+		return err
+	}
 
 	if prevSetName != "" {
 		if prevSetName != curSetName {
@@ -568,6 +562,45 @@ func (r *WorkloadDeploymentReconciler) confirmDeploymentForChildWrite(ctx contex
 		condition.ForceRequeue(ctx)
 		return condition.ErrNoop()
 	}
+	return nil
+}
+
+// replicaSetCaughtUp reports whether every condition of a reconciled set holds
+// for its current spec. A set with no conditions has never been reconciled.
+func replicaSetCaughtUp(rs *runtimev1alpha1.WorkloadReplicaSet) bool {
+	if len(rs.Status.Conditions) == 0 {
+		return true
+	}
+	for _, ct := range []condition.ConditionType{
+		runtimev1alpha1.WorkloadReplicaSetConditionScaleUp,
+		runtimev1alpha1.WorkloadReplicaSetConditionScaleDown,
+		condition.TypeReady,
+	} {
+		if rs.Status.GetCondition(ct).ObservedGeneration != rs.Generation {
+			return false
+		}
+	}
+	return true
+}
+
+// stampVerifiedScale stamps Scale with the deployment's generation. A cached set
+// can show a spec since changed, so a new stamp reads the set past the cache first.
+func (r *WorkloadDeploymentReconciler) stampVerifiedScale(
+	ctx context.Context, deployment *runtimev1alpha1.WorkloadDeployment, cached *runtimev1alpha1.WorkloadReplicaSet,
+) error {
+	scale := deployment.Status.GetCondition(runtimev1alpha1.WorkloadDeploymentConditionScale)
+	if scale.ObservedGeneration != deployment.Generation && r.APIReader != nil {
+		current := &runtimev1alpha1.WorkloadReplicaSet{}
+		err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(cached), current)
+		if client.IgnoreNotFound(err) != nil {
+			return err
+		}
+		if err != nil || current.Generation != cached.Generation {
+			condition.ForceRequeue(ctx)
+			return condition.ErrNoop()
+		}
+	}
+	condition.StampGeneration(ctx, deployment.Generation)
 	return nil
 }
 
