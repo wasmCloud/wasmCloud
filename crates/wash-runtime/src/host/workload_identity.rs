@@ -1486,7 +1486,7 @@ impl X509Trust {
         let Some((leaf, intermediates)) = chain.split_first() else {
             anyhow::bail!("the issued X.509-SVID chain is empty");
         };
-        let id = crate::host::trust_bundle::validated_svid_id(leaf)?;
+        let id = crate::host::trust_bundle::validated_issued_svid_id(leaf)?;
         anyhow::ensure!(
             id.trust_domain() == self.domain,
             "the issued X.509-SVID belongs to another trust domain"

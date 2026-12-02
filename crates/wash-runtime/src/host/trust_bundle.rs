@@ -827,6 +827,27 @@ pub fn svid_id(leaf: &CertificateDer<'_>) -> anyhow::Result<SpiffeId> {
 pub(super) fn validated_svid_id(leaf: &CertificateDer<'_>) -> anyhow::Result<SpiffeId> {
     let (_, cert) = x509_parser::parse_x509_certificate(leaf)
         .map_err(|e| anyhow::anyhow!("invalid X.509-SVID leaf: {e}"))?;
+    validate_leaf_constraints(&cert)?;
+    certificate_spiffe_id(&cert)
+}
+
+pub(super) fn validated_issued_svid_id(leaf: &CertificateDer<'_>) -> anyhow::Result<SpiffeId> {
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf)
+        .map_err(|e| anyhow::anyhow!("invalid X.509-SVID leaf: {e}"))?;
+    validate_leaf_constraints(&cert)?;
+    let extended = cert
+        .extended_key_usage()
+        .map_err(|err| anyhow::anyhow!("invalid X.509-SVID extended key usage: {err}"))?;
+    anyhow::ensure!(
+        extended.is_none_or(|usage| usage.value.client_auth && usage.value.server_auth),
+        "the X.509-SVID must permit both client and server authentication"
+    );
+    certificate_spiffe_id(&cert)
+}
+
+fn validate_leaf_constraints(
+    cert: &x509_parser::certificate::X509Certificate<'_>,
+) -> anyhow::Result<()> {
     let constraints = cert
         .basic_constraints()
         .map_err(|err| anyhow::anyhow!("invalid X.509-SVID basic constraints: {err}"))?;
@@ -844,14 +865,7 @@ pub(super) fn validated_svid_id(leaf: &CertificateDer<'_>) -> anyhow::Result<Spi
             && !usage.value.crl_sign()),
         "the X.509-SVID must allow digital signatures and forbid CA signing"
     );
-    let extended = cert
-        .extended_key_usage()
-        .map_err(|err| anyhow::anyhow!("invalid X.509-SVID extended key usage: {err}"))?;
-    anyhow::ensure!(
-        extended.is_none_or(|usage| usage.value.client_auth && usage.value.server_auth),
-        "the X.509-SVID must permit both client and server authentication"
-    );
-    certificate_spiffe_id(&cert)
+    Ok(())
 }
 
 fn certificate_spiffe_id(
