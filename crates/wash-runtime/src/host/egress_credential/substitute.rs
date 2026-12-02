@@ -132,8 +132,19 @@ impl Substituted {
                     || contains_basic_credential(spelling, &mut candidates, contains_secret)
             })
         };
+        // `http` lowercases field names, so a secret reflected into one has
+        // lost its case.
+        let name_exposes_secret = |bytes: &[u8]| {
+            let mut candidates = 0;
+            any_spelling(bytes, |spelling| {
+                self.sent
+                    .iter()
+                    .any(|(sent, _)| contains_ignoring_case(spelling, sent))
+                    || contains_basic_credential(spelling, &mut candidates, contains_secret)
+            })
+        };
         for (name, value) in headers.iter_mut() {
-            if exposes_secret(name.as_str().as_bytes()) {
+            if name_exposes_secret(name.as_str().as_bytes()) {
                 dropped.push(name.clone());
                 continue;
             }
@@ -271,13 +282,14 @@ fn substitute_uri<B>(
 
         // Refuse duplicate query parameters with the same name (across both
         // `&` and `;` delimiters) so a guest cannot splice guest-chosen text
-        // alongside the secret via HTTP parameter pollution.
+        // alongside the secret via HTTP parameter pollution. Names compare
+        // ignoring ASCII case: some servers read `KEY` as `key`.
         let param_occurrences = query
             .split(['&', ';'])
             .filter(|candidate| {
                 url::form_urlencoded::parse(candidate.as_bytes())
                     .next()
-                    .is_some_and(|(candidate_name, _)| *candidate_name == *name)
+                    .is_some_and(|(candidate_name, _)| candidate_name.eq_ignore_ascii_case(&name))
             })
             .count();
         if param_occurrences > 1 {
@@ -682,6 +694,14 @@ fn contains_basic_credential(
         }
     }
     false
+}
+
+/// [`contains`], ignoring ASCII case: header names reach the host lowercased.
+fn contains_ignoring_case(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool {

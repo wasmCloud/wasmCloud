@@ -429,6 +429,8 @@ fn duplicate_secret_query_parameters_refuse() {
         format!("key={PLACEHOLDER}&key=guest-suffix"),
         format!("%6b%65%79=guest-prefix&key={PLACEHOLDER}"),
         format!("a=1;key=guest-prefix&key={PLACEHOLDER}"),
+        format!("key={PLACEHOLDER}&KEY=guest-suffix"),
+        format!("Key=guest-prefix&key={PLACEHOLDER}"),
     ] {
         let mut req = request(&format!("https://api.example.com/?{query}"), &[]);
         assert_eq!(
@@ -1301,4 +1303,18 @@ fn response_redaction_checks_overlapping_basic_candidates() {
     );
     done.revert(&mut headers);
     assert!(headers.is_empty());
+}
+
+#[test]
+fn a_secret_reflected_into_a_field_name_is_dropped_whatever_its_case() {
+    let mut req = request("https://api.example.com/", &[bearer()]);
+    let done = substitute(&mut req, &[api_secret(Some(b"Fixture-Credential"))]).unwrap();
+    let mut fields = HeaderMap::new();
+    fields.insert(
+        HeaderName::try_from("x-Fixture-Credential").unwrap(),
+        HeaderValue::from_static("metadata"),
+    );
+    fields.insert("x-kept", HeaderValue::from_static("metadata"));
+    done.revert(&mut fields);
+    assert_eq!(fields.keys().collect::<Vec<_>>(), ["x-kept"]);
 }
