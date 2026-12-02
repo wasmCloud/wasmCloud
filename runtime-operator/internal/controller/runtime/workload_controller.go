@@ -1430,7 +1430,7 @@ func (r *WorkloadReconciler) newReconciler() *condition.ConditionedReconciler[*r
 		if r.APIReader != nil {
 			reader = r.APIReader
 		}
-		// A sequence reservation advances metadata during this pass. Rebase
+		// A sequence reservation advances status during this pass. Rebase
 		// only onto that exact write; any concurrent change still requeues.
 		reconciler.RetryStatusConflicts(reader, func(fresh, desired *runtimev1alpha1.Workload) bool {
 			return fresh.ResourceVersion == desired.ResourceVersion
