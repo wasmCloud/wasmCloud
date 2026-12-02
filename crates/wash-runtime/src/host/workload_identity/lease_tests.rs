@@ -270,7 +270,7 @@ async fn derived_oauth_and_aws_credentials_stop_at_the_shared_lease_expiry() -> 
         Some(source.clone()),
     );
     assert!(exchange.current().is_ok());
-    assert!(aws.current().is_ok());
+    let cached_aws = aws.current()?;
     let entry = credentials
         .entry("w1")
         .ok_or_else(|| anyhow::anyhow!("missing entry"))?;
@@ -280,6 +280,20 @@ async fn derived_oauth_and_aws_credentials_stop_at_the_shared_lease_expiry() -> 
         .map_err(|_| anyhow::anyhow!("poisoned lease"))? = SystemTime::UNIX_EPOCH;
     assert!(!source.is_revoked());
     assert!(source.current().is_err());
+    assert!(exchange.current().is_err());
+    assert!(aws.current().is_err());
+
+    credentials.renew_lease(
+        "w1",
+        None,
+        SchedulingLease::new(
+            b"renewed".to_vec(),
+            SystemTime::now() + Duration::from_secs(900),
+        ),
+    )?;
+    assert!(exchange.current().is_ok());
+    assert!(Arc::ptr_eq(&cached_aws, &aws.current()?));
+    credentials.revoke("w1");
     assert!(exchange.current().is_err());
     assert!(aws.current().is_err());
     Ok(())
@@ -324,7 +338,7 @@ async fn signed_binding_uses_the_actual_host_id() -> anyhow::Result<()> {
         .await
         .map_err(anyhow::Error::msg)?;
     assert!(
-        host.bind_reserved_identity("w1", reservation, signed_grant(&claims(1, 600)?)?)
+        host.bind_reserved_identity("w1", reservation, None, signed_grant(&claims(1, 600)?)?)
             .is_err()
     );
     assert!(!credentials.is_bound("w1"));
@@ -362,7 +376,9 @@ async fn native_signed_start_checks_namespace_and_admits_approved_bytes() -> any
 
     let bytes = wat::parse_str("(component)")?;
     let digest = sha256_digest(&bytes);
+    let owner = crate::types::WorkloadOwner::new("Workload", "payments", "w1")?;
     let mut signed = claims(1, 600)?;
+    signed["owner"] = json!({"kind":"Workload", "name":"payments", "uid":"w1"});
     signed["approved_digests"] = json!([digest]);
     let mut grant = signed_grant(&signed)?;
     grant.approved_digests = vec![digest.clone()];
@@ -370,7 +386,7 @@ async fn native_signed_start_checks_namespace_and_admits_approved_bytes() -> any
         workload_id: "w1".into(),
         workload: Workload {
             namespace: namespace.into(),
-            owner: None,
+            owner: Some(owner.clone()),
             name: "payments".into(),
             annotations: HashMap::new(),
             service: None,
@@ -461,5 +477,91 @@ async fn retained_tls_signers_follow_authenticated_lease_expiry_and_revocation()
     credentials.revoke("w1");
     assert!(ingress_signer.sign(b"after revocation").is_err());
     assert!(egress_signer.sign(b"after revocation").is_err());
+    Ok(())
+}
+
+#[test]
+fn signed_owner_is_checked_on_bind_and_renew() -> anyhow::Result<()> {
+    let owner = crate::types::WorkloadOwner::new("WorkloadDeployment", "payments", "owner-1")?;
+    let owner_claim = json!({"kind":"WorkloadDeployment", "name":"payments", "uid":"owner-1"});
+    let mut valid = claims(1, 600)?;
+    valid["owner"] = owner_claim.clone();
+    for field in ["kind", "name", "uid"] {
+        let credentials = signed_store()?;
+        let mut bad = valid.clone();
+        bad["owner"][field] = json!("other");
+        assert!(
+            credentials
+                .bind_for_host("host-1", "w1", Some(&owner), signed_grant(&bad)?)
+                .is_err()
+        );
+        assert!(!credentials.is_bound("w1"));
+    }
+    let credentials = signed_store()?;
+    assert!(
+        credentials
+            .bind_for_host("host-1", "w1", None, signed_grant(&valid)?)
+            .is_err()
+    );
+    assert!(
+        credentials
+            .bind_for_host(
+                "host-1",
+                "w1",
+                Some(&owner),
+                signed_grant(&claims(1, 600)?)?
+            )
+            .is_err()
+    );
+    credentials.bind_for_host("host-1", "w1", Some(&owner), signed_grant(&valid)?)?;
+    let entry = credentials
+        .entry("w1")
+        .ok_or_else(|| anyhow::anyhow!("missing entry"))?;
+    let before = entry.lease_expires_at();
+    let mut renewal = claims(2, 900)?;
+    renewal["owner"] = owner_claim;
+    let mut bad = renewal.clone();
+    bad["owner"]["uid"] = json!("replaced-owner");
+    assert!(
+        credentials
+            .renew_lease("w1", Some("payments"), sign_claims(&bad)?)
+            .is_err()
+    );
+    assert_eq!(entry.lease_expires_at(), before);
+    credentials.renew_lease("w1", Some("payments"), sign_claims(&renewal)?)?;
+    Ok(())
+}
+
+#[test]
+fn released_workload_sequences_survive_every_release_path() -> anyhow::Result<()> {
+    for release in 0..3 {
+        let credentials = signed_store()?.with_legacy_leases(true)?;
+        credentials.bind("w1", signed_grant(&claims(1, 600)?)?)?;
+        credentials.renew_lease("w1", Some("payments"), sign_claims(&claims(5, 900)?)?)?;
+        match release {
+            0 => credentials.release("w1"),
+            1 => credentials.release_unadmitted("w1"),
+            _ => credentials.release_all(),
+        }
+        assert!(!credentials.is_bound("w1"));
+        assert_eq!(
+            credentials.inner.released_sequences.policy().max_capacity(),
+            None
+        );
+        assert_eq!(
+            credentials.inner.released_sequences.policy().time_to_live(),
+            Some(MAX_LEASE_TTL + LEASE_CLOCK_SKEW)
+        );
+        for sequence in [1, 4, 5] {
+            assert!(
+                credentials
+                    .bind("w1", signed_grant(&claims(sequence, 1000)?)?)
+                    .is_err()
+            );
+            assert!(!credentials.is_bound("w1"));
+        }
+        assert!(credentials.bind("w1", grant(vec![], &[])).is_err());
+        credentials.bind("w1", signed_grant(&claims(6, 1000)?)?)?;
+    }
     Ok(())
 }

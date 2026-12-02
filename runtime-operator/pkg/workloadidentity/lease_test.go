@@ -40,7 +40,8 @@ func testSigner(t *testing.T) (*Signer, ed25519.PublicKey) {
 func TestMintSignsAllPlacementClaims(t *testing.T) {
 	signer, public := testSigner(t)
 	now := time.Unix(1700000000, 1234)
-	identity, err := signer.Mint("host-1", "w1", testNamespace, testIdentity, 42, now)
+	owner := &runtimev2.WorkloadOwner{Kind: "Workload", Name: testIdentity, Uid: "w1"}
+	identity, err := signer.Mint("host-1", "w1", testNamespace, testIdentity, owner, 42, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,6 +64,9 @@ func TestMintSignsAllPlacementClaims(t *testing.T) {
 	if err := json.Unmarshal(payload, &got); err != nil {
 		t.Fatal(err)
 	}
+	if got.Owner == nil || got.Owner.Kind != owner.Kind || got.Owner.Name != owner.Name || got.Owner.Uid != owner.Uid {
+		t.Fatal("lease does not bind the start owner")
+	}
 	if got.HostID != "host-1" || got.WorkloadID != "w1" ||
 		got.Namespace != testNamespace || got.IdentityRef != testIdentity ||
 		got.Sequence != 42 || got.IssuedAt != now.Unix() || got.ExpiresAt != now.Add(LeaseTTL).Unix() ||
@@ -80,7 +84,7 @@ func TestMintSignsAllPlacementClaims(t *testing.T) {
 	}
 	// Minted values cannot modify the signing policy either.
 	identity.ApprovedDigests[0] = "changed"
-	next, err := signer.Mint("host-1", "w1", testNamespace, testIdentity, 43, now)
+	next, err := signer.Mint("host-1", "w1", testNamespace, testIdentity, nil, 43, now)
 	if err != nil || next.ApprovedDigests[0] == "changed" {
 		t.Fatal("mint leaked policy ownership")
 	}
@@ -96,7 +100,7 @@ func TestMintRefusesMissingOrInvalidAuthority(t *testing.T) {
 		{"h1", "w1", "other", testIdentity, 1}, {"h1", "w1", testNamespace, "other", 1},
 		{"h1", "w1", testNamespace, testIdentity, 0},
 	} {
-		_, err := signer.Mint(input.host, input.workload, input.namespace, input.identity, input.seq, time.Now())
+		_, err := signer.Mint(input.host, input.workload, input.namespace, input.identity, nil, input.seq, time.Now())
 		if err == nil {
 			t.Fatalf("accepted invalid placement: %+v", input)
 		}
@@ -128,7 +132,7 @@ func TestLoadLocalSigningConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := signer.Mint("h1", "w1", testNamespace, testIdentity, 1, time.Now()); err != nil {
+	if _, err := signer.Mint("h1", "w1", testNamespace, testIdentity, nil, 1, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	for _, invalid := range []string{
@@ -158,7 +162,7 @@ func TestMintMatchesHostInteroperabilityVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	signer, public := testSigner(t)
-	identity, err := signer.Mint("host-1", "w1", testNamespace, testIdentity, 42, time.Unix(1700000000, 0))
+	identity, err := signer.Mint("host-1", "w1", testNamespace, testIdentity, nil, 42, time.Unix(1700000000, 0))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -349,7 +349,10 @@ func (r *WorkloadReconciler) startSpec(ctx context.Context, workload *runtimev1a
 	}
 	spec.Annotations = annotationsForOwner(workload.Annotations, names)
 	if spec.Identity != nil && r.IdentityLeases != nil {
-		spec.Identity, err = r.mintIdentityLease(ctx, workload)
+		if spec.Owner == nil {
+			return nil, errors.New("signed identity leases require a host that accepts verified workload owners")
+		}
+		spec.Identity, err = r.mintIdentityLease(ctx, workload, spec.Owner)
 		if err != nil {
 			return nil, err
 		}
@@ -796,6 +799,9 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 				until:      time.Now().Add(workloadReconcileInterval),
 			})
 		}
+		return err
+	}
+	if err := r.acknowledgeStartedIdentityLease(ctx, workload, spec.Identity, resp.GetWorkloadStatus()); err != nil {
 		return err
 	}
 	r.startWaits.Delete(workload.UID)

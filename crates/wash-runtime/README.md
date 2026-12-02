@@ -97,15 +97,28 @@ Generated Rust `WorkloadIdentity` and `WorkloadIdentityRenewRequest` struct lite
 The operator sends `WorkloadIdentity.signed_lease` on starts and `WorkloadIdentityRenewRequest.signed_lease` on renewals.
 Native embedders use `SchedulingLease::new(...).with_signed_lease(jws_bytes)` and the signed integral Unix expiry.
 The compact JWS has protected header `{"alg":"EdDSA","typ":"wasmcloud-lease+jwt","kid":"<configured key ID>"}`.
-Claims are `host_id`, `workload_id`, `namespace`, `identity_ref`, `approved_digests`, `iat`, `exp`, and positive `seq`.
+Claims are `host_id`, `workload_id`, `namespace`, `identity_ref`, `owner`, `approved_digests`, `iat`, `exp`, and positive `seq`.
+The owner is an object with `kind`, `name`, and `uid`; it must match the actual start's owner.
+For a native start with no owner, the claim may be absent or null.
+Custom verifiers can construct this binding with `LeaseRequest::with_owner`.
+Renewals must match the owner stored at start, including its UID.
 Names and digests must match the start's grant; renewal checks the stored binding and requires a higher sequence.
 Digest order is immaterial; changing the approved set requires a new start.
+After release, the highest accepted sequence remains reserved for one hour plus 60 seconds.
+A new start with the same workload ID must use a higher sequence, including after failed startup cleanup and `release_all`.
+Unsigned leases cannot replace that signed identity during the retention window.
 The native start's namespace must match the signed grant too.
 The authenticated JWS becomes `IssueRequest.scheduling_lease`, so an unsigned opaque token cannot poison issuance.
 Issuers must accept this signed lease format and still authorize the requested SVID.
 A rejected start stores no grant; a rejected renewal leaves all stored identity state and presentation intact.
 Retained X.509 keys and TLS client configurations also check the shared lease deadline and revocation when signing a handshake.
 A previously selected key cannot keep authenticating after its lease expires.
+
+The lease covers identity assignment, not the entire start request.
+Config, secret grants, `allowedHosts`, volumes and identity presentation policy (JWT audiences, ingress hosts and mTLS destinations) remain unsigned.
+Publishers on the control-plane subjects still control those grants.
+The operator sends no lease for workloads without an `identityRef`; ordinary identity-free starts are not authenticated by this mechanism.
+Native `workload_start` calls likewise retain their existing trust model.
 
 With a verifier, unsigned leases are refused by default.
 For one release, `with_legacy_leases(true)` permits the old token and expiry fields for migration.
@@ -115,6 +128,7 @@ Configure overlapping verifier keys before rotating the operator key, then resta
 OAuth token exchange and STS credential sources follow the shared workload lease expiry on every use,
 so a renewal updates their deadline and a lapsed lease makes their `current()` calls fail without requiring revocation.
 Custom `EgressCredentialSource` wrappers must forward `lease_expires_at()` as well as revocation.
+A temporary lease lapse suspends cached OAuth and STS credentials; a valid lease renewal can resume them while their own expiries remain current.
 
 Scheduling leases are refused if they expire more than one hour plus 60 seconds of clock skew after the host's current time.
 The skew allowance only affects validation and does not extend a lease's expiry.

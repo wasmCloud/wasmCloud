@@ -9,6 +9,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
 use super::{LEASE_CLOCK_SKEW, MAX_LEASE_TTL};
+use crate::types::WorkloadOwner;
 
 /// The binding a signed lease must authorize. All values come from the host
 /// and the start's grant, including on renewal, where the grant stays fixed.
@@ -18,6 +19,7 @@ pub struct LeaseRequest<'a> {
     pub(super) namespace: Option<&'a str>,
     pub(super) identity_ref: Option<&'a str>,
     pub(super) approved_digests: &'a [String],
+    pub(super) owner: Option<&'a WorkloadOwner>,
 }
 
 impl<'a> LeaseRequest<'a> {
@@ -34,7 +36,17 @@ impl<'a> LeaseRequest<'a> {
             namespace,
             identity_ref,
             approved_digests,
+            owner: None,
         }
+    }
+
+    pub fn with_owner(mut self, owner: &'a WorkloadOwner) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    pub fn owner(&self) -> Option<&WorkloadOwner> {
+        self.owner
     }
 
     pub fn host_id(&self) -> &str {
@@ -64,9 +76,28 @@ pub struct LeaseClaims {
     namespace: String,
     identity_ref: String,
     approved_digests: Vec<String>,
+    owner: Option<LeaseOwner>,
     iat: u64,
     exp: u64,
     seq: u64,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct LeaseOwner {
+    kind: String,
+    name: String,
+    uid: String,
+}
+
+impl From<&WorkloadOwner> for LeaseOwner {
+    fn from(owner: &WorkloadOwner) -> Self {
+        Self {
+            kind: owner.kind().to_owned(),
+            name: owner.name().to_owned(),
+            uid: owner.uid().to_owned(),
+        }
+    }
 }
 
 impl LeaseClaims {
@@ -84,6 +115,7 @@ impl LeaseClaims {
             namespace: request.namespace.unwrap_or_default().to_owned(),
             identity_ref: request.identity_ref.unwrap_or_default().to_owned(),
             approved_digests: request.approved_digests.to_vec(),
+            owner: request.owner.map(LeaseOwner::from),
             iat: issued_at.duration_since(UNIX_EPOCH)?.as_secs(),
             exp: expires_at.duration_since(UNIX_EPOCH)?.as_secs(),
             seq: sequence,
@@ -111,6 +143,10 @@ impl LeaseClaims {
         anyhow::ensure!(
             self.identity_ref == request.identity_ref.unwrap_or_default(),
             "the lease names a different identity"
+        );
+        anyhow::ensure!(
+            self.owner == request.owner.map(LeaseOwner::from),
+            "the lease names a different workload owner"
         );
         let mut approved: Vec<_> = request.approved_digests.iter().collect();
         let mut signed: Vec<_> = self.approved_digests.iter().collect();

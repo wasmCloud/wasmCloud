@@ -479,8 +479,8 @@ pub struct WorkloadIdentity {
     /// picked by SNI. Requests on such a connection must route to this workload.
     #[prost(string, repeated, tag = "7")]
     pub ingress_hosts: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Compact Ed25519 JWS authenticating the host, workload, namespace, identity,
-    /// approved digests, iat, exp and monotonically increasing seq.
+    /// Compact Ed25519 JWS authenticating the host, workload, namespace,
+    /// identity and owner, approved digests, iat, exp and increasing seq.
     /// Required by hosts with a lease verifier unless legacy leases are enabled.
     #[prost(bytes = "vec", tag = "8")]
     pub signed_lease: ::prost::alloc::vec::Vec<u8>,

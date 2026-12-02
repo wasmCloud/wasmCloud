@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -47,7 +48,7 @@ func identityLeaseWorkload() *runtimev1alpha1.Workload {
 func TestIdentityLeasesReachStartAndRenewWithDurableSequences(t *testing.T) {
 	ctx := context.Background()
 	workload := identityLeaseWorkload()
-	host := &runtimev1alpha1.Host{Status: runtimev1alpha1.HostStatus{WorkloadIdentity: true}}
+	host := &runtimev1alpha1.Host{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{hostAcceptsOwnerLabel: strconv.FormatBool(true)}}, Status: runtimev1alpha1.HostStatus{WorkloadIdentity: true}}
 	kube := newWorkloadClient(t, workload)
 	if err := kube.Get(ctx, client.ObjectKeyFromObject(workload), workload); err != nil {
 		t.Fatal(err)
@@ -122,7 +123,7 @@ func TestIdentitySequenceRefusesReplacedDeletingOrInvalidWorkloads(t *testing.T)
 		if err := r.Get(t.Context(), client.ObjectKeyFromObject(workload), workload); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.mintIdentityLease(context.Background(), workload); err == nil {
+		if _, err := r.mintIdentityLease(context.Background(), workload, nil); err == nil {
 			t.Fatal("accepted an invalid sequence")
 		}
 	}
@@ -136,11 +137,11 @@ func TestIdentitySequenceRefusesReplacedDeletingOrInvalidWorkloads(t *testing.T)
 	if err := r.Update(t.Context(), workload); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.mintIdentityLease(t.Context(), stale); err == nil {
+	if _, err := r.mintIdentityLease(t.Context(), stale, nil); err == nil {
 		t.Fatal("signed after placement metadata changed")
 	}
 	workload.UID = types.UID("replaced")
-	if _, err := r.mintIdentityLease(context.Background(), workload); err == nil {
+	if _, err := r.mintIdentityLease(context.Background(), workload, nil); err == nil {
 		t.Fatal("signed for a replaced workload")
 	}
 }
@@ -157,7 +158,7 @@ func TestIdentitySequenceReservationAllowsPlacementStatusToCommit(t *testing.T) 
 	workload.Finalizers = []string{workloadFinalizerName}
 	workload.InitializeConditionedStatus()
 	host := &runtimev1alpha1.Host{
-		ObjectMeta: metav1.ObjectMeta{Name: testHeartbeatHostID, Namespace: testNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: testHeartbeatHostID, Namespace: testNamespace, Labels: map[string]string{hostAcceptsOwnerLabel: strconv.FormatBool(true)}},
 		HostID:     testHeartbeatHostID,
 		Status:     runtimev1alpha1.HostStatus{WorkloadIdentity: true},
 	}
@@ -173,7 +174,7 @@ func TestIdentitySequenceReservationAllowsPlacementStatusToCommit(t *testing.T) 
 	if err := kube.Get(context.Background(), key, persisted); err != nil {
 		t.Fatal(err)
 	}
-	if persisted.Status.WorkloadID != "w1" || persisted.Annotations[identityLeaseSequence] != "1" {
+	if persisted.Status.WorkloadID != "w1" || persisted.Annotations[identityLeaseSequence] != "1" || persisted.Annotations[identityLeasePending] != "" {
 		t.Fatalf("signed start could not commit placement status: id=%q seq=%q", persisted.Status.WorkloadID,
 			persisted.Annotations[identityLeaseSequence])
 	}
@@ -199,7 +200,7 @@ func TestIdentitySigningDoesNotLengthenHealthyPolling(t *testing.T) {
 				identityLeaseRenewAfter: strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10),
 			}
 			host := &runtimev1alpha1.Host{
-				ObjectMeta: metav1.ObjectMeta{Name: testHeartbeatHostID, Namespace: testNamespace},
+				ObjectMeta: metav1.ObjectMeta{Name: testHeartbeatHostID, Namespace: testNamespace, Labels: map[string]string{hostAcceptsOwnerLabel: strconv.FormatBool(true)}},
 				HostID:     testHeartbeatHostID,
 				Status:     runtimev1alpha1.HostStatus{WorkloadIdentity: true},
 			}
@@ -221,5 +222,57 @@ func TestIdentitySigningDoesNotLengthenHealthyPolling(t *testing.T) {
 				t.Fatalf("healthy poll interval = %v, want %v", result.RequeueAfter, test.want)
 			}
 		})
+	}
+}
+
+func TestIdentityRenewalFailureRemainsVisibleUntilAcceptance(t *testing.T) {
+	for _, transportFailure := range []bool{false, true} {
+		workload := identityLeaseWorkload()
+		workload.Status.WorkloadID = "w1"
+		kube := newWorkloadClient(t, workload)
+		if err := kube.Get(t.Context(), client.ObjectKeyFromObject(workload), workload); err != nil {
+			t.Fatal(err)
+		}
+		bus := &mockBus{reply: &wasmbus.Message{Data: []byte(`{"error":"lease refused"}`)}}
+		if transportFailure {
+			bus.err = errors.New("renewal timed out")
+		}
+		r := &WorkloadReconciler{Client: kube, APIReader: kube, IdentityLeases: identitySigner(t), Bus: bus}
+		if err := r.renewIdentityLease(t.Context(), workload); err == nil {
+			t.Fatal("failed renewal reported success")
+		}
+		// Reconstruct the reconciler from durable state, as after a restart.
+		if err := kube.Get(t.Context(), client.ObjectKeyFromObject(workload), workload); err != nil {
+			t.Fatal(err)
+		}
+		version := workload.ResourceVersion
+		r = &WorkloadReconciler{Client: kube, APIReader: kube, IdentityLeases: identitySigner(t), Bus: bus}
+		if err := r.renewIdentityLease(t.Context(), workload); err == nil {
+			t.Fatal("retry delay erased the renewal failure")
+		}
+		if len(bus.requests) != 1 || workload.ResourceVersion != version {
+			t.Fatal("pending renewal was not throttled")
+		}
+		workload.Annotations[identityLeaseRenewAfter] = "0"
+		if err := kube.Update(t.Context(), workload); err != nil {
+			t.Fatal(err)
+		}
+		bus.err = nil
+		bus.reply = &wasmbus.Message{Data: []byte(`{}`)}
+		if err := r.renewIdentityLease(t.Context(), workload); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Get(t.Context(), client.ObjectKeyFromObject(workload), workload); err != nil {
+			t.Fatal(err)
+		}
+		if workload.Annotations[identityLeasePending] != "" || workload.Annotations[identityLeaseSequence] != "2" {
+			t.Fatal("accepted renewal did not clear pending state and advance its sequence")
+		}
+		if err := r.renewIdentityLease(t.Context(), workload); err != nil {
+			t.Fatal(err)
+		}
+		if len(bus.requests) != 2 {
+			t.Fatal("accepted renewal triggered another immediate RPC")
+		}
 	}
 }

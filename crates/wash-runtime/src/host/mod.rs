@@ -957,7 +957,12 @@ impl Host {
             Ok(reservation) => reservation,
             Err(message) => return Ok(refused_start(workload_id, message)),
         };
-        if let Err(err) = self.bind_reserved_identity(&workload_id, reservation, grant) {
+        if let Err(err) = self.bind_reserved_identity(
+            &workload_id,
+            reservation,
+            request.workload.owner.as_ref(),
+            grant,
+        ) {
             self.workload_release(&workload_id, reservation).await;
             return Ok(refused_start(workload_id, format!("{err:#}")));
         }
@@ -969,6 +974,7 @@ impl Host {
         &self,
         workload_id: &str,
         reservation: Reservation,
+        owner: Option<&crate::types::WorkloadOwner>,
         grant: workload_identity::IdentityGrant,
     ) -> anyhow::Result<()> {
         let credentials = self
@@ -984,7 +990,7 @@ impl Host {
                 && matches!(workloads.get(workload_id), Some(HostWorkload::Starting(held)) if *held == reservation),
             "workload {workload_id} is no longer starting"
         );
-        credentials.bind_for_host(&self.id, workload_id, grant)
+        credentials.bind_for_host(&self.id, workload_id, owner, grant)
     }
 
     /// Drop an identity bound for a start that was refused before it reserved
@@ -3474,7 +3480,7 @@ mod tests {
         .await?;
         let grant = identity_grant(workload_identity::sha256_digest(b"code"));
         assert!(
-            host.bind_reserved_identity("preparing", reservation, grant)
+            host.bind_reserved_identity("preparing", reservation, None, grant)
                 .is_err()
         );
         assert!(!credentials.is_bound("preparing"));
@@ -3503,12 +3509,12 @@ mod tests {
             .await
             .map_err(anyhow::Error::msg)?;
         let grant = || identity_grant(workload_identity::sha256_digest(b"code"));
-        host.bind_reserved_identity("preparing", reservation, grant())?;
+        host.bind_reserved_identity("preparing", reservation, None, grant())?;
         let source = credentials.jwt_source("preparing", "aud").unwrap();
         assert!(Arc::clone(&host).stop().await.is_err());
         assert!(source.is_revoked());
         assert!(
-            host.bind_reserved_identity("preparing", reservation, grant())
+            host.bind_reserved_identity("preparing", reservation, None, grant())
                 .is_err()
         );
         Ok(())

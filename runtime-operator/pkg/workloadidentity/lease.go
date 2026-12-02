@@ -124,20 +124,21 @@ func Load(path string) (*Signer, error) {
 }
 
 type claims struct {
-	HostID          string   `json:"host_id"`
-	WorkloadID      string   `json:"workload_id"`
-	Namespace       string   `json:"namespace"`
-	IdentityRef     string   `json:"identity_ref"`
-	ApprovedDigests []string `json:"approved_digests"`
-	IssuedAt        int64    `json:"iat"`
-	ExpiresAt       int64    `json:"exp"`
-	Sequence        uint64   `json:"seq"`
+	Owner           *runtimev2.WorkloadOwner `json:"owner,omitempty"`
+	HostID          string                   `json:"host_id"`
+	WorkloadID      string                   `json:"workload_id"`
+	Namespace       string                   `json:"namespace"`
+	IdentityRef     string                   `json:"identity_ref"`
+	ApprovedDigests []string                 `json:"approved_digests"`
+	IssuedAt        int64                    `json:"iat"`
+	ExpiresAt       int64                    `json:"exp"`
+	Sequence        uint64                   `json:"seq"`
 }
 
 // Mint signs a compact JWS for exactly this placement. The JWS itself is the
 // issuer token, preventing an unsigned opaque token from poisoning issuance.
 func (s *Signer) Mint(
-	hostID, workloadID, namespace, identityRef string, sequence uint64, now time.Time,
+	hostID, workloadID, namespace, identityRef string, owner *runtimev2.WorkloadOwner, sequence uint64, now time.Time,
 ) (*runtimev2.WorkloadIdentity, error) {
 	if hostID == "" || workloadID == "" || sequence == 0 || now.Unix() < 0 {
 		return nil, errors.New("lease needs host, workload, positive sequence and Unix time")
@@ -155,7 +156,7 @@ func (s *Signer) Mint(
 		return nil, err
 	}
 	expires := now.Truncate(time.Second).Add(LeaseTTL).Unix()
-	payload, err := json.Marshal(claims{hostID, workloadID, namespace, identityRef,
+	payload, err := json.Marshal(claims{owner, hostID, workloadID, namespace, identityRef,
 		policy.ApprovedDigests, now.Unix(), expires, sequence})
 	if err != nil {
 		return nil, err

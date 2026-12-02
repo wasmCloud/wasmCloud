@@ -528,6 +528,7 @@ impl rustls::sign::Signer for SvidSigner {
 /// One workload's identity material.
 struct Entry {
     host_id: String,
+    owner: Option<crate::types::WorkloadOwner>,
     /// The grant's, fixed at bind, so a handshake reads them with no lock.
     ingress_hosts: Vec<String>,
     /// The grant's namespace and identity_ref, when it names one.
@@ -664,6 +665,7 @@ struct Inner {
     entries: Mutex<HashMap<String, Arc<Entry>>>,
     retry: Duration,
     x509_trust: Option<X509Trust>,
+    released_sequences: moka::sync::Cache<String, u64>,
     lease_verifier: Option<Arc<dyn LeaseVerifier>>,
     allow_legacy_leases: bool,
 }
@@ -694,6 +696,11 @@ impl WorkloadCredentials {
                 entries: Mutex::default(),
                 retry: RETRY,
                 x509_trust: None,
+                // No capacity eviction: a stopped workload's replay protection
+                // must last the full lease lifetime, regardless of churn.
+                released_sequences: moka::sync::Cache::builder()
+                    .time_to_live(MAX_LEASE_TTL + LEASE_CLOCK_SKEW)
+                    .build(),
                 lease_verifier: None,
                 allow_legacy_leases: false,
             }),
@@ -811,6 +818,7 @@ impl WorkloadCredentials {
         &self,
         host_id: &str,
         workload_id: &str,
+        owner: Option<&crate::types::WorkloadOwner>,
         mut grant: IdentityGrant,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(!workload_id.is_empty(), "workload id is required");
@@ -826,6 +834,7 @@ impl WorkloadCredentials {
             &LeaseRequest {
                 host_id,
                 workload_id,
+                owner,
                 namespace: grant.namespace.as_deref(),
                 identity_ref: grant.identity_ref.as_deref(),
                 approved_digests: &grant.approved_digests,
@@ -874,6 +883,15 @@ impl WorkloadCredentials {
             .clone()
             .map(|name| (grant.namespace.clone(), name));
         let mut entries = self.entries();
+        if let Some(previous) = self.inner.released_sequences.get(workload_id) {
+            anyhow::ensure!(
+                grant
+                    .scheduling_lease
+                    .sequence
+                    .is_some_and(|sequence| sequence > previous),
+                "the scheduling lease sequence was already used by a released workload"
+            );
+        }
         if let Some(entry) = entries.get(workload_id) {
             anyhow::ensure!(
                 !entry.admitted() && !entry.released(),
@@ -926,6 +944,7 @@ impl WorkloadCredentials {
             workload_id.to_string(),
             Arc::new(Entry {
                 host_id: host_id.to_owned(),
+                owner: owner.cloned(),
                 ingress_hosts,
                 identity,
                 grant: Mutex::new(grant),
@@ -944,7 +963,7 @@ impl WorkloadCredentials {
 
     #[cfg(test)]
     pub(crate) fn bind(&self, workload_id: &str, grant: IdentityGrant) -> anyhow::Result<()> {
-        self.bind_for_host("host-1", workload_id, grant)
+        self.bind_for_host("host-1", workload_id, None, grant)
     }
 
     /// Whether `workload_id` has a grant.
@@ -1001,6 +1020,7 @@ impl WorkloadCredentials {
                 &LeaseRequest {
                     host_id: &entry.host_id,
                     workload_id,
+                    owner: entry.owner.as_ref(),
                     namespace: grant.namespace.as_deref(),
                     identity_ref: grant.identity_ref.as_deref(),
                     approved_digests: &grant.approved_digests,
@@ -1113,9 +1133,9 @@ impl WorkloadCredentials {
 
     /// [`Self::revoke`], then forget `workload_id`, so it can be bound again.
     pub fn release(&self, workload_id: &str) {
-        let removed = self.entries().remove(workload_id);
-        if let Some(entry) = removed {
-            entry.stop();
+        let mut entries = self.entries();
+        if let Some(entry) = entries.remove(workload_id) {
+            self.stop_released_entry(workload_id, &entry);
         }
     }
 
@@ -1127,8 +1147,24 @@ impl WorkloadCredentials {
             .is_some_and(|entry| !entry.admitted())
             && let Some(entry) = entries.remove(workload_id)
         {
-            drop(entries);
-            entry.stop();
+            self.stop_released_entry(workload_id, &entry);
+        }
+    }
+
+    // Call while holding entries, so no start can bind between removing the
+    // old entry and retaining its final authenticated sequence.
+    fn stop_released_entry(&self, workload_id: &str, entry: &Entry) {
+        entry.stop();
+        if let Some(sequence) = entry
+            .grant
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scheduling_lease
+            .sequence
+        {
+            self.inner
+                .released_sequences
+                .insert(workload_id.to_owned(), sequence);
         }
     }
 
@@ -1141,9 +1177,9 @@ impl WorkloadCredentials {
 
     /// [`Self::release`] every workload, as the host stops.
     pub fn release_all(&self) {
-        let removed: Vec<_> = self.entries().drain().map(|(_, entry)| entry).collect();
-        for entry in removed {
-            entry.stop();
+        let mut entries = self.entries();
+        for (workload_id, entry) in entries.drain() {
+            self.stop_released_entry(&workload_id, &entry);
         }
     }
 
