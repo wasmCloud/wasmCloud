@@ -2,6 +2,72 @@
 
 use super::*;
 
+fn visit_handles(value: &Val, visit: &mut dyn FnMut(&Val)) {
+    match value {
+        Val::Resource(_) | Val::Stream(_) | Val::Future(_) => visit(value),
+        Val::Tuple(items) | Val::List(items) | Val::FixedLengthList(items) => {
+            for item in items {
+                visit_handles(item, visit);
+            }
+        }
+        Val::Record(fields) => {
+            for (_, item) in fields {
+                visit_handles(item, visit);
+            }
+        }
+        Val::Map(entries) => {
+            for (key, item) in entries {
+                visit_handles(key, visit);
+                visit_handles(item, visit);
+            }
+        }
+        Val::Option(Some(item))
+        | Val::Variant(_, Some(item))
+        | Val::Result(Ok(Some(item)) | Err(Some(item))) => visit_handles(item, visit),
+        _ => {}
+    }
+}
+
+/// Release handles lifted from a plugin when no workload accepts the call.
+#[cfg(feature = "host-component-plugins")]
+pub(crate) async fn drop_unrouted_handles(
+    accessor: &Accessor<SharedCtx>,
+    params: &[Val],
+) -> wasmtime::Result<()> {
+    let mut resources = Vec::new();
+    let mut first_error = None;
+    accessor.with(|mut access| {
+        for value in params {
+            visit_handles(value, &mut |value| {
+                let result = match value {
+                    Val::Resource(any) => {
+                        resources.push(*any);
+                        return;
+                    }
+                    Val::Stream(stream) => stream.clone().close(&mut access),
+                    Val::Future(future) => future.clone().close(&mut access),
+                    _ => return,
+                };
+                if let Err(error) = result {
+                    first_error.get_or_insert(error);
+                }
+            });
+        }
+    });
+    for result in futures::future::join_all(
+        resources
+            .into_iter()
+            .map(|resource| resource.resource_drop_concurrent(accessor)),
+    )
+    .await
+    {
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 #[derive(Default)]
 pub(crate) struct CapturedResources(std::collections::VecDeque<(ResourceAny, CompanionVal)>);
 
@@ -15,48 +81,20 @@ impl CapturedResources {
         let mut resources = Self::default();
         let mut first_error = None;
         for value in params {
-            resources.visit(store, value, &mut first_error);
-        }
-        first_error.map_or(Ok(resources), Err)
-    }
-
-    fn visit(
-        &mut self,
-        store: &mut StoreContextMut<'_, SharedCtx>,
-        value: &Val,
-        first_error: &mut Option<wasmtime::Error>,
-    ) {
-        match value {
-            Val::Resource(any) if any.ty() == ResourceType::host::<CompanionResource>() => {
-                match take_proxy(store, *any) {
-                    Ok(value) => self.0.push_back((*any, value)),
-                    Err(error) => {
-                        // Later arguments can still own resources or contain lifted borrows.
-                        first_error.get_or_insert(error);
+            visit_handles(value, &mut |value| {
+                if let Val::Resource(any) = value
+                    && any.ty() == ResourceType::host::<CompanionResource>()
+                {
+                    match take_proxy(store, *any) {
+                        Ok(value) => resources.0.push_back((*any, value)),
+                        Err(error) => {
+                            first_error.get_or_insert(error);
+                        }
                     }
                 }
-            }
-            Val::Tuple(items) | Val::List(items) | Val::FixedLengthList(items) => {
-                for item in items {
-                    self.visit(store, item, first_error);
-                }
-            }
-            Val::Record(fields) => {
-                for (_, item) in fields {
-                    self.visit(store, item, first_error);
-                }
-            }
-            Val::Map(entries) => {
-                for (key, item) in entries {
-                    self.visit(store, key, first_error);
-                    self.visit(store, item, first_error);
-                }
-            }
-            Val::Option(Some(item))
-            | Val::Variant(_, Some(item))
-            | Val::Result(Ok(Some(item)) | Err(Some(item))) => self.visit(store, item, first_error),
-            _ => {}
+            });
         }
+        first_error.map_or(Ok(resources), Err)
     }
 
     pub(super) fn extract_params(

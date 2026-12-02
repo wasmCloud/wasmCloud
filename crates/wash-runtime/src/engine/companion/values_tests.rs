@@ -514,39 +514,46 @@ async fn failed_nested_argument_drops_foreign_proxy_before_the_callee_retires() 
     Ok(())
 }
 
+#[cfg(feature = "host-component-plugins")]
 #[tokio::test]
 async fn callback_without_a_route_releases_the_lifted_borrow() -> anyhow::Result<()> {
     use wasmtime::component::Linker;
     #[cfg(feature = "wasi-tls")]
     crate::init_crypto();
-    let engine = wasmtime::Engine::default();
+    let mut config = wasmtime::Config::new();
+    config
+        .wasm_component_model_async(true)
+        .wasm_component_model_async_stackful(true);
+    let engine = wasmtime::Engine::new(&config)?;
     let component = Component::new(
         &engine,
         wat::parse_str(
             r#"(component
         (import "token" (type $token (sub resource)))
-        (import "route" (func $route (param "value" (borrow $token))))
+        (import "route" (func $route async (param "value" (borrow $token))))
         (core func $route (canon lower (func $route)))
         (core func $drop (canon resource.drop $token))
+        (core func $return (canon task.return))
         (core module $m
             (import "" "route" (func $route (param i32)))
             (import "" "drop" (func $drop (param i32)))
+            (import "" "return" (func $return))
             (func (export "invoke") (param i32)
                 local.get 0 call $route
-                local.get 0 call $drop))
+                local.get 0 call $drop call $return))
         (core instance $m (instantiate $m (with "" (instance
-            (export "route" (func $route)) (export "drop" (func $drop))))))
-        (func (export "invoke") (param "value" (borrow $token))
-            (canon lift (core func $m "invoke"))))"#,
+            (export "return" (func $return)) (export "route" (func $route)) (export "drop" (func $drop))))))
+        (func (export "invoke") async (param "value" (borrow $token))
+            (canon lift (core func $m "invoke") async)))"#,
         )?,
     )?;
     let mut linker = Linker::<SharedCtx>::new(&engine);
     link_resource(&mut linker.root(), "token")?;
-    linker.root().func_new("route", |mut store, _, args, _| {
-        let _captured = CapturedResources::capture(&mut store, args)?;
-        // A missing route returns to the plugin without delivering the arguments.
-        Ok(())
-    })?;
+    linker
+        .root()
+        .func_new_concurrent("route", |accessor, _, args, _| {
+            Box::pin(drop_unrouted_handles(accessor, args))
+        })?;
     let mut store = wasmtime::Store::new(
         &engine,
         SharedCtx::new(Ctx::builder("test", "plugin").build()),
@@ -567,9 +574,13 @@ async fn callback_without_a_route_releases_the_lifted_borrow() -> anyhow::Result
         .push(CompanionResource { entry, owned: true })?
         .try_into_resource_any(&mut store)?;
     for _ in 0..2 {
-        invoke
-            .call_async(&mut store, &[Val::Resource(resource)], &mut [])
-            .await?;
+        store
+            .run_concurrent(async |accessor| {
+                invoke
+                    .call_concurrent(accessor, &[Val::Resource(resource)], &mut [])
+                    .await
+            })
+            .await??;
     }
     let proxy = resource.try_into_resource::<CompanionResource>(&mut store)?;
     store.data_mut().table.delete(proxy)?;
@@ -581,5 +592,72 @@ async fn callback_without_a_route_releases_the_lifted_borrow() -> anyhow::Result
         }
     ));
     assert!(owner.upgrade().is_none());
+    Ok(())
+}
+
+#[cfg(feature = "host-component-plugins")]
+#[tokio::test]
+async fn rejected_callback_drops_nested_resources_and_closes_readers() -> anyhow::Result<()> {
+    use wasmtime::component::{Linker, StreamReader};
+    #[cfg(feature = "wasi-tls")]
+    crate::init_crypto();
+    let mut config = wasmtime::Config::new();
+    config.wasm_component_model_async(true);
+    let engine = wasmtime::Engine::new(&config)?;
+    let component = Component::new(
+        &engine,
+        wat::parse_str(
+            r#"(component
+        (import "dropped" (func $dropped (param "rep" u32)))
+        (core func $drop (canon lower (func $dropped)))
+        (type $resource (resource (rep i32) (dtor (core func $drop))))
+        (export $token "token" (type $resource))
+        (core func $make (canon resource.new $resource))
+        (func (export "make") (param "rep" u32) (result (own $token))
+            (canon lift (core func $make))))"#,
+        )?,
+    )?;
+    let (dtor, mut drops) = mpsc::unbounded_channel();
+    let mut linker = Linker::<SharedCtx>::new(&engine);
+    linker
+        .root()
+        .func_wrap("dropped", move |_, (rep,): (u32,)| {
+            dtor.send(rep)
+                .expect("test is listening for destructor calls");
+            Ok(())
+        })?;
+    let mut store = wasmtime::Store::new(
+        &engine,
+        SharedCtx::new(Ctx::builder("test", "plugin").build()),
+    );
+    let instance = linker.instantiate_async(&mut store, &component).await?;
+    let make = instance.get_func(&mut store, "make").unwrap();
+    let mut token = [Val::Bool(false)];
+    make.call_async(&mut store, &[Val::U32(37)], &mut token)
+        .await?;
+    let stream = StreamReader::new(&mut store, vec![1u32])?;
+    let mut stream = stream.try_into_stream_any(&mut store)?;
+    let future = FutureReader::new(&mut store, std::future::pending::<wasmtime::Result<u32>>())?;
+    let mut future = future.try_into_future_any(&mut store)?;
+    let args = [Val::Record(vec![
+        (
+            "token".into(),
+            Val::Option(Some(Box::new(token[0].clone()))),
+        ),
+        (
+            "async".into(),
+            Val::Tuple(vec![
+                Val::Future(future.clone()),
+                Val::Stream(stream.clone()),
+            ]),
+        ),
+    ])];
+    store
+        .run_concurrent(async |accessor| drop_unrouted_handles(accessor, &args).await)
+        .await??;
+    assert_eq!(drops.try_recv()?, 37);
+    assert!(drops.try_recv().is_err());
+    assert!(stream.close(&mut store).is_err());
+    assert!(future.close(&mut store).is_err());
     Ok(())
 }
