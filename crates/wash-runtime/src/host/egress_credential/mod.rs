@@ -877,6 +877,14 @@ pub struct SecretUse<'a> {
     outcome: Result<(), &'a CredentialError>,
 }
 
+/// A rejected request may still carry userinfo in its authority.
+pub(crate) fn audit_authority(uri: &http::Uri) -> &str {
+    let authority = uri.authority().map_or("", |a| a.as_str());
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_port)| host_port)
+}
+
 impl<'a> SecretUse<'a> {
     pub(crate) fn new(
         caller: EgressCaller<'a>,

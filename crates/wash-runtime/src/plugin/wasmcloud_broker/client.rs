@@ -40,8 +40,8 @@ use crate::engine::ctx::SharedCtx;
 use crate::host::dpop::{DPOP, wants_nonce};
 use crate::host::egress_credential::{
     CarriesSecret, EgressCaller, EgressCredentialSource, OVERRIDE_HEADERS, PLACEHOLDER_MARKER,
-    SecretRoute, Substituted, can_carry_secret, has_method_override_param, https_host_port,
-    implicitly_allows_method, is_ambiguous,
+    SecretRoute, Substituted, audit_authority, can_carry_secret, has_method_override_param,
+    https_host_port, implicitly_allows_method, is_ambiguous,
 };
 use crate::host::http::{BrokeredRequest, HostHandler, RequestIoFuture, SendFuture};
 use crate::host::token_exchange::{TokenExchange, TokenType};
@@ -565,14 +565,6 @@ struct Ready {
 
 fn denied(reason: DeniedReason) -> SendError {
     SendError::Denied(reason)
-}
-
-/// A rejected request may still carry userinfo in its authority.
-fn audit_authority(uri: &http::Uri) -> &str {
-    let authority = uri.authority().map_or("", |a| a.as_str());
-    authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host_port)| host_port)
 }
 
 /// The URI a guest request names, for audit before it is converted.
