@@ -2,215 +2,287 @@
 
 use super::*;
 
-pub(super) fn extract_params(
-    store: &mut StoreContextMut<'_, SharedCtx>,
-    params: &[Val],
-    param_tys: &[Type],
-) -> wasmtime::Result<Vec<CompanionVal>> {
-    if params.len() != param_tys.len() {
-        return Err(wasmtime::format_err!(
-            "companion call arity mismatch: {} args vs {} param types",
-            params.len(),
-            param_tys.len()
-        ));
+#[derive(Default)]
+pub(crate) struct CapturedResources(std::collections::VecDeque<(ResourceAny, CompanionVal)>);
+
+impl CapturedResources {
+    /// Release Wasmtime's lifted borrow slots before a callback can suspend.
+    /// Ownership and borrow guards in transit are released even if routing fails.
+    pub(crate) fn capture(
+        store: &mut StoreContextMut<'_, SharedCtx>,
+        params: &[Val],
+    ) -> wasmtime::Result<Self> {
+        let mut resources = Self::default();
+        let mut first_error = None;
+        for value in params {
+            resources.visit(store, value, &mut first_error);
+        }
+        first_error.map_or(Ok(resources), Err)
     }
-    let mut out = Vec::with_capacity(params.len());
-    for (val, ty) in params.iter().zip(param_tys) {
-        out.push(extract_val(store, val, ty)?);
+
+    fn visit(
+        &mut self,
+        store: &mut StoreContextMut<'_, SharedCtx>,
+        value: &Val,
+        first_error: &mut Option<wasmtime::Error>,
+    ) {
+        match value {
+            Val::Resource(any) if any.ty() == ResourceType::host::<CompanionResource>() => {
+                match take_proxy(store, *any) {
+                    Ok(value) => self.0.push_back((*any, value)),
+                    Err(error) => {
+                        // Later arguments can still own resources or contain lifted borrows.
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            Val::Tuple(items) | Val::List(items) | Val::FixedLengthList(items) => {
+                for item in items {
+                    self.visit(store, item, first_error);
+                }
+            }
+            Val::Record(fields) => {
+                for (_, item) in fields {
+                    self.visit(store, item, first_error);
+                }
+            }
+            Val::Map(entries) => {
+                for (key, item) in entries {
+                    self.visit(store, key, first_error);
+                    self.visit(store, item, first_error);
+                }
+            }
+            Val::Option(Some(item))
+            | Val::Variant(_, Some(item))
+            | Val::Result(Ok(Some(item)) | Err(Some(item))) => self.visit(store, item, first_error),
+            _ => {}
+        }
     }
-    Ok(out)
+
+    pub(super) fn extract_params(
+        &mut self,
+        store: &mut StoreContextMut<'_, SharedCtx>,
+        params: &[Val],
+        param_tys: &[Type],
+    ) -> wasmtime::Result<Vec<CompanionVal>> {
+        if params.len() != param_tys.len() {
+            return Err(wasmtime::format_err!(
+                "companion call arity mismatch: {} args vs {} param types",
+                params.len(),
+                param_tys.len()
+            ));
+        }
+        let mut out = Vec::with_capacity(params.len());
+        for (val, ty) in params.iter().zip(param_tys) {
+            out.push(self.extract_val(store, val, ty)?);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn extract_val(
+        &mut self,
+        store: &mut StoreContextMut<'_, SharedCtx>,
+        val: &Val,
+        ty: &Type,
+    ) -> wasmtime::Result<CompanionVal> {
+        if let Val::Resource(any) = val
+            && let Some((captured, _)) = self.0.front()
+            && captured == any
+        {
+            return self
+                .0
+                .pop_front()
+                .map(|(_, v)| v)
+                .context("missing captured resource");
+        }
+        if !carries_cross_store_handle(ty) {
+            return Ok(CompanionVal::Plain(val.clone()));
+        }
+        if let Val::Resource(any) = val
+            && any.ty() != ResourceType::host::<CompanionResource>()
+            && (store.data().resource_registry.is_some()
+                || any.ty() == crate::engine::store::resource_bridge::proxy_resource_type())
+        {
+            return crate::engine::store::relocate::extract(
+                store.as_context_mut(),
+                val,
+                ty,
+                &mut Vec::new(),
+            )
+            .map(CompanionVal::Relocated);
+        }
+        if matches!(ty, Type::Own(_) | Type::Stream(_) | Type::Future(_))
+            && let Some(owner) = store.data().payload_owner.clone()
+        {
+            // A companion can produce arguments for another callee as well as
+            // results for its caller. Both need the same ownership and drain leases.
+            return extract_callee_result(
+                store,
+                &owner.id,
+                &owner.endpoint,
+                &owner.resources,
+                &owner.sequence,
+                val.clone(),
+                ty,
+            );
+        }
+        if matches!(ty, Type::Stream(_) | Type::Future(_)) {
+            // Both stores remain driven by their owning event loops, so the pump
+            // does not need an additional task to retain either store until drain.
+            let relocated = crate::engine::store::relocate::extract(
+                store.as_context_mut(),
+                val,
+                ty,
+                &mut Vec::new(),
+            )?;
+            return Ok(CompanionVal::Relocated(relocated));
+        }
+        match (ty, val) {
+            (Type::Own(_) | Type::Borrow(_), Val::Resource(any))
+                if any.ty() == ResourceType::host::<CompanionResource>() =>
+            {
+                take_proxy(store, *any)
+            }
+            (Type::List(list), Val::List(vs)) => {
+                let elem_ty = list.ty();
+                let items = vs
+                    .iter()
+                    .map(|v| self.extract_val(store, v, &elem_ty))
+                    .collect::<wasmtime::Result<_>>()?;
+                Ok(CompanionVal::List(items))
+            }
+            (Type::FixedLengthList(list), Val::FixedLengthList(vs)) => {
+                let elem_ty = list.ty();
+                let items = vs
+                    .iter()
+                    .map(|v| self.extract_val(store, v, &elem_ty))
+                    .collect::<wasmtime::Result<_>>()?;
+                Ok(CompanionVal::FixedLengthList(items))
+            }
+            (Type::Map(map), Val::Map(entries)) => {
+                let (key_ty, val_ty) = (map.key(), map.value());
+                let items = entries
+                    .iter()
+                    .map(|(k, v)| {
+                        Ok((
+                            self.extract_val(store, k, &key_ty)?,
+                            self.extract_val(store, v, &val_ty)?,
+                        ))
+                    })
+                    .collect::<wasmtime::Result<_>>()?;
+                Ok(CompanionVal::Map(items))
+            }
+            (Type::Record(record), Val::Record(fields)) => {
+                if record.fields().len() != fields.len() {
+                    return Err(wasmtime::format_err!(
+                        "companion record field mismatch: declared {}, got {}",
+                        record.fields().len(),
+                        fields.len()
+                    ));
+                }
+                let items = record
+                    .fields()
+                    .zip(fields)
+                    .map(|(field, (name, v))| {
+                        Ok((name.clone(), self.extract_val(store, v, &field.ty)?))
+                    })
+                    .collect::<wasmtime::Result<_>>()?;
+                Ok(CompanionVal::Record(items))
+            }
+            (Type::Tuple(tuple), Val::Tuple(vs)) => {
+                if tuple.types().len() != vs.len() {
+                    return Err(wasmtime::format_err!(
+                        "companion tuple element mismatch: declared {}, got {}",
+                        tuple.types().len(),
+                        vs.len()
+                    ));
+                }
+                let items = tuple
+                    .types()
+                    .zip(vs)
+                    .map(|(t, v)| self.extract_val(store, v, &t))
+                    .collect::<wasmtime::Result<_>>()?;
+                Ok(CompanionVal::Tuple(items))
+            }
+            (Type::Variant(variant), Val::Variant(name, payload)) => {
+                let payload = match payload {
+                    Some(v) => {
+                        let case_ty = variant
+                            .cases()
+                            .find(|case| case.name == name)
+                            .and_then(|case| case.ty)
+                            .with_context(|| {
+                                format!("variant case '{name}' carries no payload type")
+                            })?;
+                        Some(Box::new(self.extract_val(store, v, &case_ty)?))
+                    }
+                    None => None,
+                };
+                Ok(CompanionVal::Variant(name.clone(), payload))
+            }
+            (Type::Option(option), Val::Option(payload)) => {
+                let inner_ty = option.ty();
+                let payload = match payload {
+                    Some(v) => Some(Box::new(self.extract_val(store, v, &inner_ty)?)),
+                    None => None,
+                };
+                Ok(CompanionVal::Option(payload))
+            }
+            (Type::Result(result), Val::Result(res)) => match res {
+                Ok(Some(v)) => {
+                    let ok_ty = result.ok().context("result `ok` carries no payload type")?;
+                    Ok(CompanionVal::Result(Ok(Some(Box::new(
+                        self.extract_val(store, v, &ok_ty)?,
+                    )))))
+                }
+                Ok(None) => Ok(CompanionVal::Result(Ok(None))),
+                Err(Some(v)) => {
+                    let err_ty = result
+                        .err()
+                        .context("result `err` carries no payload type")?;
+                    Ok(CompanionVal::Result(Err(Some(Box::new(
+                        self.extract_val(store, v, &err_ty)?,
+                    )))))
+                }
+                Err(None) => Ok(CompanionVal::Result(Err(None))),
+            },
+            _ => Err(wasmtime::format_err!(
+                "unsupported handle type across companion boundary"
+            )),
+        }
+    }
 }
 
-pub(super) fn extract_val(
+fn take_proxy(
     store: &mut StoreContextMut<'_, SharedCtx>,
-    val: &Val,
-    ty: &Type,
+    any: ResourceAny,
 ) -> wasmtime::Result<CompanionVal> {
-    if !carries_cross_store_handle(ty) {
-        return Ok(CompanionVal::Plain(val.clone()));
-    }
-    if let Val::Resource(any) = val
-        && any.ty() != ResourceType::host::<CompanionResource>()
-        && (store.data().resource_registry.is_some()
-            || any.ty() == crate::engine::store::resource_bridge::proxy_resource_type())
-    {
-        return crate::engine::store::relocate::extract(
-            store.as_context_mut(),
-            val,
-            ty,
-            &mut Vec::new(),
-        )
-        .map(CompanionVal::Relocated);
-    }
-    if matches!(ty, Type::Own(_) | Type::Stream(_) | Type::Future(_))
-        && let Some(owner) = store.data().payload_owner.clone()
-    {
-        // A companion can produce arguments for another callee as well as
-        // results for its caller. Both need the same ownership and drain leases.
-        return extract_callee_result(
-            store,
-            &owner.id,
-            &owner.endpoint,
-            &owner.resources,
-            &owner.sequence,
-            val.clone(),
-            ty,
-        );
-    }
-    if matches!(ty, Type::Stream(_) | Type::Future(_)) {
-        // Both stores remain driven by their owning event loops, so the pump
-        // does not need an additional task to retain either store until drain.
-        let relocated = crate::engine::store::relocate::extract(
-            store.as_context_mut(),
-            val,
-            ty,
-            &mut Vec::new(),
-        )?;
-        return Ok(CompanionVal::Relocated(relocated));
-    }
-    match (ty, val) {
-        (Type::Own(_), &Val::Resource(any)) => {
-            if any.ty() != ResourceType::host::<CompanionResource>() {
-                return Err(wasmtime::format_err!(
-                    "cannot transfer non-companion owned resource across companion boundary"
-                ));
-            }
-            let res = any
-                .try_into_resource::<CompanionResource>(store.as_context_mut())
-                .context("failed to take owned companion resource from caller")?;
-            let proxy = store
-                .data_mut()
+    if any.owned() {
+        let res = any
+            .try_into_resource::<CompanionResource>(store.as_context_mut())
+            .context("failed to take owned companion resource from caller")?;
+        let proxy = store
+            .data_mut()
+            .table
+            .delete(res)
+            .context("owned companion resource not found in caller table")?;
+        Ok(CompanionVal::OwnResource(OwnedEntryGuard::new(
+            proxy.into_owned_entry()?,
+        )))
+    } else {
+        let res = any
+            .try_into_resource::<CompanionResource>(store.as_context_mut())
+            .context("failed to lift borrowed companion resource from caller")?;
+        let entry = Arc::clone(
+            &store
+                .data()
                 .table
-                .delete(res)
-                .context("owned companion resource not found in caller table")?;
-            Ok(CompanionVal::OwnResource(OwnedEntryGuard::new(
-                proxy.into_owned_entry()?,
-            )))
-        }
-        (Type::Borrow(_), &Val::Resource(any)) => {
-            if any.ty() != ResourceType::host::<CompanionResource>() {
-                return Err(wasmtime::format_err!(
-                    "cannot borrow non-companion resource across companion boundary"
-                ));
-            }
-            let res = any
-                .try_into_resource::<CompanionResource>(store.as_context_mut())
-                .context("failed to lift borrowed companion resource from caller")?;
-            let entry = Arc::clone(
-                &store
-                    .data()
-                    .table
-                    .get(&res)
-                    .context("borrowed companion resource not found in caller table")?
-                    .entry,
-            );
-            let guard = entry.acquire_borrow()?;
-            Ok(CompanionVal::BorrowResource(entry, guard))
-        }
-        (Type::List(list), Val::List(vs)) => {
-            let elem_ty = list.ty();
-            let items = vs
-                .iter()
-                .map(|v| extract_val(store, v, &elem_ty))
-                .collect::<wasmtime::Result<_>>()?;
-            Ok(CompanionVal::List(items))
-        }
-        (Type::FixedLengthList(list), Val::FixedLengthList(vs)) => {
-            let elem_ty = list.ty();
-            let items = vs
-                .iter()
-                .map(|v| extract_val(store, v, &elem_ty))
-                .collect::<wasmtime::Result<_>>()?;
-            Ok(CompanionVal::FixedLengthList(items))
-        }
-        (Type::Map(map), Val::Map(entries)) => {
-            let (key_ty, val_ty) = (map.key(), map.value());
-            let items = entries
-                .iter()
-                .map(|(k, v)| {
-                    Ok((
-                        extract_val(store, k, &key_ty)?,
-                        extract_val(store, v, &val_ty)?,
-                    ))
-                })
-                .collect::<wasmtime::Result<_>>()?;
-            Ok(CompanionVal::Map(items))
-        }
-        (Type::Record(record), Val::Record(fields)) => {
-            if record.fields().len() != fields.len() {
-                return Err(wasmtime::format_err!(
-                    "companion record field mismatch: declared {}, got {}",
-                    record.fields().len(),
-                    fields.len()
-                ));
-            }
-            let items = record
-                .fields()
-                .zip(fields)
-                .map(|(field, (name, v))| Ok((name.clone(), extract_val(store, v, &field.ty)?)))
-                .collect::<wasmtime::Result<_>>()?;
-            Ok(CompanionVal::Record(items))
-        }
-        (Type::Tuple(tuple), Val::Tuple(vs)) => {
-            if tuple.types().len() != vs.len() {
-                return Err(wasmtime::format_err!(
-                    "companion tuple element mismatch: declared {}, got {}",
-                    tuple.types().len(),
-                    vs.len()
-                ));
-            }
-            let items = tuple
-                .types()
-                .zip(vs)
-                .map(|(t, v)| extract_val(store, v, &t))
-                .collect::<wasmtime::Result<_>>()?;
-            Ok(CompanionVal::Tuple(items))
-        }
-        (Type::Variant(variant), Val::Variant(name, payload)) => {
-            let payload = match payload {
-                Some(v) => {
-                    let case_ty = variant
-                        .cases()
-                        .find(|case| case.name == name)
-                        .and_then(|case| case.ty)
-                        .with_context(|| {
-                            format!("variant case '{name}' carries no payload type")
-                        })?;
-                    Some(Box::new(extract_val(store, v, &case_ty)?))
-                }
-                None => None,
-            };
-            Ok(CompanionVal::Variant(name.clone(), payload))
-        }
-        (Type::Option(option), Val::Option(payload)) => {
-            let inner_ty = option.ty();
-            let payload = match payload {
-                Some(v) => Some(Box::new(extract_val(store, v, &inner_ty)?)),
-                None => None,
-            };
-            Ok(CompanionVal::Option(payload))
-        }
-        (Type::Result(result), Val::Result(res)) => match res {
-            Ok(Some(v)) => {
-                let ok_ty = result.ok().context("result `ok` carries no payload type")?;
-                Ok(CompanionVal::Result(Ok(Some(Box::new(extract_val(
-                    store, v, &ok_ty,
-                )?)))))
-            }
-            Ok(None) => Ok(CompanionVal::Result(Ok(None))),
-            Err(Some(v)) => {
-                let err_ty = result
-                    .err()
-                    .context("result `err` carries no payload type")?;
-                Ok(CompanionVal::Result(Err(Some(Box::new(extract_val(
-                    store, v, &err_ty,
-                )?)))))
-            }
-            Err(None) => Ok(CompanionVal::Result(Err(None))),
-        },
-        _ => Err(wasmtime::format_err!(
-            "unsupported handle type across companion boundary"
-        )),
+                .get(&res)
+                .context("borrowed companion resource not found in caller table")?
+                .entry,
+        );
+        let guard = entry.acquire_borrow()?;
+        Ok(CompanionVal::BorrowResource(entry, guard))
     }
 }
 
@@ -219,8 +291,7 @@ pub(super) fn inject_param_into_callee(
     callee_id: &Arc<str>,
     owned_resources: &Arc<Mutex<HashMap<u64, ResourceAny>>>,
     val: CompanionVal,
-    borrow_guards: &mut Vec<BorrowGuard>,
-    temp_entries: &mut Vec<Resource<CompanionResource>>,
+    prepared: &mut PreparedArguments,
 ) -> wasmtime::Result<Val> {
     let belongs_to_store = |entry: &CompanionResourceEntry| -> wasmtime::Result<bool> {
         let owner = store
@@ -245,30 +316,12 @@ pub(super) fn inject_param_into_callee(
         }
         CompanionVal::List(vs) => Ok(Val::List(
             vs.into_iter()
-                .map(|v| {
-                    inject_param_into_callee(
-                        store,
-                        callee_id,
-                        owned_resources,
-                        v,
-                        borrow_guards,
-                        temp_entries,
-                    )
-                })
+                .map(|v| inject_param_into_callee(store, callee_id, owned_resources, v, prepared))
                 .collect::<wasmtime::Result<_>>()?,
         )),
         CompanionVal::FixedLengthList(vs) => Ok(Val::FixedLengthList(
             vs.into_iter()
-                .map(|v| {
-                    inject_param_into_callee(
-                        store,
-                        callee_id,
-                        owned_resources,
-                        v,
-                        borrow_guards,
-                        temp_entries,
-                    )
-                })
+                .map(|v| inject_param_into_callee(store, callee_id, owned_resources, v, prepared))
                 .collect::<wasmtime::Result<_>>()?,
         )),
         CompanionVal::Map(entries) => Ok(Val::Map(
@@ -276,22 +329,8 @@ pub(super) fn inject_param_into_callee(
                 .into_iter()
                 .map(|(k, v)| {
                     Ok((
-                        inject_param_into_callee(
-                            store,
-                            callee_id,
-                            owned_resources,
-                            k,
-                            borrow_guards,
-                            temp_entries,
-                        )?,
-                        inject_param_into_callee(
-                            store,
-                            callee_id,
-                            owned_resources,
-                            v,
-                            borrow_guards,
-                            temp_entries,
-                        )?,
+                        inject_param_into_callee(store, callee_id, owned_resources, k, prepared)?,
+                        inject_param_into_callee(store, callee_id, owned_resources, v, prepared)?,
                     ))
                 })
                 .collect::<wasmtime::Result<_>>()?,
@@ -302,30 +341,14 @@ pub(super) fn inject_param_into_callee(
                 .map(|(name, v)| {
                     Ok((
                         name,
-                        inject_param_into_callee(
-                            store,
-                            callee_id,
-                            owned_resources,
-                            v,
-                            borrow_guards,
-                            temp_entries,
-                        )?,
+                        inject_param_into_callee(store, callee_id, owned_resources, v, prepared)?,
                     ))
                 })
                 .collect::<wasmtime::Result<_>>()?,
         )),
         CompanionVal::Tuple(vs) => Ok(Val::Tuple(
             vs.into_iter()
-                .map(|v| {
-                    inject_param_into_callee(
-                        store,
-                        callee_id,
-                        owned_resources,
-                        v,
-                        borrow_guards,
-                        temp_entries,
-                    )
-                })
+                .map(|v| inject_param_into_callee(store, callee_id, owned_resources, v, prepared))
                 .collect::<wasmtime::Result<_>>()?,
         )),
         CompanionVal::Variant(name, payload) => {
@@ -335,8 +358,7 @@ pub(super) fn inject_param_into_callee(
                     callee_id,
                     owned_resources,
                     *v,
-                    borrow_guards,
-                    temp_entries,
+                    prepared,
                 )?)),
                 None => None,
             };
@@ -349,8 +371,7 @@ pub(super) fn inject_param_into_callee(
                     callee_id,
                     owned_resources,
                     *v,
-                    borrow_guards,
-                    temp_entries,
+                    prepared,
                 )?)),
                 None => None,
             };
@@ -362,8 +383,7 @@ pub(super) fn inject_param_into_callee(
                 callee_id,
                 owned_resources,
                 *v,
-                borrow_guards,
-                temp_entries,
+                prepared,
             )?))))),
             Ok(None) => Ok(Val::Result(Ok(None))),
             Err(Some(v)) => Ok(Val::Result(Err(Some(Box::new(inject_param_into_callee(
@@ -371,42 +391,52 @@ pub(super) fn inject_param_into_callee(
                 callee_id,
                 owned_resources,
                 *v,
-                borrow_guards,
-                temp_entries,
+                prepared,
             )?))))),
             Err(None) => Ok(Val::Result(Err(None))),
         },
         CompanionVal::OwnResource(guard) => {
             let same_owner =
                 belongs_to_store(guard.0.as_deref().context("missing owned resource")?)?;
-            let entry = guard
-                .disarm()
-                .context("owned companion resource was already consumed")?;
             if same_owner {
+                let entry = guard
+                    .0
+                    .as_ref()
+                    .context("owned companion resource was already consumed")?;
                 let real = owned_resources
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&entry.resource_id)
-                    .with_context(|| {
-                        format!(
-                            "companion resource '{}' not found in owner",
-                            entry.resource_id
-                        )
-                    })?;
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&entry.resource_id)
+                    .copied()
+                    .context("companion resource not found in owner")?;
+                prepared.owners.push(guard);
                 Ok(Val::Resource(real))
             } else {
-                let res = store
+                let entry = guard
+                    .disarm()
+                    .context("owned companion resource was already consumed")?;
+                let proxy = store
                     .data_mut()
                     .table
-                    .push(CompanionResource { entry, owned: true })
-                    .context("failed to push owned companion resource proxy")?;
-                Ok(Val::Resource(
-                    res.try_into_resource_any(store.as_context_mut())?,
-                ))
+                    .push(CompanionResource { entry, owned: true })?;
+                let rep = proxy.rep();
+                match proxy.try_into_resource_any(store.as_context_mut()) {
+                    Ok(any) => {
+                        prepared.proxies.push(any);
+                        Ok(Val::Resource(any))
+                    }
+                    Err(error) => {
+                        store
+                            .data_mut()
+                            .table
+                            .delete(Resource::<CompanionResource>::new_own(rep))?;
+                        Err(error)
+                    }
+                }
             }
         }
         CompanionVal::BorrowResource(entry, guard) => {
-            borrow_guards.push(guard);
+            prepared.borrows.push(guard);
             if belongs_to_store(&entry)? {
                 let real = owned_resources
                     .lock()
@@ -430,7 +460,7 @@ pub(super) fn inject_param_into_callee(
                     })
                     .context("failed to push borrowed companion resource proxy")?;
                 let borrow = Resource::<CompanionResource>::new_borrow(res.rep());
-                temp_entries.push(res);
+                prepared.temporary.push(res);
                 Ok(Val::Resource(
                     borrow.try_into_resource_any(store.as_context_mut())?,
                 ))

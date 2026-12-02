@@ -78,10 +78,9 @@ where
             .pop()
             .unwrap()
         } else {
-            extract_val(&mut source.as_context_mut(), &value, &ty)?
+            CapturedResources::default().extract_val(&mut source.as_context_mut(), &value, &ty)?
         };
-        let mut borrows = Vec::new();
-        let mut temporary = Vec::new();
+        let mut transfers = PreparedArguments::default();
         let value = if returning {
             inject_result_val(&mut destination.as_context_mut(), transferred)?
         } else {
@@ -90,8 +89,7 @@ where
                 &callee_id,
                 &resources,
                 transferred,
-                &mut borrows,
-                &mut temporary,
+                &mut transfers,
             )?
         };
         let Val::Future(future) = value else {
@@ -228,5 +226,360 @@ where
         .await?;
     source_result?;
     assert_eq!(destination_result??, expected);
+    Ok(())
+}
+
+/// The service stays live between calls. The resource destructor reports to
+/// the host so losing the entire callee store cannot masquerade as cleanup.
+#[tokio::test]
+async fn failed_and_cancelled_calls_drop_resources_and_retire_the_callee() -> anyhow::Result<()> {
+    use wasmtime::component::Linker;
+    #[cfg(feature = "wasi-tls")]
+    crate::init_crypto();
+    let mut config = wasmtime::Config::new();
+    config
+        .wasm_component_model_async(true)
+        .wasm_component_model_async_stackful(true);
+    let engine = wasmtime::Engine::new(&config)?;
+    let component = Component::new(
+        &engine,
+        wat::parse_str(
+            r#"(component
+        (import "notify-drop" (func $notify (param "rep" u32)))
+        (import "paused" (func $paused async))
+        (core func $pause (canon lower (func $paused)))
+        (core func $return (canon task.return))
+        (core func $drop (canon lower (func $notify)))
+        (type $token (resource (rep i32) (dtor (core func $drop))))
+        (export $t "token" (type $token))
+        (core func $new (canon resource.new $token))
+        (func (export "make") (param "rep" u32) (result (own $t))
+            (canon lift (core func $new)))
+        (core module $m
+            (import "" "pause" (func $pause))
+            (import "" "return" (func $return))
+            (func (export "consume") (param i32 i32) unreachable)
+            (func (export "hold") (param i32) call $pause call $return))
+        (core instance $m (instantiate $m (with "" (instance
+            (export "pause" (func $pause)) (export "return" (func $return))))))
+        (func (export "hold") async (param "token" (borrow $t))
+            (canon lift (core func $m "hold") async))
+        (func (export "consume") (param "first" (own $t)) (param "second" (own $t))
+            (canon lift (core func $m "consume"))))"#,
+        )?,
+    )?;
+    let (destructor, mut drops) = mpsc::unbounded_channel();
+    let mut linker = Linker::<SharedCtx>::new(&engine);
+    linker
+        .root()
+        .func_wrap("notify-drop", move |_, (rep,): (u32,)| {
+            destructor
+                .send(rep)
+                .expect("test is listening for guest drops");
+            Ok(())
+        })?;
+    let (entered, mut paused) = mpsc::unbounded_channel();
+    linker
+        .root()
+        .func_new_concurrent("paused", move |_, _, _, _| {
+            let entered = entered.clone();
+            Box::pin(async move {
+                let (resume, resumed) = oneshot::channel::<()>();
+                entered.send(resume).expect("test is waiting for the call");
+                resumed.await.context("guest was never resumed")?;
+                Ok(())
+            })
+        })?;
+    let make = component.get_export_index(None, "make").unwrap();
+    let consume = component.get_export_index(None, "consume").unwrap();
+    let context = |id| SharedCtx::new(Ctx::builder("test", id).build());
+    let mut service = wasmtime::Store::new(&engine, context("service"));
+    let group = service.data_mut().companion_group()?;
+    enum Outcome {
+        Failed,
+        CancelledBeforeEntry,
+        CancelledInGuest,
+        AbandonedInGuest,
+    }
+    let deadline = std::time::Duration::from_secs(5);
+    for outcome in [
+        Outcome::Failed,
+        Outcome::CancelledBeforeEntry,
+        Outcome::CancelledInGuest,
+        Outcome::AbandonedInGuest,
+    ] {
+        let mut store = wasmtime::Store::new(&engine, context("callee"));
+        let (lifetime, released) = oneshot::channel::<()>();
+        store.data_mut().table.push(lifetime)?;
+        let instance = linker.instantiate_async(&mut store, &component).await?;
+        let result_types: Arc<[Type]> = instance
+            .get_func(&mut store, make)
+            .unwrap()
+            .ty(&store)
+            .results()
+            .collect::<Vec<_>>()
+            .into();
+        let callee = CompanionEndpoint::start(store, instance, Arc::from("callee"), Weak::new());
+        let weak = Arc::downgrade(&callee);
+        group
+            .companions
+            .lock()
+            .await
+            .insert(Arc::from("callee"), weak.clone());
+        let (reply, response) = oneshot::channel();
+        callee
+            .tx
+            .send(CompanionCommand::Call(CompanionCallCommand {
+                flag: None,
+                func_idx: make,
+                import_name: Arc::from("test"),
+                export_name: Arc::from("make"),
+                args: vec![CompanionVal::Plain(Val::U32(42))],
+                result_tys: result_types.clone(),
+                reply,
+            }))
+            .ok()
+            .context("callee stopped before constructor")?;
+        let token = response
+            .await??
+            .pop()
+            .context("constructor returned no token")?;
+        let (export, args, transferred_owner) = if matches!(
+            outcome,
+            Outcome::CancelledInGuest | Outcome::AbandonedInGuest
+        ) {
+            let CompanionVal::OwnResource(guard) = token else {
+                panic!("expected owned token")
+            };
+            let entry = guard.0.as_ref().unwrap().clone();
+            let borrow = entry.acquire_borrow()?;
+            (
+                component.get_export_index(None, "hold").unwrap(),
+                vec![CompanionVal::BorrowResource(entry, borrow)],
+                Some(guard),
+            )
+        } else {
+            let token = inject_result_val(&mut service.as_context_mut(), token)?;
+            let mut captured = CapturedResources::capture(
+                &mut service.as_context_mut(),
+                std::slice::from_ref(&token),
+            )?;
+            let token =
+                captured.extract_val(&mut service.as_context_mut(), &token, &result_types[0])?;
+            // The second resource's owner has the same component ID but belongs to
+            // another incarnation. Preparation must roll back the first transfer.
+            let (tx, _commands) = mpsc::unbounded_channel();
+            let stale = CompanionResourceEntry::new(Arc::from("callee"), 1, test_endpoint(tx));
+            let stale = CompanionVal::OwnResource(OwnedEntryGuard::new(Arc::new(stale)));
+            (consume, vec![token, stale], None)
+        };
+        let (reply, response) = oneshot::channel();
+        callee
+            .tx
+            .send(CompanionCommand::Call(CompanionCallCommand {
+                flag: None,
+                func_idx: export,
+                import_name: Arc::from("test"),
+                export_name: Arc::from("consume"),
+                args,
+                result_tys: Arc::from([]),
+                reply,
+            }))
+            .ok()
+            .context("callee stopped before dispatch")?;
+        drop(callee);
+        if matches!(
+            outcome,
+            Outcome::CancelledInGuest | Outcome::AbandonedInGuest
+        ) {
+            let resume = timeout(deadline, paused.recv())
+                .await?
+                .context("guest did not enter")?;
+            drop(transferred_owner);
+            assert!(
+                drops.try_recv().is_err(),
+                "borrow allowed a premature destructor"
+            );
+            drop(response);
+            tokio::task::yield_now().await;
+            assert!(drops.try_recv().is_err(), "guest still holds the borrow");
+            if matches!(outcome, Outcome::AbandonedInGuest) {
+                // The guest cannot execute its destructor while it holds a
+                // borrow forever. Tearing down the abandoned store releases
+                // the host resource and cancels the suspended host import.
+                let budget = crate::timeouts::abandoned_call_grace() + deadline;
+                assert!(
+                    timeout(budget, released)
+                        .await
+                        .context("abandoned store retained")?
+                        .is_err()
+                );
+                assert!(resume.send(()).is_err());
+                assert!(weak.upgrade().is_none());
+                assert!(group.existing("callee").await.is_none());
+                continue;
+            }
+            resume
+                .send(())
+                .expect("in-flight guest was lost on caller cancellation");
+        } else if matches!(outcome, Outcome::CancelledBeforeEntry) {
+            // The current-thread executor cannot begin this queued call until
+            // after the receiver has closed.
+            drop(response);
+        } else {
+            let error = response
+                .await?
+                .err()
+                .context("stale resource was accepted")?;
+            assert!(
+                format!("{error:#}").contains("previous store incarnation"),
+                "{error:#}"
+            );
+        }
+        assert_eq!(
+            timeout(deadline, drops.recv())
+                .await
+                .context("guest destructor did not run")?,
+            Some(42)
+        );
+        timeout(deadline, async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("idle callee retained after ownership cleanup")?;
+        assert!(
+            timeout(deadline, released).await?.is_err(),
+            "store outlived the call"
+        );
+        assert!(group.existing("callee").await.is_none());
+        assert!(drops.try_recv().is_err(), "duplicate resource destructor");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_nested_argument_drops_foreign_proxy_before_the_callee_retires() -> anyhow::Result<()>
+{
+    #[cfg(feature = "wasi-tls")]
+    crate::init_crypto();
+    let engine = wasmtime::Engine::default();
+    let ctx = SharedCtx::new(Ctx::builder("test", "callee").build());
+    let mut store = wasmtime::Store::new(&engine, ctx);
+    let (tx, _commands) = mpsc::unbounded_channel();
+    let callee = test_endpoint(tx);
+    let owner = PayloadOwner {
+        id: Arc::from("callee"),
+        endpoint: Arc::downgrade(&callee),
+        resources: Arc::default(),
+        sequence: Arc::new(AtomicU64::new(1)),
+    };
+    store.data_mut().payload_owner = Some(owner.clone());
+
+    let (drops, mut notifications) = mpsc::unbounded_channel();
+    let donor = test_endpoint(drops);
+    let donor_lease = Arc::downgrade(&donor);
+    let foreign = CompanionResourceEntry::new(Arc::from("donor"), 42, donor);
+    let (tx, _stale_commands) = mpsc::unbounded_channel();
+    let stale = CompanionResourceEntry::new(owner.id.clone(), 1, test_endpoint(tx));
+    let argument = CompanionVal::Tuple(vec![
+        CompanionVal::OwnResource(OwnedEntryGuard::new(Arc::new(foreign))),
+        CompanionVal::OwnResource(OwnedEntryGuard::new(Arc::new(stale))),
+    ]);
+    let mut transfers = PreparedArguments::default();
+    let error = inject_param_into_callee(
+        &mut store.as_context_mut(),
+        &owner.id,
+        &owner.resources,
+        argument,
+        &mut transfers,
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("previous store incarnation"));
+    transfers.rollback(&mut store.as_context_mut())?;
+    assert!(
+        store.data().table.is_empty(),
+        "foreign proxy remained in the live callee"
+    );
+    assert!(matches!(
+        notifications.try_recv()?,
+        CompanionCommand::DropResource {
+            resource_id: 42,
+            ..
+        }
+    ));
+    assert!(donor_lease.upgrade().is_none());
+    assert!(notifications.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn callback_without_a_route_releases_the_lifted_borrow() -> anyhow::Result<()> {
+    use wasmtime::component::Linker;
+    #[cfg(feature = "wasi-tls")]
+    crate::init_crypto();
+    let engine = wasmtime::Engine::default();
+    let component = Component::new(
+        &engine,
+        wat::parse_str(
+            r#"(component
+        (import "token" (type $token (sub resource)))
+        (import "route" (func $route (param "value" (borrow $token))))
+        (core func $route (canon lower (func $route)))
+        (core func $drop (canon resource.drop $token))
+        (core module $m
+            (import "" "route" (func $route (param i32)))
+            (import "" "drop" (func $drop (param i32)))
+            (func (export "invoke") (param i32)
+                local.get 0 call $route
+                local.get 0 call $drop))
+        (core instance $m (instantiate $m (with "" (instance
+            (export "route" (func $route)) (export "drop" (func $drop))))))
+        (func (export "invoke") (param "value" (borrow $token))
+            (canon lift (core func $m "invoke"))))"#,
+        )?,
+    )?;
+    let mut linker = Linker::<SharedCtx>::new(&engine);
+    link_resource(&mut linker.root(), "token")?;
+    linker.root().func_new("route", |mut store, _, args, _| {
+        let _captured = CapturedResources::capture(&mut store, args)?;
+        // A missing route returns to the plugin without delivering the arguments.
+        Ok(())
+    })?;
+    let mut store = wasmtime::Store::new(
+        &engine,
+        SharedCtx::new(Ctx::builder("test", "plugin").build()),
+    );
+    let instance = linker.instantiate_async(&mut store, &component).await?;
+    let invoke = instance.get_func(&mut store, "invoke").unwrap();
+    let (released, mut notifications) = mpsc::unbounded_channel();
+    let endpoint = test_endpoint(released);
+    let owner = Arc::downgrade(&endpoint);
+    let entry = Arc::new(CompanionResourceEntry::new(
+        Arc::from("callee"),
+        19,
+        endpoint,
+    ));
+    let resource = store
+        .data_mut()
+        .table
+        .push(CompanionResource { entry, owned: true })?
+        .try_into_resource_any(&mut store)?;
+    for _ in 0..2 {
+        invoke
+            .call_async(&mut store, &[Val::Resource(resource)], &mut [])
+            .await?;
+    }
+    let proxy = resource.try_into_resource::<CompanionResource>(&mut store)?;
+    store.data_mut().table.delete(proxy)?;
+    assert!(matches!(
+        notifications.try_recv()?,
+        CompanionCommand::DropResource {
+            resource_id: 19,
+            ..
+        }
+    ));
+    assert!(owner.upgrade().is_none());
     Ok(())
 }

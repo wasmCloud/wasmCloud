@@ -2385,6 +2385,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "wasm_component_model_implements")]
     #[test]
     fn unnamed_keyvalue_prefix_closes_labels() {
         use crate::plugin::multiplex::{KEYVALUE_HOST_OWNED_KEYS, backend_binding_schema};
@@ -2396,6 +2397,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "wasm_component_model_implements")]
     #[test]
     fn unnamed_blobstore_root_closes_labels() {
         use crate::plugin::multiplex::{BLOBSTORE_HOST_OWNED_KEYS, backend_binding_schema};

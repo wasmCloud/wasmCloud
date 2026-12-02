@@ -95,6 +95,7 @@ impl dispatch::GuestCall for ResourceCall {
                 &owner.resources,
                 &owner.sequence,
                 CompanionCallCommand {
+                    flag: None,
                     func_idx: invocation.func_idx,
                     import_name: invocation.import_name,
                     export_name: invocation.export_name,
@@ -115,6 +116,7 @@ pub(crate) async fn invoke(
     results: &mut [Val],
     invocation: &LinkedExportInvocation,
     service: &Arc<ServiceExportCall>,
+    mut captured: CapturedResources,
 ) -> wasmtime::Result<()> {
     let (signature_tx, signature) = oneshot::channel();
     let (args_tx, args) = oneshot::channel();
@@ -134,8 +136,9 @@ pub(crate) async fn invoke(
     let transfer = async {
         let signature = signature.await.context("service did not accept callback")?;
         let types = signature.params().map(|(_, ty)| ty).collect::<Vec<_>>();
-        let args = accessor
-            .with(|mut access| extract_params(&mut access.as_context_mut(), params, &types))?;
+        let args = accessor.with(|mut access| {
+            captured.extract_params(&mut access.as_context_mut(), params, &types)
+        })?;
         args_tx
             .send(args)
             .map_err(|_| wasmtime::format_err!("service callback cancelled"))?;

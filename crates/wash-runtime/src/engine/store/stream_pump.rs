@@ -222,3 +222,80 @@ pub fn future_channel<T>() -> (FutureSink<T>, futures::channel::oneshot::Receive
     let (done, done_rx) = Completion::new();
     (FutureSink { tx: Some(tx), done }, rx, done_rx)
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use wasmtime::component::StreamReader;
+
+    struct CountingProducer {
+        next: u32,
+        polls: mpsc::UnboundedSender<u32>,
+    }
+
+    impl StreamProducer<()> for CountingProducer {
+        type Item = u32;
+        type Buffer = VecBuffer<u32>;
+
+        fn poll_produce(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            store: StoreContextMut<'_, ()>,
+            mut dest: Destination<'_, u32, VecBuffer<u32>>,
+            _finish: bool,
+        ) -> Poll<wasmtime::Result<StreamResult>> {
+            if self.next == 4 {
+                return Poll::Ready(Ok(StreamResult::Dropped));
+            }
+            if dest.remaining(store)? != Some(0) {
+                self.polls.send(self.next).unwrap();
+                dest.set_buffer(VecBuffer::from(vec![self.next]));
+                self.next += 1;
+            }
+            Poll::Ready(Ok(StreamResult::Completed))
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_reader_stalls_the_source_and_drop_releases_it() -> anyhow::Result<()> {
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model_async(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let mut store = wasmtime::Store::new(&engine, ());
+        let (polls, mut observed) = mpsc::unbounded_channel();
+        let reader = StreamReader::new(&mut store, CountingProducer { next: 0, polls })?;
+        let (consumer, mut producer, done) = channel(1);
+        reader.pipe(&mut store, consumer)?;
+        let source = tokio::spawn(async move { store.run_concurrent(async |_| done.await).await });
+        let deadline = Duration::from_secs(5);
+        // futures-mpsc reserves one slot per sender in addition to capacity.
+        // Wasmtime may already have requested the next item from the source.
+        assert_eq!(
+            tokio::time::timeout(deadline, observed.recv()).await?,
+            Some(0)
+        );
+        assert_eq!(
+            tokio::time::timeout(deadline, observed.recv()).await?,
+            Some(1)
+        );
+        let mut progress = 2;
+        while let Ok(Some(value)) =
+            tokio::time::timeout(Duration::from_millis(50), observed.recv()).await
+        {
+            assert_eq!(value, progress);
+            progress += 1;
+            assert!(progress <= 3, "producer advanced past the bounded channel");
+        }
+        assert_eq!(producer.rx.next().await, Some(vec![0]));
+        assert_eq!(
+            tokio::time::timeout(deadline, observed.recv()).await?,
+            Some(progress)
+        );
+        drop(producer);
+        tokio::time::timeout(deadline, source).await????;
+        Ok(())
+    }
+}

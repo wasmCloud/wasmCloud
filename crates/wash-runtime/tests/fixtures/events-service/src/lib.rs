@@ -39,6 +39,7 @@ fn tag() -> String {
 
 use bindings::exports::acme::events::handler::{GuestSession, Session};
 pub struct SessionValue(u32);
+static LAST_ISSUED: AtomicU32 = AtomicU32::new(0);
 static SESSION_DROPS: AtomicU32 = AtomicU32::new(0);
 
 impl Drop for SessionValue {
@@ -56,6 +57,7 @@ impl GuestSession for SessionValue {
 impl HandlerGuest for Component {
     type Session = SessionValue;
     async fn issue(value: u32) -> Result<Session, CallError> {
+        LAST_ISSUED.store(value, Ordering::Relaxed);
         Ok(Session::new(SessionValue(value)))
     }
     async fn redeem(input: wit_bindgen::FutureReader<Option<Session>>) -> Result<u32, CallError> {
@@ -64,6 +66,9 @@ impl HandlerGuest for Component {
     }
 
     async fn notify(message: String) -> Result<String, CallError> {
+        if message == "last-issued" {
+            return Ok(LAST_ISSUED.load(Ordering::Relaxed).to_string());
+        }
         if message.ends_with(":session-drops") {
             return Ok(SESSION_DROPS.load(Ordering::SeqCst).to_string());
         }
