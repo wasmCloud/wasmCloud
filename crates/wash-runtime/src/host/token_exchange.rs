@@ -243,6 +243,30 @@ impl TokenExchange {
 
     /// Exchange the current SVID for a token, without leasing it.
     pub async fn exchange(&self) -> anyhow::Result<IssuedToken> {
+        let mut issued = self.exchange_until_closed().await?;
+        if let Some(remaining) = self.remaining_authority()? {
+            issued.lifetime = issued.lifetime.min(remaining);
+        }
+        Ok(issued)
+    }
+
+    fn remaining_authority(&self) -> Result<Option<Duration>, CredentialError> {
+        if self.is_revoked() {
+            return Err(CredentialError::Unavailable);
+        }
+        self.subject
+            .lease_expires_at()
+            .map(|deadline| {
+                deadline
+                    .duration_since(SystemTime::now())
+                    .ok()
+                    .filter(|left| !left.is_zero())
+                    .ok_or(CredentialError::Unavailable)
+            })
+            .transpose()
+    }
+
+    async fn exchange_until_closed(&self) -> anyhow::Result<IssuedToken> {
         tokio::select! {
             biased;
             () = self.held.closed() => anyhow::bail!("the token exchange is closed"),
@@ -511,13 +535,7 @@ impl TokenExchange {
 
 impl EgressCredentialSource for TokenExchange {
     fn current(&self) -> Result<SecretBytes, CredentialError> {
-        if self.subject.is_revoked()
-            || self
-                .lease_expires_at()
-                .is_some_and(|expires| expires <= std::time::SystemTime::now())
-        {
-            return Err(CredentialError::Unavailable);
-        }
+        self.remaining_authority()?;
         self.held.current()
     }
 
@@ -565,7 +583,8 @@ pub fn spawn_token_refresh(exchange: Arc<TokenExchange>) -> anyhow::Result<Token
     let task = tokio::spawn(async move {
         let mut failures: u32 = 0;
         while !revoked.is_cancelled() {
-            let wait = match exchange.exchange().await {
+            // Cached presentation rechecks the renewable subject deadline on each use.
+            let wait = match exchange.exchange_until_closed().await {
                 _ if revoked.is_cancelled() => break,
                 Ok(issued) => {
                     failures = 0;
