@@ -1494,9 +1494,14 @@ mod federation {
         let served = credentials.spiffe_id("r1").unwrap();
         assert!(credentials.serves_as("r1", &served));
         assert!(
-            credentials.serves_as("r2", &served),
-            "a replica not yet issued answers for its identity"
+            !credentials.serves_as("r2", &served),
+            "a replica not yet issued never answers for a sibling's SVID"
         );
+        assert!(
+            credentials.awaiting_issuance("r2", &served),
+            "a replica not yet issued is told to retry"
+        );
+        assert!(!credentials.awaiting_issuance("r1", &served));
         assert!(!credentials.serves_as("w2", "spiffe://acme.test/other"));
         assert!(!credentials.serves_as("unknown", &served));
         *credentials
@@ -1506,7 +1511,7 @@ mod federation {
             .lock()
             .unwrap() = SystemTime::UNIX_EPOCH;
         assert!(
-            !credentials.serves_as("r2", &served),
+            !credentials.awaiting_issuance("r2", &served),
             "the replica's own lease expired"
         );
         assert!(credentials.serves_as("r1", &served));

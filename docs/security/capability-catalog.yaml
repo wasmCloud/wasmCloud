@@ -4,7 +4,7 @@ metadata:
   id: WASMCLOUD.WASH.HOST.CAPS
   type: CapabilityCatalog
   gemara-version: "1.6.0"
-  version: "0.1.0"
+  version: "0.2.0"
   description: >-
     Capabilities of the wasmCloud host (`wash host` and the `wash-runtime`
     crate, with the plugins it ships), the attack surface for
@@ -189,3 +189,36 @@ capabilities:
       until retirement (crates/wash-runtime/src/engine/instance_pool.rs,
       crates/wash-runtime/src/engine/instance_driver.rs).
     group: execution
+  - id: WASMCLOUD.WASH.HOST.CAP15
+    title: Workload Identity and Federated Peer Verification
+    description: |
+      For an embedder that installs workload credentials, issues each
+      workload SPIFFE X.509 and JWT SVIDs under a scheduling lease from the
+      control plane, presents them on ingress and outbound mTLS, and verifies
+      peers against the trust bundles of local and federated trust domains
+      (crates/wash-runtime/src/host/workload_identity.rs,
+      crates/wash-runtime/src/host/ingress_identity.rs,
+      crates/wash-runtime/src/host/trust_bundle.rs). Not wired into the
+      shipped wash binary.
+    group: data-access
+  - id: WASMCLOUD.WASH.HOST.CAP16
+    title: Egress Credential Injection
+    description: |
+      Substitutes secrets for placeholders in a workload's outbound requests,
+      re-signs AWS SigV4 requests with host-held credentials, and mints AWS
+      STS sessions, limited by destination, route and method, and scrubs the
+      secret from responses
+      (crates/wash-runtime/src/host/egress_credential/,
+      crates/wash-runtime/src/host/egress_sigv4.rs,
+      crates/wash-runtime/src/host/aws_sts.rs).
+    group: egress
+  - id: WASMCLOUD.WASH.HOST.CAP17
+    title: Credential Broker
+    description: |
+      Lets a component use OAuth tokens, DPoP proofs and signing keys
+      through handles it can never read, by exchanging the workload's SVID
+      at a token endpoint and sending brokered requests and signatures on
+      its behalf (crates/wash-runtime/src/plugin/wasmcloud_broker/,
+      crates/wash-runtime/src/host/token_exchange.rs). Configured by an
+      embedder's BrokerPolicy; not wired into the shipped wash binary.
+    group: egress

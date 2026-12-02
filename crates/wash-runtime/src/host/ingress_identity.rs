@@ -165,7 +165,16 @@ pub(crate) fn admit(
     if let Some(served) = connection.served_as.as_deref()
         && !connection.credentials.serves_as(workload_id, served)
     {
-        return Err(421);
+        return Err(
+            if connection
+                .credentials
+                .awaiting_issuance(workload_id, served)
+            {
+                503
+            } else {
+                421
+            },
+        );
     }
     let verified = x509_peer(connection, workload_id, SystemTime::now())
         .map(|id| (id, "x509"))
