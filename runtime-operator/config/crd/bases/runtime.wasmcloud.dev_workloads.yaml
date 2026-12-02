@@ -797,6 +797,25 @@ spec:
                 type: string
               hostId:
                 type: string
+              identityLease:
+                description: IdentityLease persists signing progress independently
+                  of tenant metadata.
+                properties:
+                  pending:
+                    type: boolean
+                  renewAfter:
+                    format: date-time
+                    type: string
+                  sequence:
+                    description: Sequence increases before each dispatch, even when
+                      dispatch fails.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                required:
+                - renewAfter
+                - sequence
+                type: object
               owner:
                 description: |-
                   Owner is what grants name this Workload by, verified and recorded

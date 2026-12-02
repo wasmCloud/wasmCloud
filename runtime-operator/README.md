@@ -36,12 +36,16 @@ Kubernetes RBAC and admission policy must restrict who can grant an identity thr
 Embedded operators can instead set `EmbeddedOperatorConfig.IdentityLeases` with `workloadidentity.NewSigner`.
 
 The operator signs a ten-minute compact JWS for the selected host, workload UID, and verified owner's kind, name and UID.
-Signing requires a host that advertises support for verified workload owners.
+Signing requires hosts that advertise both verified workload owners and `runtime.wasmcloud.dev/verifies-identity-leases=true`.
+The host derives this label from its configured verifier; signing-enabled placement skips incompatible hosts, including DaemonSet instances.
+For a mixed-fleet rollout, configure verifiers and keys on hosts first, then enable operator signing.
 The host checks the signed owner against the start message and keeps that owner fixed during renewal.
 It reserves increasing sequences with optimistic Kubernetes writes before sending starts or renewals,
 and renews running workloads every two minutes, including when healthy polling is configured longer.
-Keep the `runtime.wasmcloud.dev/identity-lease-seq` annotation intact for a workload's lifetime.
+The sequence, renewal deadline and pending acknowledgement live in `status.identityLease`, protected by separate `workloads/status` RBAC.
+Tenant annotation edits do not change signing progress.
 The host retains the highest accepted sequence for one hour plus 60 seconds after release to refuse replayed starts.
+This replay-protection state is in memory and is lost when the credentials store is recreated or the host restarts.
 A durable pending marker keeps a refused or interrupted renewal unhealthy during its retry delay; only a successful host acknowledgement clears it.
 A stopped, deleted or unsynced workload receives no further lease renewal.
 Grant policy is fixed at host bind time; changing approved digests or identity requires a new workload start.

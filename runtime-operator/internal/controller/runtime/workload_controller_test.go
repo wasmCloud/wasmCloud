@@ -203,7 +203,7 @@ func TestSupportsIdentity(t *testing.T) {
 		{"identity on an old host", old, named, false},
 		{"identity on an unregistered host", nil, named, false},
 	} {
-		if got := supportsIdentity(tt.host, tt.spec); got != tt.want {
+		if got := supportsIdentity(tt.host, tt.spec, false); got != tt.want {
 			t.Errorf("%s: supportsIdentity = %v, want %v", tt.name, got, tt.want)
 		}
 	}

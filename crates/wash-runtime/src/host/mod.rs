@@ -1349,6 +1349,14 @@ impl HostApi for Host {
             exports.extend(world.exports);
         }
 
+        let mut labels = self.labels.clone();
+        labels.insert(
+            "runtime.wasmcloud.dev/verifies-identity-leases".into(),
+            self.workload_credentials
+                .as_ref()
+                .is_some_and(workload_identity::WorkloadCredentials::verifies_leases)
+                .to_string(),
+        );
         Ok(HostHeartbeat {
             id: self.id.clone(),
             hostname: self.hostname.clone(),
@@ -1356,7 +1364,7 @@ impl HostApi for Host {
             environment: self.environment.clone(),
             http_port: self.http_handler.port(),
             version: self.version.clone(),
-            labels: self.labels.clone(),
+            labels,
             started_at: self.started_at,
             os_arch,
             os_name,

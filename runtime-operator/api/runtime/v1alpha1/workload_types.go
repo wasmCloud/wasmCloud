@@ -467,8 +467,21 @@ func maxVersion(a, b string) string {
 	}
 }
 
+// IdentityLeaseStatus records the last reserved signed lease and whether the
+// host accepted it. Only writers of workloads/status may advance this state.
+type IdentityLeaseStatus struct {
+	// Sequence increases before each dispatch, even when dispatch fails.
+	// +kubebuilder:validation:Minimum=0
+	Sequence   int64       `json:"sequence"`
+	RenewAfter metav1.Time `json:"renewAfter"`
+	Pending    bool        `json:"pending,omitempty"`
+}
+
 // WorkloadStatus defines the observed state of Workload.
 type WorkloadStatus struct {
+	// IdentityLease persists signing progress independently of tenant metadata.
+	// +kubebuilder:validation:Optional
+	IdentityLease               *IdentityLeaseStatus `json:"identityLease,omitempty"`
 	condition.ConditionedStatus `json:",inline"`
 	// +kubebuilder:validation:Optional
 	HostID string `json:"hostId,omitempty"`

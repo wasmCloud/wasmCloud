@@ -81,6 +81,7 @@ A refused renewal changes neither the issuer token, sequence, lease expiry nor i
 Publishing to the host's control subjects alone cannot mint an identity grant, extend its authenticated lease, or poison the issuer token.
 The authenticated JWS itself is presented to the issuer, which still decides whether to issue an SVID.
 Released workload IDs retain their highest accepted sequence for one hour plus 60 seconds after release, so a stopped workload's accepted lease cannot be replayed as a new start.
+This replay-protection state is in memory and is lost when the credentials store is recreated or the host restarts.
 
 This lease authenticates identity assignment only, not the complete workload specification.
 Config, secret grants, `allowedHosts`, volumes, JWT audiences, ingress hosts and mTLS destinations remain unsigned control-plane grants.

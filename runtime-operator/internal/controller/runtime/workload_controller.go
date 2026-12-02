@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -67,6 +68,8 @@ const (
 	// hostAcceptsOwnerLabel is set by hosts that read Workload.owner. Older
 	// hosts refuse a start request with a field they do not know.
 	hostAcceptsOwnerLabel = "runtime.wasmcloud.dev/accepts-workload-owner"
+	// hostVerifiesIdentityLeasesLabel is reported from the host's verifier configuration.
+	hostVerifiesIdentityLeasesLabel = "runtime.wasmcloud.dev/verifies-identity-leases"
 	// reasonOwnerChanged refuses a placement whose owner differs from the one
 	// recorded in status.owner.
 	reasonOwnerChanged = "OwnerChanged"
@@ -325,7 +328,7 @@ func (r *WorkloadReconciler) findFreeHost(ctx context.Context, workload *runtime
 	})
 	for i := range hostList.Items {
 		host := &hostList.Items[i]
-		if isSchedulable(host) && supportsIdentity(host, &workload.Spec) {
+		if isSchedulable(host) && supportsIdentity(host, &workload.Spec, r.IdentityLeases != nil) {
 			return host, nil
 		}
 	}
@@ -339,8 +342,8 @@ func (r *WorkloadReconciler) startSpec(ctx context.Context, workload *runtimev1a
 	if err != nil {
 		return nil, err
 	}
-	if !supportsIdentity(host, &workload.Spec) {
-		return nil, condition.ErrStatusUnknown(fmt.Errorf("host %s does not report workload identity support, so it is not sent a workload with an identityRef", workload.Status.HostID))
+	if !supportsIdentity(host, &workload.Spec, r.IdentityLeases != nil) {
+		return nil, condition.ErrStatusUnknown(fmt.Errorf("host %s does not report the required workload identity capabilities, so it is not sent a workload with an identityRef", workload.Status.HostID))
 	}
 	var names ownerAnnotations
 	spec.Owner, names, err = r.placementOwnerForHost(ctx, workload, host)
@@ -362,9 +365,14 @@ func (r *WorkloadReconciler) startSpec(ctx context.Context, workload *runtimev1a
 
 // supportsIdentity is whether host enforces spec's identityRef, if it has one.
 // A host that predates identity drops the field and would start the workload
-// without its approved-digest check.
-func supportsIdentity(host *runtimev1alpha1.Host, spec *runtimev1alpha1.WorkloadSpec) bool {
-	return spec.IdentityRef == nil || (host != nil && host.Status.WorkloadIdentity)
+// without its approved-digest check. Signed placement also requires verified
+// owner support and a configured lease verifier.
+func supportsIdentity(host *runtimev1alpha1.Host, spec *runtimev1alpha1.WorkloadSpec, signed bool) bool {
+	if spec.IdentityRef == nil {
+		return true
+	}
+	return host != nil && host.Status.WorkloadIdentity && (!signed ||
+		(host.Labels[hostVerifiesIdentityLeasesLabel] == strconv.FormatBool(true) && host.Labels[hostAcceptsOwnerLabel] == strconv.FormatBool(true)))
 }
 
 // denyHost records that host's Environment is outside the one the workload may
@@ -577,7 +585,7 @@ func (r *WorkloadReconciler) workloadsForHost(ctx context.Context, obj client.Ob
 			continue
 		}
 		// Placement would refuse this host for an identity workload.
-		if !supportsIdentity(host, &workload.Spec) {
+		if !supportsIdentity(host, &workload.Spec, r.IdentityLeases != nil) {
 			continue
 		}
 		requests = append(requests, reconcile.Request{
@@ -801,7 +809,7 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 		}
 		return err
 	}
-	if err := r.acknowledgeStartedIdentityLease(ctx, workload, spec.Identity, resp.GetWorkloadStatus()); err != nil {
+	if err := r.acknowledgeStartedIdentityLease(ctx, workload, workloadID, spec.Identity, resp.GetWorkloadStatus()); err != nil {
 		return err
 	}
 	r.startWaits.Delete(workload.UID)

@@ -143,6 +143,9 @@ func (s *Signer) Mint(
 	if hostID == "" || workloadID == "" || sequence == 0 || now.Unix() < 0 {
 		return nil, errors.New("lease needs host, workload, positive sequence and Unix time")
 	}
+	if owner != nil && (owner.Kind == "" || owner.Name == "" || owner.Uid == "") {
+		return nil, errors.New("lease owner requires kind, name and uid")
+	}
 	policy := s.policies[namespace+"/"+identityRef]
 	if policy == nil {
 		return nil, fmt.Errorf("no identity policy for %s/%s", namespace, identityRef)
