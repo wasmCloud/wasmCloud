@@ -133,13 +133,22 @@ impl Substituted {
             })
         };
         // `http` lowercases field names, so a secret reflected into one has
-        // lost its case.
+        // lost its case. Each secret is lowercased once, so the scan stays a
+        // linear `memmem`. A secret is at least `MIN_SECRET_LEN` bytes, so
+        // it cannot match inside ordinary names such as `content-type`.
+        let sent_lowercase: Vec<Zeroizing<Vec<u8>>> = self
+            .sent
+            .iter()
+            .map(|(sent, _)| Zeroizing::new(sent.to_ascii_lowercase()))
+            .collect();
         let name_exposes_secret = |bytes: &[u8]| {
             let mut candidates = 0;
             any_spelling(bytes, |spelling| {
-                self.sent
-                    .iter()
-                    .any(|(sent, _)| contains_ignoring_case(spelling, sent))
+                if contains_secret(spelling) {
+                    return true;
+                }
+                let lowercase = Zeroizing::new(spelling.to_ascii_lowercase());
+                sent_lowercase.iter().any(|sent| contains(&lowercase, sent))
                     || contains_basic_credential(spelling, &mut candidates, contains_secret)
             })
         };
@@ -282,14 +291,17 @@ fn substitute_uri<B>(
 
         // Refuse duplicate query parameters with the same name (across both
         // `&` and `;` delimiters) so a guest cannot splice guest-chosen text
-        // alongside the secret via HTTP parameter pollution. Names compare
-        // ignoring ASCII case: some servers read `KEY` as `key`.
+        // alongside the secret via HTTP parameter pollution. Names compare as
+        // a lenient server might read them; see [`lenient_param_name`].
+        let lenient_name = lenient_param_name(&name);
         let param_occurrences = query
             .split(['&', ';'])
             .filter(|candidate| {
                 url::form_urlencoded::parse(candidate.as_bytes())
                     .next()
-                    .is_some_and(|(candidate_name, _)| candidate_name.eq_ignore_ascii_case(&name))
+                    .is_some_and(|(candidate_name, _)| {
+                        lenient_param_name(&candidate_name) == lenient_name
+                    })
             })
             .count();
         if param_occurrences > 1 {
@@ -696,12 +708,26 @@ fn contains_basic_credential(
     false
 }
 
-/// [`contains`], ignoring ASCII case: header names reach the host lowercased.
-fn contains_ignoring_case(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack
-            .windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle))
+/// The name a lenient server may file a query parameter under.
+///
+/// Servers disagree about which names are the same. Java-style lookups fold
+/// case per character, so `\u{212A}ey` (KELVIN SIGN) and `\u{17F}ey` (LONG S)
+/// can read as `key`. PHP turns `.` and space into `_` and reads `key[]` as
+/// `key`, and some frameworks trim whitespace. Folding all of these together
+/// may refuse a request a strict server would accept, which is the safe way
+/// to be wrong.
+pub(super) fn lenient_param_name(name: &str) -> String {
+    let name = name.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    let name = match name.find('[') {
+        Some(at) if at > 0 => &name[..at],
+        _ => name,
+    };
+    name.trim_end()
+        .chars()
+        .map(|c| if matches!(c, '.' | ' ') { '_' } else { c })
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool {

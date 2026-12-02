@@ -431,6 +431,12 @@ fn duplicate_secret_query_parameters_refuse() {
         format!("a=1;key=guest-prefix&key={PLACEHOLDER}"),
         format!("key={PLACEHOLDER}&KEY=guest-suffix"),
         format!("Key=guest-prefix&key={PLACEHOLDER}"),
+        // KELVIN SIGN folds to `k` in Java-style case-insensitive lookups.
+        format!("key={PLACEHOLDER}&%E2%84%AAey=guest-suffix"),
+        format!("key={PLACEHOLDER}&key%5B%5D=guest-suffix"),
+        format!("key={PLACEHOLDER}&key%5B0%5D=guest-suffix"),
+        format!("key={PLACEHOLDER}&key%20=guest-suffix"),
+        format!("key={PLACEHOLDER}&+key=guest-suffix"),
     ] {
         let mut req = request(&format!("https://api.example.com/?{query}"), &[]);
         assert_eq!(
@@ -439,6 +445,55 @@ fn duplicate_secret_query_parameters_refuse() {
             "{query}"
         );
     }
+}
+
+#[test]
+fn query_names_a_lenient_server_merges_refuse() {
+    let secret = secret_in(
+        SecretForm::Query("api_key".into()),
+        Some(b"s-0123456789abcdef"),
+    );
+    for query in [
+        // PHP reads `.` and space in a name as `_`.
+        format!("api_key={PLACEHOLDER}&api.key=guest-suffix"),
+        format!("api_key={PLACEHOLDER}&api+key=guest-suffix"),
+        format!("api_key={PLACEHOLDER}&API_%E2%84%AAEY=guest-suffix"),
+    ] {
+        let mut req = request(&format!("https://api.example.com/?{query}"), &[]);
+        assert_eq!(
+            run(&mut req, std::slice::from_ref(&secret)),
+            Err(CredentialError::Misplaced),
+            "{query}"
+        );
+    }
+    let mut req = request(
+        &format!("https://api.example.com/?api_key={PLACEHOLDER}&api_keys=1&key=2"),
+        &[],
+    );
+    assert_eq!(
+        run(&mut req, std::slice::from_ref(&secret)),
+        Ok(1),
+        "names that no server merges with the secret's still pass"
+    );
+}
+
+#[test]
+fn the_lenient_name_folds_unicode_case() {
+    use super::substitute::lenient_param_name;
+    assert_eq!(lenient_param_name("\u{17F}ecret"), "secret");
+    assert_eq!(lenient_param_name("\u{212A}EY"), "key");
+    assert_eq!(lenient_param_name(" Api.Key[] "), "api_key");
+}
+
+#[test]
+fn a_word_like_secret_does_not_drop_ordinary_response_fields() {
+    let mut req = request("https://api.example.com/", &[bearer()]);
+    let done = substitute(&mut req, &[api_secret(Some(b"Content-Type-Key"))]).unwrap();
+    let mut fields = HeaderMap::new();
+    fields.insert("content-type", HeaderValue::from_static("text/plain"));
+    fields.insert("x-request-id", HeaderValue::from_static("abc"));
+    done.revert(&mut fields);
+    assert_eq!(fields.len(), 2);
 }
 
 #[test]

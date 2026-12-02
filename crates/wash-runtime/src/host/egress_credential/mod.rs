@@ -404,6 +404,13 @@ pub enum SecretForm {
     /// The whole value of this header.
     Header(HeaderName),
     /// The whole value of this query parameter.
+    ///
+    /// The request is refused if any other query parameter could be read as
+    /// the same name by a lenient server: one that differs only in case
+    /// (including Unicode case folding), in `.` or space for `_`, in
+    /// surrounding whitespace, or by a `[...]` suffix. An API that uses both
+    /// `key` and `Key` as different parameters cannot carry a secret in
+    /// either.
     Query(String),
 }
 

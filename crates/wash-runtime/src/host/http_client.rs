@@ -852,12 +852,10 @@ impl PooledClient {
         // break that, whatever the protocol.
         let client = pool().build(connector(Alpn::Http1));
         let grpc = if idle_per_authority == 0 {
-            // The same timer and idle timeout as the persistent pools. One
-            // idle slot keeps a connection to share while the origin's pool
-            // lives, which is only as long as an RPC is using it.
-            let mut builder = pool();
-            builder.http2_only(true).pool_max_idle_per_host(1);
-            GrpcPool::Active(ActivePools::new(builder, connector(Alpn::H2)))
+            // The same timer and idle timeout as the persistent pools.
+            // `ActivePools` keeps one idle slot per origin pool, which lives
+            // only as long as an RPC is using it.
+            GrpcPool::Active(ActivePools::new(pool(), connector(Alpn::H2)))
         } else {
             GrpcPool::Persistent(Arc::new(pool().http2_only(true).build(connector(Alpn::H2))))
         };
@@ -4053,6 +4051,68 @@ pub(crate) mod tests {
             assert_eq!(first.into_body().collect().await.unwrap().to_bytes(), "ok");
             assert_eq!(connections.load(Ordering::SeqCst), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn a_split_tls_origin_pool_shares_one_connection_and_closes_it_after_the_last_rpc() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let (server_opened, server_closed) = (Arc::clone(&opened), Arc::clone(&closed));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                server_opened.fetch_add(1, Ordering::SeqCst);
+                let closed = Arc::clone(&server_closed);
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(
+                        |_req: hyper::Request<hyper::body::Incoming>| async {
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                http_body_util::Full::new(Bytes::from_static(b"ok")),
+                            ))
+                        },
+                    );
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                    closed.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let uri = format!("http://{addr}/svc.Test/Call");
+        // A quota of two would let a second connection open if the origin
+        // pool stopped multiplexing.
+        let clients =
+            WorkloadClients::with_tls_config_resolver(per_workload_resolver(), test_quotas(2, 2));
+        let client = clients.client_carrying_secret("a");
+        let (first, _) = client
+            .send_grpc_request(grpc_request(&uri), test_options())
+            .await
+            .unwrap();
+        let (second, _) = client
+            .send_grpc_request(grpc_request(&uri), test_options())
+            .await
+            .unwrap();
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            1,
+            "concurrent RPCs share one connection"
+        );
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+
+        assert_eq!(first.into_body().collect().await.unwrap().to_bytes(), "ok");
+        assert_eq!(second.into_body().collect().await.unwrap().to_bytes(), "ok");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while closed.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the origin's connection closes once its last RPC finishes");
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

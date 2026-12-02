@@ -26,10 +26,12 @@ pub(super) struct ActivePools {
 }
 
 impl ActivePools {
-    /// `builder` configures every origin's pool; it should be HTTP/2 only and
-    /// keep one idle connection per host, which is what lets concurrent RPCs
-    /// share it.
-    pub(super) fn new(builder: Builder, connector: BoundedConnector) -> Self {
+    /// `builder` supplies the timer and idle timeout for every origin's pool.
+    /// Each pool is made HTTP/2 only and keeps one idle connection per host
+    /// here, whatever the builder says: that one connection is what
+    /// concurrent RPCs to the origin multiplex onto.
+    pub(super) fn new(mut builder: Builder, connector: BoundedConnector) -> Self {
+        builder.http2_only(true).pool_max_idle_per_host(1);
         Self {
             builder: Box::new(builder),
             connector,
