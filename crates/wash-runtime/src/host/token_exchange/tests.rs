@@ -540,6 +540,45 @@ async fn a_direct_exchange_withholds_the_response_if_the_subject_was_revoked() {
 }
 
 #[tokio::test]
+async fn a_direct_exchange_checks_the_lease_at_handoff() {
+    struct Subject(Mutex<SystemTime>);
+    impl EgressCredentialSource for Subject {
+        fn current(&self) -> Result<SecretBytes, CredentialError> {
+            Ok(SecretBytes::new(b"subject".to_vec()))
+        }
+        fn lease_expires_at(&self) -> Option<SystemTime> {
+            Some(*self.0.lock().unwrap())
+        }
+    }
+    for remaining in [Duration::ZERO, Duration::from_secs(3)] {
+        let subject = Arc::new(Subject(Mutex::new(
+            SystemTime::now() + Duration::from_secs(60),
+        )));
+        let pending = Arc::clone(&subject);
+        let (uri, _) = endpoint(move |_, _| {
+            *pending.0.lock().unwrap() = SystemTime::now() + remaining;
+            ok("Bearer")
+        })
+        .await;
+        let exchange = TokenExchange::new(
+            "https://idp.example/token",
+            Grant::TokenExchange,
+            subject,
+            crate::host::http_client::default_client_tls_config(),
+        )
+        .unwrap()
+        .with_test_endpoint(uri);
+        let result = exchange.exchange().await;
+        if remaining.is_zero() {
+            assert!(result.is_err());
+        } else {
+            let lifetime = result.unwrap().lifetime;
+            assert!(!lifetime.is_zero() && lifetime <= remaining);
+        }
+    }
+}
+
+#[tokio::test]
 async fn expires_in_may_be_a_string_and_counts_from_before_the_request() {
     let (uri, _) = endpoint(|_, _| {
         std::thread::sleep(Duration::from_millis(1100));
