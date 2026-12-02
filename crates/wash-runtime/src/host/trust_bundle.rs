@@ -663,7 +663,7 @@ impl TrustBundles {
         let (leaf, intermediates) = chain
             .split_first()
             .ok_or_else(|| anyhow::anyhow!("the peer presented no certificate"))?;
-        let id = svid_id(leaf)?;
+        let id = validated_svid_id(leaf)?;
         let held = self
             .current(id.trust_domain())
             .ok_or_else(|| anyhow::anyhow!("no current trust bundle for {}", id.trust_domain()))?;
@@ -821,6 +821,42 @@ fn algorithms() -> WebPkiSupportedAlgorithms {
 pub fn svid_id(leaf: &CertificateDer<'_>) -> anyhow::Result<SpiffeId> {
     let (_, cert) = x509_parser::parse_x509_certificate(leaf)
         .map_err(|e| anyhow::anyhow!("the peer's certificate does not parse: {e}"))?;
+    certificate_spiffe_id(&cert)
+}
+
+pub(super) fn validated_svid_id(leaf: &CertificateDer<'_>) -> anyhow::Result<SpiffeId> {
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf)
+        .map_err(|e| anyhow::anyhow!("invalid X.509-SVID leaf: {e}"))?;
+    let constraints = cert
+        .basic_constraints()
+        .map_err(|err| anyhow::anyhow!("invalid X.509-SVID basic constraints: {err}"))?;
+    anyhow::ensure!(
+        constraints.is_some_and(|constraints| !constraints.value.ca),
+        "the X.509-SVID must declare CA=false"
+    );
+    let usage = cert
+        .key_usage()
+        .map_err(|err| anyhow::anyhow!("invalid X.509-SVID key usage: {err}"))?;
+    anyhow::ensure!(
+        usage.is_some_and(|usage| usage.critical
+            && usage.value.digital_signature()
+            && !usage.value.key_cert_sign()
+            && !usage.value.crl_sign()),
+        "the X.509-SVID must allow digital signatures and forbid CA signing"
+    );
+    let extended = cert
+        .extended_key_usage()
+        .map_err(|err| anyhow::anyhow!("invalid X.509-SVID extended key usage: {err}"))?;
+    anyhow::ensure!(
+        extended.is_none_or(|usage| usage.value.client_auth && usage.value.server_auth),
+        "the X.509-SVID must permit both client and server authentication"
+    );
+    certificate_spiffe_id(&cert)
+}
+
+fn certificate_spiffe_id(
+    cert: &x509_parser::certificate::X509Certificate<'_>,
+) -> anyhow::Result<SpiffeId> {
     anyhow::ensure!(!cert.is_ca(), "the peer's leaf certificate is a CA");
     let uris: Vec<&str> = cert
         .subject_alternative_name()

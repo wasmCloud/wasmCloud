@@ -1460,84 +1460,15 @@ impl X509Trust {
         let Some((leaf, intermediates)) = chain.split_first() else {
             anyhow::bail!("the issued X.509-SVID chain is empty");
         };
-        let id = leaf_spiffe_id(chain)?;
+        let id = crate::host::trust_bundle::validated_svid_id(leaf)?;
         anyhow::ensure!(
-            id.strip_prefix("spiffe://")
-                .and_then(|id| id.split_once('/'))
-                .map(|(domain, _)| domain)
-                == Some(self.domain.as_str()),
+            id.trust_domain() == self.domain,
             "the issued X.509-SVID belongs to another trust domain"
-        );
-        let (_, cert) = x509_parser::parse_x509_certificate(leaf)
-            .map_err(|err| anyhow::anyhow!("failed to parse the issued X.509-SVID: {err}"))?;
-        let constraints = cert
-            .basic_constraints()
-            .map_err(|err| anyhow::anyhow!("invalid X.509-SVID basic constraints: {err}"))?;
-        anyhow::ensure!(
-            constraints.is_some_and(|constraints| !constraints.value.ca),
-            "the issued X.509-SVID must declare CA=false"
-        );
-        let usage = cert
-            .key_usage()
-            .map_err(|err| anyhow::anyhow!("invalid X.509-SVID key usage: {err}"))?;
-        anyhow::ensure!(
-            usage.is_some_and(|usage| usage.critical
-                && usage.value.digital_signature()
-                && !usage.value.key_cert_sign()
-                && !usage.value.crl_sign()),
-            "the issued X.509-SVID must allow digital signatures and forbid CA signing"
-        );
-        let extended = cert
-            .extended_key_usage()
-            .map_err(|err| anyhow::anyhow!("invalid X.509-SVID extended key usage: {err}"))?;
-        anyhow::ensure!(
-            extended.is_none_or(|usage| usage.value.client_auth && usage.value.server_auth),
-            "the issued X.509-SVID must permit both client and server authentication"
         );
         self.verifier
             .verify_client_cert(leaf, intermediates, UnixTime::now())?;
-        Ok(id)
+        Ok(id.as_str().to_owned())
     }
-}
-
-fn leaf_spiffe_id(chain: &[CertificateDer<'_>]) -> anyhow::Result<String> {
-    let leaf = chain
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("the issued X.509-SVID chain is empty"))?;
-    let (_, cert) = x509_parser::parse_x509_certificate(leaf)
-        .map_err(|err| anyhow::anyhow!("failed to parse the issued X.509-SVID: {err}"))?;
-    let san = cert
-        .subject_alternative_name()
-        .map_err(|err| anyhow::anyhow!("failed to read the X.509-SVID's SAN: {err}"))?
-        .ok_or_else(|| anyhow::anyhow!("the X.509-SVID has no SAN"))?;
-    let mut uris = san
-        .value
-        .general_names
-        .iter()
-        .filter_map(|name| match name {
-            x509_parser::extensions::GeneralName::URI(uri) => Some(*uri),
-            _ => None,
-        });
-    let (Some(id), None) = (uris.next(), uris.next()) else {
-        anyhow::bail!("an X.509-SVID must contain exactly one URI SAN");
-    };
-    anyhow::ensure!(valid_leaf_id(id), "invalid leaf SPIFFE ID");
-    Ok(id.to_owned())
-}
-
-/// Inspect the original URI so percent escapes and relative segments cannot be normalized away.
-fn valid_leaf_id(id: &str) -> bool {
-    let Some((domain, path)) = id
-        .strip_prefix("spiffe://")
-        .and_then(|id| id.split_once('/'))
-    else {
-        return false;
-    };
-    let allowed = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_');
-    valid_trust_domain(domain)
-        && path
-            .split('/')
-            .all(|part| !matches!(part, "" | "." | "..") && part.bytes().all(allowed))
 }
 
 fn valid_trust_domain(domain: &str) -> bool {

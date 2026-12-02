@@ -31,6 +31,8 @@ impl Authority {
             .iter()
             .map(|uri| SanType::URI((*uri).try_into().unwrap()))
             .collect();
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = eku.to_vec();
         params.signed_by(&key, &self.issuer).unwrap().der().clone()
     }
@@ -273,7 +275,7 @@ fn an_x509_svid_must_name_exactly_one_spiffe_id_on_a_non_ca_leaf() {
 }
 
 #[test]
-fn a_client_only_svid_cannot_serve() {
+fn a_partial_svid_eku_is_refused_for_both_roles() {
     let ca = authority();
     let bundles = store(vec![bundle("peer.test", vec![x509_jwk(&ca.der)])]);
     let client_only = vec![ca.leaf(&[PEER], &[ExtendedKeyUsagePurpose::ClientAuth])];
@@ -281,13 +283,38 @@ fn a_client_only_svid_cannot_serve() {
     assert!(
         bundles
             .verify_x509_svid(&client_only, SvidUsage::Client, now)
-            .is_ok()
+            .is_err()
     );
     assert!(
         bundles
             .verify_x509_svid(&client_only, SvidUsage::Server, now)
             .is_err()
     );
+}
+
+#[test]
+fn federated_leaf_usage_is_checked_for_both_tls_roles() {
+    let ca = authority();
+    let bundles = store(vec![bundle("peer.test", vec![x509_jwk(&ca.der)])]);
+    for forbidden in [
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ] {
+        let mut params = CertificateParams::default();
+        params.subject_alt_names = vec![SanType::URI(PEER.try_into().unwrap())];
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature, forbidden];
+        let leaf = params
+            .signed_by(&KeyPair::generate().unwrap(), &ca.issuer)
+            .unwrap();
+        for role in [SvidUsage::Client, SvidUsage::Server] {
+            assert!(
+                bundles
+                    .verify_x509_svid(std::slice::from_ref(leaf.der()), role, UnixTime::now())
+                    .is_err()
+            );
+        }
+    }
 }
 
 #[test]
