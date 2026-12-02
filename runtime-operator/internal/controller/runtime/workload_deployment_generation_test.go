@@ -2,10 +2,12 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -244,5 +246,100 @@ func TestDeploymentReadyFromBeforeTheStampIsStampedInPlace(t *testing.T) {
 	}
 	if !ready.LastTransitionTime.Equal(&transitioned) {
 		t.Errorf("stamping Ready moved LastTransitionTime from %v to %v", transitioned, ready.LastTransitionTime)
+	}
+}
+
+// A cache that still holds the ReplicaSet from before a write shows a set
+// caught up with a spec it no longer has. Scale must not stamp a new
+// generation from it; it confirms the set past the cache first.
+func TestDeploymentReadyGenerationIgnoresAStaleCachedReplicaSet(t *testing.T) {
+	r, key, got := rolledOut(t)
+	api := r.Client.(client.WithWatch)
+	cached := currentReplicaSet(t, r, got).DeepCopy()
+
+	// Scale wrote 2 replicas on the set for one edit, and the next edit set 1
+	// again before the cache saw that write.
+	fresh := cached.DeepCopy()
+	two, one := testReplicas+1, testReplicas
+	fresh.Spec.Replicas = &two
+	if err := api.Update(t.Context(), fresh); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []*int32{&two, &one} {
+		got.Spec.Replicas = n
+		if err := api.Update(t.Context(), got); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	apiReads := 0
+	r.APIReader = interceptor.NewClient(api, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*runtimev1alpha1.WorkloadReplicaSet); ok {
+				apiReads++
+			}
+			return c.Get(ctx, k, obj, opts...)
+		},
+	})
+	staleCache := interceptor.NewClient(api, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if rs, ok := obj.(*runtimev1alpha1.WorkloadReplicaSet); ok && k.Name == cached.Name {
+				cached.DeepCopyInto(rs)
+				return nil
+			}
+			return c.Get(ctx, k, obj, opts...)
+		},
+	})
+	r.Client = staleCache
+	got = reconcilePass(t, r, key)
+	if !got.Status.IsAvailable() || readyGeneration(got) != 1 {
+		t.Fatalf("from a stale cached set: ready=%v generation=%d, want true and still 1",
+			got.Status.IsAvailable(), readyGeneration(got))
+	}
+
+	// Once the cache has the set, Scale brings it back to 1 replica and stamps
+	// the generation when it has caught up.
+	r.Client = api
+	for range 4 {
+		got = reconcilePass(t, r, key)
+		markReplicaSetAvailable(t, r, got)
+	}
+	if readyGeneration(got) != got.Generation {
+		t.Fatalf("Ready generation = %d after the set caught up, want %d", readyGeneration(got), got.Generation)
+	}
+
+	// A pass that keeps the stamp reads nothing past the cache.
+	apiReads = 0
+	reconcilePass(t, r, key)
+	if apiReads != 0 {
+		t.Errorf("a pass with the stamp already current read the ReplicaSet %d times past the cache", apiReads)
+	}
+}
+
+// A set the API server no longer has keeps the old stamp until the next pass;
+// any other read error is the pass's error.
+func TestStampVerifiedScaleReadErrors(t *testing.T) {
+	_, _, got := rolledOut(t)
+	got.Generation++
+	cached := &runtimev1alpha1.WorkloadReplicaSet{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testReplicaSetName}}
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		name string
+		read error
+		want error
+	}{
+		{"set deleted", apierrors.NewNotFound(runtimev1alpha1.GroupVersion.WithResource("workloadreplicasets").GroupResource(), cached.Name), condition.ErrNoop()},
+		{"other read error", boom, boom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &WorkloadDeploymentReconciler{APIReader: interceptor.NewClient(fake.NewClientBuilder().Build(), interceptor.Funcs{
+				Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+					return tc.read
+				},
+			})}
+			if err := r.stampVerifiedScale(t.Context(), got, cached); !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+		})
 	}
 }
