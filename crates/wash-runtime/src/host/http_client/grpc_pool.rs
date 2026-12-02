@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use http::uri::{Authority, Scheme};
 use hyper::body::{Body, Frame, SizeHint};
-use hyper_util::rt::TokioExecutor;
+use hyper_util::client::legacy::Builder;
 use wasmtime_wasi_http::{Error, WasiBody};
 
 use super::{BoundedConnector, PoolClient};
@@ -19,13 +19,18 @@ pub(super) enum GrpcPool {
 }
 
 pub(super) struct ActivePools {
+    builder: Builder,
     connector: BoundedConnector,
     origins: Mutex<HashMap<(Scheme, Authority), Weak<PoolClient>>>,
 }
 
 impl ActivePools {
-    pub(super) fn new(connector: BoundedConnector) -> Self {
+    /// `builder` configures every origin's pool; it should be HTTP/2 only and
+    /// keep one idle connection per host, which is what lets concurrent RPCs
+    /// share it.
+    pub(super) fn new(builder: Builder, connector: BoundedConnector) -> Self {
         Self {
+            builder,
             connector,
             origins: Mutex::default(),
         }
@@ -43,12 +48,7 @@ impl ActivePools {
             return Ok(pool);
         }
         origins.retain(|_, pool| pool.strong_count() > 0);
-        let pool = Arc::new(
-            hyper_util::client::legacy::Client::builder(TokioExecutor::new())
-                .http2_only(true)
-                .pool_max_idle_per_host(1)
-                .build(self.connector.clone()),
-        );
+        let pool = Arc::new(self.builder.build(self.connector.clone()));
         origins.insert(origin, Arc::downgrade(&pool));
         Ok(pool)
     }
