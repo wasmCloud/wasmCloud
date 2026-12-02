@@ -116,6 +116,8 @@ async fn token_exchange_presents_the_svid_and_every_requested_parameter() {
         .with_audience("https://api.example")
         .with_resource("https://api.example/v1")
         .unwrap()
+        .with_resource("urn:example:inventory%2Fv1")
+        .unwrap()
         .with_scope("read write")
         .with_authorization_details(serde_json::json!([{"type": "payment", "amount": 5}]))
         .unwrap()
@@ -136,7 +138,10 @@ async fn token_exchange_presents_the_svid_and_every_requested_parameter() {
     assert_eq!(one("subject_token_type"), TOKEN_TYPE_JWT);
     assert_eq!(one("requested_token_type"), TOKEN_TYPE_ACCESS);
     assert_eq!(one("audience"), "https://api.example");
-    assert_eq!(one("resource"), "https://api.example/v1");
+    assert_eq!(
+        form["resource"],
+        ["https://api.example/v1", "urn:example:inventory%2Fv1"]
+    );
     assert_eq!(one("scope"), "read write");
     let details: serde_json::Value = serde_json::from_str(one("authorization_details")).unwrap();
     assert_eq!(details[0]["type"], "payment");
@@ -624,6 +629,7 @@ fn configuration_refuses_what_the_rfcs_forbid() {
     };
     assert!(ok().with_resource("https://api.example/#frag").is_err());
     assert!(ok().with_resource("relative/path").is_err());
+    assert!(ok().with_resource("urn:bad percent%xx").is_err());
     assert!(
         ok().with_authorization_details(serde_json::json!({"type": "x"}))
             .is_err()

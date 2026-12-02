@@ -88,6 +88,7 @@ hyper = { workspace = true, features = ["server", "http1", "http2"] }
 hyper-rustls = { workspace = true, features = ["http1", "http2", "tls12", "aws-lc-rs"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio", "server-auto"] }
 imbl = { workspace = true }
+iri-string = { workspace = true }
 memchr = { workspace = true }
 moka = { workspace = true, features = ["sync"]}
 names = { workspace = true }

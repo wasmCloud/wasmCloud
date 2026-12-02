@@ -178,11 +178,9 @@ impl TokenExchange {
 
     /// RFC 8707 `resource`, an absolute URI without a fragment.
     pub fn with_resource(mut self, resource: &str) -> anyhow::Result<Self> {
-        let uri: http::Uri = resource.parse()?;
-        anyhow::ensure!(
-            uri.scheme().is_some() && !resource.contains('#'),
-            "a resource indicator is an absolute URI without a fragment"
-        );
+        iri_string::types::UriAbsoluteStr::new(resource).map_err(|_| {
+            anyhow::anyhow!("a resource indicator is an absolute URI without a fragment")
+        })?;
         self.resources.push(resource.to_string());
         Ok(self)
     }
