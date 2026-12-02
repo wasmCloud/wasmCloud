@@ -172,7 +172,7 @@ func TestDeploymentReadyGenerationFollowsTheVerifiedReplicaSet(t *testing.T) {
 	r, key, got := rolledOut(t)
 	firstSet := got.Status.CurrentReplicaSet.Name
 
-	got.Spec.Template.Spec.HostSelector = map[string]string{"edited": "true"}
+	got.Spec.Template.Spec.HostSelector = map[string]string{"zone": "b"}
 	if err := r.Update(t.Context(), got); err != nil {
 		t.Fatal(err)
 	}
