@@ -4,5 +4,5 @@ world plugin {
     import backend: wasmcloud:credential-broker/http-client@0.1.0;
 
     export wasi:http/client@0.3.2;
-    export wasmcloud:host/workload-lifecycle@0.1.6;
+    export wasmcloud:host/workload-lifecycle@0.1.7;
 }

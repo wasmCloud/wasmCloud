@@ -1,4 +1,9 @@
-//! Cross-store `resource` proxying for host component plugins.
+//! Cross-store resource ownership transfers and plugin resource proxies.
+//!
+//! Registered native resource types transfer ownership into the destination's
+//! table, retaining their concrete host type. Types with embedded store handles
+//! provide adapters that extract portable state and rebuild it in the destination.
+//! Unregistered plugin resources use the proxy path described below.
 //!
 //! A `resource` handle is a capability into one store's table and cannot be
 //! moved to another store by value. When a host component plugin (running in its
@@ -34,8 +39,112 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
-use wasmtime::component::{ResourceAny, ResourceType};
+use wasmtime::component::{Resource, ResourceAny, ResourceType, Val};
+use wasmtime::{AsContextMut as _, StoreContextMut};
+
+use super::relocate::ValFactory;
+use crate::engine::ctx::SharedCtx;
+
+/// Rebuild an owned native handle in its destination store from portable state.
+pub type NativeResourceTransfer<T> =
+    Box<dyn FnOnce(StoreContextMut<SharedCtx>) -> wasmtime::Result<Resource<T>> + Send>;
+
+type NativeTransfer =
+    dyn Fn(StoreContextMut<SharedCtx>, ResourceAny) -> wasmtime::Result<ValFactory> + Send + Sync;
+
+/// Engine-local adapters for transferring owned native resources across stores.
+///
+/// Register before loading plugins or resolving workloads. A registration keeps
+/// the native host type in both stores; it does not replace it with a proxy.
+/// Borrowed native resources cannot transfer ownership and are rejected.
+#[derive(Default)]
+pub struct NativeResources(RwLock<Vec<(ResourceType, Arc<NativeTransfer>)>>);
+
+impl NativeResources {
+    /// Register an owned, store-independent host value for direct transfer.
+    ///
+    /// `T` must not contain handles or indices belonging to its original store,
+    /// or have children in its resource table. Use [`Self::register_with`] to
+    /// relocate embedded state and child resources.
+    pub fn register<T: Send + 'static>(&self) -> anyhow::Result<()> {
+        self.register_with::<T>(|mut source, resource| {
+            let value = source.data_mut().table.delete(resource)?;
+            Ok(Box::new(move |mut destination| {
+                Ok(destination.data_mut().table.push(value)?)
+            }))
+        })
+    }
+
+    /// Register a typed adapter for a native resource containing store-bound state.
+    ///
+    /// The adapter takes an owned source handle, removes its value and any
+    /// children, and returns a closure that inserts them into the destination's
+    /// table. The bridge preserves the native resource type. Adapters must clean
+    /// up owned handles if extraction or reconstruction fails, and captured
+    /// state must remain safe to drop if the transfer is abandoned.
+    pub fn register_with<T: Send + 'static>(
+        &self,
+        transfer: impl Fn(
+            StoreContextMut<SharedCtx>,
+            Resource<T>,
+        ) -> wasmtime::Result<NativeResourceTransfer<T>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> anyhow::Result<()> {
+        let ty = ResourceType::host::<T>();
+        let mut adapters = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        anyhow::ensure!(
+            !adapters.iter().any(|(registered, _)| *registered == ty),
+            "native resource type already registered"
+        );
+        adapters.push((
+            ty,
+            Arc::new(move |mut source, resource| {
+                let handle = resource.try_into_resource::<T>(&mut source)?;
+                let rebuild = transfer(source, handle)?;
+                Ok(Box::new(move |mut destination| {
+                    let handle = rebuild(destination.as_context_mut())?;
+                    wasmtime::ensure!(
+                        handle.owned(),
+                        "native resource adapter returned a borrowed handle"
+                    );
+                    Ok(Val::Resource(handle.try_into_resource_any(destination)?))
+                }))
+            }),
+        ));
+        Ok(())
+    }
+
+    pub(crate) fn extract(
+        &self,
+        source: StoreContextMut<SharedCtx>,
+        resource: ResourceAny,
+        owned: bool,
+    ) -> wasmtime::Result<Option<ValFactory>> {
+        // Release the registry lock before entering an adapter or either store.
+        let adapter = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(ty, _)| *ty == resource.ty())
+            .map(|(_, adapter)| Arc::clone(adapter));
+        let Some(adapter) = adapter else {
+            return Ok(None);
+        };
+        wasmtime::ensure!(
+            owned,
+            "cross-store native resources require ownership transfer"
+        );
+        adapter(source, resource).map(Some)
+    }
+}
 
 /// Process-global source of `proxy_id`s. Ids are never reused — not even across a
 /// plugin restart, which builds a fresh registry — so a proxy a workload still
@@ -124,5 +233,248 @@ impl ResourceRegistry {
         let mut all: Vec<ResourceAny> = std::mem::take(&mut self.reals).into_values().collect();
         all.append(&mut self.pending_drops);
         all
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::engine::ctx::Ctx;
+    use crate::engine::store::relocate;
+    use std::sync::atomic::AtomicUsize;
+    use wasmtime::Store;
+    use wasmtime::component::Type;
+
+    struct Value {
+        number: u32,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for Value {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn stores() -> (Store<SharedCtx>, Store<SharedCtx>) {
+        #[cfg(feature = "wasi-tls")]
+        crate::init_crypto();
+        let engine = wasmtime::Engine::default();
+        let make = || {
+            Store::new(
+                &engine,
+                SharedCtx::new(Ctx::builder("test", "test").build()),
+            )
+        };
+        (make(), make())
+    }
+
+    fn put<T: Send + 'static>(store: &mut Store<SharedCtx>, value: T) -> (ResourceAny, u32) {
+        let resource = store.data_mut().table.push(value).unwrap();
+        let rep = resource.rep();
+        (resource.try_into_resource_any(store).unwrap(), rep)
+    }
+
+    fn extract(
+        store: &mut Store<SharedCtx>,
+        resource: ResourceAny,
+    ) -> wasmtime::Result<relocate::Relocated> {
+        relocate::extract(
+            store.as_context_mut(),
+            &Val::Resource(resource),
+            &Type::Own(resource.ty()),
+            &mut Vec::new(),
+        )
+    }
+
+    fn inject<T: 'static>(store: &mut Store<SharedCtx>, value: relocate::Relocated) -> Resource<T> {
+        let Val::Resource(resource) = relocate::inject(store.as_context_mut(), value).unwrap()
+        else {
+            panic!("expected resource")
+        };
+        assert_eq!(resource.ty(), ResourceType::host::<T>());
+        resource.try_into_resource(store).unwrap()
+    }
+
+    #[test]
+    fn native_ownership_round_trips_without_a_proxy_or_early_drop() {
+        let (mut caller, mut plugin) = stores();
+        plugin.data_mut().resource_registry = Some(ResourceRegistry::default());
+        caller.data().native_resources.register::<Value>().unwrap();
+        plugin.data_mut().native_resources = caller.data().native_resources.clone();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (original, original_rep) = put(
+            &mut caller,
+            Value {
+                number: 42,
+                drops: drops.clone(),
+            },
+        );
+        let outbound = extract(&mut caller, original).unwrap();
+        assert!(
+            caller
+                .data()
+                .table
+                .get(&Resource::<Value>::new_borrow(original_rep))
+                .is_err()
+        );
+        let resource = inject::<Value>(&mut plugin, outbound);
+        assert_eq!(plugin.data().table.get(&resource).unwrap().number, 42);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        let returning = resource.try_into_resource_any(&mut plugin).unwrap();
+        let inbound = extract(&mut plugin, returning).unwrap();
+        let returned = inject::<Value>(&mut caller, inbound);
+        assert_eq!(caller.data().table.get(&returned).unwrap().number, 42);
+        drop(caller.data_mut().table.delete(returned).unwrap());
+        drop(plugin);
+        drop(caller);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn adapter_rebuilds_embedded_native_handles_in_the_destination() {
+        struct Parent(Option<Resource<String>>);
+        let (mut source, mut destination) = stores();
+        source
+            .data()
+            .native_resources
+            .register_with::<Parent>(|mut source, parent| {
+                let child = source.data_mut().table.get_mut(&parent)?.0.take().unwrap();
+                let child = source.data_mut().table.delete(child)?;
+                source.data_mut().table.delete(parent)?;
+                Ok(Box::new(move |mut destination| {
+                    let parent = destination.data_mut().table.push(Parent(None))?;
+                    let child = destination.data_mut().table.push_child(child, &parent)?;
+                    destination.data_mut().table.get_mut(&parent)?.0 = Some(child);
+                    Ok(parent)
+                }))
+            })
+            .unwrap();
+        let parent = source.data_mut().table.push(Parent(None)).unwrap();
+        let child = source
+            .data_mut()
+            .table
+            .push_child(String::from("payload"), &parent)
+            .unwrap();
+        let original_child = child.rep();
+        source.data_mut().table.get_mut(&parent).unwrap().0 = Some(child);
+        let parent = parent.try_into_resource_any(&mut source).unwrap();
+        // Occupy the original child index so copying the handle cannot pass.
+        destination.data_mut().table.push(0_u32).unwrap();
+        destination.data_mut().table.push(1_u32).unwrap();
+        let transfer = extract(&mut source, parent).unwrap();
+        assert!(
+            source
+                .data()
+                .table
+                .get(&Resource::<String>::new_borrow(original_child))
+                .is_err()
+        );
+        let parent = inject::<Parent>(&mut destination, transfer);
+        let child = destination
+            .data()
+            .table
+            .get(&parent)
+            .unwrap()
+            .0
+            .as_ref()
+            .unwrap();
+        assert_ne!(child.rep(), original_child);
+        assert_eq!(destination.data().table.get(child).unwrap(), "payload");
+    }
+
+    #[test]
+    fn borrowing_a_registered_native_resource_keeps_it_in_the_source() {
+        let (mut source, _) = stores();
+        source.data().native_resources.register::<String>().unwrap();
+        let handle = source
+            .data_mut()
+            .table
+            .push(String::from("retained"))
+            .unwrap();
+        let rep = handle.rep();
+        let borrow = handle.try_into_resource_any(&mut source).unwrap();
+        let result = relocate::extract(
+            source.as_context_mut(),
+            &Val::Resource(borrow),
+            &Type::Borrow(borrow.ty()),
+            &mut Vec::new(),
+        );
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("require ownership transfer")
+        );
+        assert_eq!(
+            source
+                .data()
+                .table
+                .get(&Resource::<String>::new_borrow(rep))
+                .unwrap(),
+            "retained"
+        );
+        let handle = borrow.try_into_resource::<String>(&mut source).unwrap();
+        source.data_mut().table.delete(handle).unwrap();
+    }
+
+    #[test]
+    fn abandoning_a_native_transfer_drops_the_owned_value_once() {
+        let (mut source, _) = stores();
+        source.data().native_resources.register::<Value>().unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (resource, _) = put(
+            &mut source,
+            Value {
+                number: 7,
+                drops: drops.clone(),
+            },
+        );
+        let transfer = extract(&mut source, resource).unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(transfer);
+        drop(source);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn registrations_are_explicit_unique_and_local_to_the_registry() {
+        let (mut first, mut second) = stores();
+        first.data().native_resources.register::<String>().unwrap();
+        assert!(first.data().native_resources.register::<String>().is_err());
+        let (resource, rep) = put(&mut second, String::from("unregistered"));
+        assert!(
+            extract(&mut second, resource)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("no resource bridge")
+        );
+        assert_eq!(
+            second
+                .data()
+                .table
+                .get(&Resource::<String>::new_borrow(rep))
+                .unwrap(),
+            "unregistered"
+        );
+        // Registering one native type never transfers another type implicitly.
+        let (resource, _) = put(&mut first, 7_u32);
+        assert!(extract(&mut first, resource).is_err());
+    }
+
+    #[test]
+    fn unregistered_plugin_resources_still_use_proxies() {
+        let (mut plugin, mut caller) = stores();
+        plugin.data_mut().resource_registry = Some(ResourceRegistry::default());
+        let (resource, _) = put(&mut plugin, String::from("plugin-owned"));
+        let outbound = extract(&mut plugin, resource).unwrap();
+        let proxy = inject::<ProxyResource>(&mut caller, outbound);
+        let proxy = proxy.try_into_resource_any(&mut caller).unwrap();
+        let inbound = extract(&mut caller, proxy).unwrap();
+        let original = inject::<String>(&mut plugin, inbound);
+        assert_eq!(plugin.data().table.get(&original).unwrap(), "plugin-owned");
     }
 }

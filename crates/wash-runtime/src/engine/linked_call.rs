@@ -175,6 +175,7 @@ pub(crate) struct EphemeralLinkedCall {
     pub(crate) pre: InstancePre<SharedCtx>,
     pub(crate) engine: wasmtime::Engine,
     pub(crate) stream_payloads: Arc<super::stream_payload::StreamPayloads>,
+    pub(crate) native_resources: Arc<super::NativeResources>,
     /// See [`crate::host::http::live_handler`] for why this is weak.
     pub(crate) http_handler: crate::host::HostRef,
     /// The meter of the host this call runs on; see
@@ -406,9 +407,11 @@ async fn build_ctx_from_template(
     Ok(ctx)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn new_store_from_templates(
     engine: &wasmtime::Engine,
     stream_payloads: &Arc<super::stream_payload::StreamPayloads>,
+    native_resources: &Arc<super::NativeResources>,
     http_handler: &crate::host::HostRef,
     active: &ComponentCtxTemplate,
     linked: &[ComponentCtxTemplate],
@@ -430,6 +433,7 @@ pub(crate) async fn new_store_from_templates(
     .await?;
     let mut shared_ctx = SharedCtx::new(active_ctx).with_guest_memory(&active.guest_memory);
     shared_ctx.stream_payloads = Arc::clone(stream_payloads);
+    shared_ctx.native_resources = Arc::clone(native_resources);
 
     for linked in linked {
         let linked_ctx =
@@ -563,6 +567,7 @@ async fn new_ephemeral_store(
     let store = new_store_from_templates(
         &call.engine,
         &call.stream_payloads,
+        &call.native_resources,
         &call.http_handler,
         &active,
         &linked,

@@ -107,7 +107,7 @@ use crate::plugin::component_plugin_spec::ComponentPluginSpec;
 use crate::plugin::wasmcloud_secrets::secret_handle;
 use crate::plugin::{HostPlugin, WitInterfaces};
 use crate::sockets::loopback;
-use crate::types::{LocalResources, Volume, VolumeMount};
+use crate::types::{LocalResources, Volume, VolumeMount, WorkloadOwner};
 use crate::wit::{WitInterface, WitWorld, versions_compatible};
 
 mod lifecycle;
@@ -281,6 +281,7 @@ impl ComponentHostPluginState {
 /// long-lived, supervised store.
 #[derive(Clone)]
 struct PluginStoreContext {
+    owner: Option<WorkloadOwner>,
     allowed_hosts: Arc<[crate::host::allowed_hosts::AllowedHost]>,
     allowed_ip_name_lookups: Arc<[crate::host::allowed_ip_name::AllowedIpName]>,
     /// The host lifetime and optional outgoing HTTP handler for this store.
@@ -358,11 +359,15 @@ impl ComponentHostPlugin {
     ///
     /// Egress lists, `volumes` and `volume_mounts` default to empty. `native_plugins`, `config`,
     /// and `host_ref` also defaults to `None`.
+    /// `owner` is the control-plane-verified owner of this plugin's own native
+    /// imports and egress, scoped under the plugin id as its namespace. Broker
+    /// imports require it; it defaults to `None` and is never taken from a workload.
     #[builder(finish_fn = build)]
     pub async fn new(
         id: &'static str,
         wasm: &[u8],
         engine: Engine,
+        owner: Option<WorkloadOwner>,
         #[builder(default)] native_plugins: HashMap<&'static str, Arc<dyn HostPlugin>>,
         #[builder(default)] config: HashMap<String, String>,
         #[builder(default)] allowed_hosts: Arc<[crate::host::allowed_hosts::AllowedHost]>,
@@ -479,6 +484,7 @@ impl ComponentHostPlugin {
             &state,
             &native_plugins,
             &config,
+            owner.as_ref(),
         )
         .await?;
 
@@ -522,6 +528,7 @@ impl ComponentHostPlugin {
                 engine,
                 pre,
                 store: PluginStoreContext {
+                    owner,
                     allowed_hosts,
                     allowed_ip_name_lookups,
                     host_ref,
@@ -667,12 +674,14 @@ impl ComponentHostPlugin {
             // WIT imports them plainly even when every operation is labeled.
             if exported.funcs.is_empty() && exported.resources.is_empty() {
                 for label in import_labels(&world, &exported.wit) {
-                    add_capabilities_to_linker(
-                        linker,
+                    let instance_name = label.as_deref().unwrap_or(&exported.name);
+                    add_capabilities_to_instance(
+                        item.linker()?.instance(instance_name)?,
                         &self.state,
                         exported,
-                        label.as_deref(),
+                        instance_name,
                         None,
+                        true,
                     )?;
                 }
                 continue;
@@ -1228,6 +1237,7 @@ fn is_base_wasi(wit: &WitInterface) -> bool {
 /// runs): a loading plugin may depend on host natives fully, but never on
 /// another component plugin, so there is no cycle to detect, only natives to
 /// resolve.
+#[allow(clippy::too_many_arguments)]
 async fn link_native_imports(
     engine: &Engine,
     id: &str,
@@ -1236,6 +1246,7 @@ async fn link_native_imports(
     already_linked: &std::collections::HashSet<Arc<str>>,
     native_plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
     config: &HashMap<String, String>,
+    owner: Option<&WorkloadOwner>,
 ) -> anyhow::Result<Linker<SharedCtx>> {
     // Merge same-instance imports (e.g. `wasmcloud:secrets/store` and
     // `wasmcloud:secrets/reveal` are two separate introspected imports but one
@@ -1281,7 +1292,8 @@ async fn link_native_imports(
         LocalResources::default(),
         Arc::new(std::sync::Mutex::new(loopback::Network::default())),
         InstancePolicy::Ephemeral,
-    );
+    )
+    .with_owner(owner.cloned());
     // `WorkloadComponent::new` always mints its own fresh random component
     // id, the same as it would for a real workload component instance. But
     // this synthetic component stands in for the plugin's own real running
@@ -1294,7 +1306,8 @@ async fn link_native_imports(
     plugin_component.metadata.id = Arc::clone(&component_id);
 
     let mut synthetic =
-        UnresolvedWorkload::new(id, id, id, None, [plugin_component], native_imports);
+        UnresolvedWorkload::new(id, id, id, None, [plugin_component], native_imports)
+            .with_owner(owner.cloned());
     // No operator bindings: a plugin's own native imports are configured by the
     // plugin entry's `config`, delivered through `on-workload-bind`, not by a
     // workload naming a binding. That config is the operator's, so it may set
@@ -1503,6 +1516,7 @@ async fn build_plugin_linker(
     state: &Arc<ComponentHostPluginState>,
     native_plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
     config: &HashMap<String, String>,
+    owner: Option<&WorkloadOwner>,
 ) -> anyhow::Result<InstancePre<SharedCtx>> {
     install_host_identity(&mut linker, state)
         .with_context(|| format!("failed to install host identity on plugin '{id}'"))?;
@@ -1562,6 +1576,7 @@ async fn build_plugin_linker(
         &linked,
         native_plugins,
         config,
+        owner,
     )
     .await?;
 
@@ -2314,6 +2329,9 @@ fn build_plugin_store(
         )
         .with_sockets(sockets_ctx)
         .with_allowed_hosts(Arc::clone(&store_context.allowed_hosts));
+    if let Some(owner) = &store_context.owner {
+        ctx_builder = ctx_builder.with_workload_owner(id.into(), Some(owner.clone()));
+    }
     if let Some(host) = &store_context.host_ref {
         ctx_builder = ctx_builder.with_host(host);
     }
@@ -2336,6 +2354,7 @@ fn build_plugin_store(
             .with_guest_memory(engine.guest_memory()),
     );
     store.data_mut().stream_payloads = engine.stream_payloads().clone();
+    store.data_mut().native_resources = engine.native_resources().clone();
     // `WarnThenTrap` because this one store serves every workload that imports
     // the plugin's capability: an abandoned call gets a long runway to finish
     // on its own before ending it costs every tenant a supervised restart.
@@ -2659,6 +2678,7 @@ mod tests {
             .build()
             .unwrap();
         let store_context = PluginStoreContext {
+            owner: None,
             allowed_hosts: Arc::from([]),
             allowed_ip_name_lookups: Arc::from([]),
             host_ref: None,
@@ -2695,6 +2715,7 @@ mod tests {
             &host_policy,
         ));
         let store_context = PluginStoreContext {
+            owner: None,
             allowed_hosts,
             allowed_ip_name_lookups: allowed_names,
             host_ref: None,
@@ -2872,6 +2893,7 @@ mod tests {
     #[derive(Default)]
     struct IdRecordingPlugin {
         seen_id: Mutex<Option<String>>,
+        seen_owner: Mutex<Option<WorkloadOwner>>,
     }
 
     #[async_trait]
@@ -2893,6 +2915,7 @@ mod tests {
             _interfaces: WitInterfaces<'_>,
         ) -> anyhow::Result<()> {
             *self.seen_id.lock().unwrap() = Some(item.id().to_string());
+            *self.seen_owner.lock().unwrap() = item.workload_owner().cloned();
             Ok(())
         }
     }
@@ -3515,6 +3538,7 @@ mod tests {
         let native_plugins: HashMap<&'static str, Arc<dyn HostPlugin>> =
             HashMap::from([(recorder.id(), Arc::clone(&recorder) as Arc<dyn HostPlugin>)]);
         let config = HashMap::from([("key".to_string(), "value".to_string())]);
+        let owner = WorkloadOwner::new("HostPlugin", plugin_id, "test-plugin-owner").unwrap();
 
         link_native_imports(
             &engine,
@@ -3524,6 +3548,7 @@ mod tests {
             &HashSet::new(),
             &native_plugins,
             &config,
+            Some(&owner),
         )
         .await
         .expect("link_native_imports should succeed");
@@ -3533,6 +3558,7 @@ mod tests {
             Some(plugin_id),
             "native plugin must see the plugin's own id, not a synthetic bind-time UUID"
         );
+        assert_eq!(recorder.seen_owner.lock().unwrap().as_ref(), Some(&owner));
     }
 
     /// A plugin entry's `config` is the operator's, so it reaches a native
@@ -3561,6 +3587,7 @@ mod tests {
             &HashSet::new(),
             &native_plugins,
             &config,
+            None,
         )
         .await
         .expect("the plugin's own config is operator config");
@@ -3895,6 +3922,7 @@ mod tests {
         .await
         .unwrap();
         let mut store_context = PluginStoreContext {
+            owner: None,
             allowed_hosts: Arc::from([]),
             allowed_ip_name_lookups: Arc::from([]),
             host_ref: None,
