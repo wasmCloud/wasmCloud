@@ -149,7 +149,8 @@ The router releases its credential bindings when the workload stops.
 
 ### Owner-qualified grants
 
-Upgrade the operator before the hosts so new work placements carry a verified owner.
+Hosts advertise workload identity support through heartbeat labels so older operators can register them.
+Upgrade the operator before the hosts so identity-aware scheduling recognizes the label and new work placements carry a verified owner.
 If the `runtime-operator` chart rolls the operator and hosts in one `helm upgrade`,
 new hosts running briefly under the old operator will refuse broker binds until the new operator re-places those workloads.
 Roll each deployment after the upgrade so its running replicas receive the owner.

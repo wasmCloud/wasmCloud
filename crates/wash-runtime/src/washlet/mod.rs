@@ -2438,10 +2438,13 @@ fn heartbeat_timestamp(started_at: std::time::SystemTime) -> pbjson_types::Times
 /// only to hosts with this label.
 pub const ACCEPTS_WORKLOAD_OWNER_LABEL: &str = "runtime.wasmcloud.dev/accepts-workload-owner";
 
+const ACCEPTS_WORKLOAD_IDENTITY_LABEL: &str = "runtime.wasmcloud.dev/accepts-workload-identity";
+
 impl From<crate::types::HostHeartbeat> for types::v2::HostHeartbeat {
     fn from(hb: crate::types::HostHeartbeat) -> Self {
         let mut labels = hb.labels;
         labels.insert(ACCEPTS_WORKLOAD_OWNER_LABEL.into(), "true".into());
+        labels.insert(ACCEPTS_WORKLOAD_IDENTITY_LABEL.into(), "true".into());
         types::v2::HostHeartbeat {
             id: hb.id,
             hostname: hb.hostname,
@@ -2461,8 +2464,8 @@ impl From<crate::types::HostHeartbeat> for types::v2::HostHeartbeat {
             friendly_name: hb.friendly_name,
             http_port: hb.http_port.into(),
             environment: hb.environment,
-            // `bind_identity` refuses what this host cannot admit.
-            workload_identity: true,
+            // Leave the legacy field out of protobuf JSON for strict older readers.
+            workload_identity: false,
         }
     }
 }
@@ -2554,7 +2557,7 @@ mod tests {
     use crate::host::allowed_ip_name::AllowedIpName;
 
     #[tokio::test]
-    async fn every_heartbeat_advertises_the_owner_field() -> anyhow::Result<()> {
+    async fn heartbeat_advertises_capabilities_in_legacy_wire_labels() -> anyhow::Result<()> {
         let host = crate::host::HostBuilder::new()
             .with_engine(crate::engine::Engine::builder().build()?)
             .with_label(ACCEPTS_WORKLOAD_OWNER_LABEL, "false")
@@ -2567,6 +2570,9 @@ mod tests {
                 .map(String::as_str),
             Some("true")
         );
+        let wire = serde_json::to_value(heartbeat)?;
+        assert_eq!(wire["labels"][ACCEPTS_WORKLOAD_IDENTITY_LABEL], "true");
+        assert!(wire.get("workloadIdentity").is_none());
         Ok(())
     }
 

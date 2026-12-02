@@ -425,6 +425,28 @@ func TestReconcileReporting(t *testing.T) {
 	}
 }
 
+func TestReportingIdentityCapabilityAcrossHostVersions(t *testing.T) {
+	for _, tc := range []struct {
+		wire string
+		want bool
+	}{
+		{`{"labels":{}}`, false},
+		{`{"labels":{"runtime.wasmcloud.dev/accepts-workload-identity":"false"}}`, false},
+		{`{"workloadIdentity":true}`, true},
+		{`{"labels":{"runtime.wasmcloud.dev/accepts-workload-identity":"true"}}`, true},
+	} {
+		r := &HostReconciler{Bus: &mockBus{reply: &wasmbus.Message{Data: []byte(tc.wire)}}}
+		host := &runtimev1alpha1.Host{HostID: testHeartbeatHostID}
+		host.Status.WorkloadIdentity = !tc.want
+		if err := r.reconcileReporting(t.Context(), host); err != nil {
+			t.Fatal(err)
+		}
+		if host.Status.WorkloadIdentity != tc.want {
+			t.Errorf("heartbeat %s: want identity capability %t", tc.wire, tc.want)
+		}
+	}
+}
+
 // TestReconcileReporting_Error verifies a transport error from the bus is
 // surfaced and no status fields are written.
 func TestReconcileReporting_Error(t *testing.T) {

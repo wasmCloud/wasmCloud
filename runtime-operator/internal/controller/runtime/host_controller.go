@@ -170,7 +170,9 @@ func (r *HostReconciler) reconcileReporting(ctx context.Context, host *runtimev1
 	host.Status.OSArch = heartbeat.GetOsArch()
 	host.Status.OSKernel = heartbeat.GetOsKernel()
 	host.Status.Version = heartbeat.GetVersion()
-	host.Status.WorkloadIdentity = heartbeat.GetWorkloadIdentity()
+	// During a rolling upgrade hosts can report either capability encoding.
+	host.Status.WorkloadIdentity = heartbeat.GetWorkloadIdentity() ||
+		heartbeat.GetLabels()["runtime.wasmcloud.dev/accepts-workload-identity"] == "true"
 
 	host.Status.LastSeen = metav1.Now()
 	return nil
