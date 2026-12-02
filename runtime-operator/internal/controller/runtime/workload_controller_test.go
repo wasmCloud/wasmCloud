@@ -162,7 +162,9 @@ func TestPlacementCarriesIdentityRef(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			bus := &mockBus{reply: &wasmbus.Message{Data: reply}}
 			r := &WorkloadReconciler{Client: newWorkloadClient(t, tt.host), Bus: bus, OperatorNamespace: testNamespace}
-			err := place(context.Background(), r, identityWorkload(tt.ref))
+			workload := identityWorkload(tt.ref)
+			workload.Spec.HostID = tt.host.HostID
+			err := place(context.Background(), r, workload)
 			if tt.refused {
 				if err == nil || errors.Is(err, condition.ErrSkipReconciliation()) {
 					t.Fatalf("reconcilePlacement: %v, want a refusal", err)
@@ -183,6 +185,40 @@ func TestPlacementCarriesIdentityRef(t *testing.T) {
 				t.Fatalf("identity reached the host as %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestReselectIncompatibleIdentityHostAfterConfirmedStop(t *testing.T) {
+	for _, state := range []runtimev2.WorkloadState{
+		runtimev2.WorkloadState_WORKLOAD_STATE_STOPPING, runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND,
+		runtimev2.WorkloadState_WORKLOAD_STATE_ERROR,
+	} {
+		workload := identityWorkload(&corev1.LocalObjectReference{Name: testIdentityRef})
+		workload.UID = testWorkloadUID
+		workload.Status.SetConditions(condition.ReadyCondition(runtimev1alpha1.WorkloadConditionConfig))
+		old := readyHost("old", workload.Namespace)
+		spare := readyHost("spare", workload.Namespace)
+		spare.Status.WorkloadIdentity = true
+		workload.Status.HostID, workload.Status.Environment = old.HostID, old.Environment
+		bus := &mockBus{}
+		r := &WorkloadReconciler{Client: schedulingClient(t, interceptor.Funcs{}, old, spare), Bus: bus, OperatorNamespace: testNamespace}
+		bus.reply = &wasmbus.Message{Data: []byte(fmt.Sprintf(
+			`{"workloadStatus":{"workloadId":%q,"workloadState":%q}}`, workload.UID, state.String()))}
+		if err := r.reconcilePlacement(t.Context(), workload); err == nil {
+			t.Fatal("expected placement to wait")
+		}
+		if len(bus.requests) != 1 || !strings.HasSuffix(bus.requests[0].Subject, ".workload.stop") {
+			t.Fatal("expected one stop on the previous host")
+		}
+		absent := state == runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND
+		if cleared := workload.Status.HostID == "" && workload.Status.Environment == ""; cleared != absent {
+			t.Fatalf("state %s: assignment cleared = %t", state, cleared)
+		}
+		if absent {
+			if err := r.reconcileHostSelection(t.Context(), workload); !errors.Is(err, condition.ErrSkipReconciliation()) || workload.Status.HostID != spare.HostID {
+				t.Fatalf("reselection chose %q, want %q: %v", workload.Status.HostID, spare.HostID, err)
+			}
+		}
 	}
 }
 
