@@ -184,11 +184,13 @@ func TestIdentitySequenceReservationAllowsPlacementStatusToCommit(t *testing.T) 
 func TestIdentitySigningDoesNotLengthenHealthyPolling(t *testing.T) {
 	for _, test := range []struct {
 		name     string
+		plain    bool
 		interval time.Duration
 		want     time.Duration
 	}{
 		{name: "controller interval", want: workloadReconcileInterval},
 		{name: "short", interval: 10 * time.Second, want: 10 * time.Second},
+		{name: "ordinary workload", plain: true, interval: 30 * time.Minute, want: 30 * time.Minute},
 		{name: "long", interval: 10 * time.Minute, want: workloadidentity.RenewInterval},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -198,6 +200,10 @@ func TestIdentitySigningDoesNotLengthenHealthyPolling(t *testing.T) {
 			workload.Status.WorkloadID = "w1"
 			workload.Status.IdentityLease = &runtimev1alpha1.IdentityLeaseStatus{
 				Sequence: 1, RenewAfter: metav1.NewTime(time.Now().Add(time.Hour)),
+			}
+			if test.plain {
+				workload.Spec.IdentityRef = nil
+				workload.Status.IdentityLease = nil
 			}
 			host := &runtimev1alpha1.Host{
 				ObjectMeta: metav1.ObjectMeta{Name: testHeartbeatHostID, Namespace: testNamespace, Labels: map[string]string{hostAcceptsOwnerLabel: strconv.FormatBool(true), hostVerifiesIdentityLeasesLabel: strconv.FormatBool(true)}},
