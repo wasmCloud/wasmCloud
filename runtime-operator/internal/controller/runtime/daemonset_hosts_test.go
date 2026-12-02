@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -197,4 +198,20 @@ func TestHostPlacementChangedPassesOtherObjects(t *testing.T) {
 	if hostPlacementChanged.Update(event.UpdateEvent{ObjectOld: host, ObjectNew: heartbeat}) {
 		t.Fatal("a heartbeat that changes nothing about placement passed")
 	}
+}
+
+func TestDaemonSetSchedule_SignedIdentitySkipsHostsWithoutVerifier(t *testing.T) {
+	ds := testDaemonSet(1)
+	ds.Spec.Template.Spec.IdentityRef = &corev1.LocalObjectReference{Name: testIdentityRef}
+	old := hostInEnvironment(dsHostA, testDaemonSetNamespace)
+	old.Status.WorkloadIdentity = true
+	old.Labels[hostAcceptsOwnerLabel] = strconv.FormatBool(true)
+	verified := hostInEnvironment(dsHostB, testDaemonSetNamespace)
+	verified.Status.WorkloadIdentity = true
+	verified.Labels[hostAcceptsOwnerLabel] = strconv.FormatBool(true)
+	verified.Labels[hostVerifiesIdentityLeasesLabel] = strconv.FormatBool(true)
+	r := isolatedDaemonSetReconciler(t, interceptor.Funcs{}, ds, old, verified)
+	r.RequireSignedIdentity = true
+	schedule(t, r, ds)
+	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostB: 1})
 }

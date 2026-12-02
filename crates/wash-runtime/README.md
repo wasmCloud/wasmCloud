@@ -105,6 +105,7 @@ Renewals must match the owner stored at start, including its UID.
 Names and digests must match the start's grant; renewal checks the stored binding and requires a higher sequence.
 Digest order is immaterial; changing the approved set requires a new start.
 After release, the highest accepted sequence remains reserved for one hour plus 60 seconds.
+This replay-protection state is in memory and is lost when the credentials store is recreated or the host restarts.
 A new start with the same workload ID must use a higher sequence, including after failed startup cleanup and `release_all`.
 Unsigned leases cannot replace that signed identity during the retention window.
 The native start's namespace must match the signed grant too.

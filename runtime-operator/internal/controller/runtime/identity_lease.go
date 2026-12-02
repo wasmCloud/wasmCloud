@@ -4,19 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
+	"math"
 	"time"
 
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
 	runtimev2 "go.wasmcloud.dev/runtime-operator/v2/pkg/rpc/wasmcloud/runtime/v2"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/workloadidentity"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-)
-
-const (
-	identityLeaseSequence   = "runtime.wasmcloud.dev/identity-lease-seq"
-	identityLeaseRenewAfter = "runtime.wasmcloud.dev/identity-lease-renew-after"
-	identityLeasePending    = "runtime.wasmcloud.dev/identity-lease-pending"
 )
 
 // mintIdentityLease reserves a sequence durably before publishing. Optimistic
@@ -36,32 +31,29 @@ func (r *WorkloadReconciler) mintIdentityLease(ctx context.Context, workload *ru
 		current.Status.WorkloadID != workload.Status.WorkloadID {
 		return nil, errors.New("workload changed before lease signing; retrying")
 	}
-	var sequence uint64
-	if previous := current.Annotations[identityLeaseSequence]; previous != "" {
-		var err error
-		sequence, err = strconv.ParseUint(previous, 10, 64)
-		if err != nil || sequence == ^uint64(0) {
+	var sequence int64
+	if previous := current.Status.IdentityLease; previous != nil {
+		sequence = previous.Sequence
+		if sequence < 0 || sequence == math.MaxInt64 {
 			return nil, errors.New("invalid stored identity lease sequence")
 		}
 	}
 	sequence++
 	now := time.Now()
 	identity, err := r.IdentityLeases.Mint(workload.Status.HostID, string(workload.UID),
-		workload.Namespace, workload.Spec.IdentityRef.Name, owner, sequence, now)
+		workload.Namespace, workload.Spec.IdentityRef.Name, owner, uint64(sequence), now)
 	if err != nil {
 		return nil, err
 	}
 	base := current.DeepCopy()
-	if current.Annotations == nil {
-		current.Annotations = make(map[string]string)
+	current.Status.IdentityLease = &runtimev1alpha1.IdentityLeaseStatus{
+		Sequence: sequence, Pending: true,
+		RenewAfter: metav1.NewTime(now.Add(workloadidentity.RenewInterval)),
 	}
-	current.Annotations[identityLeaseSequence] = strconv.FormatUint(sequence, 10)
-	current.Annotations[identityLeasePending] = "true"
-	current.Annotations[identityLeaseRenewAfter] = strconv.FormatInt(now.Add(workloadidentity.RenewInterval).Unix(), 10)
-	if err := r.Patch(ctx, current, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+	if err := r.Status().Patch(ctx, current, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return nil, fmt.Errorf("reserve identity lease sequence: %w", err)
 	}
-	workload.Annotations = current.Annotations
+	workload.Status.IdentityLease = current.Status.IdentityLease.DeepCopy()
 	workload.ResourceVersion = current.ResourceVersion
 	return identity, nil
 }
@@ -70,8 +62,11 @@ func (r *WorkloadReconciler) renewIdentityLease(ctx context.Context, workload *r
 	if r.IdentityLeases == nil || workload.Spec.IdentityRef == nil {
 		return nil
 	}
-	if next, err := strconv.ParseInt(workload.Annotations[identityLeaseRenewAfter], 10, 64); err == nil && time.Now().Unix() < next {
-		if workload.Annotations[identityLeasePending] != "" {
+	if workload.Status.WorkloadID != string(workload.UID) {
+		return errors.New("placed workload id differs from its signed UID")
+	}
+	if lease := workload.Status.IdentityLease; lease != nil && time.Now().Before(lease.RenewAfter.Time) {
+		if lease.Pending {
 			return errors.New("the host has not accepted the latest identity lease; waiting to retry")
 		}
 		return nil
@@ -105,20 +100,29 @@ func (r *WorkloadReconciler) renewIdentityLease(ctx context.Context, workload *r
 func (r *WorkloadReconciler) acknowledgeIdentityLease(ctx context.Context, workload *runtimev1alpha1.Workload) error {
 	current := workload.DeepCopy()
 	base := current.DeepCopy()
-	delete(current.Annotations, identityLeasePending)
-	current.Annotations[identityLeaseRenewAfter] = strconv.FormatInt(time.Now().Add(workloadidentity.RenewInterval).Unix(), 10)
-	if err := r.Patch(ctx, current, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+	if current.Status.IdentityLease == nil {
+		return errors.New("no reserved identity lease to acknowledge")
+	}
+	current.Status.IdentityLease.Pending = false
+	current.Status.IdentityLease.RenewAfter = metav1.NewTime(time.Now().Add(workloadidentity.RenewInterval))
+	if err := r.Status().Patch(ctx, current, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("record identity lease acceptance: %w", err)
 	}
-	workload.Annotations = current.Annotations
+	workload.Status.IdentityLease = current.Status.IdentityLease.DeepCopy()
 	workload.ResourceVersion = current.ResourceVersion
 	return nil
 }
 
 // A replayed start that finds an existing workload did not install its new lease.
 func (r *WorkloadReconciler) acknowledgeStartedIdentityLease(ctx context.Context, workload *runtimev1alpha1.Workload,
-	identity *runtimev2.WorkloadIdentity, status *runtimev2.WorkloadStatus) error {
-	if r.IdentityLeases == nil || identity == nil || status.GetWorkloadState() == runtimev2.WorkloadState_WORKLOAD_STATE_ERROR {
+	workloadID string, identity *runtimev2.WorkloadIdentity, status *runtimev2.WorkloadStatus) error {
+	if r.IdentityLeases == nil || identity == nil {
+		return nil
+	}
+	if workloadID != string(workload.UID) {
+		return fmt.Errorf("host %s returned workload id %q instead of signed workload id %q", workload.Status.HostID, workloadID, workload.UID)
+	}
+	if status.GetWorkloadState() == runtimev2.WorkloadState_WORKLOAD_STATE_ERROR {
 		return nil
 	}
 	return r.acknowledgeIdentityLease(ctx, workload)

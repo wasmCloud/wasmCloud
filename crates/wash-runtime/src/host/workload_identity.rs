@@ -84,6 +84,8 @@ impl SchedulingLease {
 
     /// Use this compact signed lease as the issuer token too. Legacy opaque
     /// token bytes cannot replace or poison an authenticated lease.
+    /// The expiry passed to [`Self::new`] must equal the signed `exp` as
+    /// integral Unix seconds, with no subsecond component.
     pub fn with_signed_lease(mut self, signed_lease: impl Into<Vec<u8>>) -> Self {
         self.token = Zeroizing::new(signed_lease.into());
         self.signed = true;
@@ -725,6 +727,10 @@ impl WorkloadCredentials {
             .ok_or_else(|| anyhow::anyhow!("configure legacy leases before cloning the store"))?;
         inner.allow_legacy_leases = allow;
         Ok(self)
+    }
+
+    pub(crate) fn verifies_leases(&self) -> bool {
+        self.inner.lease_verifier.is_some()
     }
 
     fn authenticate_lease(

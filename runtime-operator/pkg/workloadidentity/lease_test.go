@@ -18,6 +18,7 @@ import (
 
 const testNamespace = "tenant-a"
 const testIdentity = "payments"
+const testOwnerKind = "Workload"
 
 func testSigner(t *testing.T) (*Signer, ed25519.PublicKey) {
 	t.Helper()
@@ -40,7 +41,7 @@ func testSigner(t *testing.T) (*Signer, ed25519.PublicKey) {
 func TestMintSignsAllPlacementClaims(t *testing.T) {
 	signer, public := testSigner(t)
 	now := time.Unix(1700000000, 1234)
-	owner := &runtimev2.WorkloadOwner{Kind: "Workload", Name: testIdentity, Uid: "w1"}
+	owner := &runtimev2.WorkloadOwner{Kind: testOwnerKind, Name: testIdentity, Uid: "w1"}
 	identity, err := signer.Mint("host-1", "w1", testNamespace, testIdentity, owner, 42, now)
 	if err != nil {
 		t.Fatal(err)
@@ -162,12 +163,25 @@ func TestMintMatchesHostInteroperabilityVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	signer, public := testSigner(t)
-	identity, err := signer.Mint("host-1", "w1", testNamespace, testIdentity, nil, 42, time.Unix(1700000000, 0))
+	owner := &runtimev2.WorkloadOwner{Kind: testOwnerKind, Name: testIdentity, Uid: "w1"}
+	identity, err := signer.Mint("host-1", "w1", testNamespace, testIdentity, owner, 42, time.Unix(1700000000, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(identity.SignedLease) != vector.SignedLease ||
 		base64.RawURLEncoding.EncodeToString(public) != vector.PublicKey {
 		t.Fatal("operator no longer matches the host's signed lease vector")
+	}
+}
+
+func TestMintRefusesIncompleteOwners(t *testing.T) {
+	signer, _ := testSigner(t)
+	for _, owner := range []*runtimev2.WorkloadOwner{
+		{}, {Kind: testOwnerKind, Name: testIdentity}, {Kind: testOwnerKind, Uid: "w1"}, {Name: testIdentity, Uid: "w1"},
+	} {
+		_, err := signer.Mint("host-1", "w1", testNamespace, testIdentity, owner, 1, time.Unix(1700000000, 0))
+		if err == nil {
+			t.Fatal("signed an incomplete owner")
+		}
 	}
 }

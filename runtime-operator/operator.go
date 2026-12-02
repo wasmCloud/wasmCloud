@@ -206,11 +206,12 @@ func NewEmbeddedOperator(
 		}
 	default:
 		if err = (&runtime_controllers.WorkloadDaemonSetReconciler{
-			Client:            mgr.GetClient(),
-			APIReader:         mgr.GetAPIReader(),
-			Scheme:            mgr.GetScheme(),
-			OperatorNamespace: cfg.Namespace,
-			AllowSharedHosts:  cfg.AllowSharedHosts,
+			RequireSignedIdentity: cfg.IdentityLeases != nil,
+			Client:                mgr.GetClient(),
+			APIReader:             mgr.GetAPIReader(),
+			Scheme:                mgr.GetScheme(),
+			OperatorNamespace:     cfg.Namespace,
+			AllowSharedHosts:      cfg.AllowSharedHosts,
 		}).SetupWithManager(mgr); err != nil {
 			return nil, err
 		}

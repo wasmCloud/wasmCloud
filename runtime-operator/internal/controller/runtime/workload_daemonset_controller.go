@@ -50,7 +50,9 @@ type WorkloadDaemonSetReconciler struct {
 	OperatorNamespace string
 	// AllowSharedHosts has the same meaning as on WorkloadReconciler.
 	AllowSharedHosts bool
-	reconciler       condition.AnyConditionedReconciler
+	// RequireSignedIdentity limits identity-bearing instances to verifier-capable hosts.
+	RequireSignedIdentity bool
+	reconciler            condition.AnyConditionedReconciler
 }
 
 func (r *WorkloadDaemonSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -376,7 +378,7 @@ func (r *WorkloadDaemonSetReconciler) matchingHosts(ctx context.Context, namespa
 		host := &hostList.Items[i]
 		switch {
 		case host.HostID == "":
-		case isSchedulable(host) && supportsIdentity(host, spec):
+		case isSchedulable(host) && supportsIdentity(host, spec, r.RequireSignedIdentity):
 			desired[host.HostID] = host.Status.GetCondition(condition.TypeReady).LastTransitionTime.Time
 		// A host that would ignore the template's identityRef gets no
 		// instances, and loses any it has.

@@ -317,7 +317,9 @@ fn operator_signed_jws_is_verified_by_the_host() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("missing lease"))?;
     let claims = verifier.verify(token.as_bytes())?;
     let digests = vec![format!("sha256:{}", "a".repeat(64))];
-    let request = LeaseRequest::new("host-1", "w1", Some("tenant-a"), Some("payments"), &digests);
+    let owner = crate::types::WorkloadOwner::new("Workload", "payments", "w1")?;
+    let request = LeaseRequest::new("host-1", "w1", Some("tenant-a"), Some("payments"), &digests)
+        .with_owner(&owner);
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     assert_eq!(
         claims.validate(&request, now + Duration::from_secs(600), now)?,
@@ -563,5 +565,36 @@ fn released_workload_sequences_survive_every_release_path() -> anyhow::Result<()
         assert!(credentials.bind("w1", grant(vec![], &[])).is_err());
         credentials.bind("w1", signed_grant(&claims(6, 1000)?)?)?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn heartbeat_reports_configured_lease_verification() -> anyhow::Result<()> {
+    use crate::host::HostApi as _;
+    let label = "runtime.wasmcloud.dev/verifies-identity-leases";
+    for signed in [false, true] {
+        let credentials = if signed {
+            signed_store()?
+        } else {
+            store(FakeIssuer::new(Duration::from_secs(300)))
+        };
+        let host = crate::host::Host::builder()
+            .with_label(label, (!signed).to_string())
+            .with_workload_credentials(credentials)
+            .build()?;
+        let heartbeat: crate::washlet::types::v2::HostHeartbeat = host.heartbeat().await?.into();
+        assert_eq!(heartbeat.labels.get(label), Some(&signed.to_string()));
+    }
+    let host = crate::host::Host::builder()
+        .with_label(label, "true")
+        .build()?;
+    assert_eq!(
+        host.heartbeat()
+            .await?
+            .labels
+            .get(label)
+            .map(String::as_str),
+        Some("false")
+    );
     Ok(())
 }

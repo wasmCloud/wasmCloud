@@ -451,7 +451,8 @@ threats:
       before storing anything. Refused renewals preserve presentation and
       cannot consume a sequence or lock out the next valid renewal. Released
       workload IDs retain their highest accepted sequence for one hour plus
-      60 seconds to refuse replayed starts. The lease covers identity only:
+      60 seconds to refuse replayed starts. This in-memory state is lost on
+      credentials-store recreation or host restart. The lease covers identity only:
       starts without identityRef receive no lease. Config, secret grants,
       allowedHosts, volumes and identity presentation policy stay unsigned
       control-plane grants. OAuth
