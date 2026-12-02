@@ -288,7 +288,7 @@ async fn derived_oauth_and_aws_credentials_stop_at_the_shared_lease_expiry() -> 
 #[test]
 fn operator_signed_jws_is_verified_by_the_host() -> anyhow::Result<()> {
     let vector: Value = serde_json::from_str(include_str!(
-        "../../../../../proto/testdata/workload-lease.json"
+        "../../../../../runtime-operator/pkg/workloadidentity/testdata/lease.json"
     ))?;
     let decode = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let public = decode.decode(
