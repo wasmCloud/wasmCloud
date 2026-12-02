@@ -659,6 +659,7 @@ impl RequestParts {
 }
 
 struct Inner {
+    host: Mutex<Option<Weak<super::HostLifetime>>>,
     issuer: Arc<dyn IdentityIssuer>,
     /// Server verification for every mTLS destination without a SPIFFE
     /// server.
@@ -692,6 +693,7 @@ impl WorkloadCredentials {
     pub fn new(issuer: Arc<dyn IdentityIssuer>, host_tls: Arc<rustls::ClientConfig>) -> Self {
         Self {
             inner: Arc::new(Inner {
+                host: Mutex::default(),
                 issuer,
                 host_tls,
                 bundles: TrustBundles::new(),
@@ -727,6 +729,26 @@ impl WorkloadCredentials {
             .ok_or_else(|| anyhow::anyhow!("configure legacy leases before cloning the store"))?;
         inner.allow_legacy_leases = allow;
         Ok(self)
+    }
+
+    pub(super) fn attach_to_host(&self, lifetime: &Arc<super::HostLifetime>) -> anyhow::Result<()> {
+        let mut host = self
+            .inner
+            .host
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(previous) = host.as_ref() {
+            anyhow::ensure!(
+                previous.upgrade().is_none(),
+                "workload credentials already belong to a live host"
+            );
+            anyhow::ensure!(
+                self.entries().is_empty(),
+                "the previous host still has bound workload credentials"
+            );
+        }
+        *host = Some(Arc::downgrade(lifetime));
+        Ok(())
     }
 
     pub(crate) fn verifies_leases(&self) -> bool {

@@ -2084,7 +2084,8 @@ impl HostBuilder {
         self
     }
 
-    /// Hold workload identity in `credentials`.
+    /// Hold workload identity in `credentials`. Each live host needs its own store.
+    /// Callers may retain clones to access this host's credentials.
     ///
     /// A workload bound in it starts only if every component's loaded digest
     /// is approved for its identity, and its material is dropped when it
@@ -2379,17 +2380,6 @@ impl HostBuilder {
             None => Arc::new(crate::host::http::NullServer::default()),
         };
         let port_reservations = reserve_http_ingress(&engine.socket_policy, http_handler.port())?;
-        // The same policy that gates a workload's raw sockets, so `wasi:http`
-        // cannot reach an address a socket could not.
-        http_handler.install_egress_gate(
-            crate::host::egress_policy::EgressAddressGate::from_socket_policy(
-                &engine.socket_policy,
-            ),
-        );
-        if let Some(credentials) = &self.workload_credentials {
-            http_handler.install_workload_credentials(credentials.clone());
-        }
-
         // Every plugin is registered by now, so a binding declaration naming an
         // id this host does not have is a typo — and an inert one, which is the
         // dangerous shape: a `workloadConfig: deny` that never applies.
@@ -2444,6 +2434,20 @@ impl HostBuilder {
             plugin
                 .validate_bindings(&declared)
                 .with_context(|| format!("invalid `host.plugins` declaration for '{id}'"))?;
+        }
+
+        if let Some(credentials) = &self.workload_credentials {
+            credentials.attach_to_host(&self.lifetime)?;
+        }
+        // The same policy that gates a workload's raw sockets, so `wasi:http`
+        // cannot reach an address a socket could not.
+        http_handler.install_egress_gate(
+            crate::host::egress_policy::EgressAddressGate::from_socket_policy(
+                &engine.socket_policy,
+            ),
+        );
+        if let Some(credentials) = &self.workload_credentials {
+            http_handler.install_workload_credentials(credentials.clone());
         }
 
         Ok(Host {
@@ -3261,6 +3265,31 @@ mod tests {
                 "test".into(),
             ))
         }
+    }
+
+    #[tokio::test]
+    async fn credential_store_belongs_to_one_host() -> anyhow::Result<()> {
+        let credentials = crate::host::workload_identity::WorkloadCredentials::new(
+            Arc::new(NoIssuer),
+            crate::host::http_client::default_client_tls_config(),
+        );
+        let first = Host::builder()
+            .with_workload_credentials(credentials.clone())
+            .build()?;
+        let second = Host::builder()
+            .with_workload_credentials(credentials.clone())
+            .build();
+        assert!(
+            second
+                .err()
+                .is_some_and(|err| err.to_string().contains("already belong"))
+        );
+        assert!(first.workload_credentials().is_some());
+        drop(first);
+        Host::builder()
+            .with_workload_credentials(credentials)
+            .build()?;
+        Ok(())
     }
 
     /// The host hashes what it is about to run and refuses a workload whose
