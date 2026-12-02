@@ -123,12 +123,16 @@ async fn issue_x509(
     entry.store(|| {
         let (certified, expires) = RotatingClientIdentity::issued_key(svid.chain, &key)?;
         let mut config = (*inner.host_tls).clone();
-        config.client_auth_cert_resolver = Arc::new(FixedClientCert::new(
+        let client_cert = FixedClientCert::new(
             &certified,
             expires,
             entry.revoked.clone(),
             Arc::clone(&entry.lease_expiry),
-        ));
+        );
+        // Ingress and egress share the same signing guard, including keys
+        // retained after selection and before a TLS handshake signs.
+        let key = Arc::clone(&client_cert.0);
+        config.client_auth_cert_resolver = Arc::new(client_cert);
         config.resumption = rustls::client::Resumption::disabled();
         debug!(
             workload_id = request.workload_id,
@@ -136,7 +140,7 @@ async fn issue_x509(
         );
         entry.presenting.store(Some(Arc::new(Presenting {
             spiffe_id,
-            key: certified,
+            key,
             config: Arc::new(config),
             not_after: expires,
         })));

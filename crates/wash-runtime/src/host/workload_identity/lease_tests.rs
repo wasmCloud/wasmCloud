@@ -409,3 +409,56 @@ async fn native_signed_start_checks_namespace_and_admits_approved_bytes() -> any
     host.stop().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn retained_tls_signers_follow_authenticated_lease_expiry_and_revocation()
+-> anyhow::Result<()> {
+    let credentials = signed_store()?;
+    credentials.bind("w1", signed_grant(&claims(1, 600)?)?)?;
+    credentials.admit("w1", &app())?;
+    eventually(|| credentials.spiffe_id("w1").is_some()).await;
+    let entry = credentials
+        .entry("w1")
+        .ok_or_else(|| anyhow::anyhow!("missing entry"))?;
+    let (_, ingress) = credentials
+        .ingress_svid("pay.test")
+        .ok_or_else(|| anyhow::anyhow!("missing ingress key"))?;
+    let presenting = entry
+        .presentable()
+        .ok_or_else(|| anyhow::anyhow!("missing presentation"))?;
+    let schemes = [rustls::SignatureScheme::ECDSA_NISTP256_SHA256];
+    let egress = presenting
+        .config
+        .client_auth_cert_resolver
+        .resolve(&[], &schemes)
+        .ok_or_else(|| anyhow::anyhow!("missing egress key"))?;
+    let ingress_signer = ingress
+        .key
+        .choose_scheme(&schemes)
+        .ok_or_else(|| anyhow::anyhow!("missing ingress signer"))?;
+    let egress_signer = egress
+        .key
+        .choose_scheme(&schemes)
+        .ok_or_else(|| anyhow::anyhow!("missing egress signer"))?;
+    assert!(ingress_signer.sign(b"before expiry").is_ok());
+    assert!(egress_signer.sign(b"before expiry").is_ok());
+
+    *entry
+        .lease_expiry
+        .lock()
+        .map_err(|_| anyhow::anyhow!("poisoned lease"))? = SystemTime::UNIX_EPOCH;
+    let ingress_refused = ingress_signer.sign(b"after expiry").is_err();
+    let egress_refused = egress_signer.sign(b"after expiry").is_err();
+    assert!(
+        ingress_refused && egress_refused,
+        "expired lease: ingress refused={ingress_refused}, egress refused={egress_refused}"
+    );
+
+    credentials.renew_lease("w1", Some("payments"), sign_claims(&claims(2, 900)?)?)?;
+    assert!(ingress_signer.sign(b"after renewal").is_ok());
+    assert!(egress_signer.sign(b"after renewal").is_ok());
+    credentials.revoke("w1");
+    assert!(ingress_signer.sign(b"after revocation").is_err());
+    assert!(egress_signer.sign(b"after revocation").is_err());
+    Ok(())
+}

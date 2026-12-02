@@ -417,8 +417,8 @@ struct Presenting {
 struct FixedClientCert(Arc<rustls::sign::CertifiedKey>);
 
 impl FixedClientCert {
-    /// `key`, gated by [`SvidKey`] so the SVID signs only while it is valid
-    /// and the scheduling lease is current.
+    /// `key`, gated by [`SvidKey`] so the SVID signs only while it and the
+    /// workload's current authenticated lease are valid.
     fn new(
         key: &rustls::sign::CertifiedKey,
         not_after: SystemTime,
@@ -479,8 +479,8 @@ impl SvidValidity {
     }
 }
 
-/// An SVID's private key that refuses to sign once the SVID has expired or
-/// been revoked, failing the handshake that would present it.
+/// An SVID's private key that refuses to sign once the SVID or workload
+/// lease has expired, or the identity is revoked, failing the handshake.
 #[derive(Debug)]
 struct SvidKey {
     inner: Arc<dyn rustls::sign::SigningKey>,
@@ -1189,7 +1189,8 @@ impl WorkloadCredentials {
 
     /// The SPIFFE ID the ingress presents for `server_name`, and an
     /// X.509-SVID for it. `None` while no workload listing the name has one
-    /// to present.
+    /// to present. A returned key continues to enforce SVID and lease expiry
+    /// and revocation on every signature, even when retained by a resolver.
     pub fn ingress_svid(
         &self,
         server_name: &str,

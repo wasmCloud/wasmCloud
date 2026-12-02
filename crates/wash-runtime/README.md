@@ -104,6 +104,8 @@ The native start's namespace must match the signed grant too.
 The authenticated JWS becomes `IssueRequest.scheduling_lease`, so an unsigned opaque token cannot poison issuance.
 Issuers must accept this signed lease format and still authorize the requested SVID.
 A rejected start stores no grant; a rejected renewal leaves all stored identity state and presentation intact.
+Retained X.509 keys and TLS client configurations also check the shared lease deadline and revocation when signing a handshake.
+A previously selected key cannot keep authenticating after its lease expires.
 
 With a verifier, unsigned leases are refused by default.
 For one release, `with_legacy_leases(true)` permits the old token and expiry fields for migration.
