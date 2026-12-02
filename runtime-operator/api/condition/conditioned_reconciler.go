@@ -178,7 +178,7 @@ type ConditionedReconciler[T ConditionedType] struct {
 	// computed for. See TrackGeneration.
 	trackGeneration        bool
 	batchStatusUpdates     bool
-	readyRequeueInterval   time.Duration
+	readyRequeueInterval   func(T) time.Duration
 	optimisticStatusWrites bool
 	// conflictReader and conflictRebase let a status patch rejected by the
 	// optimistic lock be reapplied to the same object. See RetryStatusConflicts.
@@ -220,6 +220,12 @@ func (r *ConditionedReconciler[T]) BatchStatusUpdates() {
 // Events and condition transitions still queue the object immediately.
 // A nonpositive interval retains the existing periodic schedule.
 func (r *ConditionedReconciler[T]) ReadyRequeueInterval(interval time.Duration) {
+	r.ReadyRequeueIntervalFor(func(T) time.Duration { return interval })
+}
+
+// ReadyRequeueIntervalFor selects the healthy polling interval per object.
+// A nonpositive result uses the ordinary periodic schedule.
+func (r *ConditionedReconciler[T]) ReadyRequeueIntervalFor(interval func(T) time.Duration) {
 	r.readyRequeueInterval = interval
 }
 
@@ -490,11 +496,13 @@ func (r *ConditionedReconciler[T]) reconcileConditions(ctx context.Context, obj 
 }
 
 func (r *ConditionedReconciler[T]) periodicInterval(obj T, fallback time.Duration) time.Duration {
-	if r.readyRequeueInterval > 0 && obj.GetDeletionTimestamp().IsZero() {
+	if r.readyRequeueInterval != nil && obj.GetDeletionTimestamp().IsZero() {
 		ready := obj.ConditionedStatus().GetCondition(TypeReady)
 		if ready.Status == ConditionTrue &&
 			(ready.ObservedGeneration == 0 || ready.ObservedGeneration == obj.GetGeneration()) {
-			return r.readyRequeueInterval
+			if interval := r.readyRequeueInterval(obj); interval > 0 {
+				return interval
+			}
 		}
 	}
 	return fallback
