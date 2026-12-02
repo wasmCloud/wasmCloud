@@ -5090,6 +5090,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::host::http::HostHandler for UnbindRecordingHandler {
+        crate::host::http::no_egress_security_hooks!();
+
         async fn start(&self) -> anyhow::Result<()> {
             Ok(())
         }
