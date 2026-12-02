@@ -30,7 +30,7 @@ func (r *WorkloadReconciler) mintIdentityLease(ctx context.Context, workload *ru
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(workload), current); err != nil {
 		return nil, err
 	}
-	if current.UID != workload.UID || current.Generation != workload.Generation ||
+	if current.UID != workload.UID || current.ResourceVersion != workload.ResourceVersion ||
 		!current.DeletionTimestamp.IsZero() || current.Status.HostID != workload.Status.HostID ||
 		current.Status.WorkloadID != workload.Status.WorkloadID {
 		return nil, errors.New("workload changed before lease signing; retrying")
