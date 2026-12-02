@@ -44,6 +44,8 @@ use crate::engine::value::carries_cross_store_handle;
 pub(super) mod service;
 mod values;
 pub(crate) use values::CapturedResources;
+#[cfg(feature = "host-component-plugins")]
+pub(crate) use values::drop_unrouted_handles;
 use values::{extract_callee_results, inject_param_into_callee, inject_results};
 
 /// Link-time target recipe for a call routed into a companion store.

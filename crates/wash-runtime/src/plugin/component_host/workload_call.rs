@@ -857,9 +857,10 @@ async fn route_workload_call(
     params: &[Val],
     results: &mut [Val],
 ) -> wasmtime::Result<()> {
-    let captured = accessor.with(|mut access| {
-        crate::engine::companion::CapturedResources::capture(&mut access.as_context_mut(), params)
-    })?;
+    let reject = async |results: &mut [Val], failure, detail| {
+        crate::engine::companion::drop_unrouted_handles(accessor, params).await?;
+        report_failure(results, shape, failure, detail)
+    };
     let task = caller_root_task(state);
     let job = task.and_then(|task| state.registry()?.job_for_task(task));
 
@@ -935,23 +936,23 @@ async fn route_workload_call(
 
     let (target, generation, route) = match held {
         Ok(held) => held,
-        Err((failure, detail)) => return report_failure(results, shape, failure, detail),
+        Err((failure, detail)) => return reject(results, failure, detail).await,
     };
 
     // Liveness is a separate question from routing, and only routing is
     // snapshotted: a deployment that stopped since the handle opened must not be
     // instantiated again just because the handle still remembers how.
     if !state.workload_calls.is_current(&target, generation) {
-        return report_failure(
+        return reject(
             results,
-            shape,
             CallFailure::NotRunning,
             format!(
                 "host component plugin '{}' cannot call {interface}#{func} on workload '{target}': \
                  the deployment this call names is no longer running",
                 state.id
             ),
-        );
+        )
+        .await;
     }
 
     // The interface is settled — a handle only exists for one the workload
@@ -959,18 +960,21 @@ async fn route_workload_call(
     // still be missing, and a workload exporting the interface without every
     // function the plugin imports never deploys.
     let Some(invocation) = route.funcs.get(&*func).map(Arc::clone) else {
-        return report_failure(
+        return reject(
             results,
-            shape,
             CallFailure::Other,
             format!(
                 "host component plugin '{}' cannot call {interface}#{func} on workload '{target}': \
                  the interface is served but the function is not",
                 state.id
             ),
-        );
+        )
+        .await;
     };
 
+    let captured = accessor.with(|mut access| {
+        crate::engine::companion::CapturedResources::capture(&mut access.as_context_mut(), params)
+    })?;
     if let Err(e) = invoke_captured_export(
         accessor,
         params,
