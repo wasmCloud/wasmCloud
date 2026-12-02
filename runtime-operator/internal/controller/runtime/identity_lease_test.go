@@ -303,6 +303,10 @@ func TestIdentitySequenceIgnoresTenantAnnotationRewinds(t *testing.T) {
 		if workload.Status.IdentityLease.Sequence != want {
 			t.Fatal("tenant update rewound the sequence")
 		}
+		workload.Status.IdentityLease.RenewAfter = metav1.Time{}
+		if err := kube.Status().Update(t.Context(), workload); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -353,5 +357,46 @@ func TestIdentitySignedPlacementRequiresVerifierAndOwnerCapabilities(t *testing.
 				t.Fatal("identity-free placement requires a verifier")
 			}
 		}
+	}
+}
+
+func TestIdentityFailedStartDoesNotRemintOnStatusEvents(t *testing.T) {
+	workload := identityLeaseWorkload()
+	workload.Finalizers = []string{workloadFinalizerName}
+	workload.InitializeConditionedStatus()
+	host := &runtimev1alpha1.Host{
+		ObjectMeta: metav1.ObjectMeta{Name: testHeartbeatHostID, Namespace: testNamespace, Labels: map[string]string{
+			hostAcceptsOwnerLabel: strconv.FormatBool(true), hostVerifiesIdentityLeasesLabel: strconv.FormatBool(true)}},
+		HostID: testHeartbeatHostID, Status: runtimev1alpha1.HostStatus{WorkloadIdentity: true},
+	}
+	kube := newWorkloadClient(t, workload, host)
+	bus := &mockBus{err: errors.New("start connection lost")}
+	r := &WorkloadReconciler{Client: kube, APIReader: kube, Bus: bus, IdentityLeases: identitySigner(t),
+		OperatorNamespace: testNamespace, AllowSharedHosts: true}
+	key := client.ObjectKeyFromObject(workload)
+	for attempt := 0; attempt < 3; attempt++ {
+		// A reservation's status write wakes the same unplaced workload again.
+		if _, err := r.newReconciler().Reconcile(t.Context(), reconcile.Request{NamespacedName: key}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := kube.Get(t.Context(), key, workload); err != nil {
+		t.Fatal(err)
+	}
+	if len(bus.requests) != 1 || workload.Status.IdentityLease.Sequence != 1 || !workload.Status.IdentityLease.Pending {
+		t.Fatalf("failed start bypassed retry delay: requests=%d lease=%+v", len(bus.requests), workload.Status.IdentityLease)
+	}
+	workload.Status.IdentityLease.RenewAfter = metav1.Time{}
+	if err := kube.Status().Update(t.Context(), workload); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.newReconciler().Reconcile(t.Context(), reconcile.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(t.Context(), key, workload); err != nil {
+		t.Fatal(err)
+	}
+	if len(bus.requests) != 2 || workload.Status.IdentityLease.Sequence != 2 {
+		t.Fatal("failed start did not retry after its deadline")
 	}
 }

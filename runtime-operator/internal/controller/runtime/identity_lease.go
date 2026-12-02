@@ -31,6 +31,12 @@ func (r *WorkloadReconciler) mintIdentityLease(ctx context.Context, workload *ru
 		current.Status.WorkloadID != workload.Status.WorkloadID {
 		return nil, errors.New("workload changed before lease signing; retrying")
 	}
+	now := time.Now()
+	// Reservation writes wake unplaced workloads too. Honor the durable retry
+	// deadline before minting another start, including after a leader change.
+	if lease := current.Status.IdentityLease; lease != nil && lease.Pending && now.Before(lease.RenewAfter.Time) {
+		return nil, errors.New("the host has not accepted the latest identity lease; waiting to retry")
+	}
 	var sequence int64
 	if previous := current.Status.IdentityLease; previous != nil {
 		sequence = previous.Sequence
@@ -39,7 +45,6 @@ func (r *WorkloadReconciler) mintIdentityLease(ctx context.Context, workload *ru
 		}
 	}
 	sequence++
-	now := time.Now()
 	identity, err := r.IdentityLeases.Mint(workload.Status.HostID, string(workload.UID),
 		workload.Namespace, workload.Spec.IdentityRef.Name, owner, uint64(sequence), now)
 	if err != nil {
