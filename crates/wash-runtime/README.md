@@ -86,6 +86,7 @@ It is separate from `trust_bundles()`, which refreshes peer-verification trust.
 Preload overlapping old and new CAs before a SPIFFE CA rollover; a new issuer CA absent from the configured bundle will fail renewal until restart.
 Issued certificates must chain to that bundle, name the configured trust domain,
 declare `CA=false`, and carry critical digital signature key usage without CA signing permissions.
+Federated peers must meet the same leaf requirements.
 When extended key usage is present, it must allow both client and server authentication.
 Configure lease authentication with `WorkloadCredentials::with_lease_verifier` before cloning the store.
 `Ed25519LeaseVerifier::new` takes key IDs paired with raw 32-byte Ed25519 public keys.

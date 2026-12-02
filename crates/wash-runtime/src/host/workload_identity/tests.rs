@@ -482,7 +482,11 @@ fn serve(
                     return;
                 };
                 let peer = tls.get_ref().1.peer_certificates().unwrap()[0].clone();
-                let _ = seen.send(leaf_spiffe_id(&[peer]).unwrap());
+                let _ = seen.send(
+                    crate::host::trust_bundle::svid_id(&peer)
+                        .unwrap()
+                        .to_string(),
+                );
                 // Keep-alive, so a pooled connection is reused until it closes.
                 loop {
                     let mut request = Vec::new();
@@ -982,8 +986,7 @@ fn an_svid_names_exactly_one_spiffe_id() {
         .unwrap()
         .self_signed(&key)
         .unwrap();
-    assert!(leaf_spiffe_id(&[plain.der().clone()]).is_err());
-    assert!(leaf_spiffe_id(&[]).is_err());
+    assert!(crate::host::trust_bundle::svid_id(plain.der()).is_err());
     for uris in [
         vec![SPIFFE_ID, "https://example.com/other"],
         vec![SPIFFE_ID, SPIFFE_ID],
@@ -998,7 +1001,10 @@ fn an_svid_names_exactly_one_spiffe_id() {
                 .map(|uri| SanType::URI((*uri).try_into().unwrap())),
         );
         let cert = params.self_signed(&key).unwrap();
-        assert!(leaf_spiffe_id(&[cert.der().clone()]).is_err(), "{uris:?}");
+        assert!(
+            crate::host::trust_bundle::svid_id(cert.der()).is_err(),
+            "{uris:?}"
+        );
     }
 }
 
@@ -1213,12 +1219,16 @@ mod federation {
     fn svid(
         ca: &Issuer<'static, KeyPair>,
         id: &str,
-        usage: ExtendedKeyUsagePurpose,
     ) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.subject_alt_names = vec![SanType::URI(id.try_into().unwrap())];
-        params.extended_key_usages = vec![usage];
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ClientAuth,
+            ExtendedKeyUsagePurpose::ServerAuth,
+        ];
         let cert = params.signed_by(&key, ca).unwrap();
         (
             vec![cert.der().clone()],
@@ -1259,7 +1269,7 @@ mod federation {
         let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
             .build()
             .unwrap();
-        let (chain, key) = svid(peer_ca, id, ExtendedKeyUsagePurpose::ServerAuth);
+        let (chain, key) = svid(peer_ca, id);
         let config = rustls::ServerConfig::builder()
             .with_client_cert_verifier(verifier)
             .with_single_cert(chain, key)
@@ -1686,7 +1696,7 @@ mod federation {
             Some(tls)
         };
 
-        let caller = svid(&issuer.ca, CALLER, ExtendedKeyUsagePurpose::ClientAuth);
+        let caller = svid(&issuer.ca, CALLER);
         let (_, caller_expires) = crate::host::client_identity::chain_validity(&caller.0).unwrap();
         let _held = dial(client(Some(caller)), "svc.test")
             .await
@@ -1710,7 +1720,7 @@ mod federation {
         );
 
         let (stranger_ca, _) = ca();
-        let stranger = svid(&stranger_ca, CALLER, ExtendedKeyUsagePurpose::ClientAuth);
+        let stranger = svid(&stranger_ca, CALLER);
         assert!(
             dial(client(Some(stranger)), "svc.test").await.is_none() || {
                 let (ok, _) = connections.recv().await.unwrap();
