@@ -370,6 +370,7 @@ async fn native_signed_start_checks_namespace_and_admits_approved_bytes() -> any
         workload_id: "w1".into(),
         workload: Workload {
             namespace: namespace.into(),
+            owner: None,
             name: "payments".into(),
             annotations: HashMap::new(),
             service: None,

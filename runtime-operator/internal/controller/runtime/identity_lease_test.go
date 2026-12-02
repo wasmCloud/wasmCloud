@@ -35,12 +35,23 @@ func identitySigner(t *testing.T) *workloadidentity.Signer {
 	return signer
 }
 
-func TestIdentityLeasesReachStartAndRenewWithDurableSequences(t *testing.T) {
-	ctx := context.Background()
+func identityLeaseWorkload() *runtimev1alpha1.Workload {
 	workload := identityWorkload(&corev1.LocalObjectReference{Name: testIdentityRef})
 	workload.UID = types.UID("w1")
+	workload.Status.Owner = &runtimev1alpha1.WorkloadOwner{
+		Kind: "Workload", Name: workload.Name, UID: workload.UID,
+	}
+	return workload
+}
+
+func TestIdentityLeasesReachStartAndRenewWithDurableSequences(t *testing.T) {
+	ctx := context.Background()
+	workload := identityLeaseWorkload()
 	host := &runtimev1alpha1.Host{Status: runtimev1alpha1.HostStatus{WorkloadIdentity: true}}
 	kube := newWorkloadClient(t, workload)
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(workload), workload); err != nil {
+		t.Fatal(err)
+	}
 	r := &WorkloadReconciler{Client: kube, IdentityLeases: identitySigner(t)}
 	spec, err := r.startSpec(ctx, workload, host)
 	if err != nil {
@@ -105,17 +116,29 @@ func TestIdentityLeasesReachStartAndRenewWithDurableSequences(t *testing.T) {
 
 func TestIdentitySequenceRefusesReplacedDeletingOrInvalidWorkloads(t *testing.T) {
 	for _, sequence := range []string{"invalid", strconv.FormatUint(^uint64(0), 10)} {
-		workload := identityWorkload(&corev1.LocalObjectReference{Name: testIdentityRef})
-		workload.UID = types.UID("w1")
+		workload := identityLeaseWorkload()
 		workload.Annotations = map[string]string{identityLeaseSequence: sequence}
 		r := &WorkloadReconciler{Client: newWorkloadClient(t, workload), IdentityLeases: identitySigner(t)}
+		if err := r.Get(t.Context(), client.ObjectKeyFromObject(workload), workload); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := r.mintIdentityLease(context.Background(), workload); err == nil {
 			t.Fatal("accepted an invalid sequence")
 		}
 	}
-	workload := identityWorkload(&corev1.LocalObjectReference{Name: testIdentityRef})
-	workload.UID = types.UID("w1")
+	workload := identityLeaseWorkload()
 	r := &WorkloadReconciler{Client: newWorkloadClient(t, workload), IdentityLeases: identitySigner(t)}
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(workload), workload); err != nil {
+		t.Fatal(err)
+	}
+	stale := workload.DeepCopy()
+	workload.Annotations = map[string]string{"placement-change": "updated"}
+	if err := r.Update(t.Context(), workload); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.mintIdentityLease(t.Context(), stale); err == nil {
+		t.Fatal("signed after placement metadata changed")
+	}
 	workload.UID = types.UID("replaced")
 	if _, err := r.mintIdentityLease(context.Background(), workload); err == nil {
 		t.Fatal("signed for a replaced workload")
@@ -130,8 +153,7 @@ func TestIdentityRenewalReportsHostRefusal(t *testing.T) {
 }
 
 func TestIdentitySequenceReservationAllowsPlacementStatusToCommit(t *testing.T) {
-	workload := identityWorkload(&corev1.LocalObjectReference{Name: testIdentityRef})
-	workload.UID = types.UID("w1")
+	workload := identityLeaseWorkload()
 	workload.Finalizers = []string{workloadFinalizerName}
 	workload.InitializeConditionedStatus()
 	host := &runtimev1alpha1.Host{
@@ -168,8 +190,7 @@ func TestIdentitySigningDoesNotLengthenHealthyPolling(t *testing.T) {
 		{name: "long", interval: 10 * time.Minute, want: workloadidentity.RenewInterval},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			workload := identityWorkload(&corev1.LocalObjectReference{Name: testIdentityRef})
-			workload.UID = types.UID("w1")
+			workload := identityLeaseWorkload()
 			workload.Finalizers = []string{workloadFinalizerName}
 			workload.InitializeConditionedStatus()
 			workload.Status.WorkloadID = "w1"
