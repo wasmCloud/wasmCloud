@@ -124,7 +124,10 @@ helm install nats nats/nats --namespace nats -f /tmp/external-nats/nats-values.y
 
 ### 2. Install the chart
 
+Return to the repository root before applying the CRDs and installing the chart:
+
 ```bash
+cd -
 kubectl apply --server-side -f charts/runtime-operator/crds/
 helm upgrade --install wasmcloud charts/runtime-operator \
   --namespace wasmcloud -f deploy/external-nats/values.external-nats-tls.yaml
@@ -174,6 +177,7 @@ server is reachable outside that local test environment.
 ```bash
 helm repo add nats https://nats-io.github.io/k8s/helm/charts/
 kubectl create namespace nats
+mkdir -p /tmp/external-nats
 
 cat > /tmp/external-nats/nats-auth-values.yaml <<'EOF'
 config:
