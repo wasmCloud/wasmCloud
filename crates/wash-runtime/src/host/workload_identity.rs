@@ -941,21 +941,25 @@ impl WorkloadCredentials {
                 );
             }
         }
-        for (other, entry) in entries.iter() {
-            if other == workload_id || entry.released() {
-                continue;
-            }
-            // Replicas of one identity may share a name: they present one
-            // SPIFFE ID.
-            if identity.is_some() && entry.identity == identity {
-                continue;
-            }
-            if let Some(host) = grant
-                .ingress_hosts
-                .iter()
-                .find(|host| entry.ingress_hosts.contains(host))
-            {
-                anyhow::bail!("ingress host {host} already presents workload {other}'s identity");
+        if !grant.ingress_hosts.is_empty() {
+            for (other, entry) in entries.iter() {
+                if other == workload_id || entry.released() {
+                    continue;
+                }
+                // Replicas of one identity may share a name: they present one
+                // SPIFFE ID.
+                if identity.is_some() && entry.identity == identity {
+                    continue;
+                }
+                if let Some(host) = grant
+                    .ingress_hosts
+                    .iter()
+                    .find(|host| entry.ingress_hosts.contains(host))
+                {
+                    anyhow::bail!(
+                        "ingress host {host} already presents workload {other}'s identity"
+                    );
+                }
             }
         }
         let lease_expiry: LeaseExpiry = Arc::new(Mutex::new(grant.scheduling_lease.expires_at));
