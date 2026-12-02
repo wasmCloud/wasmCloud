@@ -1433,6 +1433,8 @@ struct RecordingHttp {
 
 #[async_trait::async_trait]
 impl crate::host::http::HostHandler for RecordingHttp {
+    crate::host::http::no_egress_security_hooks!();
+
     async fn start(&self) -> anyhow::Result<()> {
         Ok(())
     }

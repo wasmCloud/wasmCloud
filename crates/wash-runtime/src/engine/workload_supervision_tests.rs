@@ -267,6 +267,8 @@ struct RecordingHost {
 
 #[async_trait::async_trait]
 impl HostHandler for RecordingHost {
+    crate::host::http::no_egress_security_hooks!();
+
     async fn start(&self) -> anyhow::Result<()> {
         Ok(())
     }

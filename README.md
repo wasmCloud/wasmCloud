@@ -220,9 +220,9 @@ Adding trust anchors, reordering a bundle, or refreshing the same anchors preser
 Serving certificate rotation alone affects new connections.
 At startup, a missing or empty CA file stops the host.
 
-The host removes the `X-Workload-Id` header from requests whose peer did not present a client certificate the listener verified.
-Requests between co-located workloads (local routing) always lose it.
-With a client CA configured, a caller holding a verified certificate keeps it.
+By default, the host removes the `X-Workload-Id` header unless the listener verified the peer's client certificate.
+Rust embedders can configure the gateway trust check and protect additional routing headers through [the runtime ingress builder](crates/wash-runtime/README.md#http-ingress-tls).
+Requests between co-located workloads (local routing) always lose those headers.
 The runtime gateway connects to hosts over plain HTTP, so workloads behind it do not receive the header today.
 
 ### Shell completion

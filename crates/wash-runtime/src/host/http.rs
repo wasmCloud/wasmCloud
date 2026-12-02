@@ -45,6 +45,7 @@ use crate::{engine::workload::ResolvedWorkload, observability::GuestMeter};
 use anyhow::Context;
 use http_body_util::BodyExt;
 use hyper::client::conn::http2;
+use hyper::header::{HeaderMap, HeaderName};
 use hyper_util::{
     rt::{TokioExecutor, TokioTimer},
     server::conn::auto,
@@ -1763,6 +1764,10 @@ pub(crate) fn live_handler(host: &crate::host::HostRef) -> anyhow::Result<Arc<dy
 /// Trait defining the behavior of a Host HTTP Extension
 /// Allows for custom handling of incoming and outgoing HTTP requests
 /// Use this trait to implement custom HTTP server transport
+///
+/// Wrappers must forward address gate installation, workload credentials
+/// installation, broker capability and authorization, and attested outgoing
+/// requests to preserve the wrapped handler's security policy.
 #[async_trait::async_trait]
 pub trait HostHandler: Send + Sync + 'static {
     /// Inject meters into the handler
@@ -1770,14 +1775,13 @@ pub trait HostHandler: Send + Sync + 'static {
     /// Called once, when the host is built, with the address check its socket
     /// policy applies to raw sockets, for every connection this handler makes
     /// on a workload's behalf. See [`OutgoingHandler::install_egress_gate`].
-    fn install_egress_gate(&self, _gate: crate::host::egress_policy::EgressAddressGate) {}
+    fn install_egress_gate(&self, gate: crate::host::egress_policy::EgressAddressGate);
     /// Called once, when the host is built with workload credentials. See
     /// [`OutgoingHandler::install_workload_credentials`].
     fn install_workload_credentials(
         &self,
-        _credentials: crate::host::workload_identity::WorkloadCredentials,
-    ) {
-    }
+        credentials: crate::host::workload_identity::WorkloadCredentials,
+    );
     /// Start the HTTP server
     async fn start(&self) -> anyhow::Result<()>;
     /// Stop the HTTP server
@@ -1884,30 +1888,23 @@ pub trait HostHandler: Send + Sync + 'static {
 
     /// Whether a request marked [`BrokeredRequest`] is sent as it stands,
     /// without the allowlist, substitution or local routing, by a transport
-    /// fit to carry a credential. A handler that wraps another forwards this
-    /// and [`Self::allow_brokered_request`]. Default: no, and the broker
-    /// refuses.
-    fn sends_brokered_requests(&self) -> bool {
-        false
-    }
+    /// fit to carry a credential. Return false when brokered requests are
+    /// unsupported. A wrapper forwards this and [`Self::allow_brokered_request`].
+    fn sends_brokered_requests(&self) -> bool;
 
     /// Asked by the broker before it writes the credential into `request`.
-    /// An error refuses it. Default: refuse, so a wrapper that forwards
-    /// [`Self::sends_brokered_requests`] but not this fails closed.
+    /// An error refuses it. A handler without broker support must return an error.
     fn allow_brokered_request(
         &self,
-        _caller: EgressCaller<'_>,
-        _request: &hyper::Request<WasiBody>,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("this handler does not decide brokered requests")
-    }
+        caller: EgressCaller<'_>,
+        request: &hyper::Request<WasiBody>,
+    ) -> anyhow::Result<()>;
 
     /// [`Self::outgoing_request`] with the caller attested, so a handler can
     /// scope egress credentials to it.
     ///
-    /// The default knows nothing of egress secrets, so it fails closed: a
-    /// request that may carry a placeholder is denied, and any other is passed
-    /// to [`Self::outgoing_request`].
+    /// Handlers without egress secret support can use
+    /// [`outgoing_request_without_credentials`] to retain ordinary egress.
     fn outgoing_request_from(
         &self,
         caller: EgressCaller<'_>,
@@ -1915,13 +1912,74 @@ pub trait HostHandler: Send + Sync + 'static {
         options: Option<RequestOptions>,
         fut: RequestIoFuture,
         allowed_hosts: &[AllowedHost],
-    ) -> SendFuture {
-        if carries_placeholder(&request) {
-            return deny_request(request);
-        }
-        self.outgoing_request(caller.workload_id(), request, options, fut, allowed_hosts)
-    }
+    ) -> SendFuture;
 }
+
+/// Deny brokered requests and requests that may carry an egress secret
+/// placeholder. Send ordinary requests through [`HostHandler::outgoing_request`].
+///
+/// Use this for [`HostHandler::outgoing_request_from`] on a transport that
+/// does not support credentials. Wrappers should forward the attested request
+/// directly to the wrapped handler.
+pub fn outgoing_request_without_credentials(
+    handler: &dyn HostHandler,
+    caller: EgressCaller<'_>,
+    request: hyper::Request<WasiBody>,
+    options: Option<RequestOptions>,
+    fut: RequestIoFuture,
+    allowed_hosts: &[AllowedHost],
+) -> SendFuture {
+    if request.extensions().get::<BrokeredRequest>().is_some() || carries_placeholder(&request) {
+        return deny_request(request);
+    }
+    handler.outgoing_request(caller.workload_id(), request, options, fut, allowed_hosts)
+}
+
+// The null server and test handlers use no credential-aware transport.
+macro_rules! no_egress_security_hooks {
+    () => {
+        fn install_egress_gate(&self, _: $crate::host::egress_policy::EgressAddressGate) {}
+
+        fn install_workload_credentials(
+            &self,
+            _: $crate::host::workload_identity::WorkloadCredentials,
+        ) {
+        }
+
+        fn sends_brokered_requests(&self) -> bool {
+            false
+        }
+
+        fn allow_brokered_request(
+            &self,
+            _: $crate::host::egress_credential::EgressCaller<'_>,
+            _: &hyper::Request<wasmtime_wasi_http::WasiBody>,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("this handler does not decide brokered requests")
+        }
+
+        fn outgoing_request_from(
+            &self,
+            caller: $crate::host::egress_credential::EgressCaller<'_>,
+            request: hyper::Request<wasmtime_wasi_http::WasiBody>,
+            options: Option<wasmtime_wasi_http::RequestOptions>,
+            fut: $crate::host::http::RequestIoFuture,
+            allowed_hosts: &[$crate::host::allowed_hosts::AllowedHost],
+        ) -> $crate::host::http::SendFuture {
+            $crate::host::http::outgoing_request_without_credentials(
+                self,
+                caller,
+                request,
+                options,
+                fut,
+                allowed_hosts,
+            )
+        }
+    };
+}
+
+#[cfg(test)]
+pub(crate) use no_egress_security_hooks;
 
 impl std::fmt::Debug for dyn HostHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1934,6 +1992,8 @@ pub struct NullServer {}
 
 #[async_trait::async_trait]
 impl HostHandler for NullServer {
+    no_egress_security_hooks!();
+
     async fn start(&self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -2230,6 +2290,7 @@ pub struct Ingress<T: Router, O: OutgoingHandler = DefaultOutgoingHandler> {
     messaging_handlers: MessagingHandlers,
     shutdown_tx: Arc<RwLock<Option<mpsc::Sender<()>>>>,
     tls: Option<Arc<IngressTls>>,
+    gateway_headers: Arc<GatewayHeaders>,
     /// Serves workload SVIDs on HTTPS ingress and checks their required egress destinations.
     identity: crate::host::ingress_identity::IdentitySlot,
     listener: Arc<tokio::sync::Mutex<Option<TcpListener>>>,
@@ -2272,6 +2333,9 @@ impl<T: Router, O: OutgoingHandler> std::fmt::Debug for Ingress<T, O> {
 /// # Optional
 /// - [`outgoing_handler`](Self::outgoing_handler) — defaults to [`DefaultOutgoingHandler`].
 /// - [`tls`](Self::tls) — enables HTTPS.
+/// - [`trusted_gateway`](Self::trusted_gateway) and
+///   [`protected_gateway_headers`](Self::protected_gateway_headers) — control
+///   which peers may supply gateway headers.
 /// - [`local_routing`](Self::local_routing) — serve outgoing requests to
 ///   co-located workloads in-memory. Off by default.
 ///
@@ -2294,6 +2358,7 @@ pub struct IngressBuilder<T: Router, O: OutgoingHandler = DefaultOutgoingHandler
     outgoing_handler: O,
     addr: SocketAddr,
     tls: Option<TlsConfig>,
+    gateway_headers: GatewayHeaders,
     max_connections: Option<usize>,
     local_routing: bool,
     quotas: Option<Arc<crate::host::quota::QuotaRegistry>>,
@@ -2306,6 +2371,7 @@ impl<T: Router> IngressBuilder<T, DefaultOutgoingHandler> {
             outgoing_handler: DefaultOutgoingHandler::default(),
             addr,
             tls: None,
+            gateway_headers: GatewayHeaders::default(),
             max_connections: None,
             local_routing: false,
             quotas: None,
@@ -2322,6 +2388,7 @@ impl<T: Router, O: OutgoingHandler> IngressBuilder<T, O> {
             outgoing_handler: handler,
             addr: self.addr,
             tls: self.tls,
+            gateway_headers: self.gateway_headers,
             max_connections: self.max_connections,
             local_routing: self.local_routing,
             quotas: self.quotas,
@@ -2331,6 +2398,36 @@ impl<T: Router, O: OutgoingHandler> IngressBuilder<T, O> {
     /// Enable TLS using the given [`TlsConfig`].
     pub fn tls(mut self, tls: TlsConfig) -> Self {
         self.tls = Some(tls);
+        self
+    }
+
+    /// Decide which network peers can supply protected gateway headers.
+    ///
+    /// By default, any peer whose client certificate the listener verified
+    /// is trusted. A custom policy replaces that check and receives only
+    /// connection metadata. It can, for example, pin a gateway's verified
+    /// certificate on a listener whose CA also issues other client certificates.
+    /// A policy that accepts plain HTTP peers must establish trust through
+    /// deployment controls, since those peers have no verified certificate.
+    pub fn trusted_gateway(
+        mut self,
+        policy: impl Fn(&IngressPeer) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.gateway_headers.trusted = Box::new(policy);
+        self
+    }
+
+    /// Protect additional gateway headers alongside `X-Workload-Id`.
+    ///
+    /// All values of these headers are stripped before ingress routing unless
+    /// the peer passes [`Self::trusted_gateway`]. The same policy applies to
+    /// request trailers delivered to workloads. Local dispatch between
+    /// co-located workloads always strips these names.
+    pub fn protected_gateway_headers(
+        mut self,
+        headers: impl IntoIterator<Item = HeaderName>,
+    ) -> Self {
+        self.gateway_headers.names.extend(headers);
         self
     }
 
@@ -2411,6 +2508,7 @@ impl<T: Router, O: OutgoingHandler> IngressBuilder<T, O> {
             messaging_handlers: Arc::default(),
             shutdown_tx: Arc::new(RwLock::new(None)),
             tls,
+            gateway_headers: Arc::new(self.gateway_headers),
             identity: Arc::default(),
             listener: Arc::new(tokio::sync::Mutex::new(Some(listener))),
             connections: ConnectionLimit::new(max_connections),
@@ -2761,6 +2859,7 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
     ) -> SendFuture {
         let guest_meter = self.local_guest_meter();
         let slot = self.take_local_slot(caller);
+        let gateway_headers = Arc::clone(&self.gateway_headers);
         Box::new(async move {
             let Ok(slot) = slot else {
                 return Err(wasmtime_wasi_http::Error::ConnectionLimitReached);
@@ -2781,7 +2880,7 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
             let request = hyper::Request::from_parts(parts, body.boxed_unsync());
             let dispatched = tokio::time::timeout(
                 first_byte_timeout,
-                dispatch_local(&target, request, destination, guest_meter),
+                dispatch_local(&target, request, destination, guest_meter, gateway_headers),
             )
             .await;
             settle.answered(matches!(dispatched, Ok(Ok(_))));
@@ -3090,18 +3189,57 @@ enum LocalTarget {
     Component(Arc<ComponentHandle>),
 }
 
-/// The gateway's name for the workload a request is for. Only a peer the
-/// listener verified with a client certificate may set it.
-const WORKLOAD_ID_HEADER: &str = "x-workload-id";
+const WORKLOAD_ID_HEADER: HeaderName = HeaderName::from_static("x-workload-id");
+
+struct GatewayHeaders {
+    names: Vec<HeaderName>,
+    trusted: Box<dyn Fn(&IngressPeer) -> bool + Send + Sync>,
+}
+
+impl Default for GatewayHeaders {
+    fn default() -> Self {
+        Self {
+            names: vec![WORKLOAD_ID_HEADER],
+            trusted: Box::new(|peer| peer.client_certificate().is_some()),
+        }
+    }
+}
+
+impl GatewayHeaders {
+    /// The filter to apply to trailers once the request reaches a workload.
+    fn strip_untrusted(&self, peer: &IngressPeer, headers: &mut HeaderMap) -> Option<&Self> {
+        if (self.trusted)(peer) {
+            return None;
+        }
+        self.strip(headers);
+        Some(self)
+    }
+
+    fn strip(&self, headers: &mut HeaderMap) {
+        for name in &self.names {
+            headers.remove(name);
+        }
+    }
+}
+
+fn strip_ingress_trailer_frame(
+    mut frame: hyper::body::Frame<bytes::Bytes>,
+    gateway_headers: Option<&GatewayHeaders>,
+) -> hyper::body::Frame<bytes::Bytes> {
+    if let Some(trailers) = frame.trailers_mut() {
+        if let Some(gateway_headers) = gateway_headers {
+            gateway_headers.strip(trailers);
+        }
+        crate::host::ingress_identity::strip(trailers);
+    }
+    frame
+}
 
 /// Shape a guest's outgoing request as the callee would see it off the wire.
-fn prepare_local_request(request: &mut hyper::Request<WasiBody>) {
+fn prepare_local_request(request: &mut hyper::Request<WasiBody>, gateway_headers: &GatewayHeaders) {
     request
         .extensions_mut()
         .insert(ResponseBodyCompletion::Stream);
-    // Co-located callers cannot assert gateway or SPIFFE peer identity.
-    request.headers_mut().remove(WORKLOAD_ID_HEADER);
-    crate::host::ingress_identity::strip(request.headers_mut());
     // Mirror the wire: a network send would carry the request authority as its
     // `Host` header, and handlers routinely read it.
     if !request.headers().contains_key(hyper::header::HOST)
@@ -3110,6 +3248,9 @@ fn prepare_local_request(request: &mut hyper::Request<WasiBody>) {
     {
         request.headers_mut().insert(hyper::header::HOST, value);
     }
+    // Co-located callers cannot assert gateway or SPIFFE peer identity.
+    gateway_headers.strip(request.headers_mut());
+    crate::host::ingress_identity::strip(request.headers_mut());
 }
 
 /// Dispatch a locally routed request to `workload_id` through the destination
@@ -3119,8 +3260,13 @@ async fn dispatch_local(
     mut request: hyper::Request<WasiBody>,
     target: LocalTarget,
     guest_meter: GuestMeter,
+    gateway_headers: Arc<GatewayHeaders>,
 ) -> anyhow::Result<hyper::Response<WasiBody>> {
-    prepare_local_request(&mut request);
+    prepare_local_request(&mut request, &gateway_headers);
+    let request = request.map(|body| {
+        body.map_frame(move |frame| strip_ingress_trailer_frame(frame, Some(&gateway_headers)))
+            .boxed_unsync()
+    });
 
     let handle = match target {
         LocalTarget::Service(sender) => {
@@ -3204,6 +3350,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
         let workload_handles = self.workload_handles.clone();
         let service_handlers = self.service_handlers.clone();
         let tls = self.tls.clone();
+        let gateway_headers = Arc::clone(&self.gateway_headers);
         let identity = Arc::clone(&self.identity);
 
         // Store the shutdown sender
@@ -3231,6 +3378,7 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
                 service_handlers,
                 &mut shutdown_rx,
                 tls,
+                gateway_headers,
                 identity,
                 guest_meter,
                 connections,
@@ -3940,6 +4088,7 @@ async fn run_http_server<T: Router>(
     service_handlers: ServiceHandlers,
     shutdown_rx: &mut mpsc::Receiver<()>,
     tls: Option<Arc<IngressTls>>,
+    gateway_headers: Arc<GatewayHeaders>,
     identity: crate::host::ingress_identity::IdentitySlot,
     guest_meter: GuestMeter,
     connections: ConnectionLimit,
@@ -3997,6 +4146,7 @@ async fn run_http_server<T: Router>(
                             .unwrap_or_default();
                         let handler_clone = handler.clone();
                         let guest_meter = guest_meter.clone();
+                        let gateway_headers = Arc::clone(&gateway_headers);
                         let identity = Arc::clone(&identity);
                         // Filled in once the handshake is done, before any
                         // request is read.
@@ -4020,12 +4170,9 @@ async fn run_http_server<T: Router>(
                             // after the handshake. Every request carries it, so
                             // a router can tell an authenticated caller apart.
                             let service = move |peer: IngressPeer| hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                                // The gateway names the workload in X-Workload-Id.
-                                // Only a peer the listener verified with a client
-                                // certificate may set it; anyone else could forge it.
-                                if peer.client_certificate().is_none() {
-                                    req.headers_mut().remove(WORKLOAD_ID_HEADER);
-                                }
+                                let strip_gateway_trailers = gateway_headers
+                                    .strip_untrusted(&peer, req.headers_mut())
+                                    .map(|_| Arc::clone(&gateway_headers));
                                 req.extensions_mut().insert(peer.clone());
                                 first_request.store(true, std::sync::atomic::Ordering::Relaxed);
                                 let handles = handles_clone.clone();
@@ -4041,7 +4188,7 @@ async fn run_http_server<T: Router>(
 
                                     // Defer `#[instrument]` until the propagated parent is active.
                                     async move {
-                                        handle_http_request(handler, req, scheme, handles, service_handlers, guest_meter, connection).await
+                                        handle_http_request(handler, req, scheme, handles, service_handlers, guest_meter, connection, strip_gateway_trailers).await
                                     }
                                     .with_context(remote_context)
                                     .await
@@ -4214,6 +4361,7 @@ fn error_response(status: u16) -> hyper::Response<WasiBody> {
 /// - `http.response.status_code` is recorded before returning so span-metrics
 ///   collectors can break down requests by 2xx/4xx/5xx.
 /// - `otel.status_code` is set to `ERROR` for 5xx; 4xx stays UNSET per semconv.
+#[allow(clippy::too_many_arguments)]
 #[instrument(skip_all, fields(
     // There are no path-based route templates, so the OTel HTTP server span
     // name falls back to the request method. Keep the static tracing name for
@@ -4245,6 +4393,7 @@ async fn handle_http_request<T: Router>(
     service_handlers: ServiceHandlers,
     guest_meter: GuestMeter,
     connection: Option<Arc<crate::host::ingress_identity::IngressConnection>>,
+    strip_gateway_trailers: Option<Arc<GatewayHeaders>>,
 ) -> Result<hyper::Response<WasiBody>, hyper::Error> {
     let completion = ResponseBodyCompletion::for_network(req.version());
     req.extensions_mut().insert(completion);
@@ -4323,7 +4472,13 @@ async fn handle_http_request<T: Router>(
     // Box the network body into the shared body type so the service channel
     // and per-request invoke path accept both network ingress and locally
     // routed requests (see `dispatch_local`).
-    let req = req.map(|body| body.map_err(wasmtime_wasi_http::Error::from).boxed_unsync());
+    let req = req.map(|body| {
+        body.map_err(wasmtime_wasi_http::Error::from)
+            .map_frame(move |frame| {
+                strip_ingress_trailer_frame(frame, strip_gateway_trailers.as_deref())
+            })
+            .boxed_unsync()
+    });
 
     // If this workload's long-lived service serves HTTP, deliver the request to
     // it (preserving its in-memory state) instead of the per-request path.
@@ -5665,6 +5820,7 @@ mod tests {
                 &mut shutdown_rx,
                 None,
                 Arc::default(),
+                Arc::default(),
                 Meters::default().guest(),
                 ConnectionLimit::new(1),
             )
@@ -5827,6 +5983,7 @@ mod tests {
                 ServiceHandlers::default(),
                 &mut shutdown_rx,
                 None,
+                Arc::default(),
                 Arc::default(),
                 Meters::default().guest(),
                 served,
@@ -6856,6 +7013,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_handler_without_credentials_refuses_credential_requests() {
+        let handler = NullServer::default();
+        let caller = EgressCaller::new("caller", "", None, Some("component"));
+        let send = |request| {
+            Box::into_pin(handler.outgoing_request_from(
+                caller,
+                request,
+                None,
+                Box::new(async { Ok(()) }),
+                &[AllowedHost::Any],
+            ))
+        };
+        let request = build_request("https://api.example.com/");
+        assert!(matches!(
+            send(request).await,
+            Err(wasmtime_wasi_http::Error::InternalError(_))
+        ));
+        let request = with_placeholder(build_request("https://api.example.com/"));
+        assert!(matches!(
+            send(request).await,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+        let mut request = build_request("https://api.example.com/");
+        request.extensions_mut().insert(BrokeredRequest::new());
+        assert!(matches!(
+            send(request).await,
+            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+        ));
+    }
+
+    #[tokio::test]
     async fn a_handler_without_identity_support_is_refused_granted_destinations() {
         use crate::host::workload_identity::{
             IdentityGrant, IdentityIssuer, IssueRequest, IssuerError, JwtSvid, MtlsDestination,
@@ -7209,6 +7397,8 @@ mod tests {
                 .header(hyper::header::HOST, "example.test")
                 .header("X-Workload-Id", "forged-workload")
                 .header("x-workload-id", "another-forged-workload")
+                .header("X-Route-Id", "first-route")
+                .header("x-route-id", "second-route")
                 .header("x-application-header", "preserved")
                 .body(http_body_util::Empty::<bytes::Bytes>::new())
                 .unwrap()
@@ -7388,24 +7578,108 @@ mod tests {
         Ok(())
     }
 
-    /// Local dispatch strips identity headers reserved for authenticated peers.
     #[test]
-    fn local_dispatch_removes_gateway_and_peer_identity_headers() {
+    fn only_the_configured_gateway_can_supply_protected_headers() -> anyhow::Result<()> {
+        use rustls::pki_types::CertificateDer;
+
+        let addr = "127.0.0.1:8080".parse()?;
+        let builder = Ingress::builder(DevRouter::default(), addr)
+            .trusted_gateway(|peer| peer.client_certificate() == Some(&b"gateway"[..]))
+            .protected_gateway_headers([HeaderName::from_static("x-route-id")])
+            .outgoing_handler(DefaultOutgoingHandler::default());
+        let gateway = CertificateDer::from(&b"gateway"[..]);
+        let other = CertificateDer::from(&b"another-client"[..]);
+        for (certificate, trusted) in [(None, false), (Some(&other), false), (Some(&gateway), true)]
+        {
+            // IngressPeer carries a client certificate only after listener verification.
+            let peer = IngressPeer::new(addr, certificate);
+            let mut headers = HeaderMap::new();
+            headers.append(WORKLOAD_ID_HEADER, HeaderValue::from_static("workload"));
+            headers.append(
+                HeaderName::from_bytes(b"X-ROUTE-ID")?,
+                HeaderValue::from_static("first-route"),
+            );
+            headers.append("x-route-id", HeaderValue::from_static("second-route"));
+            headers.append(
+                "x-application-header",
+                HeaderValue::from_static("preserved"),
+            );
+            let trailer_fields = headers.clone();
+            let filter = builder.gateway_headers.strip_untrusted(&peer, &mut headers);
+            let mut trailers =
+                strip_ingress_trailer_frame(hyper::body::Frame::trailers(trailer_fields), filter);
+            let trailers = trailers
+                .trailers_mut()
+                .context("expected request trailers")?;
+            assert_eq!(trailers, &headers);
+            let route_values = headers.get_all("x-route-id").iter().collect::<Vec<_>>();
+            if trusted {
+                assert_eq!(route_values, ["first-route", "second-route"]);
+                assert_eq!(headers[WORKLOAD_ID_HEADER], "workload");
+            } else {
+                assert!(route_values.is_empty());
+                assert!(!headers.contains_key(WORKLOAD_ID_HEADER));
+            }
+            assert_eq!(headers["x-application-header"], "preserved");
+        }
+        Ok(())
+    }
+
+    /// Local dispatch strips identity headers reserved for authenticated peers.
+    #[tokio::test]
+    async fn local_dispatch_removes_gateway_and_peer_identity_headers() -> anyhow::Result<()> {
         use crate::host::ingress_identity::{PEER_ID_HEADER, PEER_SVID_HEADER};
 
-        let mut request = hyper::Request::get("http://callee.local/")
+        let builder = Ingress::builder(DevRouter::default(), "127.0.0.1:0".parse()?)
+            .trusted_gateway(|_| true)
+            .protected_gateway_headers([HeaderName::from_static("x-route-id")]);
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-workload-id", HeaderValue::from_static("forged-workload"));
+        trailers.insert("x-route-id", HeaderValue::from_static("forged-route"));
+        trailers.insert(PEER_ID_HEADER, HeaderValue::from_static("forged-peer"));
+        trailers.insert(
+            "x-application-header",
+            HeaderValue::from_static("preserved"),
+        );
+        let request = hyper::Request::get("http://callee.local/")
             .header("X-Workload-Id", "forged-workload")
+            .header("X-Route-Id", "forged-route")
             .header(PEER_ID_HEADER, "spiffe://example.test/caller")
             .header(PEER_SVID_HEADER, "x509")
             .header("x-application-header", "preserved")
-            .body(WasiBody::default())
-            .unwrap();
-        prepare_local_request(&mut request);
-        assert!(!request.headers().contains_key(WORKLOAD_ID_HEADER));
-        assert!(!request.headers().contains_key(PEER_ID_HEADER));
-        assert!(!request.headers().contains_key(PEER_SVID_HEADER));
-        assert_eq!(request.headers()["x-application-header"], "preserved");
-        assert_eq!(request.headers()[hyper::header::HOST], "callee.local");
+            .body(
+                WasiBody::default()
+                    .with_trailers(std::future::ready(Some(Ok(trailers))))
+                    .boxed_unsync(),
+            )?;
+        let (sender, mut queued) = mpsc::channel::<ServiceHttpJob>(1);
+        let receive = async {
+            let job = queued.recv().await.context("no local request received")?;
+            let (parts, body) = job.req.into_parts();
+            let body = body.collect().await?;
+            job.resp_tx
+                .send(Ok(hyper::Response::new(WasiBody::default())))
+                .map_err(|_| anyhow::anyhow!("local response receiver dropped"))?;
+            Ok((parts.headers, body))
+        };
+        let send = dispatch_local(
+            "callee",
+            request,
+            LocalTarget::Service(sender),
+            Meters::default().guest(),
+            Arc::new(builder.gateway_headers),
+        );
+        let (_, (headers, body)) = tokio::try_join!(send, receive)?;
+        assert!(!headers.contains_key(WORKLOAD_ID_HEADER));
+        assert!(!headers.contains_key("x-route-id"));
+        assert!(!headers.contains_key(PEER_ID_HEADER));
+        assert!(!headers.contains_key(PEER_SVID_HEADER));
+        assert_eq!(headers["x-application-header"], "preserved");
+        assert_eq!(headers[hyper::header::HOST], "callee.local");
+        let trailers = body.trailers().context("expected unprotected trailer")?;
+        assert_eq!(trailers.len(), 1);
+        assert_eq!(trailers["x-application-header"], "preserved");
+        Ok(())
     }
 
     /// A plain HTTP request still carries its peer, with no certificate.
@@ -7413,6 +7687,7 @@ mod tests {
     async fn a_plain_http_peer_has_no_client_certificate() {
         let router = PeerSpyRouter::default();
         let ingress = Ingress::builder(router.clone(), "127.0.0.1:0".parse().unwrap())
+            .protected_gateway_headers([HeaderName::from_static("x-route-id")])
             .build()
             .await
             .unwrap();
@@ -7430,6 +7705,7 @@ mod tests {
         let headers = router.headers.lock().unwrap();
         assert_eq!(headers.len(), 1);
         assert!(!headers[0].contains_key("x-workload-id"));
+        assert!(!headers[0].contains_key("x-route-id"));
         assert_eq!(headers[0]["x-application-header"], "preserved");
     }
 

@@ -50,11 +50,24 @@ To migrate, provision certificates for all clients before enabling the CA,
 or omit the CA to keep server-only TLS.
 The runtime gateway currently connects to workload hosts over plain HTTP.
 
-A custom `Router` can read the verified leaf certificate from the request’s `IngressPeer` extension
-to authorize a gateway before using headers such as `X-Workload-Id`.
-The host removes `X-Workload-Id` from requests without a verified client certificate
-and from local-routing requests between workloads,
-so it reaches a router only from a peer the listener authenticated.
+By default, the host strips `X-Workload-Id` before routing unless the listener verified the peer's client certificate.
+Use `IngressBuilder::trusted_gateway` to authorize a specific gateway, for example by matching its verified leaf certificate.
+Use `IngressBuilder::protected_gateway_headers` to apply the same check to additional headers, such as a custom routing header.
+The gateway must replace client-supplied values for every protected header it sends.
+The same policy filters request trailers delivered to workloads.
+The host always strips protected header and trailer fields from local-routing requests between workloads.
+
+With a listener client CA configured, load `gateway_cert_der` as a `Vec<u8>`.
+
+```rust,ignore
+let ingress = Ingress::builder(router, addr)
+    .tls(TlsConfig::new(cert_path, key_path).with_ca(ca_path))
+    .trusted_gateway(move |peer| peer.client_certificate() == Some(gateway_cert_der.as_slice()))
+    .protected_gateway_headers([hyper::header::HeaderName::from_static("x-route-id")])
+    .build()
+    .await?;
+```
+
 `TlsConfig::with_reload_interval` returns an error for intervals below `TlsConfig::MIN_RELOAD_INTERVAL` (1s).
 Set `--tls-reload-interval=30s` (or `dev.tls_reload_interval` for `wash dev`) to pick up rotated files.
 Publish the certificate, key and CA together using an atomic update, such as a Kubernetes Secret volume.
@@ -68,6 +81,13 @@ An unreadable key or invalid replacement certificate chain does not block revoca
 A malformed or unreadable CA bundle does not block serving certificate rotation.
 
 ### Egress and workload identity for Rust embedders
+
+`HostHandler` implementations must explicitly provide `install_egress_gate`, `install_workload_credentials`, `sends_brokered_requests`,
+`allow_brokered_request` and `outgoing_request_from`.
+Wrappers should forward all five methods to their inner handler, preserving the full `EgressCaller`.
+Standalone transports should apply the host's address gate to their network connections.
+A standalone handler without credential support can leave the installer empty, return `false` for broker capability,
+refuse broker authorization and use `host::http::outgoing_request_without_credentials` for attested requests.
 
 When implementing `ClientTlsConfigResolver`, return `None` from
 `destination_tls` if the resolver has no per-destination credentials.
