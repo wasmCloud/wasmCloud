@@ -240,7 +240,6 @@ pub(crate) fn func_is_ephemeral_safe(func_ty: &ComponentFunc) -> bool {
 
 /// A separate ephemeral store can receive any payload that does not
 /// require an owner for a guest resource.
-#[cfg(feature = "host-component-plugins")]
 pub(crate) fn types_are_bridge_safe(tys: &[Type]) -> bool {
     !tys.iter().any(super::value::carries_resource)
 }
@@ -640,19 +639,36 @@ pub(crate) async fn invoke_linked_async_export(
     results: &mut [Val],
     inv: &LinkedExportInvocation,
 ) -> wasmtime::Result<()> {
+    let resources = if matches!(inv.target, LinkedTarget::Companion(_)) {
+        accessor.with(|mut access| {
+            super::companion::CapturedResources::capture(&mut access.as_context_mut(), params)
+        })?
+    } else {
+        super::companion::CapturedResources::default()
+    };
+    invoke_captured_export(accessor, params, results, inv, resources).await
+}
+
+pub(crate) async fn invoke_captured_export(
+    accessor: &Accessor<SharedCtx>,
+    params: &[Val],
+    results: &mut [Val],
+    inv: &LinkedExportInvocation,
+    captured: super::companion::CapturedResources,
+) -> wasmtime::Result<()> {
     match &inv.target {
         LinkedTarget::Ephemeral(call) => {
             invoke_ephemeral_linked_export(accessor, params, results, inv, call).await
         }
         LinkedTarget::Companion(target) => {
             crate::engine::companion::invoke_companion_async_export(
-                accessor, params, results, inv, target,
+                accessor, params, results, inv, target, captured,
             )
             .await
         }
         #[cfg(feature = "host-component-plugins")]
         LinkedTarget::Service(service_call) => {
-            invoke_service_export(accessor, params, results, inv, service_call).await
+            invoke_service_export(accessor, params, results, inv, service_call, captured).await
         }
         LinkedTarget::SharedStore => {
             invoke_shared_store_linked_export(accessor, params, results, inv).await
@@ -663,7 +679,7 @@ pub(crate) async fn invoke_linked_async_export(
 /// Dispatch an ephemeral linked call to either the plain-value copy path or the
 /// `stream`-relocating path, by the signature classification recorded at link
 /// time.
-async fn invoke_ephemeral_linked_export(
+pub(super) async fn invoke_ephemeral_linked_export(
     accessor: &Accessor<SharedCtx>,
     params: &[Val],
     results: &mut [Val],
@@ -1120,6 +1136,7 @@ async fn invoke_service_export(
     results: &mut [Val],
     inv: &LinkedExportInvocation,
     service_call: &Arc<ServiceExportCall>,
+    captured: super::companion::CapturedResources,
 ) -> wasmtime::Result<()> {
     if service_call
         .param_tys
@@ -1127,8 +1144,15 @@ async fn invoke_service_export(
         .chain(service_call.result_tys.iter())
         .any(super::value::carries_resource)
     {
-        return super::companion::service::invoke(accessor, params, results, inv, service_call)
-            .await;
+        return super::companion::service::invoke(
+            accessor,
+            params,
+            results,
+            inv,
+            service_call,
+            captured,
+        )
+        .await;
     }
     let args = if service_call.plain {
         // Nothing in this signature can carry a handle, so relocation would

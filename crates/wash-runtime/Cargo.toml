@@ -254,6 +254,10 @@ name = "integration_abandonment_grace_ratio"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
 
 [[test]]
+name = "integration_companion_idle"
+required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+
+[[test]]
 name = "integration_cross_store_bridge"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
 
@@ -268,6 +272,10 @@ required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-log
 [[test]]
 name = "integration_http_ip_name_lookup"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+
+[[test]]
+name = "integration_http_local_routing"
+required-features = ["wasi-config", "wasi-logging"]
 
 [[test]]
 name = "integration_http_tls"
@@ -290,7 +298,15 @@ name = "integration_messaging_concurrency"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
 
 [[test]]
+name = "integration_p2_borrow_passing"
+required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+
+[[test]]
 name = "integration_p2_p3_matrix"
+required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+
+[[test]]
+name = "integration_p3_borrow_passing"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
 
 [[test]]
@@ -303,6 +319,10 @@ required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-log
 
 [[test]]
 name = "integration_p3_resources"
+required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+
+[[test]]
+name = "integration_socket_name_grant"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
 
 [[test]]

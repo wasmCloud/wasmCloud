@@ -20,9 +20,7 @@ use wasmtime_wasi::p2::bindings::CommandPre;
 #[cfg(feature = "wasi-tls")]
 use crate::engine::ctx::SharedTlsProvider;
 #[cfg(feature = "host-component-plugins")]
-use crate::engine::linked_call::{
-    ServiceExportCall, types_are_bridge_safe, types_are_ephemeral_safe,
-};
+use crate::engine::linked_call::{ServiceExportCall, types_are_ephemeral_safe};
 use crate::{
     engine::{
         ctx::SharedCtx,
@@ -3003,6 +3001,18 @@ impl ResolvedWorkload {
         let pre = self.instantiate_pre(component_id).await?;
         let component_id: Arc<str> = Arc::from(component_id);
 
+        let has_resource_exports =
+            component
+                .component_type()
+                .exports(component.engine())
+                .any(|(_, export)| {
+                    let ComponentItem::ComponentInstance(interface) = export.ty else {
+                        return false;
+                    };
+                    interface.exports(component.engine()).any(|(_, item)| {
+                matches!(item.ty, ComponentItem::ComponentFunc(func) if !func_is_bridge_safe(&func))
+            })
+                });
         let mut invocations = BTreeMap::new();
         for func in funcs {
             let Some((ComponentItem::ComponentFunc(_), func_idx)) =
@@ -3038,8 +3048,9 @@ impl ResolvedWorkload {
                 tls_provider: self.tls_provider.clone(),
                 mode,
             });
-            let target = if types_are_bridge_safe(func.param_tys)
-                && types_are_bridge_safe(func.result_tys)
+            let target = if !has_resource_exports
+                && super::linked_call::types_are_bridge_safe(func.param_tys)
+                && super::linked_call::types_are_bridge_safe(func.result_tys)
             {
                 LinkedTarget::Ephemeral(call)
             } else {
@@ -8091,6 +8102,10 @@ mod tests {
     /// takes its siblings with it, so a plain `container` entry without one
     /// does not stay with the standalone and define the package's plain
     /// instances a second time.
+    #[cfg(all(
+        feature = "wasi-blobstore",
+        feature = "wasm_component_model_implements"
+    ))]
     #[tokio::test]
     async fn test_plain_entries_of_one_package_route_together() {
         use crate::plugin::wasi_blobstore::{InMemoryProvider, MultiplexedBlobstore};

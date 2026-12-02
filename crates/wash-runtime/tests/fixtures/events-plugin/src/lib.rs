@@ -122,6 +122,9 @@ impl Guest for EventsPlugin {
             Target::open(&id, HANDLER).ok_or_else(|| "missing handler target".to_string())?;
         let first = handler::issue(19).await.map_err(failed)?;
         let second = handler::issue(23).await.map_err(failed)?;
+        // A plain getter must see the same instance that issued these handles.
+        let issued = handler::notify("last-issued".into()).await.map_err(failed)?;
+        assert_eq!(issued, "23");
         // A target for a different deployment must not resolve this handle.
         {
             let _other = Target::open("caller", HANDLER).ok_or("missing other handler")?;

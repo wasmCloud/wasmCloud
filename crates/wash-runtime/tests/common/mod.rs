@@ -437,6 +437,12 @@ pub async fn start_host_with_p3_http_handler(
     start_host_with_p3_http_handler_engine(addr, Engine::builder().build()?).await
 }
 
+#[cfg(all(
+    feature = "wasi-blobstore",
+    feature = "wasi-config",
+    feature = "wasi-keyvalue",
+    feature = "wasi-logging"
+))]
 pub async fn start_host_with_p3_http_handler_engine(
     addr: &str,
     engine: Engine,

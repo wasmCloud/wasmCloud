@@ -41,7 +41,7 @@ use wasmtime::component::{Accessor, Linker, Resource, ResourceType, TaskGroupId,
 
 use crate::engine::ctx::{CallerIdentity, SharedCtx};
 use crate::engine::dispatch::ServiceClaim;
-use crate::engine::linked_call::{LinkedExportInvocation, invoke_linked_async_export};
+use crate::engine::linked_call::{LinkedExportInvocation, invoke_captured_export};
 use crate::engine::workload::{ExternalCallFunc, ItemExport, ResolvedWorkload};
 
 use super::{ComponentHostPluginState, ExportedInterface, caller_root_task};
@@ -857,6 +857,9 @@ async fn route_workload_call(
     params: &[Val],
     results: &mut [Val],
 ) -> wasmtime::Result<()> {
+    let captured = accessor.with(|mut access| {
+        crate::engine::companion::CapturedResources::capture(&mut access.as_context_mut(), params)
+    })?;
     let task = caller_root_task(state);
     let job = task.and_then(|task| state.registry()?.job_for_task(task));
 
@@ -968,9 +971,14 @@ async fn route_workload_call(
         );
     };
 
-    if let Err(e) =
-        invoke_linked_async_export(accessor, params, results, &invocation.for_caller(signature))
-            .await
+    if let Err(e) = invoke_captured_export(
+        accessor,
+        params,
+        results,
+        &invocation.for_caller(signature),
+        captured,
+    )
+    .await
     {
         // The callee's own failure — a guest trap, a store that could not be
         // built, a call past the host's ceiling. Reported rather than

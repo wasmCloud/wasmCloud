@@ -871,6 +871,39 @@ async fn ephemeral_invoke(
     invoke(&mut caller, &inv, params, results_len).await
 }
 
+#[tokio::test(start_paused = true)]
+async fn companion_deadline_includes_waiting_to_create_the_store() -> anyhow::Result<()> {
+    let callee = Callee::new(CALLEE, instance_pool::InstancePolicy::Ephemeral)?;
+    let call = callee
+        .ephemeral(EphemeralCallMode::PlainValue, Default::default())
+        .await?;
+    let (param_tys, result_tys) = callee.signature("add-one");
+    let target = crate::engine::companion::CompanionTarget {
+        call,
+        callback_group: None,
+        param_tys,
+        result_tys,
+    };
+    let inv = callee.invocation("add-one", LinkedTarget::Companion(Arc::new(target)));
+    let mut caller = callee.store("caller", Linked::No).await?;
+    let params = [Val::U32(41)];
+    let lock = callee.components.write().await;
+    {
+        let call = invoke(&mut caller, &inv, &params, 1);
+        tokio::pin!(call);
+        assert!(futures::poll!(&mut call).is_pending());
+        tokio::time::advance(crate::timeouts::shared_store_call()).await;
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), call)
+            .await
+            .context("cold start exceeded the dispatch deadline")?
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+    }
+    drop(lock);
+    assert_eq!(invoke(&mut caller, &inv, &params, 1).await?, [Val::U32(42)]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn ephemeral_calls_run_each_call_on_a_fresh_instance() -> anyhow::Result<()> {
     let callee = Callee::new(CALLEE, instance_pool::InstancePolicy::Ephemeral)?;

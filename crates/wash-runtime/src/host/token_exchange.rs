@@ -149,7 +149,7 @@ impl TokenExchange {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "wasm_component_model_implements"))]
     pub(crate) fn with_test_token(self, token: &[u8], token_type: TokenType) -> Self {
         self.held
             .renew(SecretBytes::new(token), Duration::from_secs(60));

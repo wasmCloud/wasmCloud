@@ -23,6 +23,8 @@ mod bindings {
     wit_bindgen::generate!({ world: "caller", generate_all });
 }
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use bindings::acme::events::control;
 use bindings::exports::acme::events::handler::{CallError, Guest as HandlerGuest};
 use bindings::exports::wasi::http::handler::Guest as HttpGuest;
@@ -38,6 +40,7 @@ fn tag() -> String {
 
 use bindings::exports::acme::events::handler::{GuestSession, Session};
 pub struct SessionValue(u32);
+static LAST_ISSUED: AtomicU32 = AtomicU32::new(0);
 impl GuestSession for SessionValue {
     async fn read(&self) -> Result<u32, CallError> {
         Ok(self.0)
@@ -47,6 +50,7 @@ impl GuestSession for SessionValue {
 impl HandlerGuest for Component {
     type Session = SessionValue;
     async fn issue(value: u32) -> Result<Session, CallError> {
+        LAST_ISSUED.store(value, Ordering::Relaxed);
         Ok(Session::new(SessionValue(value)))
     }
     async fn redeem(input: wit_bindgen::FutureReader<Option<Session>>) -> Result<u32, CallError> {
@@ -57,6 +61,9 @@ impl HandlerGuest for Component {
     /// Called by the plugin across the store boundary. Reports which workload
     /// handled it, and what it was handed.
     async fn notify(message: String) -> Result<String, CallError> {
+        if message == "last-issued" {
+            return Ok(LAST_ISSUED.load(Ordering::Relaxed).to_string());
+        }
         // A workload tagged `poison` traps instead of answering, so a test can
         // prove the host reports that to the plugin rather than faulting the
         // store the plugin shares with every other workload.
