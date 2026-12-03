@@ -40,7 +40,7 @@ pub enum Relocated {
     /// [`resource_bridge::ResourceRegistry`]. `owned` records whether it crossed
     /// as `own` (ownership transferred) or `borrow` (lent for the call).
     Resource {
-        proxy_id: u64,
+        proxy: ProxyResource,
         owned: bool,
     },
     List(Vec<Relocated>),
@@ -178,20 +178,23 @@ fn extract_resource(
 ) -> wasmtime::Result<Relocated> {
     if any.ty() == resource_bridge::proxy_resource_type() {
         let res = any.try_into_resource::<ProxyResource>(store.as_context_mut())?;
-        let proxy_id = if owned {
-            store.data_mut().table.delete(res)?.proxy_id
+        let proxy = if owned {
+            store.data_mut().table.delete(res)?
         } else {
-            store
-                .data_mut()
-                .table
-                .get(&res)
-                .map_err(|e| wasmtime::format_err!("proxy resource not in caller table: {e}"))?
-                .proxy_id
+            let proxy =
+                store.data().table.get(&res).map_err(|e| {
+                    wasmtime::format_err!("proxy resource not in caller table: {e}")
+                })?;
+            ProxyResource::borrowed(proxy.proxy_id)
         };
-        Ok(Relocated::Resource { proxy_id, owned })
+        Ok(Relocated::Resource { proxy, owned })
     } else if let Some(registry) = store.data_mut().resource_registry.as_mut() {
-        let proxy_id = registry.register(any);
-        Ok(Relocated::Resource { proxy_id, owned })
+        let proxy = if owned {
+            resource_bridge::ResourceRegistry::owned_proxy(store, any)?
+        } else {
+            ProxyResource::borrowed(registry.register(any))
+        };
+        Ok(Relocated::Resource { proxy, owned })
     } else {
         wasmtime::bail!(
             "cross-store bridge: a `resource` handle reached a store with no resource bridge \
@@ -206,9 +209,10 @@ fn extract_resource(
 /// fresh proxy referencing the plugin-side real.
 fn inject_resource(
     mut store: StoreContextMut<SharedCtx>,
-    proxy_id: u64,
+    mut proxy: ProxyResource,
     owned: bool,
 ) -> wasmtime::Result<Val> {
+    let proxy_id = proxy.proxy_id;
     if store.data().resource_registry.is_some() {
         let real = {
             let registry =
@@ -224,12 +228,21 @@ fn inject_resource(
         let real = real.ok_or_else(|| {
             wasmtime::format_err!("cross-store bridge: unknown proxied resource {proxy_id}")
         })?;
+        proxy.disarm();
         Ok(Val::Resource(real))
     } else {
-        let res = store.data_mut().table.push(ProxyResource { proxy_id })?;
-        Ok(Val::Resource(
-            res.try_into_resource_any(store.as_context_mut())?,
-        ))
+        let res = store.data_mut().table.push(proxy)?;
+        let rep = res.rep();
+        match res.try_into_resource_any(store.as_context_mut()) {
+            Ok(any) => Ok(Val::Resource(any)),
+            Err(error) => {
+                store
+                    .data_mut()
+                    .table
+                    .delete(wasmtime::component::Resource::<ProxyResource>::new_own(rep))?;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -377,7 +390,7 @@ pub(crate) fn inject(mut store: StoreContextMut<SharedCtx>, r: Relocated) -> was
         Relocated::Val(v) => Ok(v),
         Relocated::CompanionResource(factory) => factory(store),
         Relocated::Stream(factory) | Relocated::Future(factory) => factory(store),
-        Relocated::Resource { proxy_id, owned } => inject_resource(store, proxy_id, owned),
+        Relocated::Resource { proxy, owned } => inject_resource(store, proxy, owned),
         Relocated::List(rs) => {
             let mut out = Vec::with_capacity(rs.len());
             for r in rs {

@@ -1855,9 +1855,11 @@ async fn drop_proxy_resource(
     state: &ComponentHostPluginState,
     rep: u32,
 ) -> wasmtime::Result<()> {
-    let proxy_id = accessor.with(|mut access| -> wasmtime::Result<u64> {
-        let res = Resource::<ProxyResource>::new_own(rep);
-        Ok(access.data_mut().table.delete(res)?.proxy_id)
+    let mut proxy = accessor.with(|mut access| {
+        access
+            .data_mut()
+            .table
+            .delete(Resource::<ProxyResource>::new_own(rep))
     })?;
 
     // Best-effort: if the plugin was stopped or restarted, the real resource is
@@ -1866,13 +1868,14 @@ async fn drop_proxy_resource(
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         if sender
             .send(CapabilityJob::DropResource {
-                proxy_id,
+                proxy_id: proxy.proxy_id,
                 reply: reply_tx,
             })
             .await
             .is_ok()
+            && let Ok(Ok(())) = reply_rx.await
         {
-            let _ = reply_rx.await;
+            proxy.disarm();
         }
     }
     Ok(())
