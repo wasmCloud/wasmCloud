@@ -3197,13 +3197,14 @@ impl Default for GatewayHeaders {
 }
 
 impl GatewayHeaders {
-    /// The filter to apply to trailers once the request reaches a workload.
-    fn strip_untrusted(&self, peer: &IngressPeer, headers: &mut HeaderMap) -> Option<&Self> {
+    /// Strip protected headers unless `peer` is a trusted gateway. Returns
+    /// whether they were stripped, so the caller filters trailers too.
+    fn strip_untrusted(&self, peer: &IngressPeer, headers: &mut HeaderMap) -> bool {
         if (self.trusted)(peer) {
-            return None;
+            return false;
         }
         self.strip(headers);
-        Some(self)
+        true
     }
 
     fn strip(&self, headers: &mut HeaderMap) {
@@ -4169,7 +4170,7 @@ async fn run_http_server<T: Router>(
                             let service = move |peer: IngressPeer| hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                                 let strip_gateway_trailers = gateway_headers
                                     .strip_untrusted(&peer, req.headers_mut())
-                                    .map(|_| Arc::clone(&gateway_headers));
+                                    .then(|| Arc::clone(&gateway_headers));
                                 req.extensions_mut().insert(peer.clone());
                                 first_request.store(true, std::sync::atomic::Ordering::Relaxed);
                                 let handles = handles_clone.clone();
@@ -7602,7 +7603,10 @@ mod tests {
                 HeaderValue::from_static("preserved"),
             );
             let trailer_fields = headers.clone();
-            let filter = builder.gateway_headers.strip_untrusted(&peer, &mut headers);
+            let filter = builder
+                .gateway_headers
+                .strip_untrusted(&peer, &mut headers)
+                .then_some(&builder.gateway_headers);
             let mut trailers =
                 strip_ingress_trailer_frame(hyper::body::Frame::trailers(trailer_fields), filter);
             let trailers = trailers
