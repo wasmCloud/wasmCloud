@@ -39,19 +39,16 @@ Library start functions therefore run when the callee first instantiates,
 rather than merely because a caller imports its interface.
 Applications that need startup side effects should call an explicit initialization export.
 
-Streams and futures cross stores incrementally, including records and other application-defined shapes.
-The bridge reads each unregistered payload using the writing guest's canonical ABI,
-transfers store-bound handles recursively, and lowers the value using the receiving guest's ABI.
-For example, a service can send a stream of records and receive a future of another stream of those records.
-Typed adapters registered through `Engine::stream_payloads()` remain available.
-A native Rust consumer of an unregistered guest payload can use the dynamic value reader.
-Native producers passed through a guest without a read retain their Rust item type
-when the item contains only portable values.
-For typed Rust producers carrying resources or nested readers, Wasmtime converts each item
-in the source store when the receiving side reads it.
-A nested reader keeps its producer alive after the outer reader finishes.
-Consuming or dropping the last reader releases the producer.
-Error-context values own their messages and can outlive their source store.
+The workspace resolves Wasmtime 51.0.0 from crates.io.
+The cross-store bridge for unregistered stream and future payloads still depends on APIs absent from that release.
+This prevents the runtime from compiling.
+Stock Wasmtime also scopes error contexts to the originating store.
+The adapter must transfer their messages before recreating them in the receiving store.
+
+Synchronous linked calls can lend native WASI 0.2 input and output streams to a companion.
+The stream returns to its original resource table slot when the call finishes or is cancelled,
+so existing subscriptions in the caller stay attached.
+A synchronous import that needs an unresolved producer in its own store can still stall.
 
 Owned guest resources in async payloads follow the same companion ownership rules as direct handles.
 When returning a resource to its owner the bridge restores the original handle.
@@ -94,15 +91,6 @@ That removes `option-ext` from the workspace dependency graph.
 Switch back to the registry when a release includes the change.
 [WebGPU dependency change](https://github.com/wasi-gfx/wasi-gfx-runtime/pull/191)
 
-Wasmtime itself is temporarily patched to
-[`dfa89f27b`](https://github.com/ricochet/wasmtime/commit/dfa89f27b3cc036c938d92acab765f5a6d5760cb)
-for portable host error contexts and dynamic stream and future payloads.
-The fork remains based on 51.0.0; replace the pin with an upstream 51 patch release once available.
-Embedders consuming `wash-runtime` as a path or Git dependency must repeat the
-`patch.crates-io.wasmtime` override in their top-level workspace manifest.
-Cargo does not inherit a dependency workspace's patches;
-the build requires the patched host ownership API to prevent invalid cross-store index reuse.
-Upstream submission requires human review and manual PR creation under Wasmtime's contribution policy.
 The admission parser moves with Wasmtime's parser to wasmparser 0.263.0.
 Upstream changes also include host allocation fuel accounting,
 automatic cooperative yielding, stricter async borrow/reentrance checks,
