@@ -1159,8 +1159,8 @@ spec:
 		})
 
 		It("does not reconcile a workload in an unwatched namespace", func() {
-			// `cacheOpts.DefaultNamespaces` constrains the workload informer
-			// to watchNamespaces, so a WorkloadDeployment applied outside
+			// The manager's cache scopes the workload informer to the watched
+			// namespaces, so a WorkloadDeployment applied outside
 			// that set must remain completely untouched. We Consistently
 			// assert across 30s that the controller never:
 			//   * created a child WorkloadReplicaSet or Workload CR,

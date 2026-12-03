@@ -5,6 +5,7 @@ package runtime_operator
 import (
 	"context"
 	"errors"
+	"maps"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -12,7 +13,12 @@ import (
 	runtime_controllers "go.wasmcloud.dev/runtime-operator/v2/internal/controller/runtime"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/wasmbus"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/workloadidentity"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/discovery"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 )
 
@@ -75,6 +81,51 @@ type EmbeddedOperatorConfig struct {
 	AllowSharedHosts bool
 }
 
+// CacheOptions returns the cache settings for a manager hosting the operator.
+// defaultNamespaces scopes workload resources. Pass nil or an empty map to
+// watch workload resources in all namespaces. Hosts are watched in Namespace
+// and Pods in Namespace and HostNamespaces. The ConfigMap cache includes
+// unfiltered records in Namespace for pending-stop replay. Set Namespace
+// before constructing the manager.
+func (cfg EmbeddedOperatorConfig) CacheOptions(defaultNamespaces map[string]cache.Config) cache.Options {
+	podNamespaces := map[string]cache.Config{cfg.Namespace: {}}
+	for _, ns := range cfg.HostNamespaces {
+		podNamespaces[ns] = cache.Config{}
+	}
+
+	return cache.Options{
+		DefaultNamespaces: maps.Clone(defaultNamespaces),
+		ByObject: map[client.Object]cache.ByObject{
+			&runtimev1alpha1.Host{}: {Namespaces: map[string]cache.Config{cfg.Namespace: {}}},
+			&corev1.Pod{}:           {Namespaces: podNamespaces},
+			&corev1.ConfigMap{}:     pendingStopCacheOptions(cfg.Namespace, defaultNamespaces),
+		},
+	}
+}
+
+// pendingStopCacheOptions keeps durable stop records visible to the replay
+// index. Selectors and transforms for workload resources can hide records or
+// remove the data that the index needs.
+func pendingStopCacheOptions(operatorNamespace string, defaultNamespaces map[string]cache.Config) cache.ByObject {
+	labelSelector := labels.Everything()
+	fieldSelector := fields.Everything()
+	transform := cache.TransformStripManagedFields()
+	if len(defaultNamespaces) == 0 {
+		return cache.ByObject{Label: labelSelector, Field: fieldSelector, Transform: transform}
+	}
+
+	namespaces := maps.Clone(defaultNamespaces)
+	operatorConfig, ok := namespaces[operatorNamespace]
+	if !ok {
+		operatorConfig = namespaces[cache.AllNamespaces]
+	}
+	operatorConfig.LabelSelector = labelSelector
+	operatorConfig.FieldSelector = fieldSelector
+	operatorConfig.Transform = transform
+	namespaces[operatorNamespace] = operatorConfig
+	return cache.ByObject{Namespaces: namespaces}
+}
+
 // EmbeddedOperator is the main struct for the embedded operator.
 // It allows embedding the Runtime Operator into other applications.
 type EmbeddedOperator struct {
@@ -83,6 +134,9 @@ type EmbeddedOperator struct {
 }
 
 // NewEmbeddedOperator creates a new EmbeddedOperator.
+// Use cfg.CacheOptions when constructing the manager to include the operator
+// namespace in the ConfigMap cache. The operator needs get, list, and watch
+// access to cached ConfigMaps, and create and delete in cfg.Namespace.
 func NewEmbeddedOperator(
 	ctx context.Context,
 	mgr manager.Manager,

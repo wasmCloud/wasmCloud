@@ -30,14 +30,12 @@ import (
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -303,47 +301,6 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 		// generate self-signed certificates for the metrics server. While convenient for development and testing,
 		// this setup is not recommended for production.
 	}
-	var cacheOpts cache.Options
-
-	// -watch-namespaces narrows the cache for workload-side resources
-	// (artifacts, workloads, workloaddeployments, etc.). Empty == all
-	// namespaces.
-	cacheOpts.DefaultNamespaces = parseNamespaceSet(watchNamespaces)
-
-	// Host objects always live in the operator's own namespace —
-	// hostStatusUpdater unconditionally creates them there, regardless of
-	// where the underlying host pod runs. The Host informer cache scopes
-	// to that single namespace.
-	hostCacheNamespaces := map[string]cache.Config{
-		operatorCfg.Namespace: {},
-	}
-
-	// The Pod informer cache covers the operator's own namespace plus
-	// `-host-namespaces` so HostPodReconciler can manage finalizers on
-	// host Pods regardless of which namespace the platform team deploys
-	// them into. The HostPodLabel predicate keeps the working set
-	// bounded to actual host Pods.
-	podCacheNamespaces := map[string]cache.Config{
-		operatorCfg.Namespace: {},
-	}
-	for _, ns := range operatorCfg.HostNamespaces {
-		podCacheNamespaces[ns] = cache.Config{}
-	}
-	if len(podCacheNamespaces) == 0 {
-		podCacheNamespaces[cache.AllNamespaces] = cache.Config{}
-	}
-
-	cacheOpts.ByObject = map[client.Object]cache.ByObject{
-		&runtimev1alpha1.Host{}: {Namespaces: hostCacheNamespaces},
-		&corev1.Pod{}:           {Namespaces: podCacheNamespaces},
-	}
-	// Pending deletion stops outlive tenant namespaces. Their ConfigMaps live
-	// beside the operator, including when only tenant namespaces are watched.
-	if namespaces := parseNamespaceSet(watchNamespaces); len(namespaces) != 0 {
-		namespaces[operatorCfg.Namespace] = cache.Config{}
-		cacheOpts.ByObject[&corev1.ConfigMap{}] = cache.ByObject{Namespaces: namespaces}
-	}
-
 	restConfig, err := getConfig()
 	if err != nil {
 		return fmt.Errorf("unable to get kubeconfig: %w", err)
@@ -352,7 +309,7 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
-		Cache:                  cacheOpts,
+		Cache:                  operatorCfg.CacheOptions(parseNamespaceSet(watchNamespaces)),
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,

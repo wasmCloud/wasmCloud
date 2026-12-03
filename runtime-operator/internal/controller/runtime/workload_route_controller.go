@@ -488,7 +488,7 @@ func (r *WorkloadRouteReconciler) applySlices(
 // matches the given hostname, matching first on Spec.Hostname (pinned pod
 // templates), then on metadata.Name (default — pod name is also the
 // container's OS hostname). The cluster-wide List is cache-bounded to
-// the operator + host namespaces via ByObject in cmd/main.go.
+// the operator and host namespaces by the manager's cache options.
 func (r *WorkloadRouteReconciler) findPodByHostname(ctx context.Context, hostname string) (*corev1.Pod, error) {
 	podList := &corev1.PodList{}
 	if err := r.List(ctx, podList); err != nil {
