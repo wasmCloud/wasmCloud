@@ -757,6 +757,7 @@ async fn sync_native_stream_borrow_releases_companion_after_return_trap_or_cance
         )?,
     )?;
     let (entered, mut waiting) = mpsc::unbounded_channel::<()>();
+    let (failed, mut failures) = mpsc::unbounded_channel::<()>();
     let mut linker = Linker::<SharedCtx>::new(&engine);
     linker
         .root()
@@ -767,6 +768,7 @@ async fn sync_native_stream_borrow_releases_companion_after_return_trap_or_cance
         .root()
         .func_new_async("write", move |mut store, _, args, _| {
             let entered = entered.clone();
+            let failed = failed.clone();
             Box::new(async move {
                 let [Val::Resource(any), Val::U32(mode)] = args else {
                     unreachable!()
@@ -778,7 +780,10 @@ async fn sync_native_stream_borrow_releases_companion_after_return_trap_or_cance
                 writer.flush()?;
                 match mode {
                     0 => Ok(()),
-                    1 => wasmtime::bail!("intentional write failure"),
+                    1 => {
+                        failed.send(()).unwrap();
+                        wasmtime::bail!("intentional write failure")
+                    }
                     _ => {
                         entered.send(()).unwrap();
                         std::future::pending().await
@@ -834,11 +839,12 @@ async fn sync_native_stream_borrow_releases_companion_after_return_trap_or_cance
                 timeout(deadline, response).await???;
             }
             1 => {
-                let error = timeout(deadline, response)
-                    .await??
-                    .err()
-                    .context("callee unexpectedly succeeded")?;
-                assert!(format!("{error:#}").contains("intentional write failure"));
+                timeout(deadline, failures.recv())
+                    .await?
+                    .context("callee did not reach the failing write")?;
+                // Wasmtime can terminate the store event loop on the trap
+                // before the command handler gets to forward its reply.
+                assert!(!matches!(timeout(deadline, response).await?, Ok(Ok(_))));
             }
             _ => {
                 timeout(deadline, waiting.recv())
