@@ -57,7 +57,8 @@ The gateway must replace client-supplied values for every protected header it se
 The same policy filters request trailers delivered to workloads.
 The host always strips protected header and trailer fields from local-routing requests between workloads.
 
-With a listener client CA configured, load `gateway_cert_der` as a `Vec<u8>`.
+In this example, `gateway_cert_der` is the gateway's DER-encoded leaf certificate as a `Vec<u8>`, and the listener has a client CA configured.
+Pinning the leaf means a gateway certificate rotation requires rebuilding the ingress.
 
 ```rust,ignore
 let ingress = Ingress::builder(router, addr)
