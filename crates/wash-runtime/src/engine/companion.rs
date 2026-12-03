@@ -40,6 +40,7 @@ use crate::engine::linked_call::{
 };
 use crate::engine::value::carries_cross_store_handle;
 
+pub(crate) mod native_stream;
 #[cfg(feature = "host-component-plugins")]
 pub(super) mod service;
 mod values;
@@ -495,6 +496,7 @@ impl Drop for OwnedEntryGuard {
 
 enum CompanionVal {
     Plain(Val),
+    NativeBorrow(native_stream::NativeStream),
     Relocated(crate::engine::store::relocate::Relocated),
     List(Vec<CompanionVal>),
     FixedLengthList(Vec<CompanionVal>),
@@ -545,12 +547,13 @@ pub(crate) async fn invoke_companion_sync_export(
         .data_mut()
         .companion_group()
         .map_err(|e| wasmtime::format_err!("{e:#}"))?;
-    let mut captured = CapturedResources::capture(&mut store, params)?;
+    let mut lender = native_stream::Lender::new(store);
+    let mut captured = CapturedResources::capture_sync(&mut lender, params)?;
     let output = dispatch_companion(&group, None, inv, target, |types| {
-        captured.extract_params(&mut store, params, types)
+        captured.extract_params(&mut lender.store, params, types)
     })
     .await?;
-    inject_results(&mut store, output, results)
+    inject_results(&mut lender.store, output, results)
 }
 
 /// Invoke a companion-hosted export from an async (`func_new_concurrent`) host call.
@@ -684,6 +687,7 @@ struct PreparedArguments {
     proxies: Vec<ResourceAny>,
     borrows: Vec<BorrowGuard>,
     temporary: Vec<Resource<CompanionResource>>,
+    native: Vec<native_stream::BorrowSlot>,
 }
 
 impl PreparedArguments {
@@ -697,7 +701,13 @@ impl PreparedArguments {
         self.proxies.clear();
     }
 
+    fn release_native(&mut self, ctx: &mut SharedCtx) {
+        ctx.retired_native_borrows.append(&mut self.native);
+        native_stream::BorrowSlot::reap(&mut ctx.table, &mut ctx.retired_native_borrows);
+    }
+
     fn rollback(&mut self, store: &mut StoreContextMut<'_, SharedCtx>) -> wasmtime::Result<()> {
+        self.release_native(store.data_mut());
         for any in self.proxies.drain(..) {
             let proxy = any.try_into_resource::<CompanionResource>(store.as_context_mut())?;
             store.data_mut().table.delete(proxy)?;
@@ -801,7 +811,8 @@ async fn run_companion_call(
         .filter(|_| !reply.is_closed())
         .map(|error| anyhow::anyhow!("{import_name}.{export_name}: {error:#}"));
     let extracted = accessor.with(|mut access| -> wasmtime::Result<Vec<CompanionVal>> {
-        for temp in transfers.temporary {
+        transfers.release_native(access.data_mut());
+        for temp in transfers.temporary.drain(..) {
             let _ = access.data_mut().table.delete(temp);
         }
         call_res?;

@@ -5,6 +5,7 @@ use tracing::trace;
 use wasmtime::component::{ResourceAny, ResourceType, Val, types::Type};
 use wasmtime::error::Context as _;
 use wasmtime::{AsContextMut, StoreContextMut};
+use wasmtime_wasi_io::streams::{DynInputStream, DynOutputStream};
 
 use crate::engine::ctx::SharedCtx;
 
@@ -170,17 +171,10 @@ pub(crate) fn lower(store: &mut StoreContextMut<SharedCtx>, v: &Val) -> wasmtime
         },
         Val::Flags(v) => Ok(Val::Flags(v.clone())),
         &Val::Resource(any) => {
-            if let Ok(res) = any
-                .try_into_resource::<wasmtime_wasi_io::bindings::wasi::io::streams::OutputStream>(
-                    store.as_context_mut(),
-                )
-            {
-                trace!("lowering output stream");
-                let stream = store.data_mut().table.delete(res)?;
-                let resource = store.data_mut().table.push(stream)?;
-                Ok(Val::Resource(
-                    resource.try_into_resource_any(store.as_context_mut())?,
-                ))
+            if any.ty() == ResourceType::host::<DynInputStream>() {
+                forward_native_stream::<DynInputStream>(store, any)
+            } else if any.ty() == ResourceType::host::<DynOutputStream>() {
+                forward_native_stream::<DynOutputStream>(store, any)
             } else {
                 trace!(resource = ?any, "lowering resource");
                 let res = any
@@ -211,6 +205,21 @@ pub(crate) fn lower(store: &mut StoreContextMut<SharedCtx>, v: &Val) -> wasmtime
         Val::Future(v) => Ok(Val::Future(v.clone())),
         Val::Stream(v) => Ok(Val::Stream(v.clone())),
         Val::ErrorContext(v) => Ok(Val::ErrorContext(v.clone())),
+    }
+}
+
+/// Both instances use the same WASI table. Keep the entry in place so its
+/// parent and subscribed pollables remain attached. Converting a lifted borrow
+/// releases its scoped host slot and gives the callee a synthetic borrow.
+fn forward_native_stream<T: 'static>(
+    store: &mut StoreContextMut<SharedCtx>,
+    any: ResourceAny,
+) -> wasmtime::Result<Val> {
+    if any.owned() {
+        Ok(Val::Resource(any))
+    } else {
+        let borrow = any.try_into_resource::<T>(store.as_context_mut())?;
+        Ok(Val::Resource(borrow.try_into_resource_any(store)?))
     }
 }
 
@@ -490,30 +499,10 @@ pub(crate) fn lift(store: &mut StoreContextMut<SharedCtx>, v: Val) -> wasmtime::
         },
         Val::Flags(v) => Ok(Val::Flags(v)),
         Val::Resource(any) => {
-            if let Ok(res) = any
-                .try_into_resource::<wasmtime_wasi_io::bindings::wasi::io::streams::OutputStream>(
-                    store.as_context_mut(),
-                )
+            if any.ty() == ResourceType::host::<DynInputStream>()
+                || any.ty() == ResourceType::host::<DynOutputStream>()
             {
-                trace!("lifting output stream");
-                let stream = store.data_mut().table.delete(res)?;
-                let resource = store.data_mut().table.push(stream)?;
-
-                Ok(Val::Resource(
-                    resource.try_into_resource_any(store.as_context_mut())?,
-                ))
-            } else if let Ok(res) = any
-                .try_into_resource::<wasmtime_wasi_io::bindings::wasi::io::streams::InputStream>(
-                    store.as_context_mut(),
-                )
-            {
-                trace!("lifting input stream");
-                let stream = store.data_mut().table.delete(res)?;
-                let resource = store.data_mut().table.push(stream)?;
-
-                Ok(Val::Resource(
-                    resource.try_into_resource_any(store.as_context_mut())?,
-                ))
+                Ok(Val::Resource(any))
             } else {
                 trace!(resource = ?any, "lifting resource");
                 let res = store.data_mut().table.push(any)?;
@@ -543,6 +532,112 @@ mod tests {
         let engine = wasmtime::Engine::new(&config).unwrap();
         let ctx = Ctx::builder("test-workload", "test-component").build();
         wasmtime::Store::new(&engine, SharedCtx::new(ctx))
+    }
+
+    #[test]
+    fn linked_wasi_streams_keep_their_parent_and_pollables() -> wasmtime::Result<()> {
+        use wasmtime::component::Resource;
+        use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
+        use wasmtime_wasi_io::poll::{Pollable, subscribe};
+
+        fn check<T: Pollable>(
+            store: &mut wasmtime::Store<SharedCtx>,
+            stream: T,
+        ) -> wasmtime::Result<()> {
+            let table = &mut store.data_mut().table;
+            let parent = table.push(())?;
+            let stream = table.push_child(stream, &parent)?;
+            let rep = stream.rep();
+            let child = subscribe(table, Resource::<T>::new_borrow(rep))?;
+
+            let borrow = Resource::<T>::new_borrow(rep).try_into_resource_any(&mut *store)?;
+            let Val::Resource(borrow) = lower(&mut store.as_context_mut(), &Val::Resource(borrow))?
+            else {
+                panic!("expected borrowed stream")
+            };
+            let borrow = borrow.try_into_resource::<T>(&mut *store)?;
+            assert!(!borrow.owned());
+            assert_eq!(borrow.rep(), rep);
+
+            let owned = stream.try_into_resource_any(&mut *store)?;
+            let lowered = lower(&mut store.as_context_mut(), &Val::Resource(owned))?;
+            let Val::Resource(returned) = lift(&mut store.as_context_mut(), lowered)? else {
+                panic!("expected owned stream")
+            };
+            assert_eq!(returned, owned);
+            let stream = returned.try_into_resource::<T>(&mut *store)?;
+            let table = &mut store.data_mut().table;
+            assert_eq!(table.iter_children(&parent)?.count(), 1);
+            assert_eq!(table.iter_children(&stream)?.count(), 1);
+            table.delete(child)?;
+            table.delete(stream)?;
+            table.delete(parent)?;
+            assert!(table.is_empty());
+            Ok(())
+        }
+
+        let mut store = make_store();
+        check::<DynInputStream>(&mut store, Box::new(MemoryInputPipe::new(&b"input"[..])))?;
+        check::<DynOutputStream>(&mut store, Box::new(MemoryOutputPipe::new(32)))
+    }
+
+    #[test]
+    fn guest_can_forward_borrowed_output_stream_and_write_again() -> wasmtime::Result<()> {
+        use wasmtime::component::{Component, Linker, Resource};
+        use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
+
+        let mut store = make_store();
+        let component = Component::new(
+            store.engine(),
+            wat::parse_str(
+                r#"(component
+            (import "stream" (type $s (sub resource)))
+            (import "forward" (func $f (param "stream" (borrow $s))))
+            (core func $f (canon lower (func $f)))
+            (core func $drop (canon resource.drop $s))
+            (core module $m
+                (import "" "f" (func $f (param i32)))
+                (import "" "drop" (func $drop (param i32)))
+                (func (export "twice") (param i32)
+                    local.get 0 call $f local.get 0 call $f local.get 0 call $drop))
+            (core instance $m (instantiate $m (with "" (instance
+                (export "f" (func $f)) (export "drop" (func $drop))))))
+            (func (export "twice") (param "stream" (borrow $s))
+                (canon lift (core func $m "twice"))))"#,
+            )?,
+        )?;
+        let mut linker = Linker::<SharedCtx>::new(store.engine());
+        linker
+            .root()
+            .resource("stream", ResourceType::host::<DynOutputStream>(), |_, _| {
+                Ok(())
+            })?;
+        linker.root().func_new("forward", |mut cx, ty, args, _| {
+            let types = ty.params().map(|(_, t)| t).collect::<Vec<_>>();
+            let params = lower_params(&mut cx, args, &types)?;
+            let [Val::Resource(output)] = params.vals[..] else {
+                panic!("expected a native output stream")
+            };
+            let output = output.try_into_resource::<DynOutputStream>(&mut cx)?;
+            assert!(!output.owned());
+            let writer = cx.data_mut().table.get_mut(&output)?;
+            assert!(writer.check_write()? >= 1);
+            writer.write(bytes::Bytes::from_static(b"x"))?;
+            params.release_identity_borrows(&mut cx)
+        })?;
+        let instance = linker.instantiate(&mut store, &component)?;
+        let pipe = MemoryOutputPipe::new(32);
+        let resource = store
+            .data_mut()
+            .table
+            .push(Box::new(pipe.clone()) as DynOutputStream)?;
+        let twice =
+            instance.get_typed_func::<(Resource<DynOutputStream>,), ()>(&mut store, "twice")?;
+        twice.call(&mut store, (Resource::new_borrow(resource.rep()),))?;
+        assert_eq!(&pipe.contents()[..], b"xx");
+        store.data_mut().table.delete(resource)?;
+        assert!(store.data().table.is_empty());
+        Ok(())
     }
 
     #[test]

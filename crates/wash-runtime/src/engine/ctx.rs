@@ -89,6 +89,7 @@ pub struct SharedCtx {
     pub active_ctx: Ctx,
     /// The resource table used to manage resources in the Wasmtime store.
     pub table: wasmtime::component::ResourceTable,
+    pub(crate) retired_native_borrows: Vec<super::companion::native_stream::BorrowSlot>,
     /// Contexts for linked components
     pub contexts: HashMap<Arc<str>, Ctx>,
     /// Store-owned linked-component instances, keyed by component id.
@@ -270,6 +271,7 @@ impl SharedCtx {
             #[cfg(feature = "host-component-plugins")]
             service_resource_endpoint: None,
             companion_group: None,
+            retired_native_borrows: Vec::new(),
             resource_registry: None,
             abandoned: Arc::default(),
             executed: Arc::default(),
