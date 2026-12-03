@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use deadpool_postgres::Pool;
 use tokio::sync::RwLock;
 use url::Url;
 
@@ -27,9 +27,8 @@ use crate::wit::WitInterface;
 
 use super::{
     DEFAULT_POOL_SIZE, PLUGIN_POSTGRES_ID, PgValue, PreparedEntry, PreparedStatementExecError,
-    QueryError, ResultRow, StatementPrepareError, WasmcloudPostgres, bindings, execute_query,
-    extract_pool_size, extract_tls_requirement, parse_pg_config, pg_error_string,
-    wrong_type_message,
+    QueryError, ResultRow, StatementPrepareError, WasmcloudPostgres, bindings, build_pool,
+    execute_query, parse_pg_url, pg_error_string, wrong_type_message,
 };
 
 /// The single `wasmcloud:postgres` backend type. Unlike `wasi:keyvalue` (which
@@ -52,45 +51,22 @@ pub struct PgId {
 }
 
 fn check_url_egress(url: &str, policy: &PluginEgressPolicy) -> anyhow::Result<()> {
-    let pg_config = parse_pg_config(url)?;
-    super::check_egress(&pg_config, policy)
+    let parsed = parse_pg_url(url)?;
+    super::check_egress(&parsed.config, policy)
 }
 
 async fn check_resolved_url_egress(url: &str, policy: &PluginEgressPolicy) -> anyhow::Result<()> {
-    let pg_config = parse_pg_config(url)?;
-    super::check_resolved_egress(&pg_config, policy).await
+    let parsed = parse_pg_url(url)?;
+    super::check_resolved_egress(&parsed.config, policy).await
 }
 
 /// Build a deadpool connection pool from a full postgres URL (credentials +
 /// database). Unlike the legacy bouncer config, the URL here is complete: the
 /// named interface owns its role and target database.
 fn build_pool_from_url(url: &str) -> anyhow::Result<Pool> {
-    let parsed = Url::parse(url).context("failed to parse postgres URL")?;
-    let pg_config = parse_pg_config(url)?;
-    let pool_size = extract_pool_size(&parsed)?;
-    let mgr_config = ManagerConfig {
-        recycling_method: RecyclingMethod::Fast,
-    };
-    let pool = if extract_tls_requirement(&parsed) {
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(rustls::RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            })
-            .with_no_client_auth();
-        let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config);
-        let mgr = Manager::from_config(pg_config, tls, mgr_config);
-        Pool::builder(mgr)
-            .max_size(pool_size)
-            .build()
-            .context("failed to build TLS connection pool")?
-    } else {
-        let mgr = Manager::from_config(pg_config, tokio_postgres::NoTls, mgr_config);
-        Pool::builder(mgr)
-            .max_size(pool_size)
-            .build()
-            .context("failed to build connection pool")?
-    };
-    Ok(pool)
+    let _ = Url::parse(url).context("failed to parse postgres URL")?;
+    let parsed = parse_pg_url(url)?;
+    build_pool(parsed.config, parsed.pool_size, parsed.tls)
 }
 
 impl PgId {
@@ -339,23 +315,44 @@ mod url_option_tests {
     use super::*;
 
     #[test]
-    fn a_named_interface_url_may_set_the_pool_size() {
-        let url = "postgres://u:p@db.internal/app?pool_size=3";
-        assert_eq!(build_pool_from_url(url).unwrap().status().max_size, 3);
-
+    fn a_named_interface_url_may_set_pool_size_and_verify_sslmode() {
         let policy = PluginEgressPolicy::allowing(&["db.internal:5432"]);
-        check_url_egress(url, &policy).unwrap();
+
+        for url in [
+            "postgres://u:p@db.internal/app?pool_size=3",
+            "postgres://u:p@db.internal/app?sslmode=verify-ca&pool_size=3",
+            "postgres://u:p@db.internal/app?sslmode=verify-full&pool_size=3",
+            "postgres://u:p@db.internal/app?sslmode=verify%2Dfull&pool%5Fsize=3#primary",
+        ] {
+            assert_eq!(
+                build_pool_from_url(url).unwrap().status().max_size,
+                3,
+                "{url}"
+            );
+            check_url_egress(url, &policy).unwrap();
+        }
     }
 
     #[test]
-    fn a_named_interface_url_with_an_empty_pool_is_refused() {
-        let err = build_pool_from_url("postgres://u:p@db.internal/app?pool_size=0")
-            .err()
-            .unwrap();
-        assert!(
-            format!("{err:#}").contains("must be a positive integer"),
-            "{err:#}"
-        );
+    fn a_named_interface_url_with_invalid_pool_or_duplicate_options_is_refused() {
+        for url in [
+            "postgres://u:p@db.internal/app?pool_size=0",
+            "postgres://u:p@db.internal/app?pool_size=18446744073709551615",
+            "postgres://u:p@db.internal/app?pool_size",
+        ] {
+            let err = build_pool_from_url(url).err().unwrap();
+            assert!(
+                format!("{err:#}").contains("must be a positive integer"),
+                "{url}: {err:#}"
+            );
+        }
+
+        for url in [
+            "postgres://u:p@db.internal/app?pool_size=5&pool_size=10",
+            "postgres://u:p@db.internal/app?sslmode=verify-full&sslmode=prefer",
+        ] {
+            assert!(build_pool_from_url(url).is_err(), "{url}");
+        }
     }
 }
 

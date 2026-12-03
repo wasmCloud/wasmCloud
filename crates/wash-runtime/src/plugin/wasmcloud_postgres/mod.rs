@@ -36,6 +36,7 @@ mod conversions {
     include!("conversions.rs");
 }
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -67,6 +68,9 @@ pub use multiplexed::PgId;
 
 pub(crate) const PLUGIN_POSTGRES_ID: &str = "wasmcloud-postgres";
 const DEFAULT_POOL_SIZE: usize = 10;
+/// Upper bound on `pool_size` so deadpool's `VecDeque::with_capacity` and
+/// `Semaphore::new` cannot panic on an oversized value.
+const MAX_POOL_SIZE: usize = 4096;
 
 // Two variants of the same `postgres` world. They generate identical
 // `bindings::wasmcloud::postgres0_1_1_draft::{types,query,prepared}` modules (so the legacy
@@ -157,20 +161,19 @@ impl WasmcloudPostgres {
     /// The URL should contain credentials, host/port, sslmode, and optionally pool_size.
     /// The database name should NOT be included - workloads provide it via config.
     ///
+    /// `sslmode=require`, `verify-ca`, and `verify-full` all enable TLS and verify both
+    /// the server certificate chain and hostname against public web PKI roots (so
+    /// `verify-ca` behaves like `verify-full` with public roots only; `sslrootcert` is
+    /// not supported).
+    ///
     /// Example: `postgres://user:pass@bouncer:6432?sslmode=require&pool_size=10`
     pub fn new(url: &Url) -> anyhow::Result<Self> {
-        let mut config = parse_pg_config(url.as_str())?;
-
-        // Extract pool_size from the URL (not a standard postgres param, we parse it ourselves)
-        let pool_size = extract_pool_size(url)?;
-
-        // Determine TLS from sslmode
-        let tls = extract_tls_requirement(url);
+        let mut parsed = parse_pg_url(url.as_str())?;
 
         // Strip dbname from the base config - workloads set this via their config
-        config.dbname("");
+        parsed.config.dbname("");
 
-        Ok(Self::with_base(config, pool_size, tls))
+        Ok(Self::with_base(parsed.config, parsed.pool_size, parsed.tls))
     }
 
     /// Assemble a plugin around an already-parsed base config, fresh shared state
@@ -209,29 +212,7 @@ impl WasmcloudPostgres {
         let mut pg_config = self.base_config.clone();
         pg_config.dbname(database);
 
-        let mgr_config = ManagerConfig {
-            recycling_method: RecyclingMethod::Fast,
-        };
-
-        let pool = if self.tls {
-            let tls_config = rustls::ClientConfig::builder()
-                .with_root_certificates(rustls::RootCertStore {
-                    roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-                })
-                .with_no_client_auth();
-            let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config);
-            let mgr = Manager::from_config(pg_config, tls, mgr_config);
-            Pool::builder(mgr)
-                .max_size(self.pool_size)
-                .build()
-                .context("failed to build TLS connection pool")?
-        } else {
-            let mgr = Manager::from_config(pg_config, tokio_postgres::NoTls, mgr_config);
-            Pool::builder(mgr)
-                .max_size(self.pool_size)
-                .build()
-                .context("failed to build connection pool")?
-        };
+        let pool = build_pool(pg_config, self.pool_size, self.tls)?;
 
         pools.insert(database.to_string(), pool.clone());
         Ok(pool)
@@ -247,51 +228,181 @@ impl WasmcloudPostgres {
     }
 }
 
-/// Parse a postgres URL into a [`tokio_postgres::Config`].
-///
-/// `tokio_postgres` rejects a query key or `sslmode` value it does not know,
-/// so the options this plugin reads itself are taken out first: `pool_size`
-/// (see [`extract_pool_size`]), and `verify-ca` and `verify-full`, which
-/// [`extract_tls_requirement`] treats as TLS-required and which become
-/// `require` here. Every TLS connection verifies the server certificate and
-/// name against the web PKI roots, so the three modes connect the same way.
-fn parse_pg_config(url: &str) -> anyhow::Result<tokio_postgres::Config> {
-    let rewritten;
-    let url = match url.split_once('?') {
-        Some((base, query)) => {
-            let params: Vec<&str> = query
-                .split('&')
-                .filter_map(|param| match param.split_once('=') {
-                    Some(("pool_size", _)) => None,
-                    Some(("sslmode", "verify-ca" | "verify-full")) => Some("sslmode=require"),
-                    _ => Some(param),
-                })
-                .collect();
-            rewritten = if params.is_empty() {
-                base.to_string()
-            } else {
-                format!("{base}?{}", params.join("&"))
-            };
-            rewritten.as_str()
-        }
-        None => url,
+/// Build a deadpool connection pool for `pg_config`, installing the process
+/// rustls crypto provider before constructing the TLS connector.
+fn build_pool(
+    pg_config: tokio_postgres::Config,
+    pool_size: usize,
+    tls: bool,
+) -> anyhow::Result<Pool> {
+    let mgr_config = ManagerConfig {
+        recycling_method: RecyclingMethod::Fast,
     };
-    url.parse().context("failed to parse postgres config")
+
+    if tls {
+        crate::init_crypto();
+        let tls_config = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            })
+            .with_no_client_auth();
+        let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config);
+        let mgr = Manager::from_config(pg_config, tls, mgr_config);
+        Pool::builder(mgr)
+            .max_size(pool_size)
+            .build()
+            .context("failed to build TLS connection pool")
+    } else {
+        let mgr = Manager::from_config(pg_config, tokio_postgres::NoTls, mgr_config);
+        Pool::builder(mgr)
+            .max_size(pool_size)
+            .build()
+            .context("failed to build connection pool")
+    }
 }
 
-/// Extract pool_size from URL query params. Returns default if not found.
+/// Parsed postgres connection settings extracted from a single pass over a URL.
+struct ParsedPgUrl {
+    config: tokio_postgres::Config,
+    pool_size: usize,
+    tls: bool,
+}
+
+/// Parse a postgres URL into a [`tokio_postgres::Config`], pool size, and TLS flag.
 ///
-/// # Errors
+/// `tokio_postgres` rejects a query key or `sslmode` value it does not know,
+/// so the options this plugin reads itself are handled before parsing:
+/// `pool_size` is validated and stripped, and `sslmode=verify-ca` / `verify-full`
+/// are rewritten to `sslmode=require`. Every TLS connection verifies both the
+/// server certificate chain and hostname against the public web PKI roots, so
+/// `require` and `verify-ca` behave like `verify-full` with public roots only
+/// (`sslrootcert` is not supported).
 ///
-/// A `pool_size` that is not a positive integer: a pool of no connections
-/// would leave every query waiting for one forever.
-fn extract_pool_size(url: &Url) -> anyhow::Result<usize> {
-    let Some((_, value)) = url.query_pairs().find(|(k, _)| k == "pool_size") else {
-        return Ok(DEFAULT_POOL_SIZE);
+/// Duplicate `pool_size` or `sslmode` parameters are refused so the plugin's
+/// pool/TLS choice can never disagree with `tokio_postgres::Config`.
+fn parse_pg_url(url: &str) -> anyhow::Result<ParsedPgUrl> {
+    let mut pool_size: Option<usize> = None;
+    let rewritten;
+    let config_input = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        // Strip any RFC 3986 fragment before splitting the query string so it
+        // cannot bleed into the last query parameter's value.
+        let without_fragment = url.split_once('#').map_or(url, |(before, _)| before);
+        match without_fragment.split_once('?') {
+            Some((base, query)) => {
+                let mut params = Vec::new();
+                let mut seen_sslmode = false;
+
+                for param in query.split('&') {
+                    if param.is_empty() {
+                        params.push(param);
+                        continue;
+                    }
+
+                    let Some((raw_key, raw_value)) = param.split_once('=') else {
+                        if percent_decode(param) == "pool_size" {
+                            bail!("pool_size must be a positive integer up to {MAX_POOL_SIZE}");
+                        }
+                        params.push(param);
+                        continue;
+                    };
+
+                    let key = percent_decode(raw_key);
+                    match key.as_ref() {
+                        "pool_size" => {
+                            let value = percent_decode(raw_value);
+                            let parsed = parse_pool_size(&value)?;
+                            if pool_size.replace(parsed).is_some() {
+                                bail!("duplicate pool_size parameter in postgres URL");
+                            }
+                        }
+                        "sslmode" => {
+                            if seen_sslmode {
+                                bail!("duplicate sslmode parameter in postgres URL");
+                            }
+                            seen_sslmode = true;
+
+                            let value = percent_decode(raw_value);
+                            if matches!(value.as_ref(), "verify-ca" | "verify-full") {
+                                params.push("sslmode=require");
+                            } else {
+                                params.push(param);
+                            }
+                        }
+                        _ => params.push(param),
+                    }
+                }
+
+                rewritten = if params.is_empty() {
+                    base.to_string()
+                } else {
+                    format!("{base}?{}", params.join("&"))
+                };
+                rewritten.as_str()
+            }
+            None => without_fragment,
+        }
+    } else {
+        url
     };
-    match value.parse::<usize>() {
-        Ok(size) if size > 0 => Ok(size),
-        _ => bail!("pool_size must be a positive integer"),
+
+    let config: tokio_postgres::Config = config_input
+        .parse()
+        .context("failed to parse postgres config")?;
+    let tls = config.get_ssl_mode() == tokio_postgres::config::SslMode::Require;
+
+    Ok(ParsedPgUrl {
+        config,
+        pool_size: pool_size.unwrap_or(DEFAULT_POOL_SIZE),
+        tls,
+    })
+}
+
+/// Validate a decoded `pool_size` query value.
+///
+/// Rejects zero (which leaves every query waiting forever for a connection),
+/// non-numeric or signed strings, and values above [`MAX_POOL_SIZE`] (which
+/// would panic deadpool when allocating the pool or semaphore).
+fn parse_pool_size(value: &str) -> anyhow::Result<usize> {
+    if value.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(size) = value.parse::<usize>()
+        && (1..=MAX_POOL_SIZE).contains(&size)
+    {
+        return Ok(size);
+    }
+    bail!("pool_size must be a positive integer up to {MAX_POOL_SIZE}")
+}
+
+/// Percent-decode a single query key or value using RFC 3986 `%XX` escapes,
+/// leaving `+` literal to match `tokio_postgres`.
+fn percent_decode(input: &str) -> Cow<'_, str> {
+    if !input.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(input);
+    }
+
+    let mut rest = input.as_bytes();
+    let mut out = Vec::with_capacity(rest.len());
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'%'
+            && let [hi, lo, after @ ..] = tail
+            && let (Some(hi), Some(lo)) = (hex_nibble(*hi), hex_nibble(*lo))
+        {
+            out.push((hi << 4) | lo);
+            rest = after;
+            continue;
+        }
+        out.push(byte);
+        rest = tail;
+    }
+
+    String::from_utf8(out).map_or(Cow::Borrowed(input), Cow::Owned)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -367,14 +478,6 @@ fn component_database(config: &crate::wit::Config) -> anyhow::Result<String> {
         );
     }
     Ok(database.expose().to_string())
-}
-
-/// Determine whether TLS is required based on the sslmode URL parameter.
-fn extract_tls_requirement(url: &Url) -> bool {
-    url.query_pairs()
-        .find(|(k, _)| k == "sslmode")
-        .map(|(_, v)| matches!(v.as_ref(), "require" | "verify-ca" | "verify-full"))
-        .unwrap_or(false)
 }
 
 // ── Host trait implementations ──────────────────────────────────────────────
@@ -981,21 +1084,31 @@ mod tests {
 
     #[test]
     fn only_sslmodes_that_ask_for_tls_turn_it_on() {
+        use tokio_postgres::config::SslMode;
+
         for mode in ["require", "verify-ca", "verify-full"] {
             let pg = plugin(&format!("postgres://u:p@bouncer/?sslmode={mode}")).unwrap();
             assert!(pg.tls, "{mode}");
+            assert_eq!(pg.base_config.get_ssl_mode(), SslMode::Require, "{mode}");
         }
-        for mode in ["disable", "prefer"] {
+        for (mode, expected) in [("disable", SslMode::Disable), ("prefer", SslMode::Prefer)] {
             let pg = plugin(&format!("postgres://u:p@bouncer/?sslmode={mode}")).unwrap();
             assert!(!pg.tls, "{mode}");
+            assert_eq!(pg.base_config.get_ssl_mode(), expected, "{mode}");
         }
+        let pg = plugin("postgres://u:p@bouncer/").unwrap();
+        assert!(!pg.tls);
+        assert_eq!(pg.base_config.get_ssl_mode(), SslMode::Prefer);
         assert!(plugin("postgres://u:p@bouncer/?sslmode=verify-everything").is_err());
     }
 
-    /// A pool of zero connections would make every query wait forever.
+    /// A pool of zero connections would make every query wait forever, and an
+    /// oversized pool would panic deadpool when building the pool/semaphore.
     #[test]
-    fn a_pool_size_that_is_not_a_positive_integer_is_refused() {
-        for size in ["0", "-1", "ten", ""] {
+    fn a_pool_size_outside_the_valid_range_is_refused() {
+        let too_large = (MAX_POOL_SIZE + 1).to_string();
+        let max_usize = usize::MAX.to_string();
+        for size in ["0", "-1", "+1", "ten", "", &too_large, &max_usize] {
             let err = plugin(&format!("postgres://u:p@bouncer/?pool_size={size}"))
                 .err()
                 .unwrap();
@@ -1003,6 +1116,60 @@ mod tests {
                 format!("{err:#}").contains("must be a positive integer"),
                 "{size:?}: {err:#}"
             );
+        }
+
+        let err = plugin("postgres://u:p@bouncer/?pool_size").err().unwrap();
+        assert!(
+            format!("{err:#}").contains("must be a positive integer"),
+            "{err:#}"
+        );
+
+        let pg = plugin(&format!(
+            "postgres://u:p@bouncer/?pool_size={MAX_POOL_SIZE}"
+        ))
+        .unwrap();
+        assert_eq!(pg.pool_size, MAX_POOL_SIZE);
+    }
+
+    #[test]
+    fn percent_encoded_options_fragments_and_literal_plus_are_handled() {
+        use tokio_postgres::config::SslMode;
+
+        let pg = plugin("postgres://u:p@bouncer/?pool%5Fsize=7&sslmode=verify%2Dfull").unwrap();
+        assert_eq!(pg.pool_size, 7);
+        assert!(pg.tls);
+        assert_eq!(pg.base_config.get_ssl_mode(), SslMode::Require);
+
+        let pg = plugin("postgres://u:p@bouncer/?sslmode=verify-full#primary").unwrap();
+        assert!(pg.tls);
+        assert_eq!(pg.base_config.get_ssl_mode(), SslMode::Require);
+
+        let pg = plugin("postgres://u:p@bouncer/?pool_size=4#primary").unwrap();
+        assert_eq!(pg.pool_size, 4);
+
+        let pg = plugin("postgres://u:p@bouncer/?pool_size=3&application_name=a+b%20c").unwrap();
+        assert_eq!(pg.pool_size, 3);
+        assert_eq!(pg.base_config.get_application_name(), Some("a+b c"));
+
+        let parsed =
+            parse_pg_url("postgres://u:p@h1:5432,h2:5433/app?pool_size=3&sslmode=verify-ca")
+                .unwrap();
+        assert_eq!(parsed.pool_size, 3);
+        assert!(parsed.tls);
+        assert_eq!(parsed.config.get_ports(), &[5432, 5433]);
+    }
+
+    #[test]
+    fn duplicate_pool_size_and_sslmode_are_refused() {
+        for url in [
+            "postgres://u:p@bouncer/?sslmode=verify-full&sslmode=prefer",
+            "postgres://u:p@bouncer/?sslmode=disable&sslmode=require",
+            "postgres://u:p@bouncer/?sslmode=require&sslmode=require",
+            "postgres://u:p@bouncer/?pool_size=5&pool_size=0",
+            "postgres://u:p@bouncer/?pool_size=5&pool_size=invalid",
+            "postgres://u:p@bouncer/?pool_size=5&pool_size=10",
+        ] {
+            assert!(plugin(url).is_err(), "{url}");
         }
     }
 
