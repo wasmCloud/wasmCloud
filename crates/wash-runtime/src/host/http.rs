@@ -1761,27 +1761,16 @@ pub(crate) fn live_handler(host: &crate::host::HostRef) -> anyhow::Result<Arc<dy
         .ok_or_else(|| anyhow::anyhow!("host HTTP handler is no longer available"))
 }
 
-/// Trait defining the behavior of a Host HTTP Extension
-/// Allows for custom handling of incoming and outgoing HTTP requests
-/// Use this trait to implement custom HTTP server transport
-///
-/// Wrappers must forward address gate installation, workload credentials
-/// installation, broker capability and authorization, and attested outgoing
-/// requests to preserve the wrapped handler's security policy.
+/// The HTTP server lifecycle and workload registrations used by the host.
 #[async_trait::async_trait]
 pub trait HostHandler: Send + Sync + 'static {
     /// Inject meters into the handler
     async fn inject_meters(&self, _meters: &Meters) {}
-    /// Called once, when the host is built, with the address check its socket
-    /// policy applies to raw sockets, for every connection this handler makes
-    /// on a workload's behalf. See [`OutgoingHandler::install_egress_gate`].
-    fn install_egress_gate(&self, gate: crate::host::egress_policy::EgressAddressGate);
-    /// Called once, when the host is built with workload credentials. See
-    /// [`OutgoingHandler::install_workload_credentials`].
-    fn install_workload_credentials(
-        &self,
-        credentials: crate::host::workload_identity::WorkloadCredentials,
-    );
+    /// Return the same egress implementation for the life of this handler.
+    /// The host installs address and credential policy through this accessor.
+    /// Lifecycle wrappers should return their inner handler's egress.
+    fn egress(&self) -> &dyn HostEgress;
+
     /// Start the HTTP server
     async fn start(&self) -> anyhow::Result<()>;
     /// Stop the HTTP server
@@ -1873,6 +1862,22 @@ pub trait HostHandler: Send + Sync + 'static {
     async fn has_trigger_service_messaging(&self, _workload_id: &str) -> bool {
         false
     }
+}
+
+/// The runtime-facing HTTP egress contract for address policy, workload
+/// credentials, broker authorization, and outgoing requests. A handler can
+/// share an existing implementation through [`HostHandler::egress`].
+pub trait HostEgress: Send + Sync + 'static {
+    /// Called once, when the host is built, with the address check its socket
+    /// policy applies to raw sockets, for every connection this handler makes
+    /// on a workload's behalf. See [`OutgoingHandler::install_egress_gate`].
+    fn install_egress_gate(&self, gate: crate::host::egress_policy::EgressAddressGate);
+    /// Called once, when the host is built with workload credentials. See
+    /// [`OutgoingHandler::install_workload_credentials`].
+    fn install_workload_credentials(
+        &self,
+        credentials: crate::host::workload_identity::WorkloadCredentials,
+    );
 
     /// Handle an outgoing HTTP request from a workload, enforcing its
     /// `allowed_hosts`. `fut` is as described on
@@ -1889,7 +1894,7 @@ pub trait HostHandler: Send + Sync + 'static {
     /// Whether a request marked [`BrokeredRequest`] is sent as it stands,
     /// without the allowlist, substitution or local routing, by a transport
     /// fit to carry a credential. Return false when brokered requests are
-    /// unsupported. A wrapper forwards this and [`Self::allow_brokered_request`].
+    /// unsupported.
     fn sends_brokered_requests(&self) -> bool;
 
     /// Asked by the broker before it writes the credential into `request`.
@@ -1916,13 +1921,13 @@ pub trait HostHandler: Send + Sync + 'static {
 }
 
 /// Deny brokered requests and requests that may carry an egress secret
-/// placeholder. Send ordinary requests through [`HostHandler::outgoing_request`].
+/// placeholder. Send ordinary requests through [`HostEgress::outgoing_request`].
 ///
-/// Use this for [`HostHandler::outgoing_request_from`] on a transport that
-/// does not support credentials. Wrappers should forward the attested request
-/// directly to the wrapped handler.
+/// Use this for [`HostEgress::outgoing_request_from`] on a transport that
+/// does not support credentials. A lifecycle wrapper can preserve credential
+/// support by returning the underlying implementation from [`HostHandler::egress`].
 pub fn outgoing_request_without_credentials(
-    handler: &dyn HostHandler,
+    handler: &dyn HostEgress,
     caller: EgressCaller<'_>,
     request: hyper::Request<WasiBody>,
     options: Option<RequestOptions>,
@@ -1935,52 +1940,6 @@ pub fn outgoing_request_without_credentials(
     handler.outgoing_request(caller.workload_id(), request, options, fut, allowed_hosts)
 }
 
-// The null server and test handlers use no credential-aware transport.
-macro_rules! no_egress_security_hooks {
-    () => {
-        fn install_egress_gate(&self, _: $crate::host::egress_policy::EgressAddressGate) {}
-
-        fn install_workload_credentials(
-            &self,
-            _: $crate::host::workload_identity::WorkloadCredentials,
-        ) {
-        }
-
-        fn sends_brokered_requests(&self) -> bool {
-            false
-        }
-
-        fn allow_brokered_request(
-            &self,
-            _: $crate::host::egress_credential::EgressCaller<'_>,
-            _: &hyper::Request<wasmtime_wasi_http::WasiBody>,
-        ) -> anyhow::Result<()> {
-            anyhow::bail!("this handler does not decide brokered requests")
-        }
-
-        fn outgoing_request_from(
-            &self,
-            caller: $crate::host::egress_credential::EgressCaller<'_>,
-            request: hyper::Request<wasmtime_wasi_http::WasiBody>,
-            options: Option<wasmtime_wasi_http::RequestOptions>,
-            fut: $crate::host::http::RequestIoFuture,
-            allowed_hosts: &[$crate::host::allowed_hosts::AllowedHost],
-        ) -> $crate::host::http::SendFuture {
-            $crate::host::http::outgoing_request_without_credentials(
-                self,
-                caller,
-                request,
-                options,
-                fut,
-                allowed_hosts,
-            )
-        }
-    };
-}
-
-#[cfg(test)]
-pub(crate) use no_egress_security_hooks;
-
 impl std::fmt::Debug for dyn HostHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostHandler").finish()
@@ -1992,7 +1951,9 @@ pub struct NullServer {}
 
 #[async_trait::async_trait]
 impl HostHandler for NullServer {
-    no_egress_security_hooks!();
+    fn egress(&self) -> &dyn HostEgress {
+        self
+    }
 
     async fn start(&self) -> anyhow::Result<()> {
         Ok(())
@@ -2016,6 +1977,36 @@ impl HostHandler for NullServer {
 
     async fn on_workload_unbind(&self, _workload_id: &str) -> anyhow::Result<()> {
         Ok(())
+    }
+}
+
+impl HostEgress for NullServer {
+    fn install_egress_gate(&self, _: crate::host::egress_policy::EgressAddressGate) {}
+
+    fn install_workload_credentials(&self, _: crate::host::workload_identity::WorkloadCredentials) {
+    }
+
+    fn sends_brokered_requests(&self) -> bool {
+        false
+    }
+
+    fn allow_brokered_request(
+        &self,
+        _: EgressCaller<'_>,
+        _: &hyper::Request<WasiBody>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("this handler does not decide brokered requests")
+    }
+
+    fn outgoing_request_from(
+        &self,
+        caller: EgressCaller<'_>,
+        request: hyper::Request<WasiBody>,
+        options: Option<RequestOptions>,
+        fut: RequestIoFuture,
+        allowed_hosts: &[AllowedHost],
+    ) -> SendFuture {
+        outgoing_request_without_credentials(self, caller, request, options, fut, allowed_hosts)
     }
 
     fn outgoing_request(
@@ -2304,7 +2295,7 @@ pub struct Ingress<T: Router, O: OutgoingHandler = DefaultOutgoingHandler> {
     /// derived once on the first gRPC request; see [`Ingress::grpc_tls`].
     grpc_tls: OnceLock<Arc<rustls::ClientConfig>>,
     /// The host's address check, for the gRPC path that connects without the
-    /// outgoing handler; installed by [`HostHandler::install_egress_gate`].
+    /// outgoing handler; installed by [`HostEgress::install_egress_gate`].
     egress_gate: OnceLock<crate::host::egress_policy::EgressAddressGate>,
     /// Same-host local routing: when enabled, outgoing requests whose
     /// authority matches a hostname this ingress serves are dispatched
@@ -3313,34 +3304,12 @@ async fn dispatch_local(
 
 #[async_trait::async_trait]
 impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
-    fn sends_brokered_requests(&self) -> bool {
-        self.outgoing_handler.accepts_secrets()
-    }
-
-    fn allow_brokered_request(
-        &self,
-        caller: EgressCaller<'_>,
-        request: &hyper::Request<WasiBody>,
-    ) -> anyhow::Result<()> {
-        self.router.allow_brokered_request(caller, request)
+    fn egress(&self) -> &dyn HostEgress {
+        self
     }
 
     async fn inject_meters(&self, meters: &crate::observability::Meters) {
         *self.meters.write().await = meters.clone();
-    }
-
-    fn install_egress_gate(&self, gate: crate::host::egress_policy::EgressAddressGate) {
-        let _ = self.egress_gate.set(gate.clone());
-        self.outgoing_handler.install_egress_gate(gate);
-    }
-
-    fn install_workload_credentials(
-        &self,
-        credentials: crate::host::workload_identity::WorkloadCredentials,
-    ) {
-        let _ = self.identity.set(credentials.clone());
-        self.outgoing_handler
-            .install_workload_credentials(credentials);
     }
 
     async fn start(&self) -> anyhow::Result<()> {
@@ -3613,6 +3582,34 @@ impl<T: Router, O: OutgoingHandler> HostHandler for Ingress<T, O> {
             .read()
             .await
             .contains_key(workload_id)
+    }
+}
+
+impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
+    fn install_egress_gate(&self, gate: crate::host::egress_policy::EgressAddressGate) {
+        let _ = self.egress_gate.set(gate.clone());
+        self.outgoing_handler.install_egress_gate(gate);
+    }
+
+    fn install_workload_credentials(
+        &self,
+        credentials: crate::host::workload_identity::WorkloadCredentials,
+    ) {
+        let _ = self.identity.set(credentials.clone());
+        self.outgoing_handler
+            .install_workload_credentials(credentials);
+    }
+
+    fn sends_brokered_requests(&self) -> bool {
+        self.outgoing_handler.accepts_secrets()
+    }
+
+    fn allow_brokered_request(
+        &self,
+        caller: EgressCaller<'_>,
+        request: &hyper::Request<WasiBody>,
+    ) -> anyhow::Result<()> {
+        self.router.allow_brokered_request(caller, request)
     }
 
     fn outgoing_request(
@@ -7108,7 +7105,7 @@ mod tests {
                 },
             )
             .unwrap();
-        HostHandler::install_workload_credentials(&server, credentials);
+        HostEgress::install_workload_credentials(&server, credentials);
 
         let result = send_from_component(
             &server,

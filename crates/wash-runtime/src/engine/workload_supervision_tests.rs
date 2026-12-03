@@ -267,7 +267,9 @@ struct RecordingHost {
 
 #[async_trait::async_trait]
 impl HostHandler for RecordingHost {
-    crate::host::http::no_egress_security_hooks!();
+    fn egress(&self) -> &dyn crate::host::http::HostEgress {
+        &crate::host::http::NullServer {}
+    }
 
     async fn start(&self) -> anyhow::Result<()> {
         Ok(())
@@ -315,24 +317,6 @@ impl HostHandler for RecordingHost {
         registrations.messaging.push((!fail).then_some(sender));
         anyhow::ensure!(!fail, "messaging registration refused");
         Ok(())
-    }
-
-    fn outgoing_request(
-        &self,
-        workload: &str,
-        request: hyper::Request<wasmtime_wasi_http::WasiBody>,
-        options: Option<wasmtime_wasi_http::RequestOptions>,
-        future: crate::host::http::RequestIoFuture,
-        allowed_hosts: &[crate::host::allowed_hosts::AllowedHost],
-    ) -> crate::host::http::SendFuture {
-        HostHandler::outgoing_request(
-            &crate::host::http::NullServer::default(),
-            workload,
-            request,
-            options,
-            future,
-            allowed_hosts,
-        )
     }
 }
 

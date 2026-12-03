@@ -1433,7 +1433,9 @@ struct RecordingHttp {
 
 #[async_trait::async_trait]
 impl crate::host::http::HostHandler for RecordingHttp {
-    crate::host::http::no_egress_security_hooks!();
+    fn egress(&self) -> &dyn crate::host::http::HostEgress {
+        &crate::host::http::NullServer {}
+    }
 
     async fn start(&self) -> anyhow::Result<()> {
         Ok(())
@@ -1466,23 +1468,6 @@ impl crate::host::http::HostHandler for RecordingHttp {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         ensure!(failing.is_err(), "HTTP unbind refused");
         Ok(())
-    }
-    fn outgoing_request(
-        &self,
-        workload: &str,
-        request: hyper::Request<wasmtime_wasi_http::WasiBody>,
-        options: Option<wasmtime_wasi_http::RequestOptions>,
-        future: crate::host::http::RequestIoFuture,
-        allowed_hosts: &[crate::host::allowed_hosts::AllowedHost],
-    ) -> crate::host::http::SendFuture {
-        crate::host::http::HostHandler::outgoing_request(
-            &crate::host::http::NullServer::default(),
-            workload,
-            request,
-            options,
-            future,
-            allowed_hosts,
-        )
     }
 }
 

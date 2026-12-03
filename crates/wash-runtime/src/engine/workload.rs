@@ -5247,7 +5247,9 @@ mod tests {
 
     #[async_trait]
     impl crate::host::http::HostHandler for RetriedHttpCleanup {
-        crate::host::http::no_egress_security_hooks!();
+        fn egress(&self) -> &dyn crate::host::http::HostEgress {
+            &crate::host::http::NullServer {}
+        }
 
         async fn start(&self) -> anyhow::Result<()> {
             Ok(())
@@ -5296,23 +5298,6 @@ mod tests {
                 "messaging already unbound"
             );
             Ok(())
-        }
-
-        fn outgoing_request(
-            &self,
-            workload_id: &str,
-            request: hyper::Request<wasmtime_wasi_http::WasiBody>,
-            options: Option<wasmtime_wasi_http::RequestOptions>,
-            fut: crate::host::http::RequestIoFuture,
-            allowed_hosts: &[crate::host::allowed_hosts::AllowedHost],
-        ) -> crate::host::http::SendFuture {
-            crate::host::http::NullServer::default().outgoing_request(
-                workload_id,
-                request,
-                options,
-                fut,
-                allowed_hosts,
-            )
         }
     }
 
