@@ -48,7 +48,10 @@ The adapter must transfer their messages before recreating them in the receiving
 Synchronous linked calls can lend native WASI 0.2 input and output streams to a companion.
 The stream returns to its original resource table slot when the call finishes or is cancelled,
 so existing subscriptions in the caller stay attached.
-A synchronous import that needs an unresolved producer in its own store can still stall.
+A synchronous import can forward a stream already carried by the wasmCloud channel,
+including unread items from a partially consumed chunk.
+The callee reads from that channel while the caller is suspended.
+An unresolved producer that still requires the caller's own store to run can stall.
 
 Owned guest resources in async payloads follow the same companion ownership rules as direct handles.
 When returning a resource to its owner the bridge restores the original handle.

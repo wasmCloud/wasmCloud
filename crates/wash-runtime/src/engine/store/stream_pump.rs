@@ -14,15 +14,16 @@
 //! stream is never fully buffered. The element type is chosen by the caller via
 //! the func signature (see [`super::relocate::stream_factory`]).
 
+use std::any::{Any, TypeId};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use futures::StreamExt as _;
-use wasmtime::StoreContextMut;
 use wasmtime::component::{
-    Destination, FutureConsumer, Lift, Lower, Source, StreamConsumer, StreamProducer, StreamResult,
-    VecBuffer,
+    Destination, FutureConsumer, Lift, Lower, Source, StreamAny, StreamConsumer, StreamProducer,
+    StreamReader, StreamResult, VecBuffer, WriteBuffer,
 };
+use wasmtime::{AsContextMut as _, StoreContextMut};
 
 /// Default in-flight chunk capacity of the cross-store channel (backpressure).
 pub const DEFAULT_CAPACITY: usize = 8;
@@ -30,6 +31,7 @@ pub const DEFAULT_CAPACITY: usize = 8;
 /// Destination side: yields chunks pulled from the channel.
 pub struct ChannelProducer<T> {
     rx: futures::channel::mpsc::Receiver<Vec<T>>,
+    remainder: Option<Box<VecBuffer<T>>>,
     _completion: Completion,
 }
 
@@ -50,7 +52,12 @@ where
         if dst.remaining(store)? == Some(0) {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
-        match self.get_mut().rx.poll_next_unpin(cx) {
+        let producer = self.get_mut();
+        if let Some(buffer) = producer.remainder.take() {
+            dst.set_buffer(*buffer);
+            return Poll::Ready(Ok(StreamResult::Completed));
+        }
+        match producer.rx.poll_next_unpin(cx) {
             Poll::Ready(Some(chunk)) => {
                 dst.set_buffer(VecBuffer::from(chunk));
                 Poll::Ready(Ok(StreamResult::Completed))
@@ -59,6 +66,24 @@ where
             Poll::Pending if finish => Poll::Ready(Ok(StreamResult::Cancelled)),
             Poll::Pending => Poll::Pending,
         }
+    }
+
+    fn try_into(
+        me: Pin<Box<Self>>,
+        buffer: Self::Buffer,
+        ty: TypeId,
+    ) -> Result<Box<dyn Any>, (Pin<Box<Self>>, Self::Buffer)> {
+        if ty != TypeId::of::<Self>() {
+            return Err((me, buffer));
+        }
+        let mut producer = Pin::into_inner(me);
+        if !buffer.remaining().is_empty() {
+            // This buffer was previously handed to Wasmtime. Any earlier
+            // remainder had to be emitted before another chunk could be read.
+            debug_assert!(producer.remainder.is_none());
+            producer.remainder = Some(Box::new(buffer));
+        }
+        Ok(producer)
     }
 }
 
@@ -152,10 +177,41 @@ pub fn channel<T>(capacity: usize) -> (ChannelConsumer<T>, ChannelProducer<T>, D
         },
         ChannelProducer {
             rx,
+            remainder: None,
             _completion: completion,
         },
         done,
     )
+}
+
+/// Pass an existing channel through the caller without making its store poll
+/// a second pump. A synchronous import holds that store until the callee
+/// replies. A fresh guest or third-party producer still needs a source pump.
+pub(super) fn relay_stream<T, D>(
+    mut store: StoreContextMut<'_, D>,
+    any: StreamAny,
+) -> wasmtime::Result<(ChannelProducer<T>, Done)>
+where
+    T: Lift + Lower + Send + Sync + 'static,
+    D: 'static,
+{
+    let reader = StreamReader::<T>::try_from_stream_any(any)?;
+    // try_into panics on a stale or foreign reader. Re-erasing it checks
+    // ownership in this store before attempting to take the producer.
+    let live = reader.try_into_stream_any(store.as_context_mut())?;
+    let reader = StreamReader::<T>::try_from_stream_any(live)?;
+    match reader.try_into::<ChannelProducer<T>>(store.as_context_mut()) {
+        Ok(producer) => {
+            let (released, done) = futures::channel::oneshot::channel();
+            let _ = released.send(());
+            Ok((producer, done))
+        }
+        Err(reader) => {
+            let (consumer, producer, done) = channel(DEFAULT_CAPACITY);
+            reader.pipe(store, consumer)?;
+            Ok((producer, done))
+        }
+    }
 }
 
 /// Source side of a `future<T>` pump: forwards the source future's single value
@@ -297,5 +353,93 @@ mod tests {
         drop(producer);
         tokio::time::timeout(deadline, source).await????;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_import_forwards_live_stream_without_polling_the_caller() -> anyhow::Result<()> {
+        use wasmtime::component::{Component, Linker, Val};
+
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model_async(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let component = Component::new(
+            &engine,
+            wat::parse_str(
+                r#"(component
+            (type $s (stream u32))
+            (import "consume" (func $consume (param "s" $s) (result u32)))
+            (core func $consume (canon lower (func $consume)))
+            (core module $m (import "" "consume" (func $f (param i32) (result i32)))
+                (func (export "forward") (param i32) (result i32) local.get 0 call $f))
+            (core instance $m (instantiate $m (with "" (instance (export "consume" (func $consume))))))
+            (func (export "forward") (param "s" $s) (result u32) (canon lift (core func $m "forward"))))"#,
+            )?,
+        )?;
+        let (entered, mut ready) = mpsc::unbounded_channel();
+        let mut linker = Linker::<()>::new(&engine);
+        linker
+            .root()
+            .func_new_async("consume", move |mut caller, _, args, result| {
+                let entered = entered.clone();
+                Box::new(async move {
+                    let [Val::Stream(stream)] = args else {
+                        unreachable!()
+                    };
+                    let (producer, intermediate_done) =
+                        relay_stream::<u32, _>(caller.as_context_mut(), stream.clone())?;
+                    let mut destination = wasmtime::Store::new(caller.engine(), ());
+                    let reader = StreamReader::new(&mut destination, producer)?;
+                    let (sink, mut delivered, _) = channel(0);
+                    reader.pipe(&mut destination, sink)?;
+                    entered.send(()).unwrap();
+                    let chunk = destination
+                        .run_concurrent(async |_| delivered.rx.next().await)
+                        .await?
+                        .unwrap();
+                    assert_eq!(chunk.len(), 1);
+                    intermediate_done.await.unwrap();
+                    result[0] = Val::U32(chunk[0]);
+                    Ok(())
+                })
+            })?;
+        let mut service = wasmtime::Store::new(&engine, ());
+        let instance = linker.instantiate_async(&mut service, &component).await?;
+        let func = instance.get_func(&mut service, "forward").unwrap();
+        let (mut upstream, producer, drained) = channel::<u32>(0);
+        let reader =
+            StreamReader::new(&mut service, producer)?.try_into_stream_any(&mut service)?;
+        let args = [Val::Stream(reader)];
+        let mut results = [Val::Bool(false)];
+        let (called, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(func.call_async(&mut service, &args, &mut results), async {
+                ready.recv().await.unwrap();
+                upstream.tx.try_send(vec![42]).unwrap();
+            })
+        })
+        .await?;
+        called?;
+        assert_eq!(results, [Val::U32(42)]);
+        tokio::time::timeout(Duration::from_secs(5), drained).await??;
+        Ok(())
+    }
+
+    #[test]
+    fn detaching_twice_preserves_partly_read_chunk() {
+        let (_upstream, producer, _drained) = channel::<u32>(1);
+        let mut buffer = VecBuffer::from(vec![11, 22, 33]);
+        buffer.skip(1);
+        let detach = |producer, buffer| {
+            let erased = <ChannelProducer<u32> as StreamProducer<()>>::try_into(
+                Box::pin(producer),
+                buffer,
+                TypeId::of::<ChannelProducer<u32>>(),
+            )
+            .ok()
+            .expect("channel producer supports forwarding");
+            *erased.downcast::<ChannelProducer<u32>>().unwrap()
+        };
+        let producer = detach(producer, buffer);
+        let producer = detach(producer, VecBuffer::default());
+        assert_eq!(producer.remainder.unwrap().remaining(), &[22, 33]);
     }
 }
