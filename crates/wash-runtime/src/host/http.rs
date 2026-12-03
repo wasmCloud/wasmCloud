@@ -4179,7 +4179,7 @@ async fn run_http_server<T: Router>(
                                 let guest_meter = guest_meter.clone();
                                 let scheme = client_scheme.clone();
                                 let connection = served_connection.get().cloned();
-                                async move {
+                                let request = async move {
                                     let extractor = opentelemetry_http::HeaderExtractor(req.headers());
                                     let remote_context =
                                         opentelemetry::global::get_text_map_propagator(|propagator| propagator.extract(&extractor));
@@ -4190,7 +4190,12 @@ async fn run_http_server<T: Router>(
                                     }
                                     .with_context(remote_context)
                                     .await
-                                }
+                                };
+                                // Keep Hyper's instrumented connection future within rustc's
+                                // trait recursion limit in crates that instantiate this server.
+                                #[cfg(coverage_nightly)]
+                                let request = futures::FutureExt::boxed(request);
+                                request
                             });
 
                             let mut builder = auto::Builder::new(TokioExecutor::new());
