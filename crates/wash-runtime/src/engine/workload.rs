@@ -1650,18 +1650,22 @@ impl ResolvedWorkload {
         self.stop_service();
     }
 
-    /// Unbind plugins and HTTP, then remove the scratch; a failed unbind is logged, not retried.
+    /// Unbind plugins and HTTP, then remove the scratch if HTTP unbound cleanly.
+    /// When an HTTP unbind fails, the scratch is left to the last handle's drop
+    /// so requests still routed to this workload do not see a missing directory.
     /// Keep the workload id reserved over the call; see [`crate::host::HostApi::workload_stop`].
     pub(crate) async fn release_unjournaled(&self) {
         self.begin_teardown();
-        if let Err(e) = self.unbind_all_plugins().await {
-            warn!(
-                workload_id = %self.id,
-                error = ?e,
-                "error unbinding plugins during teardown, continuing"
-            );
+        match self.unbind_all_plugins().await {
+            Ok(()) => self.remove_scratch().await,
+            Err(e) => {
+                warn!(
+                    workload_id = %self.id,
+                    error = ?e,
+                    "error unbinding HTTP handler during teardown; keeping scratch until last handle drops"
+                );
+            }
         }
-        self.remove_scratch().await;
     }
 
     /// The service, for one of the few writes after resolution. Copies it
@@ -3033,7 +3037,9 @@ impl ResolvedWorkload {
     ///
     /// This should be called when stopping a workload to ensure proper cleanup
     /// of plugin resources. Errors from individual plugin unbind operations are
-    /// logged but do not prevent the overall unbind from completing.
+    /// logged and do not prevent completion, whereas a failed HTTP handler
+    /// unbind is logged and returned as an error after all remaining unbind
+    /// hooks have run.
     #[instrument(name="unbind_all_plugins", skip_all, fields(workload.id = self.id.as_ref(), workload.name = self.name.as_ref()))]
     pub async fn unbind_all_plugins(&self) -> anyhow::Result<()> {
         trace!(
@@ -3071,38 +3077,48 @@ impl ResolvedWorkload {
             }
         }
 
+        let mut http_failure = None;
+
         // Once per workload, whatever it exports: a workload that only sends
         // HTTP still holds egress state (pooled connections, TLS sessions,
         // connection permits) to release. A handler that is already gone has
         // nothing left to unbind from, so teardown treats that as done.
-        if let Some(http_handler) = self.http_handler.handler()
-            && let Err(e) = http_handler.on_workload_unbind(self.id()).await
-        {
-            warn!(
-                workload_id = self.id.as_ref(),
-                error = ?e,
-                "failed to unbind HTTP handler from workload, continuing cleanup"
-            );
+        if let Some(http_handler) = self.http_handler.handler() {
+            if let Err(e) = http_handler.on_workload_unbind(self.id()).await {
+                warn!(
+                    workload_id = self.id.as_ref(),
+                    error = ?e,
+                    "failed to unbind HTTP handler from workload, continuing cleanup"
+                );
+                http_failure = Some(e);
+            }
+
+            // A trigger service registered its HTTP/messaging handlers at start
+            // (`execute_trigger_service`); drop those registrations on stop so it no
+            // longer receives host-invoked deliveries on a torn-down instance.
+            if self.service.is_some() {
+                if let Err(e) = http_handler.on_service_http_unbind(self.id()).await {
+                    tracing::error!(workload.id = %self.id(), err = %e, "failed to unbind service HTTP handler, continuing");
+                    if http_failure.is_none() {
+                        http_failure = Some(e);
+                    }
+                }
+                if let Err(e) = http_handler
+                    .on_trigger_service_messaging_unbind(self.id())
+                    .await
+                {
+                    tracing::error!(workload.id = %self.id(), err = %e, "failed to unbind trigger service messaging handler, continuing");
+                    if http_failure.is_none() {
+                        http_failure = Some(e);
+                    }
+                }
+            }
         }
 
-        // A trigger service registered its HTTP/messaging handlers at start
-        // (`execute_trigger_service`); drop those registrations on stop so it no
-        // longer receives host-invoked deliveries on a torn-down instance.
-        if self.service.is_some()
-            && let Some(http_handler) = self.http_handler.handler()
-        {
-            if let Err(e) = http_handler.on_service_http_unbind(self.id()).await {
-                tracing::error!(workload.id = %self.id(), err = %e, "failed to unbind service HTTP handler, continuing");
-            }
-            if let Err(e) = http_handler
-                .on_trigger_service_messaging_unbind(self.id())
-                .await
-            {
-                tracing::error!(workload.id = %self.id(), err = %e, "failed to unbind trigger service messaging handler, continuing");
-            }
+        match http_failure {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
-
-        Ok(())
     }
 }
 

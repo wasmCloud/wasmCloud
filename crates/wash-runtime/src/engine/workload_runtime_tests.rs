@@ -1425,9 +1425,16 @@ async fn wasi_overrides_bind_last_and_restore_shadowing_after_an_error() -> anyh
 #[derive(Default)]
 struct RecordingHttp {
     resolved: Mutex<Vec<String>>,
+    /// A clone of the workload kept while the route is registered, as a
+    /// router keeps it; cleared on a successful workload unbind.
+    kept: Mutex<Option<ResolvedWorkload>>,
     unbinds: AtomicUsize,
     /// How many unbinds fail before one succeeds.
     unbind_failures: AtomicUsize,
+    service_http_unbinds: AtomicUsize,
+    service_http_unbind_failures: AtomicUsize,
+    service_messaging_unbinds: AtomicUsize,
+    service_messaging_unbind_failures: AtomicUsize,
     fail_resolved: bool,
 }
 
@@ -1454,6 +1461,7 @@ impl crate::host::http::HostHandler for RecordingHttp {
             .lock()
             .unwrap()
             .push(component.name().to_string());
+        *self.kept.lock().unwrap() = Some(workload.clone());
         ensure!(!self.fail_resolved, "HTTP registration refused");
         Ok(())
     }
@@ -1463,6 +1471,26 @@ impl crate::host::http::HostHandler for RecordingHttp {
             .unbind_failures
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         ensure!(failing.is_err(), "HTTP unbind refused");
+        self.kept.lock().unwrap().take();
+        Ok(())
+    }
+    async fn on_service_http_unbind(&self, _: &str) -> anyhow::Result<()> {
+        self.service_http_unbinds.fetch_add(1, Ordering::SeqCst);
+        let failing =
+            self.service_http_unbind_failures
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        ensure!(failing.is_err(), "service HTTP unbind refused");
+        Ok(())
+    }
+    async fn on_trigger_service_messaging_unbind(&self, _: &str) -> anyhow::Result<()> {
+        self.service_messaging_unbinds
+            .fetch_add(1, Ordering::SeqCst);
+        let failing = self.service_messaging_unbind_failures.try_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |n| n.checked_sub(1),
+        );
+        ensure!(failing.is_err(), "service messaging unbind refused");
         Ok(())
     }
     fn outgoing_request(
@@ -1642,6 +1670,228 @@ async fn the_unjournaled_teardown_unbinds_http() -> anyhow::Result<()> {
             "fail_registration={fail_registration}: the route was left registered"
         );
     }
+    Ok(())
+}
+
+/// When an unjournaled teardown fails to unbind HTTP — either on direct release
+/// or during an unjournaled `resolve` rollback — it keeps the scratch while the
+/// router still holds a workload handle, leaving removal to the last handle's drop.
+#[tokio::test]
+async fn a_failed_http_unbind_in_unjournaled_teardown_keeps_the_scratch_until_dropped()
+-> anyhow::Result<()> {
+    for fail_registration in [false, true] {
+        let tmp = crate::engine::scratch::test_root()?;
+        let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
+        let dir = scratch.path().to_path_buf();
+        let recording = Arc::new(RecordingHttp {
+            fail_resolved: fail_registration,
+            ..Default::default()
+        });
+        recording.unbind_failures.store(1, Ordering::SeqCst);
+        let handler: Arc<dyn crate::host::http::HostHandler> = recording.clone();
+        let http = r#"(component
+            (instance $http)
+            (export "wasi:http/incoming-handler@0.2.0" (instance $http)))"#;
+        let resolved = UnresolvedWorkload::new(
+            "contracts",
+            "contracts",
+            "test",
+            None,
+            [component("served", http)],
+            vec![WitInterface::from("wasi:http/incoming-handler@0.2.0")],
+        )
+        .with_scratch(Some(scratch))
+        .resolve(
+            None,
+            &Default::default(),
+            &crate::host::HostRef::from_handler(&handler),
+            &Default::default(),
+        )
+        .await;
+        assert_eq!(resolved.is_err(), fail_registration);
+        assert!(
+            recording.kept.lock().unwrap().is_some(),
+            "fail_registration={fail_registration}: router did not retain the workload handle"
+        );
+        if let Ok(ref resolved) = resolved {
+            resolved.release_unjournaled().await;
+        }
+        assert_eq!(recording.unbinds.load(Ordering::SeqCst), 1);
+        assert!(
+            dir.exists(),
+            "fail_registration={fail_registration}: unjournaled teardown removed the scratch while the HTTP route was still bound"
+        );
+        drop(resolved);
+        assert!(
+            dir.exists(),
+            "fail_registration={fail_registration}: scratch disappeared while router still held a handle"
+        );
+        recording.kept.lock().unwrap().take();
+        assert!(
+            gone(&dir).await,
+            "fail_registration={fail_registration}: scratch was not removed once the last handle dropped"
+        );
+    }
+    Ok(())
+}
+
+/// `unbind_all_plugins` attempts every HTTP unbind hook on a service workload
+/// without short-circuiting, reports any HTTP unbind failure as `Err` (which
+/// makes `release_unjournaled` retain the scratch), and keeps plugin-only unbind
+/// failures logged-and-continued so scratch is still eagerly removed.
+#[tokio::test]
+async fn unbind_all_plugins_reports_failed_http_unbind_and_attempts_all_hooks() -> anyhow::Result<()>
+{
+    let http = r#"(component
+        (instance $http)
+        (export "wasi:http/incoming-handler@0.2.0" (instance $http)))"#;
+
+    // 1. Failing `on_workload_unbind` returns `Err` and still invokes both
+    //    service HTTP and trigger service messaging unbind hooks.
+    {
+        let recording = Arc::new(RecordingHttp::default());
+        recording.unbind_failures.store(1, Ordering::SeqCst);
+        let handler: Arc<dyn crate::host::http::HostHandler> = recording.clone();
+        let resolved = UnresolvedWorkload::new(
+            "contracts",
+            "contracts",
+            "test",
+            Some(service("(component)")),
+            [component("served", http)],
+            vec![WitInterface::from("wasi:http/incoming-handler@0.2.0")],
+        )
+        .resolve(
+            None,
+            &Default::default(),
+            &crate::host::HostRef::from_handler(&handler),
+            &Default::default(),
+        )
+        .await?;
+
+        let err = resolved
+            .unbind_all_plugins()
+            .await
+            .expect_err("failed HTTP unbind should be reported as Err");
+        assert!(err.to_string().contains("HTTP unbind refused"), "{err:#}");
+        assert_eq!(recording.unbinds.load(Ordering::SeqCst), 1);
+        assert_eq!(recording.service_http_unbinds.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            recording.service_messaging_unbinds.load(Ordering::SeqCst),
+            1
+        );
+        recording.kept.lock().unwrap().take();
+    }
+
+    // 2. Failing only `on_service_http_unbind` or only
+    //    `on_trigger_service_messaging_unbind` still invokes all three hooks
+    //    and causes `release_unjournaled` to retain the scratch until dropped.
+    for fail_service_http in [true, false] {
+        let tmp = crate::engine::scratch::test_root()?;
+        let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
+        let dir = scratch.path().to_path_buf();
+        let recording = Arc::new(RecordingHttp::default());
+        if fail_service_http {
+            recording
+                .service_http_unbind_failures
+                .store(1, Ordering::SeqCst);
+        } else {
+            recording
+                .service_messaging_unbind_failures
+                .store(1, Ordering::SeqCst);
+        }
+        let handler: Arc<dyn crate::host::http::HostHandler> = recording.clone();
+        let resolved = UnresolvedWorkload::new(
+            "contracts",
+            "contracts",
+            "test",
+            Some(service("(component)")),
+            [component("served", http)],
+            vec![WitInterface::from("wasi:http/incoming-handler@0.2.0")],
+        )
+        .with_scratch(Some(scratch))
+        .resolve(
+            None,
+            &Default::default(),
+            &crate::host::HostRef::from_handler(&handler),
+            &Default::default(),
+        )
+        .await?;
+
+        resolved.release_unjournaled().await;
+        assert_eq!(recording.unbinds.load(Ordering::SeqCst), 1);
+        assert_eq!(recording.service_http_unbinds.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            recording.service_messaging_unbinds.load(Ordering::SeqCst),
+            1
+        );
+        assert!(
+            dir.exists(),
+            "fail_service_http={fail_service_http}: scratch was removed despite failed service HTTP/messaging unbind"
+        );
+        drop(resolved);
+        recording.kept.lock().unwrap().take();
+        assert!(
+            gone(&dir).await,
+            "fail_service_http={fail_service_http}: scratch was not cleaned up on last handle drop"
+        );
+    }
+
+    // 3. A plugin-only unbind failure while HTTP unbinds succeed returns `Ok(())`
+    //    and `release_unjournaled` eagerly removes the scratch even while a
+    //    handle is still alive.
+    {
+        let tmp = crate::engine::scratch::test_root()?;
+        let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
+        let dir = scratch.path().to_path_buf();
+        let events = Arc::default();
+        let plugin = Arc::new(RecordingPlugin::new("recording", API, &events));
+        plugin.unbind_failures.store(2, Ordering::SeqCst);
+        let plugins = HashMap::from([("recording", Arc::clone(&plugin) as Arc<dyn HostPlugin>)]);
+        let recording = Arc::new(RecordingHttp::default());
+        let handler: Arc<dyn crate::host::http::HostHandler> = recording.clone();
+        let wat = r#"(component
+            (import "test:workload/api@0.1.0" (instance (export "f" (func))))
+            (instance $http)
+            (export "wasi:http/incoming-handler@0.2.0" (instance $http)))"#;
+        let resolved = UnresolvedWorkload::new(
+            "contracts",
+            "contracts",
+            "test",
+            Some(service("(component)")),
+            [component("served", wat)],
+            vec![
+                WitInterface::from(API),
+                WitInterface::from("wasi:http/incoming-handler@0.2.0"),
+            ],
+        )
+        .with_scratch(Some(scratch))
+        .resolve(
+            Some(&plugins),
+            &Default::default(),
+            &crate::host::HostRef::from_handler(&handler),
+            &Default::default(),
+        )
+        .await?;
+
+        assert!(
+            resolved.unbind_all_plugins().await.is_ok(),
+            "plugin-only unbind failure must remain logged-and-continued"
+        );
+        resolved.release_unjournaled().await;
+        assert!(
+            !dir.exists(),
+            "scratch should be eagerly removed when all HTTP unbinds succeed"
+        );
+        assert_eq!(recording.unbinds.load(Ordering::SeqCst), 2);
+        assert_eq!(recording.service_http_unbinds.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            recording.service_messaging_unbinds.load(Ordering::SeqCst),
+            2
+        );
+        drop(resolved);
+        plugin.kept.lock().unwrap().take();
+    }
+
     Ok(())
 }
 

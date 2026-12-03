@@ -677,7 +677,7 @@ impl Host {
     /// most of all a *different* workload that claimed the id in the meantime —
     /// it is not this teardown's to write, and removing it would leave that
     /// workload running with nothing tracking it.
-    fn finish_teardown(&self, workload_id: &str, reservation: Reservation, reason: Option<String>) {
+    fn finish_teardown(&self, workload_id: &str, reservation: Reservation) {
         let mut workloads = self
             .workloads
             .write()
@@ -690,7 +690,7 @@ impl Host {
             _ => return,
         };
         self.release_identity(workload_id);
-        match reason.or(failure) {
+        match failure {
             Some(reason) => {
                 workloads.insert(workload_id.to_string(), HostWorkload::Error(reason));
             }
@@ -722,13 +722,14 @@ impl Host {
     /// reports failed, and tear down its resources like a stop would. A workload
     /// that is already gone or not running is left as-is.
     async fn fail_workload(&self, workload_id: &str, reason: String) {
-        // Mark `Stopping` under a reservation of this failure's own rather than
+        // Mark `Failing` under a reservation of this failure's own rather than
         // writing `Error` straight away. `Error` is a state a stop frees the id
         // from, and freeing it here would let a redeploy claim the same id while
-        // `release_unjournaled` — keyed by workload id — is still unbinding,
-        // tearing down the new workload's bindings instead. The reservation is
-        // what makes the marker this failure's: nobody else writes over it, and
-        // the `Error` below lands only if it is still there.
+        // teardown — keyed by workload id — is still unbinding, tearing down
+        // the new workload's bindings instead. The reservation is what makes
+        // the marker this failure's: nobody else writes over it except a stop
+        // turning it into `Stopping`, and the `Error` below lands only once
+        // teardown succeeds and the marker is still `Failing`.
         let reservation = self.reserve();
         let resolved = {
             let mut workloads = self
@@ -738,7 +739,10 @@ impl Host {
             match workloads.get_mut(workload_id) {
                 Some(slot @ HostWorkload::Running(_)) => {
                     self.revoke_identity(workload_id);
-                    match std::mem::replace(slot, HostWorkload::Stopping(reservation)) {
+                    match std::mem::replace(
+                        slot,
+                        HostWorkload::Failing(reservation, reason.clone()),
+                    ) {
                         HostWorkload::Running(rw) => Some(*rw),
                         // Just matched on it.
                         _ => None,
@@ -766,11 +770,28 @@ impl Host {
             }
         };
         if let Some(resolved) = resolved {
-            // The id is held as `Stopping` over this call, as release_unjournaled requires.
-            resolved.release_unjournaled().await;
-            // The id was held as `Stopping` for the teardown; publish the
-            // failure now that letting a stop free it is safe.
-            self.finish_teardown(workload_id, reservation, Some(reason.clone()));
+            let mut cleanup_guard = self
+                .workload_cleanup_guard(workload_id, reservation)
+                .with_cleanup(crate::engine::workload::WorkloadResources::for_teardown(
+                    &resolved,
+                ));
+            cleanup_guard.retain_failure();
+            // The journal holds it from here: a copy kept over the release
+            // holds its volumes open, and Windows cannot remove the scratch.
+            drop(resolved);
+            match cleanup_guard.cleanup().release(workload_id).await {
+                Ok(()) => {
+                    self.finish_teardown(workload_id, reservation);
+                    cleanup_guard.disarm();
+                }
+                Err(error) => {
+                    warn!(
+                        workload_id,
+                        %error,
+                        "failed workload cleanup failed; retrying in the background"
+                    );
+                }
+            }
         }
         warn!(
             workload_id,
@@ -1515,10 +1536,10 @@ impl HostApi for Host {
             //
             // - `Running`: this stop owns it. Mark it under a reservation of
             //   this stop's, tear down, and drop the id.
-            // - `Starting` / `Failing`: the start owns it and has not produced a
-            //   workload yet. Leave a `Stopping` marker carrying the start's own
-            //   reservation; the start sees it, tears down what it built, and
-            //   drops the id rather than leaving a plugin's failure behind.
+            // - `Starting` / `Failing`: the start or failure teardown owns it.
+            //   Leave a `Stopping` marker carrying its reservation; it sees the
+            //   marker, finishes tearing down what it bound, and drops the id
+            //   rather than leaving a plugin's failure behind.
             // - `Stopping`: a teardown is already under way and the id stays
             //   reserved until it finishes. Repeating the stop cannot
             //   help and freeing the id would hand it to a new workload that the
@@ -1596,7 +1617,7 @@ impl HostApi for Host {
                     Ok(()) => {
                         // Dropped only now, so the id stays reserved for the
                         // whole teardown.
-                        self.finish_teardown(&request.workload_id, reservation, None);
+                        self.finish_teardown(&request.workload_id, reservation);
                         cleanup_guard.disarm();
                     }
                     // Left armed: dropping the guard hands what is still bound
@@ -1836,7 +1857,7 @@ impl WorkloadReservation for Host {
         if release_start_resources {
             match start_guard.cleanup().release(&workload_id).await {
                 Ok(()) => {
-                    self.finish_teardown(&workload_id, reservation, None);
+                    self.finish_teardown(&workload_id, reservation);
                     start_guard.disarm();
                 }
                 // Keep the guard armed so unfinished cleanup stays retryable by a stop.
@@ -5057,6 +5078,9 @@ mod tests {
     struct UnbindRecordingHandler {
         unbound: std::sync::Mutex<Vec<String>>,
         fail_stop: bool,
+        unbind_failures: std::sync::atomic::AtomicUsize,
+        unbind_entered: tokio::sync::Notify,
+        unbind_gate: Option<tokio::sync::Semaphore>,
     }
 
     #[async_trait::async_trait]
@@ -5083,10 +5107,25 @@ mod tests {
         }
 
         async fn on_workload_unbind(&self, workload_id: &str) -> anyhow::Result<()> {
+            self.unbind_entered.notify_one();
+            if let Some(gate) = &self.unbind_gate {
+                gate.acquire().await?.forget();
+            }
             self.unbound
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(workload_id.to_string());
+            if self
+                .unbind_failures
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |remaining| remaining.checked_sub(1),
+                )
+                .is_ok()
+            {
+                anyhow::bail!("HTTP unbind refused");
+            }
             Ok(())
         }
 
@@ -5104,6 +5143,51 @@ mod tests {
                 )))
             })
         }
+    }
+
+    fn marker_request_with_empty_dir(workload_id: &str) -> WorkloadStartRequest {
+        let mut request = marker_request(workload_id);
+        request.workload.volumes = vec![crate::types::Volume {
+            name: "scratch".to_string(),
+            volume_type: crate::types::VolumeType::EmptyDir(crate::types::EmptyDirVolume {}),
+        }];
+        if let Some(component) = request.workload.components.first_mut() {
+            component
+                .local_resources
+                .volume_mounts
+                .push(crate::types::VolumeMount {
+                    name: "scratch".to_string(),
+                    mount_path: "/scratch".to_string(),
+                    read_only: false,
+                });
+        }
+        request
+    }
+
+    fn find_workload_scratch_dir(
+        scratch_root: &std::path::Path,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        for host_entry in std::fs::read_dir(scratch_root)? {
+            let host_path = host_entry?.path();
+            if !host_path.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&host_path)? {
+                let path = entry?.path();
+                if path.is_dir()
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("workload-"))
+                {
+                    return Ok(path);
+                }
+            }
+        }
+        anyhow::bail!(
+            "no workload scratch directory found under {}",
+            scratch_root.display()
+        );
     }
 
     /// A workload that serves no HTTP can still send it, and its egress state
@@ -5132,6 +5216,340 @@ mod tests {
         .await
         .expect("stopping should succeed");
         assert_eq!(*handler.unbound.lock().unwrap(), ["sender"]);
+    }
+
+    /// When `fail_workload` hits a failing HTTP unbind on a running workload,
+    /// the scratch stays on disk and the workload ID stays reserved until a
+    /// retry (either background recovery or an explicit `workload_stop`) unbinds
+    /// HTTP cleanly — without duplicating plugin unbinds.
+    #[tokio::test]
+    async fn test_fail_workload_retries_failed_http_unbind_and_keeps_scratch_until_unbound()
+    -> anyhow::Result<()> {
+        for stop_retries in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let scratch_root = tmp.path().join("scratch");
+            let plugin = Arc::new(BindRecordingPlugin::default());
+            let handler = Arc::new(UnbindRecordingHandler {
+                unbind_failures: std::sync::atomic::AtomicUsize::new(1),
+                unbind_gate: Some(tokio::sync::Semaphore::new(1)),
+                ..Default::default()
+            });
+            let host = Host::builder()
+                .with_engine(
+                    crate::engine::Engine::builder()
+                        .with_scratch_root(&scratch_root)
+                        .build()?,
+                )
+                .with_plugin(Arc::clone(&plugin) as Arc<dyn HostPlugin>)?
+                .with_http_handler(Arc::clone(&handler) as Arc<dyn crate::host::http::HostHandler>)
+                .build()?
+                .start()
+                .await?;
+
+            let started = host
+                .workload_start(marker_request_with_empty_dir("failed-http"))
+                .await?;
+            assert_eq!(
+                started.workload_status.workload_state,
+                WorkloadState::Running,
+                "stop_retries={stop_retries}: {}",
+                started.workload_status.message
+            );
+            let workload_dir = find_workload_scratch_dir(&scratch_root)?;
+            assert!(workload_dir.exists());
+
+            host.fail_workload("failed-http", "plugin evicted".to_string())
+                .await;
+
+            assert_eq!(
+                handler
+                    .unbound
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len(),
+                1
+            );
+            assert_eq!(plugin.unbound(), vec!["failed-http".to_string()]);
+            assert_eq!(
+                host.workload_status(WorkloadStatusRequest {
+                    workload_id: "failed-http".to_string(),
+                })
+                .await?
+                .workload_status
+                .workload_state,
+                WorkloadState::Stopping
+            );
+            assert!(
+                host.workload_reserve("failed-http").await.is_err(),
+                "stop_retries={stop_retries}: id must stay reserved while HTTP unbind is pending"
+            );
+            assert!(
+                workload_dir.exists(),
+                "stop_retries={stop_retries}: scratch was removed while HTTP unbind failed"
+            );
+
+            handler
+                .unbind_gate
+                .as_ref()
+                .expect("unbind gate")
+                .add_permits(1);
+
+            if stop_retries {
+                let stopped = host
+                    .workload_stop(WorkloadStopRequest {
+                        workload_id: "failed-http".to_string(),
+                    })
+                    .await?
+                    .workload_status;
+                assert_eq!(stopped.workload_state, WorkloadState::Stopping);
+                tokio::time::timeout(Duration::from_secs(5), host.wait_for_workload_cleanup())
+                    .await??;
+                assert_eq!(
+                    handler
+                        .unbound
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .len(),
+                    2
+                );
+                assert_eq!(plugin.unbound().len(), 1);
+                assert!(
+                    !workload_dir.exists(),
+                    "scratch remained after workload_stop retry unbound HTTP"
+                );
+                assert_eq!(
+                    host.workload_status(WorkloadStatusRequest {
+                        workload_id: "failed-http".to_string(),
+                    })
+                    .await?
+                    .workload_status
+                    .workload_state,
+                    WorkloadState::NotFound
+                );
+                assert_eq!(
+                    host.workload_start(marker_request("failed-http"))
+                        .await?
+                        .workload_status
+                        .workload_state,
+                    WorkloadState::Running
+                );
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), host.wait_for_workload_cleanup())
+                    .await??;
+                assert_eq!(
+                    handler
+                        .unbound
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .len(),
+                    2
+                );
+                assert_eq!(plugin.unbound().len(), 1);
+                assert!(
+                    !workload_dir.exists(),
+                    "scratch remained after background recovery unbound HTTP"
+                );
+                let status = host
+                    .workload_status(WorkloadStatusRequest {
+                        workload_id: "failed-http".to_string(),
+                    })
+                    .await?
+                    .workload_status;
+                assert_eq!(status.workload_state, WorkloadState::Error);
+                assert_eq!(status.message, "plugin evicted");
+
+                host.workload_stop(WorkloadStopRequest {
+                    workload_id: "failed-http".to_string(),
+                })
+                .await?;
+                assert_eq!(
+                    host.workload_start(marker_request("failed-http"))
+                        .await?
+                        .workload_status
+                        .workload_state,
+                    WorkloadState::Running
+                );
+            }
+
+            host.stop().await?;
+        }
+        Ok(())
+    }
+
+    /// A `workload_stop` arriving while `fail_workload` is blocked mid-unbind on
+    /// a running workload keeps the ID reserved until teardown finishes, then
+    /// drops the ID instead of leaving `Error` behind.
+    #[tokio::test]
+    async fn test_fail_workload_concurrent_stop_frees_id_once_teardown_finishes()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let scratch_root = tmp.path().join("scratch");
+        let plugin = Arc::new(BindRecordingPlugin::default());
+        let handler = Arc::new(UnbindRecordingHandler {
+            unbind_gate: Some(tokio::sync::Semaphore::new(0)),
+            ..Default::default()
+        });
+        let host = Host::builder()
+            .with_engine(
+                crate::engine::Engine::builder()
+                    .with_scratch_root(&scratch_root)
+                    .build()?,
+            )
+            .with_plugin(Arc::clone(&plugin) as Arc<dyn HostPlugin>)?
+            .with_http_handler(Arc::clone(&handler) as Arc<dyn crate::host::http::HostHandler>)
+            .build()?
+            .start()
+            .await?;
+
+        let started = host
+            .workload_start(marker_request_with_empty_dir("failed-concurrent"))
+            .await?;
+        assert_eq!(
+            started.workload_status.workload_state,
+            WorkloadState::Running
+        );
+        let workload_dir = find_workload_scratch_dir(&scratch_root)?;
+        assert!(workload_dir.exists());
+
+        let fail_task = tokio::spawn({
+            let host = Arc::clone(&host);
+            async move {
+                host.fail_workload("failed-concurrent", "plugin evicted".to_string())
+                    .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), handler.unbind_entered.notified()).await?;
+
+        assert!(plugin.unbound().is_empty());
+        assert!(workload_dir.exists());
+
+        let stopped = host
+            .workload_stop(WorkloadStopRequest {
+                workload_id: "failed-concurrent".to_string(),
+            })
+            .await?
+            .workload_status;
+        assert_eq!(stopped.workload_state, WorkloadState::Stopping);
+        assert!(
+            host.workload_reserve("failed-concurrent").await.is_err(),
+            "id must stay reserved while fail_workload is still unbinding"
+        );
+        assert!(workload_dir.exists());
+
+        handler
+            .unbind_gate
+            .as_ref()
+            .expect("unbind gate")
+            .add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), fail_task).await??;
+
+        assert!(!workload_dir.exists());
+        assert_eq!(
+            handler
+                .unbound
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            ["failed-concurrent"]
+        );
+        assert_eq!(plugin.unbound(), vec!["failed-concurrent".to_string()]);
+        assert_eq!(
+            host.workload_status(WorkloadStatusRequest {
+                workload_id: "failed-concurrent".to_string(),
+            })
+            .await?
+            .workload_status
+            .workload_state,
+            WorkloadState::NotFound
+        );
+        assert_eq!(
+            host.workload_start(marker_request("failed-concurrent"))
+                .await?
+                .workload_status
+                .workload_state,
+            WorkloadState::Running
+        );
+
+        host.stop().await
+    }
+
+    /// Cancelling `fail_workload` mid-unbind hands remaining cleanup to
+    /// background recovery, which finishes unbinding HTTP and plugins, removes
+    /// the scratch, and publishes `Error(reason)`.
+    #[tokio::test]
+    async fn test_cancelled_fail_workload_retains_failure_and_completes_teardown()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let scratch_root = tmp.path().join("scratch");
+        let plugin = Arc::new(BindRecordingPlugin::default());
+        let handler = Arc::new(UnbindRecordingHandler {
+            unbind_gate: Some(tokio::sync::Semaphore::new(0)),
+            ..Default::default()
+        });
+        let host = Host::builder()
+            .with_engine(
+                crate::engine::Engine::builder()
+                    .with_scratch_root(&scratch_root)
+                    .build()?,
+            )
+            .with_plugin(Arc::clone(&plugin) as Arc<dyn HostPlugin>)?
+            .with_http_handler(Arc::clone(&handler) as Arc<dyn crate::host::http::HostHandler>)
+            .build()?
+            .start()
+            .await?;
+
+        let started = host
+            .workload_start(marker_request_with_empty_dir("failed-cancelled"))
+            .await?;
+        assert_eq!(
+            started.workload_status.workload_state,
+            WorkloadState::Running
+        );
+        let workload_dir = find_workload_scratch_dir(&scratch_root)?;
+        assert!(workload_dir.exists());
+
+        let fail_task = tokio::spawn({
+            let host = Arc::clone(&host);
+            async move {
+                host.fail_workload("failed-cancelled", "plugin evicted".to_string())
+                    .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), handler.unbind_entered.notified()).await?;
+        fail_task.abort();
+        assert!(fail_task.await.unwrap_err().is_cancelled());
+
+        assert!(plugin.unbound().is_empty());
+        assert!(host.workload_reserve("failed-cancelled").await.is_err());
+        assert!(workload_dir.exists());
+
+        handler
+            .unbind_gate
+            .as_ref()
+            .expect("unbind gate")
+            .add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), host.wait_for_workload_cleanup()).await??;
+
+        assert!(!workload_dir.exists());
+        assert_eq!(
+            handler
+                .unbound
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            ["failed-cancelled"]
+        );
+        assert_eq!(plugin.unbound(), vec!["failed-cancelled".to_string()]);
+        let status = host
+            .workload_status(WorkloadStatusRequest {
+                workload_id: "failed-cancelled".to_string(),
+            })
+            .await?
+            .workload_status;
+        assert_eq!(status.workload_state, WorkloadState::Error);
+        assert_eq!(status.message, "plugin evicted");
+
+        host.stop().await
     }
 
     #[test]
