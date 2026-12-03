@@ -724,3 +724,139 @@ async fn rejected_callback_drops_nested_resources_and_closes_readers() -> anyhow
     assert!(future.close(&mut store).is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn sync_native_stream_borrow_releases_companion_after_return_trap_or_cancel()
+-> anyhow::Result<()> {
+    use wasmtime::component::Linker;
+    use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
+    use wasmtime_wasi_io::streams::DynOutputStream;
+    #[cfg(feature = "wasi-tls")]
+    crate::init_crypto();
+
+    let mut config = wasmtime::Config::new();
+    config.wasm_component_model_async(true);
+    let engine = wasmtime::Engine::new(&config)?;
+    let component = Component::new(
+        &engine,
+        wat::parse_str(
+            r#"(component
+        (import "stream" (type $s (sub resource)))
+        (import "write" (func $write (param "s" (borrow $s)) (param "mode" u32)))
+        (core func $write (canon lower (func $write)))
+        (core func $drop (canon resource.drop $s))
+        (core module $m
+            (import "" "write" (func $write (param i32 i32)))
+            (import "" "drop" (func $drop (param i32)))
+            (func (export "send") (param i32 i32)
+                local.get 0 local.get 1 call $write local.get 0 call $drop))
+        (core instance $m (instantiate $m (with "" (instance
+            (export "write" (func $write)) (export "drop" (func $drop))))))
+        (func (export "send") (param "s" (borrow $s)) (param "mode" u32)
+            (canon lift (core func $m "send"))))"#,
+        )?,
+    )?;
+    let (entered, mut waiting) = mpsc::unbounded_channel::<()>();
+    let mut linker = Linker::<SharedCtx>::new(&engine);
+    linker
+        .root()
+        .resource("stream", ResourceType::host::<DynOutputStream>(), |_, _| {
+            Ok(())
+        })?;
+    linker
+        .root()
+        .func_new_async("write", move |mut store, _, args, _| {
+            let entered = entered.clone();
+            Box::new(async move {
+                let [Val::Resource(any), Val::U32(mode)] = args else {
+                    unreachable!()
+                };
+                let output = any.try_into_resource::<DynOutputStream>(&mut store)?;
+                let writer = store.data_mut().table.get_mut(&output)?;
+                assert!(writer.check_write()? > 0);
+                writer.write(bytes::Bytes::from_static(b"x"))?;
+                writer.flush()?;
+                match mode {
+                    0 => Ok(()),
+                    1 => wasmtime::bail!("intentional write failure"),
+                    _ => {
+                        entered.send(()).unwrap();
+                        std::future::pending().await
+                    }
+                }
+            })
+        })?;
+    let context = |id| SharedCtx::new(Ctx::builder("test", id).build());
+    let mut service = wasmtime::Store::new(&engine, context("service"));
+    let pipe = MemoryOutputPipe::new(32);
+    let output = service
+        .data_mut()
+        .table
+        .push(Box::new(pipe.clone()) as DynOutputStream)?;
+    let deadline = std::time::Duration::from_secs(5);
+    for mode in 0..=2 {
+        let mut store = wasmtime::Store::new(&engine, context("callee"));
+        let (lifetime, released) = oneshot::channel::<()>();
+        store.data_mut().table.push(lifetime)?;
+        let instance = linker.instantiate_async(&mut store, &component).await?;
+        let func_idx = component.get_export_index(None, "send").unwrap();
+        let tys = instance
+            .get_func(&mut store, func_idx)
+            .unwrap()
+            .ty(&store)
+            .params()
+            .map(|(_, ty)| ty)
+            .collect::<Vec<_>>();
+        let owner = CompanionEndpoint::start(store, instance, Arc::from("callee"), Weak::new());
+        let weak = Arc::downgrade(&owner);
+        let borrow = Resource::<DynOutputStream>::new_borrow(output.rep())
+            .try_into_resource_any(&mut service)?;
+        let args = [Val::Resource(borrow), Val::U32(mode)];
+        let mut lender = native_stream::Lender::new(service.as_context_mut());
+        let mut captured = CapturedResources::capture_sync(&mut lender, &args)?;
+        let args = captured.extract_params(&mut lender.store, &args, &tys)?;
+        let (reply, response) = oneshot::channel();
+        owner
+            .tx
+            .send(CompanionCommand::Call(CompanionCallCommand {
+                flag: None,
+                func_idx,
+                import_name: "native".into(),
+                export_name: "send".into(),
+                args,
+                result_tys: Arc::from([]),
+                reply,
+            }))
+            .ok()
+            .context("companion closed before call")?;
+        match mode {
+            0 => {
+                timeout(deadline, response).await???;
+            }
+            1 => {
+                let error = timeout(deadline, response)
+                    .await??
+                    .err()
+                    .context("callee unexpectedly succeeded")?;
+                assert!(format!("{error:#}").contains("intentional write failure"));
+            }
+            _ => {
+                timeout(deadline, waiting.recv())
+                    .await?
+                    .context("callee stopped before suspension")?;
+                drop(response);
+            }
+        }
+        drop(lender);
+        drop(owner);
+        assert!(timeout(deadline, released).await?.is_err());
+        assert!(weak.upgrade().is_none());
+        let writer = service.data_mut().table.get_mut(&output)?;
+        assert!(writer.check_write()? > 0);
+        writer.write(bytes::Bytes::from_static(b"y"))?;
+    }
+    assert_eq!(pipe.contents(), b"xyxyxy"[..]);
+    service.data_mut().table.delete(output)?;
+    assert!(service.data().table.is_empty());
+    Ok(())
+}

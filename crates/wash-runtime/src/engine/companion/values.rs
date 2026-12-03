@@ -78,15 +78,40 @@ impl CapturedResources {
         store: &mut StoreContextMut<'_, SharedCtx>,
         params: &[Val],
     ) -> wasmtime::Result<Self> {
+        Self::capture_handles(params, |any| {
+            if any.ty() == ResourceType::host::<CompanionResource>() {
+                take_proxy(store, any).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    pub(super) fn capture_sync(
+        lender: &mut native_stream::Lender<'_>,
+        params: &[Val],
+    ) -> wasmtime::Result<Self> {
+        Self::capture_handles(params, |any| {
+            if any.ty() == ResourceType::host::<CompanionResource>() {
+                take_proxy(&mut lender.store, any).map(Some)
+            } else {
+                Ok(lender.capture(any)?.map(CompanionVal::NativeBorrow))
+            }
+        })
+    }
+
+    fn capture_handles(
+        params: &[Val],
+        mut capture: impl FnMut(ResourceAny) -> wasmtime::Result<Option<CompanionVal>>,
+    ) -> wasmtime::Result<Self> {
         let mut resources = Self::default();
         let mut first_error = None;
         for value in params {
             visit_handles(value, &mut |value| {
-                if let Val::Resource(any) = value
-                    && any.ty() == ResourceType::host::<CompanionResource>()
-                {
-                    match take_proxy(store, *any) {
-                        Ok(value) => resources.0.push_back((*any, value)),
+                if let Val::Resource(any) = value {
+                    match capture(*any) {
+                        Ok(Some(v)) => resources.0.push_back((*any, v)),
+                        Ok(None) => {}
                         Err(error) => {
                             first_error.get_or_insert(error);
                         }
@@ -349,6 +374,9 @@ pub(super) fn inject_param_into_callee(
     };
     match val {
         CompanionVal::Plain(v) => Ok(v),
+        CompanionVal::NativeBorrow(loan) => {
+            loan.install(store, &mut prepared.native).map(Val::Resource)
+        }
         CompanionVal::Relocated(value) => {
             crate::engine::store::relocate::inject(store.as_context_mut(), value)
         }
@@ -823,6 +851,9 @@ pub(super) fn inject_result_val(
 ) -> wasmtime::Result<Val> {
     match val {
         CompanionVal::Plain(v) => Ok(v),
+        CompanionVal::NativeBorrow(_) => {
+            wasmtime::bail!("a borrowed native stream cannot be returned")
+        }
         CompanionVal::Relocated(value) => {
             crate::engine::store::relocate::inject(store.as_context_mut(), value)
         }
