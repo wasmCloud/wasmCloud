@@ -89,6 +89,7 @@ fn kv_entry(name: Option<&str>, config: Config) -> WitInterface {
         version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
         config,
         name: name.map(String::from),
+        plugin_secrets: Vec::new(),
     }
 }
 
@@ -106,6 +107,7 @@ fn blob_entry(config: Config) -> WitInterface {
         version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
         config,
         name: None,
+        plugin_secrets: Vec::new(),
     }
 }
 
