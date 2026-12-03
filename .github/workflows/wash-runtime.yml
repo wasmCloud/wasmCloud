@@ -114,6 +114,12 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           CRATES: ${{ steps.check.outputs.crates }}
+          # .cargo/config.toml sets global-min-publish-age = "24 hours", which
+          # rejects the wash-runtime this job published seconds earlier when
+          # packaging wash (`wash-runtime = "=X.Y.Z"`). Allow it here only:
+          # --locked still pins every other dependency to Cargo.lock, so the
+          # age policy can't be bypassed for third-party crates.
+          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
         run: |
           set -euo pipefail
           # cargo publish waits for each crate to appear in the index before
