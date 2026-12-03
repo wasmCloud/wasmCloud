@@ -596,9 +596,12 @@ async fn callback_without_a_route_releases_the_lifted_borrow() -> anyhow::Result
 }
 
 #[cfg(feature = "host-component-plugins")]
-#[tokio::test]
-async fn rejected_callback_drops_nested_resources_and_closes_readers() -> anyhow::Result<()> {
-    use wasmtime::component::{Linker, StreamReader};
+async fn plugin_with_resource_destructor() -> anyhow::Result<(
+    wasmtime::Store<SharedCtx>,
+    wasmtime::component::Func,
+    mpsc::UnboundedReceiver<u32>,
+)> {
+    use wasmtime::component::Linker;
     #[cfg(feature = "wasi-tls")]
     crate::init_crypto();
     let mut config = wasmtime::Config::new();
@@ -617,7 +620,7 @@ async fn rejected_callback_drops_nested_resources_and_closes_readers() -> anyhow
             (canon lift (core func $make))))"#,
         )?,
     )?;
-    let (dtor, mut drops) = mpsc::unbounded_channel();
+    let (dtor, drops) = mpsc::unbounded_channel();
     let mut linker = Linker::<SharedCtx>::new(&engine);
     linker
         .root()
@@ -628,10 +631,70 @@ async fn rejected_callback_drops_nested_resources_and_closes_readers() -> anyhow
         })?;
     let mut store = wasmtime::Store::new(
         &engine,
-        SharedCtx::new(Ctx::builder("test", "plugin").build()),
+        SharedCtx::new(Ctx::builder("test", "plugin").build()).with_resource_registry(),
     );
     let instance = linker.instantiate_async(&mut store, &component).await?;
     let make = instance.get_func(&mut store, "make").unwrap();
+    Ok((store, make, drops))
+}
+
+#[cfg(feature = "host-component-plugins")]
+#[tokio::test]
+async fn cancelled_plugin_transfers_release_the_original_guest_resource() -> anyhow::Result<()> {
+    use crate::engine::store::relocate;
+    let (mut plugin, make, mut drops) = plugin_with_resource_destructor().await?;
+    let ty = make.ty(&plugin).results().next().unwrap();
+    for rep in 1..=3 {
+        let mut result = [Val::Bool(false)];
+        make.call_async(&mut plugin, &[Val::U32(rep)], &mut result)
+            .await?;
+        let value = relocate::extract(plugin.as_context_mut(), &result[0], &ty, &mut Vec::new())?;
+        if rep == 1 {
+            // Reply cancelled before the caller receives the result.
+            drop(value);
+        } else {
+            let mut caller = wasmtime::Store::new(
+                plugin.engine(),
+                SharedCtx::new(Ctx::builder("workload", "caller").build()),
+            );
+            let value = relocate::inject(caller.as_context_mut(), value)?;
+            if rep == 3 {
+                // A second call transfers the proxy back but its arguments are discarded.
+                drop(relocate::extract(
+                    caller.as_context_mut(),
+                    &value,
+                    &ty,
+                    &mut Vec::new(),
+                )?);
+            }
+            // A caller that stops cannot run its guest-side proxy destructor.
+            drop(caller);
+        }
+        let dropped = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            plugin.run_concurrent(async |_| drops.recv().await),
+        )
+        .await??;
+        assert_eq!(dropped, Some(rep));
+        assert!(
+            plugin
+                .data_mut()
+                .resource_registry
+                .as_mut()
+                .unwrap()
+                .drain_all()
+                .is_empty()
+        );
+    }
+    assert!(drops.try_recv().is_err());
+    Ok(())
+}
+
+#[cfg(feature = "host-component-plugins")]
+#[tokio::test]
+async fn rejected_callback_drops_nested_resources_and_closes_readers() -> anyhow::Result<()> {
+    use wasmtime::component::StreamReader;
+    let (mut store, make, mut drops) = plugin_with_resource_destructor().await?;
     let mut token = [Val::Bool(false)];
     make.call_async(&mut store, &[Val::U32(37)], &mut token)
         .await?;
