@@ -188,3 +188,5 @@ ignored = [
 [patch.crates-io]
 # Cross-store async calls use dynamic payload readers and host-owned error contexts.
 wasmtime = { git = "https://github.com/ricochet/wasmtime", rev = "dfa89f27b3cc036c938d92acab765f5a6d5760cb" }
+# The WebGPU library excludes Wasmtime's cache in wasi-gfx/wasi-gfx-runtime#191.
+wasi-webgpu-wasmtime = { git = "https://github.com/wasi-gfx/wasi-gfx-runtime", rev = "b4322e77e1aae099708085754c44e8cd61fb6569" }

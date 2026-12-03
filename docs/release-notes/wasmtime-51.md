@@ -88,11 +88,12 @@ Embedding code that tracks concurrent invocations now obtains a `TaskGroupId`
 through the active call's `group()` method.
 Continue constructing store contexts with `SharedCtx::new`,
 which initializes the private companion ownership state.
-WebGPU uses wgpu 30 through the published wasi-gfx 0.7.0 packages;
-use the reexported dependency types consistently.
+WebGPU uses wgpu 30 and the wasi-gfx 0.7.0 API.
+The workspace pins the upstream WebGPU library change that disables Wasmtime's compilation cache for library consumers.
+That removes `option-ext` from the workspace dependency graph.
+Switch back to the registry when a release includes the change.
+[WebGPU dependency change](https://github.com/wasi-gfx/wasi-gfx-runtime/pull/191)
 
-The wasi-gfx Wasmtime compatibility change has been merged and published as 0.7.0.
-The wasi-gfx packages come from the registry.
 Wasmtime itself is temporarily patched to
 [`dfa89f27b`](https://github.com/ricochet/wasmtime/commit/dfa89f27b3cc036c938d92acab765f5a6d5760cb)
 for portable host error contexts and dynamic stream and future payloads.
