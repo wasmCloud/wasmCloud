@@ -4462,7 +4462,7 @@ pub(crate) mod tests {
     async fn explicit_http_grants_are_checked_before_reusing_a_workloads_pool() -> anyhow::Result<()>
     {
         use crate::host::declared_port::Protocol;
-        use crate::host::http::{DevRouter, HostHandler, Ingress};
+        use crate::host::http::{DevRouter, HostEgress, Ingress};
         use crate::host::ports::{PortOwner, PortTable};
         use crate::sockets::policy::SocketPolicy;
 

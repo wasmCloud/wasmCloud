@@ -2091,9 +2091,9 @@ impl HostBuilder {
     /// is approved for its identity, and its material is dropped when it
     /// stops. The HTTP handler is given `credentials` when the host is built,
     /// so the default outgoing handler presents each X.509-SVID to its granted
-    /// mTLS destinations (see [`HostHandler::install_workload_credentials`]).
+    /// mTLS destinations (see [`HostEgress::install_workload_credentials`]).
     ///
-    /// [`HostHandler::install_workload_credentials`]: crate::host::http::HostHandler::install_workload_credentials
+    /// [`HostEgress::install_workload_credentials`]: crate::host::http::HostEgress::install_workload_credentials
     pub fn with_workload_credentials(
         mut self,
         credentials: crate::host::workload_identity::WorkloadCredentials,
@@ -2441,13 +2441,15 @@ impl HostBuilder {
         }
         // The same policy that gates a workload's raw sockets, so `wasi:http`
         // cannot reach an address a socket could not.
-        http_handler.install_egress_gate(
+        http_handler.egress().install_egress_gate(
             crate::host::egress_policy::EgressAddressGate::from_socket_policy(
                 &engine.socket_policy,
             ),
         );
         if let Some(credentials) = &self.workload_credentials {
-            http_handler.install_workload_credentials(credentials.clone());
+            http_handler
+                .egress()
+                .install_workload_credentials(credentials.clone());
         }
 
         Ok(Host {
@@ -2661,7 +2663,7 @@ mod tests {
             let request = request
                 .body(wasmtime_wasi_http::WasiBody::default())
                 .unwrap();
-            let sent = Box::into_pin(handler.outgoing_request(
+            let sent = Box::into_pin(handler.egress().outgoing_request(
                 "workload",
                 request,
                 None,
@@ -5090,7 +5092,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::host::http::HostHandler for UnbindRecordingHandler {
-        crate::host::http::no_egress_security_hooks!();
+        fn egress(&self) -> &dyn crate::host::http::HostEgress {
+            &crate::host::http::NullServer {}
+        }
 
         async fn start(&self) -> anyhow::Result<()> {
             Ok(())
@@ -5119,21 +5123,6 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(workload_id.to_string());
             Ok(())
-        }
-
-        fn outgoing_request(
-            &self,
-            _workload_id: &str,
-            _request: hyper::Request<wasmtime_wasi_http::WasiBody>,
-            _options: Option<wasmtime_wasi_http::RequestOptions>,
-            _fut: crate::host::http::RequestIoFuture,
-            _allowed_hosts: &[crate::host::allowed_hosts::AllowedHost],
-        ) -> crate::host::http::SendFuture {
-            Box::new(async {
-                Err(wasmtime_wasi_http::Error::InternalError(Some(
-                    "no egress in this test".to_string(),
-                )))
-            })
         }
     }
 

@@ -868,7 +868,7 @@ impl WasiHttpHooks for CtxHttpHooks {
         }
         match self.host.handler() {
             Ok(handler) => until_released(
-                handler.outgoing_request_from(
+                handler.egress().outgoing_request_from(
                     crate::host::egress_credential::EgressCaller::new(
                         &self.workload_id,
                         &self.workload_namespace,
@@ -1218,7 +1218,7 @@ mod tests {
         setup();
         let recorder = Arc::new(LoopbackGrantRecorder::default());
         let host = crate::host::HostBuilder::new()
-            .with_http_handler(recorder.clone())
+            .with_http_handler(Arc::new(LoopbackGrantHost(Arc::clone(&recorder))))
             .build()?;
         let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut ctx = Ctx::builder("reused-workload", "component")
@@ -1280,9 +1280,13 @@ mod tests {
     #[derive(Default)]
     struct LoopbackGrantRecorder(std::sync::Mutex<Vec<Vec<AllowedHost>>>);
 
+    struct LoopbackGrantHost(Arc<LoopbackGrantRecorder>);
+
     #[async_trait::async_trait]
-    impl crate::host::http::HostHandler for LoopbackGrantRecorder {
-        crate::host::http::no_egress_security_hooks!();
+    impl crate::host::http::HostHandler for LoopbackGrantHost {
+        fn egress(&self) -> &dyn crate::host::http::HostEgress {
+            self.0.as_ref()
+        }
 
         async fn start(&self) -> anyhow::Result<()> {
             Ok(())
@@ -1303,6 +1307,51 @@ mod tests {
         async fn on_workload_unbind(&self, _: &str) -> anyhow::Result<()> {
             Ok(())
         }
+    }
+
+    impl crate::host::http::HostEgress for LoopbackGrantRecorder {
+        fn install_egress_gate(&self, _: crate::host::egress_policy::EgressAddressGate) {}
+
+        fn install_workload_credentials(
+            &self,
+            _: crate::host::workload_identity::WorkloadCredentials,
+        ) {
+        }
+
+        fn sends_brokered_requests(&self) -> bool {
+            false
+        }
+
+        fn allow_brokered_request(
+            &self,
+            caller: crate::host::egress_credential::EgressCaller<'_>,
+            request: &hyper::Request<wasmtime_wasi_http::WasiBody>,
+        ) -> anyhow::Result<()> {
+            crate::host::http::HostEgress::allow_brokered_request(
+                &crate::host::http::NullServer {},
+                caller,
+                request,
+            )
+        }
+
+        fn outgoing_request_from(
+            &self,
+            caller: crate::host::egress_credential::EgressCaller<'_>,
+            request: hyper::Request<wasmtime_wasi_http::WasiBody>,
+            options: Option<wasmtime_wasi_http::RequestOptions>,
+            fut: crate::host::http::RequestIoFuture,
+            allowed_hosts: &[AllowedHost],
+        ) -> crate::host::http::SendFuture {
+            crate::host::http::outgoing_request_without_credentials(
+                self,
+                caller,
+                request,
+                options,
+                fut,
+                allowed_hosts,
+            )
+        }
+
         fn outgoing_request(
             &self,
             _: &str,
@@ -1341,7 +1390,7 @@ mod tests {
             .build()?;
         let host = crate::host::HostBuilder::new()
             .with_engine(engine)
-            .with_http_handler(recorder.clone())
+            .with_http_handler(Arc::new(LoopbackGrantHost(Arc::clone(&recorder))))
             .build()?;
         for (entry, uri, permitted) in [
             (

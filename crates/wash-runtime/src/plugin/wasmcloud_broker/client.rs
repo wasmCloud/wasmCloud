@@ -504,6 +504,7 @@ impl Issuer {
     /// The router's say, asked before the credential is written in.
     fn allow(&self, request: &http::Request<WasiBody>) -> Result<(), DeniedReason> {
         self.handler
+            .egress()
             .allow_brokered_request(self.caller(), request)
             .map_err(|e| {
                 tracing::warn!(workload_id = %self.workload_id, err = %e, "brokered request refused by the router");
@@ -514,7 +515,7 @@ impl Issuer {
     fn issue(&self, request: http::Request<WasiBody>) -> Attempt {
         let (response_tx, response_rx) = oneshot::channel();
         Attempt {
-            send: self.handler.outgoing_request_from(
+            send: self.handler.egress().outgoing_request_from(
                 self.caller(),
                 request,
                 self.options,
@@ -630,7 +631,7 @@ pub(super) async fn send(
         let Some(handler) = ctx
             .egress_handler()
             .ok()
-            .filter(|h| h.sends_brokered_requests())
+            .filter(|h| h.egress().sends_brokered_requests())
         else {
             return Ok(Err(Unsent::Denied(DeniedReason::NotSupported)));
         };

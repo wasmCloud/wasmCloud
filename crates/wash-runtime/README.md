@@ -82,12 +82,21 @@ A malformed or unreadable CA bundle does not block serving certificate rotation.
 
 ### Egress and workload identity for Rust embedders
 
-`HostHandler` implementations must explicitly provide `install_egress_gate`, `install_workload_credentials`, `sends_brokered_requests`,
-`allow_brokered_request` and `outgoing_request_from`.
-Wrappers should forward all five methods to their inner handler, preserving the full `EgressCaller`.
+`HostHandler::egress` returns the `HostEgress` used for address policy, workload credentials, broker authorization and outgoing requests.
+A lifecycle wrapper can delegate all of those operations through one method on its `HostHandler` implementation.
+
+```rust,ignore
+fn egress(&self) -> &dyn HostEgress {
+    self.inner.egress()
+}
+```
+
+A custom host can implement `HostEgress` directly and return `self`, or return a separate implementation.
+The host installs address and credential policy through this accessor, so return the same implementation for the life of the handler.
 Standalone transports should apply the host's address gate to their network connections.
-A standalone handler without credential support can leave the installer empty, return `false` for broker capability,
+An egress implementation without credential support can leave the credential installer empty, return `false` for broker capability,
 refuse broker authorization and use `host::http::outgoing_request_without_credentials` for attested requests.
+A handler with no outbound HTTP can return the `HostEgress` implementation of `NullServer`.
 
 When implementing `ClientTlsConfigResolver`, return `None` from
 `destination_tls` if the resolver has no per-destination credentials.
