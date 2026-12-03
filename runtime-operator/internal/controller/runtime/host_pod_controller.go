@@ -220,7 +220,7 @@ func (r *HostPodReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&corev1.Pod{}, builder.WithPredicates(
 			// Only enqueue Pods that carry the HostPodLabel — avoids processing
 			// every Pod in the namespace. Namespace scoping is handled by the
-			// cache (ByObject in cmd/main.go), so no namespace check is needed here.
+			// manager cache.
 			predicate.NewPredicateFuncs(func(obj client.Object) bool {
 				_, ok := obj.GetLabels()[HostPodLabel]
 				return ok

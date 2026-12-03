@@ -23,12 +23,15 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -195,6 +198,72 @@ func startNats(t *testing.T) *server.Server {
 
 func operatorConfig(natsURL string) EmbeddedOperatorConfig {
 	return EmbeddedOperatorConfig{NatsURL: natsURL, Namespace: testOperatorNamespace, AllowSharedHosts: true}
+}
+
+func TestCacheOptionsIncludesOperatorNamespaceForPendingStops(t *testing.T) {
+	limited := cache.Config{
+		LabelSelector: labels.SelectorFromSet(labels.Set{"scope": "workload"}),
+		FieldSelector: fields.OneTermEqualSelector("metadata.name", "settings"),
+		Transform: func(any) (any, error) {
+			return &corev1.ConfigMap{}, nil
+		},
+	}
+	for _, tt := range []struct {
+		name    string
+		watched map[string]cache.Config
+	}{
+		{name: "unscoped"},
+		{name: "tenant only", watched: map[string]cache.Config{testTenantNamespace: limited}},
+		{name: "includes operator", watched: map[string]cache.Config{
+			testTenantNamespace: limited, testOperatorNamespace: limited,
+		}},
+		{name: "all namespaces with tenant override", watched: map[string]cache.Config{
+			cache.AllNamespaces: limited, testTenantNamespace: limited,
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			wantNamespaceCount := len(tt.watched)
+			opts := operatorConfig("").CacheOptions(tt.watched)
+			var configMaps cache.ByObject
+			for obj, objectOptions := range opts.ByObject {
+				if _, ok := obj.(*corev1.ConfigMap); ok {
+					configMaps = objectOptions
+					break
+				}
+			}
+
+			label, field, transform := configMaps.Label, configMaps.Field, configMaps.Transform
+			if wantNamespaceCount > 0 {
+				operator := configMaps.Namespaces[testOperatorNamespace]
+				label, field, transform = operator.LabelSelector, operator.FieldSelector, operator.Transform
+				wantSelector := limited.LabelSelector.String()
+				for ns := range tt.watched {
+					if got := opts.DefaultNamespaces[ns].LabelSelector; got == nil || got.String() != wantSelector {
+						t.Errorf("workload cache selector changed for namespace %q", ns)
+					}
+					if ns == testOperatorNamespace {
+						continue
+					}
+					if got := configMaps.Namespaces[ns].LabelSelector; got == nil || got.String() != wantSelector {
+						t.Errorf("ConfigMap cache selector changed for namespace %q", ns)
+					}
+				}
+				if len(opts.DefaultNamespaces) != wantNamespaceCount || len(tt.watched) != wantNamespaceCount {
+					t.Error("building the ConfigMap cache changed the workload namespace scope")
+				}
+			} else if len(configMaps.Namespaces) != 0 {
+				t.Error("unscoped ConfigMap cache should watch all namespaces")
+			}
+			if label == nil || !label.Empty() || field == nil || !field.Empty() || transform == nil {
+				t.Fatal("pending-stop ConfigMaps can inherit workload cache filters or transforms")
+			}
+			record := &corev1.ConfigMap{Data: map[string]string{"workloadID": "example"}}
+			got, err := transform(record)
+			if cm, ok := got.(*corev1.ConfigMap); err != nil || !ok || cm.Data["workloadID"] != "example" {
+				t.Fatalf("pending-stop ConfigMap transform lost record data: %v, %v", got, err)
+			}
+		})
+	}
 }
 
 // newOperator builds the operator on mgr and closes its NATS connection when
