@@ -14,6 +14,7 @@
 //! every time. `svc-counter` is the same fixture *with* a `cli/run` tick loop,
 //! so the pair isolates exactly what `cli/run` buys.
 
+#![cfg_attr(coverage_nightly, recursion_limit = "256")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{collections::HashMap, time::Duration};
