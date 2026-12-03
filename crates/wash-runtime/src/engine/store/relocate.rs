@@ -62,15 +62,13 @@ pub(crate) type ValFactory =
 /// `src`) into a channel, and return a factory that builds the destination
 /// stream from the channel's producer, plus the pump's drain signal.
 pub(crate) fn bridge_stream<T>(
-    mut src: StoreContextMut<SharedCtx>,
+    src: StoreContextMut<SharedCtx>,
     any: StreamAny,
 ) -> wasmtime::Result<(ValFactory, Done)>
 where
     T: Lift + Lower + Send + Sync + 'static,
 {
-    let reader = StreamReader::<T>::try_from_stream_any(any)?;
-    let (consumer, producer, done) = stream_pump::channel::<T>(stream_pump::DEFAULT_CAPACITY);
-    reader.pipe(src.as_context_mut(), consumer)?;
+    let (producer, done) = stream_pump::relay_stream::<T, _>(src, any)?;
     let factory: ValFactory = Box::new(move |mut dst: StoreContextMut<SharedCtx>| {
         let reader = StreamReader::new(dst.as_context_mut(), producer)?;
         let any = reader.try_into_stream_any(dst)?;
