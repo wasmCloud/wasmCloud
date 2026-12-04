@@ -3,26 +3,77 @@ use crate::engine::ctx::Ctx;
 use crate::engine::store::stream_pump;
 use wasmtime::component::{Component, FutureReader, types::ComponentItem};
 
+type TestStore = wasmtime::Store<SharedCtx>;
+
+async fn error_context_fixture(
+    store: &mut TestStore,
+) -> anyhow::Result<wasmtime::component::Instance> {
+    let engine = store.engine();
+    let component = Component::new(
+        engine,
+        wat::parse_str(include_str!("error_context_fixture.wat"))?,
+    )?;
+    Ok(wasmtime::component::Linker::new(engine)
+        .instantiate_async(store, &component)
+        .await?)
+}
+
+// A copied source index could otherwise resolve to a valid destination message
+// if both stores allocated their first error-context at the same index.
+async fn seed_destination(store: &mut TestStore, payload: &str) -> anyhow::Result<()> {
+    if payload == "error-context" {
+        let guest = error_context_fixture(store).await?;
+        let make = guest.get_typed_func::<(String,), (wasmtime::component::ErrorContext,)>(
+            &mut *store,
+            "make",
+        )?;
+        make.call_async(store, ("unrelated destination message".into(),))
+            .await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn companion_futures_transfer_in_both_directions() -> anyhow::Result<()> {
-    future_roundtrip("u32", 42u32).await?;
+    future_roundtrip(
+        "u32",
+        async |_| Ok(42u32),
+        async |_, value| {
+            assert_eq!(value, 42);
+            Ok(())
+        },
+    )
+    .await?;
     future_roundtrip(
         "error-context",
-        wasmtime::component::ErrorContext::new("async 🦀"),
+        async |store| {
+            let guest = error_context_fixture(store).await?;
+            let make = guest.get_typed_func::<(String,), (wasmtime::component::ErrorContext,)>(
+                &mut *store,
+                "make",
+            )?;
+            Ok(make.call_async(store, ("async 🦀".into(),)).await?.0)
+        },
+        async |store, value| {
+            let guest = error_context_fixture(store).await?;
+            let read = guest.get_typed_func::<(wasmtime::component::ErrorContext,), (String,)>(
+                &mut *store,
+                "read",
+            )?;
+            assert_eq!(read.call_async(store, (value,)).await?.0, "async 🦀");
+            Ok(())
+        },
     )
     .await
 }
 
-async fn future_roundtrip<T>(payload: &str, expected: T) -> anyhow::Result<()>
+async fn future_roundtrip<T>(
+    payload: &str,
+    make: impl AsyncFn(&mut TestStore) -> anyhow::Result<T>,
+    check: impl AsyncFn(&mut TestStore, T) -> anyhow::Result<()>,
+) -> anyhow::Result<()>
 where
-    T: wasmtime::component::Lift
-        + wasmtime::component::Lower
-        + Send
-        + Sync
-        + Clone
-        + PartialEq
-        + std::fmt::Debug
-        + 'static,
+    T: wasmtime::component::Lift + wasmtime::component::Lower + Send + Sync + 'static,
 {
     #[cfg(feature = "wasi-tls")]
     crate::init_crypto();
@@ -55,7 +106,8 @@ where
         let ctx = || SharedCtx::new(Ctx::builder("test", "companion").build());
         let mut source = wasmtime::Store::new(&engine, ctx());
         let mut destination = wasmtime::Store::new(&engine, ctx());
-        let value = expected.clone();
+        seed_destination(&mut destination, payload).await?;
+        let value = make(&mut source).await?;
         let reader =
             FutureReader::new(&mut source, async move { Ok::<_, wasmtime::Error>(value) })?;
         let value = Val::Future(reader.try_into_future_any(&mut source)?);
@@ -114,7 +166,7 @@ where
             })
             .await?;
         source_result?;
-        assert_eq!(destination_result??, expected);
+        check(&mut destination, destination_result??).await?;
     }
     Ok(())
 }
@@ -124,23 +176,45 @@ async fn error_context_and_unit_stream_payloads_cross_stores() -> anyhow::Result
     use wasmtime::component::ErrorContext;
     stream_roundtrip(
         "error-context",
-        vec![ErrorContext::new(""), ErrorContext::new("stream 🦀")],
+        async |store| {
+            let guest = error_context_fixture(store).await?;
+            let make = guest.get_typed_func::<(String,), (ErrorContext,)>(&mut *store, "make")?;
+            let mut values = Vec::new();
+            for message in ["", "stream 🦀"] {
+                values.push(make.call_async(&mut *store, (message.into(),)).await?.0);
+            }
+            Ok(values)
+        },
+        async |store, values| {
+            let guest = error_context_fixture(store).await?;
+            let read = guest.get_typed_func::<(ErrorContext,), (String,)>(&mut *store, "read")?;
+            let mut messages = Vec::new();
+            for value in values {
+                messages.push(read.call_async(&mut *store, (value,)).await?.0);
+            }
+            assert_eq!(messages, ["", "stream 🦀"]);
+            Ok(())
+        },
     )
     .await?;
-    stream_roundtrip("", vec![(), ()]).await
+    stream_roundtrip(
+        "",
+        async |_| Ok(vec![(), ()]),
+        async |_, values| {
+            assert_eq!(values, [(), ()]);
+            Ok(())
+        },
+    )
+    .await
 }
 
-async fn stream_roundtrip<T>(payload: &str, expected: Vec<T>) -> anyhow::Result<()>
+async fn stream_roundtrip<T>(
+    payload: &str,
+    make: impl AsyncFn(&mut TestStore) -> anyhow::Result<Vec<T>>,
+    check: impl AsyncFn(&mut TestStore, Vec<T>) -> anyhow::Result<()>,
+) -> anyhow::Result<()>
 where
-    T: wasmtime::component::Lift
-        + wasmtime::component::Lower
-        + Clone
-        + PartialEq
-        + std::fmt::Debug
-        + Send
-        + Sync
-        + Unpin
-        + 'static,
+    T: wasmtime::component::Lift + wasmtime::component::Lower + Send + Sync + Unpin + 'static,
 {
     use std::{
         pin::Pin,
@@ -148,8 +222,18 @@ where
     };
     use wasmtime::component::{Source, StreamConsumer, StreamReader, StreamResult};
 
-    struct Collect<T>(Option<futures::channel::oneshot::Sender<Vec<T>>>);
-    impl<T: wasmtime::component::Lift + Send + Sync + 'static> StreamConsumer<SharedCtx>
+    struct Collect<T> {
+        values: Vec<T>,
+        sender: Option<futures::channel::oneshot::Sender<Vec<T>>>,
+    }
+    impl<T> Drop for Collect<T> {
+        fn drop(&mut self) {
+            if let Some(sender) = self.sender.take() {
+                let _ = sender.send(std::mem::take(&mut self.values));
+            }
+        }
+    }
+    impl<T: wasmtime::component::Lift + Send + Sync + Unpin + 'static> StreamConsumer<SharedCtx>
         for Collect<T>
     {
         type Item = T;
@@ -160,11 +244,9 @@ where
             mut source: Source<'_, T>,
             _finish: bool,
         ) -> Poll<wasmtime::Result<StreamResult>> {
-            let mut values = Vec::with_capacity(source.remaining(&mut store)?);
-            source.read(&mut store, &mut values)?;
-            if !values.is_empty() {
-                let _ = self.get_mut().0.take().unwrap().send(values);
-            }
+            let this = self.get_mut();
+            this.values.reserve(source.remaining(&mut store)?);
+            source.read(&mut store, &mut this.values)?;
             Poll::Ready(Ok(StreamResult::Completed))
         }
     }
@@ -196,7 +278,9 @@ where
     let context = || SharedCtx::new(Ctx::builder("test", "errors").build());
     let mut source = wasmtime::Store::new(&engine, context());
     let mut destination = wasmtime::Store::new(&engine, context());
-    let reader = StreamReader::new(&mut source, expected.clone())?;
+    seed_destination(&mut destination, payload).await?;
+    let values = make(&mut source).await?;
+    let reader = StreamReader::new(&mut source, values)?;
     let value = Val::Stream(reader.try_into_stream_any(&mut source)?);
     let mut dones = Vec::new();
     let relocated =
@@ -207,8 +291,13 @@ where
         unreachable!()
     };
     let (sender, received) = futures::channel::oneshot::channel();
-    StreamReader::<T>::try_from_stream_any(stream)?
-        .pipe(&mut destination, Collect(Some(sender)))?;
+    StreamReader::<T>::try_from_stream_any(stream)?.pipe(
+        &mut destination,
+        Collect {
+            values: Vec::new(),
+            sender: Some(sender),
+        },
+    )?;
     let (stop, stopped) = oneshot::channel();
     let (source_result, destination_result) =
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -225,8 +314,7 @@ where
         })
         .await?;
     source_result?;
-    assert_eq!(destination_result??, expected);
-    Ok(())
+    check(&mut destination, destination_result??).await
 }
 
 /// The service stays live between calls. The resource destructor reports to
