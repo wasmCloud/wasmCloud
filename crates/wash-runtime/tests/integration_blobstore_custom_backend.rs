@@ -226,12 +226,12 @@ fn blob_iface(package_namespace: &str, interface: &str, name: &str) -> WitInterf
         namespace: package_namespace.to_string(),
         package: "blobstore".to_string(),
         interfaces: [interface.to_string()].into_iter().collect(),
-        version: None,
         config: Config::from_iter([
             ("backend".to_string(), BACKEND_TYPE.to_string()),
             ("prefix".to_string(), "tenant-a/".to_string()),
         ]),
         name: Some(name.to_string()),
+        ..Default::default()
     }
 }
 

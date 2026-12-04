@@ -245,7 +245,7 @@ async fn setup(latency: Duration) -> Result<TestHarness> {
                 interfaces: ["handler".to_string()].into_iter().collect(),
                 version: Some(semver::Version::new(0, 2, 0)),
                 config: subscription_config,
-                name: None,
+                ..Default::default()
             }],
             volumes: vec![],
         },

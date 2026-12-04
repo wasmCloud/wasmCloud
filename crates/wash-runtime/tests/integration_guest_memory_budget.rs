@@ -119,7 +119,7 @@ fn grow_workload(name: &str) -> WorkloadStartRequest {
                     "host".to_string(),
                     name.to_string(),
                 )]),
-                name: None,
+                ..Default::default()
             }],
             volumes: vec![],
         },

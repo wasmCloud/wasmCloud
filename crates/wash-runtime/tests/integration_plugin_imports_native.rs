@@ -52,14 +52,7 @@ const SECRETS_CALLER_WASM: &[u8] = include_bytes!("wasm/secrets_caller.wasm");
 const PLUGIN_ID: &str = "secrets-consumer-plugin";
 
 fn secretsproxy_interface() -> WitInterface {
-    WitInterface {
-        namespace: "acme".to_string(),
-        package: "secretsproxy".to_string(),
-        interfaces: ["store".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.1.0").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("acme:secretsproxy/store@0.1.0")
 }
 
 async fn req(

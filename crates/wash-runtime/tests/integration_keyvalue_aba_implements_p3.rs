@@ -50,15 +50,12 @@ const KEYVALUE_IMPLEMENTS_P3_WASM: &[u8] = include_bytes!("wasm/keyvalue_impleme
 /// guest opens through this label.
 fn kv_store_iface(name: &str) -> WitInterface {
     WitInterface {
-        namespace: "wasmcloud".to_string(),
-        package: "keyvalue".to_string(),
-        interfaces: ["store".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.2.0").unwrap()),
         config: wash_runtime::wit::Config::from_iter([(
             "backend".to_string(),
             "in-memory".to_string(),
         )]),
         name: Some(name.to_string()),
+        ..WitInterface::from("wasmcloud:keyvalue/store@0.2.0")
     }
 }
 

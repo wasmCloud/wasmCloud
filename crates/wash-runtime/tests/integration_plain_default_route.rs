@@ -81,14 +81,12 @@ fn temp_root(tag: &str) -> PathBuf {
 
 fn kv_entry(name: Option<&str>, config: Config) -> WitInterface {
     WitInterface {
-        namespace: "wasi".to_string(),
-        package: "keyvalue".to_string(),
         interfaces: ["store".to_string(), "atomics".to_string()]
             .into_iter()
             .collect(),
-        version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
         config,
         name: name.map(String::from),
+        ..WitInterface::from("wasi:keyvalue@0.2.0-draft")
     }
 }
 
@@ -105,7 +103,7 @@ fn blob_entry(config: Config) -> WitInterface {
         .collect(),
         version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
         config,
-        name: None,
+        ..Default::default()
     }
 }
 

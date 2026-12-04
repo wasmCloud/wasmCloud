@@ -98,22 +98,9 @@ async fn test_http_blobstore_integration() -> Result<()> {
                         config.insert("host".to_string(), "foo".to_string());
                         config
                     },
-                    name: None,
+                    ..Default::default()
                 },
-                WitInterface {
-                    namespace: "wasi".to_string(),
-                    package: "blobstore".to_string(),
-                    interfaces: [
-                        "blobstore".to_string(),
-                        "container".to_string(),
-                        "types".to_string(),
-                    ]
-                    .into_iter()
-                    .collect(),
-                    version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
-                    config: Default::default(),
-                    name: None,
-                },
+                WitInterface::from("wasi:blobstore/blobstore,container,types@0.2.0-draft"),
             ],
             volumes: vec![],
         },

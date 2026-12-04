@@ -84,7 +84,7 @@ pub fn http_host_interfaces(host: &str) -> Vec<WitInterface> {
         interfaces: ["incoming-handler".to_string()].into_iter().collect(),
         version: Some(semver::Version::parse("0.2.2").expect("valid version")),
         config,
-        name: None,
+        ..Default::default()
     }]
 }
 

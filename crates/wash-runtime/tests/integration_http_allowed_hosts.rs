@@ -148,7 +148,7 @@ fn allowed_hosts_workload(allowed_hosts: Vec<String>) -> WorkloadStartRequest {
                     config.insert("host".to_string(), "test".to_string());
                     config
                 },
-                name: None,
+                ..Default::default()
             }],
             volumes: vec![],
         },

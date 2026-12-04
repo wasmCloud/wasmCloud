@@ -101,60 +101,24 @@ pub fn http_incoming_handler_interface(host_header: &str, aliases: Option<&str>)
         interfaces: ["incoming-handler".to_string()].into_iter().collect(),
         version: Some(semver::Version::parse("0.2.2").unwrap()),
         config,
-        name: None,
+        ..Default::default()
     }
 }
 
 fn wasi_blobstore_interface() -> WitInterface {
-    WitInterface {
-        namespace: "wasi".to_string(),
-        package: "blobstore".to_string(),
-        interfaces: [
-            "blobstore".to_string(),
-            "container".to_string(),
-            "types".to_string(),
-        ]
-        .into_iter()
-        .collect(),
-        version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("wasi:blobstore/blobstore,container,types@0.2.0-draft")
 }
 
 fn wasi_keyvalue_interface() -> WitInterface {
-    WitInterface {
-        namespace: "wasi".to_string(),
-        package: "keyvalue".to_string(),
-        interfaces: ["store".to_string(), "atomics".to_string()]
-            .into_iter()
-            .collect(),
-        version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("wasi:keyvalue/store,atomics@0.2.0-draft")
 }
 
 fn wasi_logging_interface() -> WitInterface {
-    WitInterface {
-        namespace: "wasi".to_string(),
-        package: "logging".to_string(),
-        interfaces: ["logging".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.1.0-draft").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("wasi:logging/logging@0.1.0-draft")
 }
 
 fn wasi_config_interface() -> WitInterface {
-    WitInterface {
-        namespace: "wasi".to_string(),
-        package: "config".to_string(),
-        interfaces: ["store".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.2.0-rc.1").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("wasi:config/store@0.2.0-rc.1")
 }
 
 /// Interfaces used by the `http-counter` component: HTTP, blobstore,
@@ -188,14 +152,7 @@ pub fn http_only_host_interfaces(host_header: &str) -> Vec<WitInterface> {
 /// host component plugin.
 #[cfg(feature = "host-component-plugins")]
 pub fn acme_kv_interface() -> WitInterface {
-    WitInterface {
-        namespace: "acme".to_string(),
-        package: "kv".to_string(),
-        interfaces: ["store".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.1.0").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("acme:kv/store@0.1.0")
 }
 
 /// Interfaces for the `kv-plugin-caller` workload: HTTP ingress plus the imported
@@ -253,7 +210,7 @@ pub fn secrets_interface(config: HashMap<String, String>) -> WitInterface {
             .collect(),
         version: Some(semver::Version::parse("2.1.0").unwrap()),
         config: config.into(),
-        name: None,
+        ..Default::default()
     }
 }
 

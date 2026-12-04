@@ -2194,14 +2194,12 @@ mod nats_tests {
             WitInterface {
                 namespace: namespace.into(),
                 package: package.into(),
-                interfaces: HashSet::new(),
-                version: None,
                 config: if package == "nats" {
                     Config::from([("servers", url)])
                 } else {
                     Config::from([("backend", "nats".to_string()), ("url", url)])
                 },
-                name: None,
+                ..Default::default()
             }
         }
 
