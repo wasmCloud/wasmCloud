@@ -5,8 +5,8 @@
 //! - [`relocate`] extracts a `Val` tree in one store and injects it into another.
 //! - [`stream_pump`] bridges a `stream<T>`/`future<T>` across the boundary as a
 //!   live, no-buffering pump.
-//! - [`resource_bridge`] proxies a `resource` handle so its real lives in one
-//!   store while callers hold an opaque proxy.
+//! - [`resource_bridge`] transfers registered native resource types and proxies
+//!   plugin resources whose real value remains in its original store.
 
 pub(crate) mod relocate;
 pub(crate) mod resource_bridge;

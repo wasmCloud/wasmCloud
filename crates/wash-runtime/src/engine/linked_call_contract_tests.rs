@@ -330,6 +330,7 @@ async fn linked_store_templates_share_identity_and_restore_the_active_component(
     let store = new_store_from_templates(
         engine.inner(),
         engine.stream_payloads(),
+        engine.native_resources(),
         &crate::host::HostRef::detached(),
         &active,
         &[linked],
@@ -338,6 +339,10 @@ async fn linked_store_templates_share_identity_and_restore_the_active_component(
     )
     .await?;
     assert_eq!(store.get_fuel()?, u64::MAX);
+    assert!(Arc::ptr_eq(
+        &store.data().native_resources,
+        engine.native_resources()
+    ));
     assert_eq!(store.data().active_ctx.component_id.as_ref(), "caller");
     let callee = store.data().contexts.get("callee").unwrap();
     assert_eq!(callee.workload_id.as_ref(), "contract-workload");
@@ -381,6 +386,7 @@ async fn linked_instantiation_runs_under_the_callees_context() -> anyhow::Result
     let store = new_store_from_templates(
         engine.inner(),
         engine.stream_payloads(),
+        engine.native_resources(),
         &crate::host::HostRef::detached(),
         &active,
         &[linked],
@@ -407,6 +413,7 @@ async fn linked_instances_need_a_template() -> anyhow::Result<()> {
     let error = new_store_from_templates(
         engine.inner(),
         engine.stream_payloads(),
+        engine.native_resources(),
         &crate::host::HostRef::detached(),
         &active,
         &[],
@@ -439,6 +446,7 @@ async fn only_the_active_component_of_a_service_store_may_listen() -> anyhow::Re
         let store = new_store_from_templates(
             engine.inner(),
             engine.stream_payloads(),
+            engine.native_resources(),
             &crate::host::HostRef::detached(),
             &active,
             std::slice::from_ref(&linked),
@@ -470,6 +478,7 @@ async fn linked_store_instantiation_failures_name_the_callee() -> anyhow::Result
         let error = new_store_from_templates(
             engine.inner(),
             engine.stream_payloads(),
+            engine.native_resources(),
             &crate::host::HostRef::detached(),
             &active,
             std::slice::from_ref(&linked),
@@ -516,6 +525,7 @@ async fn shared_store_sync_calls_need_a_pre_instantiated_exporter() -> anyhow::R
     let mut store = new_store_from_templates(
         engine.inner(),
         engine.stream_payloads(),
+        engine.native_resources(),
         &host,
         &active,
         std::slice::from_ref(&linked),
@@ -536,6 +546,7 @@ async fn shared_store_sync_calls_need_a_pre_instantiated_exporter() -> anyhow::R
     let mut store = new_store_from_templates(
         engine.inner(),
         engine.stream_payloads(),
+        engine.native_resources(),
         &host,
         &active,
         &[linked],
@@ -561,6 +572,7 @@ async fn ephemeral_store_recipe_names_missing_components() -> anyhow::Result<()>
         pre: linker.instantiate_pre(&component)?,
         engine: engine.inner().clone(),
         stream_payloads: Arc::clone(engine.stream_payloads()),
+        native_resources: Arc::clone(engine.native_resources()),
         http_handler: crate::host::HostRef::detached(),
         invocation: crate::observability::InvocationMeter::default(),
         components: Arc::downgrade(&components),
@@ -636,6 +648,7 @@ async fn linked_store_applies_the_engine_hostcall_fuel() -> anyhow::Result<()> {
         let store = new_store_from_templates(
             engine.inner(),
             engine.stream_payloads(),
+            engine.native_resources(),
             &crate::host::HostRef::detached(),
             &template(engine, "caller"),
             &[],
@@ -748,6 +761,7 @@ impl Callee {
             pre,
             engine: self.engine.inner().clone(),
             stream_payloads: Arc::clone(self.engine.stream_payloads()),
+            native_resources: Arc::clone(self.engine.native_resources()),
             http_handler: crate::host::HostRef::detached(),
             invocation,
             components: Arc::downgrade(&self.components),
@@ -813,6 +827,7 @@ impl Callee {
         new_store_from_templates(
             self.engine.inner(),
             self.engine.stream_payloads(),
+            self.engine.native_resources(),
             &crate::host::HostRef::detached(),
             &template(&self.engine, id),
             &templates,
@@ -1236,6 +1251,7 @@ mod service {
                 let mut store = new_store_from_templates(
                     engine.inner(),
                     engine.stream_payloads(),
+                    engine.native_resources(),
                     &crate::host::HostRef::detached(),
                     &template(&engine, "service"),
                     &[],

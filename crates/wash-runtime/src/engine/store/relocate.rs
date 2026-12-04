@@ -15,6 +15,8 @@
 //! `resource` handle relocates as a cross-store **proxy** for host component
 //! plugins (see [`resource_bridge`]): the plugin store keeps the real resource,
 //! the caller holds an opaque proxy, and method calls and drops route back.
+//! Registered native resources instead transfer ownership through typed adapters,
+//! retaining their native host types in the destination store.
 //!
 //! `error-context` is rejected here, and cannot be relocated with wasmtime's
 //! current public API: its `Val` carries a store-scoped table index (a `rep`
@@ -24,6 +26,8 @@
 //! only `from_val`/`into_val`, which round-trip the opaque index). Since an
 //! error-context conveys only a debug string, a signature can carry that across
 //! the boundary as a plain `result<_, string>` instead.
+
+use std::sync::Arc;
 
 use wasmtime::component::{
     FutureAny, FutureReader, Lift, Lower, ResourceAny, StreamAny, StreamReader, Type, Val,
@@ -45,6 +49,8 @@ pub enum Relocated {
     /// A `future<T>`, carried the same way as a stream — a closure that builds
     /// the destination future from the paired receiver.
     Future(ValFactory),
+    /// A registered native resource rebuilt in the destination store.
+    Native(ValFactory),
     /// A `resource` handle, carried as a `proxy_id` into the plugin store's
     /// [`resource_bridge::ResourceRegistry`]. `owned` records whether it crossed
     /// as `own` (ownership transferred) or `borrow` (lent for the call).
@@ -186,7 +192,8 @@ fn contains_handle(val: &Val) -> bool {
     }
 }
 
-/// Relocate a `resource` handle across the boundary. On a **caller** store the
+/// Relocate a resource using its registered native adapter when present.
+/// Otherwise, on a **caller** store the
 /// handle is one of our proxies, so its `proxy_id` is read out (removing the
 /// proxy for an `own` transfer, leaving it for a `borrow`). On a **plugin** store
 /// the handle is a real resource, so it is registered — kept alive and reachable
@@ -197,6 +204,10 @@ fn extract_resource(
     any: ResourceAny,
     owned: bool,
 ) -> wasmtime::Result<Relocated> {
+    let native_resources = Arc::clone(&store.data().native_resources);
+    if let Some(factory) = native_resources.extract(store.as_context_mut(), any, owned)? {
+        return Ok(Relocated::Native(factory));
+    }
     if any.ty() == resource_bridge::proxy_resource_type() {
         let res = any.try_into_resource::<ProxyResource>(store.as_context_mut())?;
         let proxy_id = if owned {
@@ -389,7 +400,9 @@ pub fn extract(
 pub fn inject(mut store: StoreContextMut<SharedCtx>, r: Relocated) -> wasmtime::Result<Val> {
     match r {
         Relocated::Val(v) => Ok(v),
-        Relocated::Stream(factory) | Relocated::Future(factory) => factory(store),
+        Relocated::Stream(factory) | Relocated::Future(factory) | Relocated::Native(factory) => {
+            factory(store)
+        }
         Relocated::Resource { proxy_id, owned } => inject_resource(store, proxy_id, owned),
         Relocated::List(rs) => {
             let mut out = Vec::with_capacity(rs.len());

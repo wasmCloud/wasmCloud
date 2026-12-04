@@ -226,6 +226,7 @@ pub mod pool_usage;
 pub mod process_memory;
 mod scratch;
 pub(crate) mod store;
+pub use store::resource_bridge::{NativeResourceTransfer, NativeResources};
 pub(crate) mod store_settings;
 pub(crate) mod trap_remediation;
 mod value;
@@ -352,6 +353,7 @@ struct WorkloadVolumes {
 #[derive(Clone)]
 pub struct Engine {
     stream_payloads: Arc<stream_payload::StreamPayloads>,
+    native_resources: Arc<NativeResources>,
     // wasmtime engine
     pub(crate) inner: wasmtime::Engine,
     pub(crate) cache: Arc<dyn Cache>,
@@ -810,6 +812,12 @@ impl Engine {
     /// Register application-defined stream/future payloads before resolving workloads.
     pub fn stream_payloads(&self) -> &Arc<stream_payload::StreamPayloads> {
         &self.stream_payloads
+    }
+
+    /// Register native resource transfers before loading plugins or resolving workloads.
+    /// WASIp3 HTTP request and response adapters are installed automatically.
+    pub fn native_resources(&self) -> &Arc<NativeResources> {
+        &self.native_resources
     }
 
     /// host_memory has the memory budgets this engine was built with including max host
@@ -1277,7 +1285,8 @@ impl Engine {
         .with_scratch(workload_scratch)
         .with_annotations(&annotations_arc)
         .with_owner(owner)
-        .with_stream_payloads(Arc::clone(&self.stream_payloads));
+        .with_stream_payloads(Arc::clone(&self.stream_payloads))
+        .with_native_resources(Arc::clone(&self.native_resources));
 
         #[cfg(feature = "wasi-tls")]
         let workload = workload.maybe_with_tls_provider(self.tls_provider.clone());
@@ -2894,8 +2903,11 @@ impl EngineBuilder {
             Arc::from(format!("{error:#}"))
         });
         let cache_engine_id = uuid::Uuid::new_v4();
+        let native_resources = Arc::new(NativeResources::default());
+        crate::host::http_p3::register_resource_transfers(&native_resources)?;
         Ok(Engine {
             stream_payloads: Arc::default(),
+            native_resources,
             base_linkers: Arc::default(),
             inner,
             _forget: Arc::new(ForgetEngine {

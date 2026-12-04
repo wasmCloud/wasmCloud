@@ -15,6 +15,9 @@ use tracing::Instrument;
 use wasmtime_wasi_http::p3::bindings::Service;
 use wasmtime_wasi_http::{Error, WasiBody};
 
+mod resource_transfer;
+pub(crate) use resource_transfer::register as register_resource_transfers;
+
 /// A guest's response body handed to the HTTP server as it is, reporting how
 /// its delivery ended to the paired [`Delivery`].
 ///
