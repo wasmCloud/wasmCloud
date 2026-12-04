@@ -7,14 +7,15 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import { checkVex } from './check-vex.mjs';
-import { releaseProducts } from './lib/vex.mjs';
-import { carriedSummary, carryVex } from './release-vex.mjs';
+import { ociPurl, releaseProducts } from './lib/vex.mjs';
+import { carriedSummary, carryVex, publishedVex } from './release-vex.mjs';
 
 const ADVISORY = 'RUSTSEC-2026-0001';
 const BINARY = 'wash-x86_64-unknown-linux-gnu';
 const ARTIFACTS = [BINARY, 'wash-x86_64-pc-windows-msvc.zip'];
 const DEPENDENCY = 'pkg:cargo/zstd@0.13.3';
 const NOW = '2026-11-05T00:00:00Z';
+const WASH = 'ghcr.io/wasmcloud/wash';
 
 function document(version = '2.0.0') {
   return {
@@ -135,6 +136,58 @@ test('a later release dropping a fixed dependency keeps explicitly historical no
   assert.match(doc.statements[0].status_notes, /the v2\.0\.1 Cargo\.lock has zstd@0\.13\.4\./);
 });
 
+// The images a release promotes, as `--publish` reads them from the plan.
+function images(version) {
+  return [
+    { image: WASH, tag: version, digests: ['sha256:index', 'sha256:amd64', 'sha256:arm64'] },
+    { image: WASH, tag: `${version}-all-features`, digests: ['sha256:all-features'] },
+    { image: 'ghcr.io/wasmcloud/runtime-gateway', tag: version, digests: ['sha256:gateway'] },
+  ];
+}
+
+test('the published copy also names each wash image by its digests', () => {
+  const doc = document('2.0.1');
+  const published = publishedVex(doc, '2.0.1', ARTIFACTS, images('2.0.1'));
+  checkVex(published, [ADVISORY], '2.0.1', ARTIFACTS);
+  assert.deepEqual(doc, document('2.0.1'));
+  const product = (id) => ({ '@id': id, subcomponents: [{ '@id': DEPENDENCY }] });
+  assert.deepEqual(published.statements[0].products, [
+    product(`pkg:github/wasmcloud/wasmcloud@v2.0.1?file_name=${BINARY}`),
+    product('pkg:github/wasmcloud/wasmcloud@v2.0.1?file_name=wash-x86_64-pc-windows-msvc.zip'),
+    product('pkg:oci/wash@2.0.1?repository_url=ghcr.io%2Fwasmcloud%2Fwash'),
+    product('pkg:oci/wash@sha256%3Aindex?repository_url=ghcr.io%2Fwasmcloud%2Fwash'),
+    product('pkg:oci/wash@sha256%3Aamd64?repository_url=ghcr.io%2Fwasmcloud%2Fwash'),
+    product('pkg:oci/wash@sha256%3Aarm64?repository_url=ghcr.io%2Fwasmcloud%2Fwash'),
+    product('pkg:oci/wash@2.0.1-all-features?repository_url=ghcr.io%2Fwasmcloud%2Fwash'),
+    product('pkg:oci/wash@sha256%3Aall-features?repository_url=ghcr.io%2Fwasmcloud%2Fwash'),
+  ]);
+});
+
+test('a digest product already in the statement is kept as written', () => {
+  const doc = document('2.0.1');
+  const written = { '@id': ociPurl(WASH, 'sha256:amd64'), subcomponents: [{ '@id': 'pkg:cargo/zstd@0.13.2' }] };
+  doc.statements[0].products.push(written);
+  const products = publishedVex(doc, '2.0.1', ARTIFACTS, images('2.0.1')).statements[0].products;
+  assert.deepEqual(products.filter((product) => product['@id'] === written['@id']), [written]);
+});
+
+test('a digest product copies its tag product, and earlier releases gain none', () => {
+  const doc = document('2.0.1');
+  const earlier = { '@id': ociPurl(WASH, '2.0.0'), subcomponents: [{ '@id': DEPENDENCY }] };
+  doc.statements[0].products = [earlier, ...releaseProducts('2.0.1', ARTIFACTS).map((id) => ({ '@id': id }))];
+  const [first, second, ...rest] = publishedVex(doc, '2.0.1', ARTIFACTS, images('2.0.1')).statements[0].products;
+  assert.deepEqual(first, earlier);
+  assert.equal(second['@id'], releaseProducts('2.0.1', ARTIFACTS)[0]);
+  assert.deepEqual(rest.find((product) => product['@id'] === ociPurl(WASH, 'sha256:index')), { '@id': ociPurl(WASH, 'sha256:index') });
+});
+
+test('publishing refuses a release image the release does not promote', () => {
+  const missing = /release product pkg:oci\/wash@2\.0\.1-all-features\?repository_url=ghcr\.io%2Fwasmcloud%2Fwash is not an image this release promotes/;
+  const promoted = images('2.0.1').filter(({ tag }) => tag !== '2.0.1-all-features');
+  assert.throws(() => publishedVex(document('2.0.1'), '2.0.1', ARTIFACTS, promoted), missing);
+  assert.throws(() => publishedVex(document('2.0.1'), '2.0.1', ARTIFACTS, images('2.0.0')), /pkg:oci\/wash@2\.0\.1\?.* is not an image this release promotes/);
+});
+
 function repo(version, lockVersion, ignored = [ADVISORY]) {
   const root = mkdtempSync(join(tmpdir(), 'release-vex-test-'));
   for (const dir of ['.cargo', '.github/workflows', 'vex']) mkdirSync(join(root, dir), { recursive: true });
@@ -204,6 +257,51 @@ test('CLI retires an advisory after the dependency update removes its ignore', (
     assert.equal(result.status, 0, result.stderr);
     const doc = JSON.parse(readFileSync(join(root, 'vex/wasmcloud.openvex.json'), 'utf8'));
     assert.equal(doc.statements[0].status, 'fixed');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function publish(root, out, env) {
+  return spawnSync(process.execPath, [fileURLToPath(new URL('./release-vex.mjs', import.meta.url)), '--publish', out], {
+    cwd: root,
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
+  });
+}
+
+test('CLI publishes the release copy by digest and leaves the VEX file alone', () => {
+  const root = repo('2.0.0', '0.13.3');
+  try {
+    const source = readFileSync(join(root, 'vex/wasmcloud.openvex.json'), 'utf8');
+    const out = join(root, 'published.json');
+    const plan = JSON.stringify([
+      { key: 'wash', image: WASH, tag: '2.0.0', digest: 'sha256:index', name: 'wash' },
+      { key: 'wash_all_features', image: WASH, tag: '2.0.0-all-features', digest: 'sha256:all-index', name: 'wash-all-features' },
+    ]);
+    const platforms = {
+      wash: { arm64: 'sha256:arm64', amd64: 'sha256:amd64' },
+      'wash-all-features': { amd64: 'sha256:all-amd64', arm64: 'sha256:all-arm64' },
+    };
+
+    let result = publish(root, out, { PLAN: plan, PLATFORMS: JSON.stringify(platforms) });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(join(root, 'vex/wasmcloud.openvex.json'), 'utf8'), source);
+    const published = JSON.parse(readFileSync(out, 'utf8'));
+    checkVex(published, [ADVISORY], '2.0.0', ARTIFACTS);
+    const ids = published.statements[0].products.map((product) => product['@id']);
+    const tag = ids.indexOf(ociPurl(WASH, '2.0.0'));
+    assert.deepEqual(ids.slice(tag + 1, tag + 4), ['sha256:index', 'sha256:amd64', 'sha256:arm64'].map((digest) => ociPurl(WASH, digest)));
+    assert.ok(ids.includes(ociPurl(WASH, 'sha256:all-arm64')));
+
+    delete platforms['wash-all-features'];
+    result = publish(root, out, { PLAN: plan, PLATFORMS: JSON.stringify(platforms) });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /wash-all-features: no platform digests were scanned/);
+
+    result = publish(root, out, { PLAN: plan, PLATFORMS: '' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /PLAN and PLATFORMS are required to publish/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

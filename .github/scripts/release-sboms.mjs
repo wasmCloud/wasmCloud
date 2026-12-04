@@ -4,7 +4,9 @@
 //   generate            Scans every downloaded canary binary and both
 //                       platforms of every release image before anything is
 //                       published. Fails on an unexpected image platform or an
-//                       inventory without application dependencies.
+//                       inventory without application dependencies. Writes
+//                       each image's platform digests to $GITHUB_OUTPUT as
+//                       `platforms`, for the published VEX.
 //   image-subjects      Confirms the promoted image index still references the
 //                       platform manifests scanned by `generate` and writes
 //                       them to $GITHUB_OUTPUT as the SBOM attestation subjects.
@@ -17,9 +19,9 @@
 // time becomes the release commit time.
 //
 // Inputs (env), for generate: PLAN (the release-tag `images` step output), TAG,
-// MERGE_SHA, GITHUB_REPOSITORY, RUNNER_TEMP. image-subjects takes IMAGE, NAME,
-// DIGEST, RUNNER_TEMP and GITHUB_OUTPUT. Needs `syft`, and `docker buildx` for
-// images.
+// MERGE_SHA, GITHUB_REPOSITORY, RUNNER_TEMP and GITHUB_OUTPUT. image-subjects
+// takes IMAGE, NAME, DIGEST, RUNNER_TEMP and GITHUB_OUTPUT. Needs `syft`, and
+// `docker buildx` for images.
 
 import { execFileSync } from 'node:child_process';
 import {
@@ -142,6 +144,7 @@ function generate() {
   }
 
   writeFileSync(recordPath(), JSON.stringify({ images }));
+  appendFileSync(requireEnv('GITHUB_OUTPUT'), `platforms=${JSON.stringify(images)}\n`);
 }
 
 function imageSubjects() {

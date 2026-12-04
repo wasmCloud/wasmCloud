@@ -304,10 +304,12 @@ otherwise. When a dependency update fixes an advisory and its `.cargo/audit.toml
 removed, the train records the statement as `fixed` for the new release. It cannot tell whether
 the code paths or build features behind a `not_affected` conclusion changed, so approving the
 release PR confirms each statement listed in its body still holds. Between releases,
-`check-vex.mjs` warns on any PR that moves an assessed dependency; reassess it then. `release-tag.yml` checks and stages
-[`vex/wasmcloud.openvex.json`](vex/wasmcloud.openvex.json) before image promotion, attests it with
-`actions/attest`, and attaches it and `wasmcloud.openvex.sigstore.json` to every GitHub Release
-alongside the SBOMs. Release tags and assets retain past assessments.
+`check-vex.mjs` warns on any PR that moves an assessed dependency; reassess it then. `release-tag.yml` checks
+[`vex/wasmcloud.openvex.json`](vex/wasmcloud.openvex.json) before image promotion,
+and stages a copy that also names each wash image by the index and platform digests it scanned,
+since scanners match an image by digest.
+It attests that copy with `actions/attest`, and attaches it and `wasmcloud.openvex.sigstore.json`
+to every GitHub Release alongside the SBOMs. Release tags and assets retain past assessments.
 
 Before promoting anything, `release-tag.yml` scans the downloaded canary binaries and the
 `linux/amd64` and `linux/arm64` manifests of each image it is about to release, using
