@@ -320,6 +320,10 @@ pub(super) fn extract(
 }
 
 impl Transfer {
+    pub(super) fn bind_destination(&mut self, ty: Type) {
+        self.payload = ty;
+    }
+
     pub(super) fn materialize(
         mut self,
         accessor: &Accessor<SharedCtx>,
@@ -370,7 +374,7 @@ impl Transfer {
                         }
                         let Some(item) = item else { break };
                         let mut item = item?;
-                        relocate::prepare(accessor, std::slice::from_mut(&mut item)).await?;
+                        relocate::prepare_typed(accessor, &mut item, &codec.payload).await?;
                         let val =
                             accessor.with(|mut a| relocate::inject(a.as_context_mut(), item))?;
                         let written = call(

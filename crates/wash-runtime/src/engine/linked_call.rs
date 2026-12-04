@@ -614,26 +614,29 @@ impl LinkedExportInvocation {
         let mut invocation = self.clone();
         if let LinkedTarget::Companion(target) = &self.target
             && target
-                .result_tys
+                .param_tys
                 .iter()
+                .chain(target.result_tys.iter())
                 .any(super::value::resource_in_payload)
         {
             invocation.target =
                 LinkedTarget::Companion(Arc::new(super::companion::CompanionTarget {
                     call: target.call.clone(),
                     callback_group: target.callback_group.clone(),
-                    param_tys: target.param_tys.clone(),
+                    param_tys: signature.params().map(|(_, ty)| ty).collect(),
                     result_tys: signature.results().collect(),
                 }));
         }
         #[cfg(feature = "host-component-plugins")]
         if let LinkedTarget::Service(target) = &self.target
             && target
-                .result_tys
+                .param_tys
                 .iter()
+                .chain(target.result_tys.iter())
                 .any(super::value::resource_in_payload)
         {
             invocation.target = LinkedTarget::Service(Arc::new(ServiceExportCall {
+                param_tys: signature.params().map(|(_, ty)| ty).collect(),
                 result_tys: signature.results().collect(),
                 ..(**target).clone()
             }));

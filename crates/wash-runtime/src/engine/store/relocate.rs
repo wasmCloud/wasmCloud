@@ -405,6 +405,77 @@ pub(crate) async fn prepare(
     Ok(())
 }
 
+/// Retain the declared source type for reading, and prepare the writer with
+/// the actual receiving instance's type. Distinct guest resources can have
+/// identical layouts and must never be selected by layout alone.
+pub(crate) async fn prepare_typed(
+    accessor: &wasmtime::component::Accessor<SharedCtx>,
+    value: &mut Relocated,
+    ty: &Type,
+) -> wasmtime::Result<()> {
+    if crate::engine::value::resource_in_payload(ty) {
+        bind_destination(value, ty);
+    }
+    prepare_one(accessor, value).await
+}
+
+fn bind_destination(value: &mut Relocated, ty: &Type) {
+    match (value, ty) {
+        (Relocated::Payload(p), Type::Stream(s)) => {
+            if let Some(ty) = s.ty() {
+                p.bind_destination(ty);
+            }
+        }
+        (Relocated::Payload(p), Type::Future(f)) => {
+            if let Some(ty) = f.ty() {
+                p.bind_destination(ty);
+            }
+        }
+        (Relocated::List(items), Type::List(t)) => {
+            let elem = t.ty();
+            items.iter_mut().for_each(|v| bind_destination(v, &elem));
+        }
+        (Relocated::FixedLengthList(items), Type::FixedLengthList(t)) => {
+            let elem = t.ty();
+            items.iter_mut().for_each(|v| bind_destination(v, &elem));
+        }
+        (Relocated::Tuple(items), Type::Tuple(t)) => {
+            for (v, ty) in items.iter_mut().zip(t.types()) {
+                bind_destination(v, &ty);
+            }
+        }
+        (Relocated::Record(fields), Type::Record(t)) => {
+            for ((_, v), field) in fields.iter_mut().zip(t.fields()) {
+                bind_destination(v, &field.ty);
+            }
+        }
+        (Relocated::Option(v), Type::Option(t)) => bind_destination(v, &t.ty()),
+        (Relocated::Variant(name, v), Type::Variant(t)) => {
+            if let Some(ty) = t.cases().find(|c| c.name == name).and_then(|c| c.ty) {
+                bind_destination(v, &ty);
+            }
+        }
+        (Relocated::Result(Ok(v)), Type::Result(t)) => {
+            if let Some(ty) = t.ok() {
+                bind_destination(v, &ty);
+            }
+        }
+        (Relocated::Result(Err(v)), Type::Result(t)) => {
+            if let Some(ty) = t.err() {
+                bind_destination(v, &ty);
+            }
+        }
+        (Relocated::Map(items), Type::Map(t)) => {
+            let (kt, vt) = (t.key(), t.value());
+            for (k, v) in items {
+                bind_destination(k, &kt);
+                bind_destination(v, &vt);
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn prepare_one(
     accessor: &wasmtime::component::Accessor<SharedCtx>,
     value: &mut Relocated,
