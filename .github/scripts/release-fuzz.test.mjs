@@ -81,7 +81,7 @@ test('mints the private token with octo-sts and fits every request in the step t
   assert.match(step, new RegExp(`scope: ${repository}\\n`));
   assert.match(step, /identity: release-fuzz\n/);
   assert.match(step, /continue-on-error: true/);
-  const dispatchStep = train.match(/      - name: Request private parser fuzzing\n([\s\S]*?)(?=\n      - name:)/)[1];
+  const dispatchStep = train.match(/      - name: Request private parser fuzzing\n([\s\S]*?)(?=\n      - name:|\n  [\w-]+:\n|\s*$)/)[1];
   assert.match(dispatchStep, /FUZZ_TOKEN: \$\{\{ steps\.fuzz-token\.outputs\.token \}\}/);
   const minutes = Number(dispatchStep.match(/timeout-minutes: (\d+)/)[1]);
   assert.ok(3 * requestTimeoutMs < minutes * 60_000);
@@ -113,7 +113,7 @@ for (const resolution of ['valid', 'missing', 'error']) {
 }
 
 test('dispatch failures and private campaign results cannot block promotion', () => {
-  const step = train.match(/      - name: Request private parser fuzzing\n([\s\S]*?)(?=\n      - name:)/)[1];
+  const step = train.match(/      - name: Request private parser fuzzing\n([\s\S]*?)(?=\n      - name:|\n  [\w-]+:\n|\s*$)/)[1];
   assert.match(step, /continue-on-error: true/);
   assert.match(step, /timeout-minutes: 2/);
   assert.match(step, /RELEASE_SHA: \$\{\{ steps\.merge\.outputs\.sha \}\}/);
