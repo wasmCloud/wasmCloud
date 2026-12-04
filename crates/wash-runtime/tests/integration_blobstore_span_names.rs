@@ -112,7 +112,7 @@ async fn wasi_blobstore_handlers_emit_namespaced_spans() -> Result<()> {
                         config.insert("host", "foo");
                         config
                     },
-                    name: None,
+                    ..Default::default()
                 },
                 WitInterface {
                     namespace: "wasi".to_string(),
@@ -127,8 +127,7 @@ async fn wasi_blobstore_handlers_emit_namespaced_spans() -> Result<()> {
                     version: Some(
                         semver::Version::parse("0.2.0-draft").expect("valid semver version"),
                     ),
-                    config: Default::default(),
-                    name: None,
+                    ..Default::default()
                 },
             ],
             volumes: vec![],

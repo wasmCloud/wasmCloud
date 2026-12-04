@@ -218,7 +218,7 @@ fn workload() -> WorkloadStartRequest {
                     config.insert("host".to_string(), "test".to_string());
                     config
                 },
-                name: None,
+                ..Default::default()
             }],
             volumes: vec![],
         },

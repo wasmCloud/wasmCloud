@@ -34,12 +34,12 @@ fn msg_iface(name: &str, url: &str) -> WitInterface {
         interfaces: ["consumer".to_string(), "types".to_string()]
             .into_iter()
             .collect(),
-        version: None,
         config: wash_runtime::wit::Config::from_iter([
             ("backend".to_string(), "nats".to_string()),
             ("url".to_string(), url.to_string()),
         ]),
         name: Some(name.to_string()),
+        ..Default::default()
     }
 }
 

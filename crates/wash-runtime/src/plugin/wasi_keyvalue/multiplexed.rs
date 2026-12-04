@@ -496,9 +496,9 @@ mod tests {
             namespace: "wasi".to_string(),
             package: "keyvalue".to_string(),
             interfaces: ["store".to_string()].into_iter().collect(),
-            version: None,
             config,
             name: name.map(String::from),
+            ..Default::default()
         }
     }
 
@@ -550,12 +550,12 @@ mod tests {
             namespace: "wasi".to_string(),
             package: "keyvalue".to_string(),
             interfaces: ["store".to_string()].into_iter().collect(),
-            version: None,
             config: crate::wit::Config::from_iter([
                 ("backend".to_string(), "filesystem".to_string()),
                 ("root".to_string(), dir.to_string_lossy().to_string()),
             ]),
             name: Some("team-fs".to_string()),
+            ..Default::default()
         };
 
         let plugin = MultiplexedKeyValue::new().with_provider(Arc::new(FilesystemProvider));

@@ -518,12 +518,12 @@ mod tests {
             namespace: "wasmcloud".to_string(),
             package: "keyvalue".to_string(),
             interfaces: ["store".to_string()].into_iter().collect(),
-            version: None,
             config: crate::wit::Config::from_iter([(
                 "backend".to_string(),
                 "in-memory".to_string(),
             )]),
             name: Some(name.to_string()),
+            ..Default::default()
         }
     }
 

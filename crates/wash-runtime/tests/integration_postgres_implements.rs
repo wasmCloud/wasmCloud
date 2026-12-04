@@ -60,12 +60,10 @@ const PG_VERSION: &str = "0.1.1-draft";
 /// `url` carries that role's credentials and database.
 fn named_pg(name: &str, url: &str) -> WitInterface {
     WitInterface {
-        namespace: "wasmcloud".to_string(),
-        package: "postgres".to_string(),
-        interfaces: ["query".to_string()].into_iter().collect(),
         version: Some(semver::Version::parse(PG_VERSION).unwrap()),
         config: wash_runtime::wit::Config::from_iter([("url".to_string(), url.to_string())]),
         name: Some(name.to_string()),
+        ..WitInterface::from("wasmcloud:postgres/query")
     }
 }
 

@@ -215,7 +215,7 @@ fn nats_interface(config: &[(&str, &str)]) -> WitInterface {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
-        name: None,
+        ..Default::default()
     }
 }
 
@@ -241,7 +241,7 @@ fn nats_async_interface(config: &[(&str, &str)]) -> WitInterface {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
-        name: None,
+        ..Default::default()
     }
 }
 
@@ -1138,15 +1138,13 @@ async fn start_bare_nats() -> Result<(String, async_nats::Client, ContainerAsync
 /// A binding of the async package under an `(implements ..)` name.
 fn named_nats_interface(name: &str, interfaces: &[&str], config: &[(&str, &str)]) -> WitInterface {
     WitInterface {
-        namespace: "wasmcloud".to_string(),
-        package: "nats".to_string(),
         interfaces: interfaces.iter().map(|i| (*i).to_string()).collect(),
-        version: Some(semver::Version::new(0, 1, 4)),
         config: config
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
         name: Some(name.to_string()),
+        ..WitInterface::from("wasmcloud:nats@0.1.4")
     }
 }
 

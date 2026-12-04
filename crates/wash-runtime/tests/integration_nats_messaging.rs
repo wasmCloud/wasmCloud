@@ -177,7 +177,7 @@ fn messaging_handler_workload(
                     "subscriptions".to_string(),
                     SUBSCRIPTION_SUBJECT.to_string(),
                 )]),
-                name: None,
+                ..Default::default()
             }],
             volumes: vec![],
         },

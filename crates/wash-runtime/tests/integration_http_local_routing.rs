@@ -150,7 +150,7 @@ fn http_workload(
                 interfaces: ["incoming-handler".to_string()].into_iter().collect(),
                 version: Some(semver::Version::parse("0.2.2").unwrap()),
                 config,
-                name: None,
+                ..Default::default()
             }],
             volumes: vec![],
         },
