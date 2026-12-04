@@ -526,6 +526,21 @@ pub trait Router: Send + Sync + 'static {
         Ok(Arc::from([]))
     }
 
+    /// [`Self::egress_secrets`] for the whole caller, including the owner its
+    /// control plane verified at start. Override this one to grant by owner;
+    /// the host asks only this, and it defaults to asking by workload ID.
+    /// The same rules apply: never return a component's grants when
+    /// [`EgressCaller::component_id`] is `None`.
+    fn egress_secrets_for(&self, caller: EgressCaller<'_>) -> anyhow::Result<Arc<[EgressSecret]>> {
+        self.egress_secrets(caller.workload_id(), caller.component_id())
+    }
+
+    /// [`Self::egress_signers`] for the whole caller, as
+    /// [`Self::egress_secrets_for`] is for secrets.
+    fn egress_signers_for(&self, caller: EgressCaller<'_>) -> anyhow::Result<Arc<[SigV4Secret]>> {
+        self.egress_signers(caller.workload_id(), caller.component_id())
+    }
+
     /// Called once for each placeholder substituted into a request, and once
     /// for a request refused over a placeholder, before anything egresses.
     /// Default: no-op.
@@ -3713,15 +3728,9 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
                 Some(Substituted::default())
             } else {
                 let decided = if self.outgoing_handler.accepts_secrets() {
-                    let component_id = caller.component_id();
                     self.router
-                        .egress_secrets(workload_id, component_id)
-                        .and_then(|secrets| {
-                            Ok((
-                                secrets,
-                                self.router.egress_signers(workload_id, component_id)?,
-                            ))
-                        })
+                        .egress_secrets_for(caller)
+                        .and_then(|secrets| Ok((secrets, self.router.egress_signers_for(caller)?)))
                         .map_err(|_| CredentialError::Undecided)
                 } else {
                     Err(CredentialError::Unsupported)
@@ -6188,6 +6197,7 @@ mod tests {
         secrets: HashMap<String, Arc<[EgressSecret]>>,
         decision_fails: bool,
         seen_component: Mutex<Option<Option<String>>>,
+        seen_owner: Mutex<Option<crate::types::WorkloadOwner>>,
         local_lookups: std::sync::atomic::AtomicUsize,
         audited: Mutex<Vec<Audited>>,
     }
@@ -6240,6 +6250,14 @@ mod tests {
                 "private credential provider diagnostic"
             );
             Ok(self.secrets.get(workload_id).cloned().unwrap_or_default())
+        }
+
+        fn egress_secrets_for(
+            &self,
+            caller: EgressCaller<'_>,
+        ) -> anyhow::Result<Arc<[EgressSecret]>> {
+            *self.seen_owner.lock().unwrap() = caller.owner().cloned();
+            self.egress_secrets(caller.workload_id(), caller.component_id())
         }
 
         fn on_secret_use(&self, event: &SecretUse<'_>) {
@@ -6746,6 +6764,17 @@ mod tests {
         assert_eq!(
             *server.router.seen_component.lock().unwrap(),
             Some(Some("billing".to_string()))
+        );
+        assert_eq!(
+            server
+                .router
+                .seen_owner
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(ToString::to_string),
+            Some("WorkloadDeployment/billing-agent".to_string()),
+            "the router is asked with the verified owner"
         );
         assert_eq!(
             *server.router.audited.lock().unwrap(),
