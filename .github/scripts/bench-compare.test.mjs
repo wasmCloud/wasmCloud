@@ -36,6 +36,7 @@ function comparison(t) {
     BENCH_TEST_RENDERER: join(bin, 'renderer'),
   };
   delete env.RUSTUP_TOOLCHAIN;
+  delete env.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER;
   const git = (...args) => {
     const result = spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
@@ -102,7 +103,9 @@ if (name === 'cargo' && args[0] === 'build' && args.includes('wash')) {
   }
 } else if (name === 'cargo' && args[0] === 'bench') {
   const binaries = guests.map((guest) => readFileSync('crates/wash-runtime/tests/wasm/' + guest + '.wasm', 'utf8'));
-  record({ kind: 'bench', ref: ref(), compiler: process.env.RUSTUP_TOOLCHAIN || readFileSync('compiler', 'utf8'), binaries });
+  record({ kind: 'bench', ref: ref(), compiler: process.env.RUSTUP_TOOLCHAIN || readFileSync('compiler', 'utf8'), binaries,
+    runner: process.env.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER,
+  });
   if (process.env.BENCH_TEST_REBUILD_GUESTS) writeFileSync('crates/wash-runtime/tests/wasm/' + guests[0] + '.wasm', 'rebuilt');
   mkdirSync(join(process.env.CARGO_TARGET_DIR, 'criterion'), { recursive: true });
 } else if (name === 'renderer') {
@@ -110,25 +113,33 @@ if (name === 'cargo' && args[0] === 'build' && args.includes('wash')) {
 } else if (name === 'sha256sum') {
   for (const file of args) console.log(createHash('sha256').update(readFileSync(file)).digest('hex') + '  ' + file);
 } else if (name === 'rustc') {
-  console.log('rustc ' + (process.env.RUSTUP_TOOLCHAIN || readFileSync('compiler', 'utf8')));
+  console.log(args.includes('host-tuple') ? 'x86_64-unknown-linux-gnu' : 'rustc ' + (process.env.RUSTUP_TOOLCHAIN || readFileSync('compiler', 'utf8')));
 } else if (name === 'rustup') {
   record({ kind: 'rustup', args });
 } else if (name === 'wash') {
   console.log('wash test');
 } else if (name === 'nproc') {
   console.log('5');
-} else if (name === 'awk' || name === 'linker') {
-  console.log('test tool');
+} else if (name === 'awk' || name === 'linker' || name === 'gungraun-runner') {
+  console.log(args.includes('Cargo.lock') || args[0]?.includes('$NF') || name === 'gungraun-runner' ? '0.20.0' : 'test tool');
+} else if (name === 'taskset') {
+  record({ kind: 'affinity', args });
+  execFileSync(args[2], args.slice(3), { stdio: 'inherit' });
 } else {
   throw new Error('unexpected tool: ' + name + ' ' + args.join(' '));
 }
 `, { mode: 0o755 });
-  for (const name of ['cargo', 'renderer', 'rustc', 'rustup', 'nproc', 'awk', 'linker', 'sha256sum']) {
+  for (const name of ['cargo', 'renderer', 'rustc', 'rustup', 'nproc', 'awk', 'linker', 'sha256sum', 'taskset', 'gungraun-runner']) {
     symlinkSync(join(bin, 'mock'), join(bin, name));
   }
   return {
     a, b, head, git, data,
     repo,
+    runBench(bench, extra = {}) {
+      return spawnSync('bash', ['scripts/bench/run-bench.sh', bench], {
+        cwd: repo, env: { ...env, ...extra }, encoding: 'utf8',
+      });
+    },
     run(extra = {}, bench = 'http_invoke', refA = 'a', refB = 'b') {
       return spawnSync('bash', ['scripts/bench/compare-bench.sh', bench, refA, refB], {
         cwd: repo, env: { ...env, ...extra }, encoding: 'utf8',
@@ -157,6 +168,23 @@ test('holds compiler and guest bytes constant across refs with older runners', (
   const ordinary = c.run();
   assert.equal(ordinary.status, 0, ordinary.stderr);
   assert.doesNotMatch(readFileSync(join(c.data, 'delta.md'), 'utf8'), /Common Rust toolchain|Guest fixture source/);
+});
+
+test('pins only instruction benchmark execution through Cargo, leaving builds unpinned', (t) => {
+  const c = comparison(t);
+  const result = c.runBench('gungraun', { WASMCLOUD_BENCH_ISOLATED_CPU: '3' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const records = c.records();
+  assert.equal(records.filter((record) => record.kind === 'fixtures').length, 1);
+  assert.equal(records.some((record) => record.kind === 'affinity'), false);
+  assert.equal(records.find((record) => record.kind === 'bench').runner, 'taskset -c 3');
+});
+
+test('leaves wall-clock benchmarks without a CPU runner', (t) => {
+  const c = comparison(t);
+  const result = c.runBench('http_invoke');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(c.records().find((record) => record.kind === 'bench').runner, undefined);
 });
 
 test('keeps per-ref compilers and guests when no controls are selected', (t) => {
