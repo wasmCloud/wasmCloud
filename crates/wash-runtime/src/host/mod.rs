@@ -63,7 +63,9 @@ pub(crate) mod accept;
 pub mod allowed_loopback;
 mod cleanup;
 pub mod declared_port;
+mod delegation;
 pub mod egress_policy;
+pub use delegation::CallerNetwork;
 pub mod ports;
 pub mod probes;
 pub mod quota;
@@ -1205,6 +1207,14 @@ impl Host {
         cleanup: &crate::engine::workload::WorkloadResources,
     ) -> anyhow::Result<ResolvedWorkload> {
         self.check_start_memory().map_err(anyhow::Error::msg)?;
+        // Egress pools and caller policies are keyed by id, and host component
+        // plugins use ids beginning with a control character; a workload id
+        // containing one could collide with them.
+        anyhow::ensure!(
+            !request.workload_id.chars().any(char::is_control),
+            "workload id {:?} contains a control character",
+            request.workload_id
+        );
         let service_present = request.workload.service.is_some();
         let workload_id = request.workload_id.clone();
         let named = request
@@ -2415,6 +2425,11 @@ impl HostBuilder {
                 plugin
                     .configure_egress_policy(policy)
                     .with_context(|| format!("invalid egress policy for host plugin '{id}'"))?;
+            }
+            if let Some(policy) = declared.tls_policy() {
+                plugin
+                    .configure_tls_policy(policy)
+                    .with_context(|| format!("invalid TLS trust for host plugin '{id}'"))?;
             }
             // The schema check next: an operator typo is named as a typo,
             // rather than as whatever the plugin's parser makes of a config

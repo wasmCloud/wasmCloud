@@ -216,6 +216,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "delegated-plugin-caller-p3"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen 0.60.0",
+]
+
+[[package]]
 name = "dispatch-target"
 version = "0.0.0"
 dependencies = [
@@ -1151,6 +1158,21 @@ dependencies = [
 name = "tls-echo-plugin-p3"
 version = "0.0.0"
 dependencies = [
+ "wit-bindgen 0.60.0",
+]
+
+[[package]]
+name = "tls-plugin-caller-p3"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen 0.60.0",
+]
+
+[[package]]
+name = "tls-plugin-p3"
+version = "0.0.0"
+dependencies = [
+ "futures",
  "wit-bindgen 0.60.0",
 ]
 

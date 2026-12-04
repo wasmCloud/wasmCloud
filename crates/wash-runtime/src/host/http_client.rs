@@ -810,6 +810,65 @@ impl PooledClient {
         )
     }
 
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) fn delegated(
+        tls: DestinationTls,
+        gate: EgressAddressGate,
+        quota: crate::host::quota::GuestConnectionQuota,
+        ended: tokio_util::sync::CancellationToken,
+        workload: Arc<str>,
+    ) -> Self {
+        use futures::FutureExt as _;
+        struct ScopedTls {
+            config: Arc<rustls::ClientConfig>,
+            closes: futures::future::Shared<Closes>,
+        }
+        impl ClientTlsConfigResolver for ScopedTls {
+            fn host_config(&self) -> Arc<rustls::ClientConfig> {
+                Arc::clone(&self.config)
+            }
+            fn config_for(&self, _: &str) -> Arc<rustls::ClientConfig> {
+                Arc::clone(&self.config)
+            }
+            fn destination_tls(&self, _: &str, _: &str, _: u16) -> Option<DestinationTls> {
+                Some(DestinationTls {
+                    config: Arc::clone(&self.config),
+                    closes: Some(Box::pin(self.closes.clone())),
+                })
+            }
+        }
+        let closes: Closes = Box::pin(async move {
+            let credential = async move {
+                match tls.closes {
+                    Some(closes) => closes.await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! { () = credential => {}, () = ended.cancelled() => {} }
+        });
+        let resolver = Arc::new(ScopedTls {
+            config: Arc::clone(&tls.config),
+            closes: closes.shared(),
+        });
+        let gate = Arc::new(OnceLock::from(gate));
+        Self::bounded(
+            tls.config,
+            ClientBounds {
+                workload: Some(workload),
+                quota,
+                permit_wait: crate::host::quota::DEFAULT_HTTP_WAIT,
+                idle_per_authority: 0,
+                policy: ConnectPolicy {
+                    gate,
+                    destination_tls: Some(resolver),
+                },
+            },
+        )
+    }
+
     /// Charge both the workload's HTTP quota and the host-wide quota for
     /// each new connection's lifetime.
     fn bounded(tls: Arc<rustls::ClientConfig>, bounds: ClientBounds) -> Self {
@@ -1076,6 +1135,58 @@ impl DestinationTls {
     }
 }
 
+/// One outbound request, as a TLS selection sees it.
+///
+/// Non-exhaustive so the host can describe more of the request, such as the
+/// workload a plugin is acting for, without breaking existing policies.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug)]
+pub struct TlsRequest<'a> {
+    /// The host-assigned id of the caller whose pools and quota the request
+    /// uses: a workload, or a plugin's egress caller.
+    pub caller: &'a str,
+    /// The destination.
+    pub uri: &'a http::Uri,
+}
+
+impl<'a> TlsRequest<'a> {
+    pub fn new(caller: &'a str, uri: &'a http::Uri) -> Self {
+        Self { caller, uri }
+    }
+}
+
+/// What a caller's TLS policy selects for one outbound destination.
+#[derive(Clone)]
+pub enum TlsSelection {
+    /// Nothing specific: the caller's usual configuration.
+    Default,
+    /// The caller's usual server verification, presenting no client
+    /// certificate even when its usual configuration holds one. For a caller
+    /// whose policy grants it no identity toward this destination.
+    WithoutIdentity,
+    /// Connect with `config`. Connections are pooled apart per caller and
+    /// `key`, so two selections never share a connection or a session — and a
+    /// replaced policy, carrying new keys, never reuses one its predecessor
+    /// authenticated.
+    Selected {
+        key: Arc<str>,
+        config: Arc<rustls::ClientConfig>,
+    },
+    /// Refuse the request, for the reason given.
+    Refused(Arc<str>),
+}
+
+/// A caller's per-destination TLS: which trust verifies each destination and
+/// which identity is presented to it — one decision with the grant that
+/// allows the destination at all.
+pub trait CallerTlsPolicy: Send + Sync + 'static {
+    /// The TLS for `request`. Must not block.
+    ///
+    /// A selection that depends on more than the destination, such as the
+    /// caller, must say so in its key, since the key is what keeps pools apart.
+    fn select(&self, request: &TlsRequest<'_>) -> TlsSelection;
+}
+
 /// One configuration for every workload, which is what a host without
 /// per-workload identity wants.
 impl ClientTlsConfigResolver for Arc<rustls::ClientConfig> {
@@ -1095,6 +1206,35 @@ impl ClientTlsConfigResolver for Arc<rustls::ClientConfig> {
         None
     }
 }
+
+/// `config` with its client certificate resolver replaced by one that never
+/// presents a certificate.
+fn without_identity(config: &rustls::ClientConfig) -> Arc<rustls::ClientConfig> {
+    #[derive(Debug)]
+    struct NoIdentity;
+    impl rustls::client::ResolvesClientCert for NoIdentity {
+        fn resolve(
+            &self,
+            _root_hint_subjects: &[&[u8]],
+            _sigschemes: &[rustls::SignatureScheme],
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            None
+        }
+
+        fn has_certs(&self) -> bool {
+            false
+        }
+    }
+    let mut config = config.clone();
+    config.client_auth_cert_resolver = Arc::new(NoIdentity);
+    Arc::new(config)
+}
+
+/// Between a workload id and a selection key in the client cache. A control
+/// character: the host refuses a workload id containing one, and selection
+/// keys never do, so a selected pool can never be mistaken for another
+/// workload's.
+const SELECTION_SEPARATOR: char = '\u{1f}';
 
 /// Per-workload pooled clients sharing one host-wide ceiling.
 ///
@@ -1127,6 +1267,9 @@ pub struct WorkloadClients {
     /// before any request builds a client, and is dropped when it unbinds.
     call_concurrency: Arc<std::sync::RwLock<BTreeMap<String, usize>>>,
     clients: moka::sync::Cache<String, Arc<WorkloadClient>>,
+    /// Caller ids with plugin-selected pools.
+    selected: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    selected_clients: moka::sync::Cache<String, PooledClient>,
     /// The address check every client's new connections pass; see
     /// [`Self::install_egress_gate`].
     egress: Arc<OnceLock<EgressAddressGate>>,
@@ -1291,8 +1434,14 @@ impl WorkloadClients {
             quotas,
             call_concurrency: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             release_pending: Arc::default(),
+            selected: Arc::default(),
+            selected_clients: moka::sync::Cache::builder()
+                .time_to_idle(WORKLOAD_CLIENT_IDLE)
+                .support_invalidation_closures()
+                .build(),
             clients: moka::sync::Cache::builder()
                 .time_to_idle(WORKLOAD_CLIENT_IDLE)
+                .support_invalidation_closures()
                 .build(),
             egress: Arc::default(),
             identity: Arc::default(),
@@ -1424,6 +1573,95 @@ impl WorkloadClients {
         })
     }
 
+    /// The pooled client for `workload_id`'s request to `uri`: [`Self::client`],
+    /// unless the caller's `policy` selects other TLS
+    /// for that destination. A selection gets a pool of its own, drawing on the
+    /// same quota as the workload's other connections.
+    ///
+    /// # Errors
+    ///
+    /// The selection refused the request; the reason is returned.
+    pub fn client_for(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+        policy: Option<&dyn CallerTlsPolicy>,
+    ) -> Result<PooledClient, Arc<str>> {
+        self.client_with(workload_id, self.selection(workload_id, uri, policy))
+    }
+
+    /// The caller policy's TLS decision for this request. Without a policy,
+    /// the connector uses the resolver's current destination configuration
+    /// and credential lifetime on each new connection.
+    pub fn selection(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+        policy: Option<&dyn CallerTlsPolicy>,
+    ) -> TlsSelection {
+        let request = TlsRequest::new(workload_id, uri);
+        match policy {
+            Some(policy) => policy.select(&request),
+            None => TlsSelection::Default,
+        }
+    }
+
+    /// The pooled client for a decision [`Self::selection`] already made.
+    ///
+    /// # Errors
+    ///
+    /// The decision refused the request; the reason is returned.
+    pub fn client_with(
+        &self,
+        workload_id: &str,
+        selection: TlsSelection,
+    ) -> Result<PooledClient, Arc<str>> {
+        match selection {
+            TlsSelection::Default => Ok(self.client(workload_id)),
+            // Two separators: no selection key produces that, since keys hold
+            // no control characters.
+            TlsSelection::WithoutIdentity => Ok(self.selected_pool(
+                workload_id,
+                format!("{workload_id}{SELECTION_SEPARATOR}{SELECTION_SEPARATOR}"),
+                || without_identity(&self.tls.config_for(workload_id)),
+            )),
+            TlsSelection::Selected { key, config } => Ok(self.selected_pool(
+                workload_id,
+                format!("{workload_id}{SELECTION_SEPARATOR}{key}"),
+                || config,
+            )),
+            TlsSelection::Refused(reason) => Err(reason),
+        }
+    }
+
+    fn selected_pool(
+        &self,
+        workload_id: &str,
+        cache_key: String,
+        config: impl FnOnce() -> Arc<rustls::ClientConfig>,
+    ) -> PooledClient {
+        self.selected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(workload_id.to_string());
+        let quota = self.quotas.for_guest(workload_id);
+        self.selected_clients.get_with(cache_key, || {
+            PooledClient::bounded(
+                config(),
+                ClientBounds {
+                    workload: Some(Arc::from(workload_id)),
+                    quota,
+                    permit_wait: self.quotas.http_wait(),
+                    idle_per_authority: 0,
+                    policy: ConnectPolicy {
+                        gate: Arc::clone(&self.egress),
+                        destination_tls: None,
+                    },
+                },
+            )
+        })
+    }
+
     /// Drop `workload_id`'s pooled client — call when the workload stops.
     ///
     /// Closes the client's idle connections and releases their
@@ -1436,6 +1674,22 @@ impl WorkloadClients {
     /// Draining connections keep the workload's quota alive until they close.
     pub fn invalidate(&self, workload_id: &str) {
         self.clients.invalidate(workload_id);
+        // A scan of the whole cache, so only for a caller that has selected
+        // pools; most workloads never do.
+        let had_selected = self
+            .selected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(workload_id);
+        if had_selected {
+            let selected = format!("{workload_id}{SELECTION_SEPARATOR}");
+            // Only fails when the cache was built without closure support,
+            // which this one never is.
+            let _ = self
+                .selected_clients
+                .invalidate_entries_if(move |key, _| key.starts_with(&selected));
+        }
+        self.selected_clients.run_pending_tasks();
         self.call_concurrency
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -2389,6 +2643,43 @@ pub(crate) mod tests {
         };
         let config = opts.build().expect("a matching pair builds");
         assert!(config.client_auth_cert_resolver.has_certs());
+    }
+
+    /// A caller whose policy grants it no identity never presents the host's,
+    /// and is pooled apart from the caller's usual client.
+    #[tokio::test]
+    async fn without_identity_withholds_the_hosts_client_certificate() {
+        struct NoGrant;
+        impl CallerTlsPolicy for NoGrant {
+            fn select(&self, _request: &TlsRequest<'_>) -> TlsSelection {
+                TlsSelection::WithoutIdentity
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let host = ClientTlsOptions {
+            client_identity: Some(write_identity(dir.path(), "id")),
+            ..Default::default()
+        }
+        .build()
+        .unwrap();
+        let clients = WorkloadClients::new(host);
+        let uri: http::Uri = "https://api.internal/".parse().unwrap();
+        assert!(
+            clients
+                .client("plugin")
+                .tls_config()
+                .client_auth_cert_resolver
+                .has_certs()
+        );
+        let withheld = clients.client_for("plugin", &uri, Some(&NoGrant)).unwrap();
+        let config = withheld.tls_config();
+        let resolver = &config.client_auth_cert_resolver;
+        assert!(!resolver.has_certs());
+        assert!(
+            resolver
+                .resolve(&[], &[rustls::SignatureScheme::ED25519])
+                .is_none()
+        );
     }
 
     /// A crossed pair fails at build time rather than on every handshake,
@@ -3758,32 +4049,34 @@ pub(crate) mod tests {
 
         let mut ports = Vec::new();
         let (observed, mut observations) = tokio::sync::mpsc::channel(4);
-        for _ in 0..2 {
+        for destination in 0..2 {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             ports.push(port);
             let acceptor = acceptor.clone();
             let observed = observed.clone();
             tokio::spawn(async move {
-                let (tcp, _) = listener.accept().await.unwrap();
-                let mut tls = acceptor.accept(tcp).await.unwrap();
-                let peer = tls
-                    .get_ref()
-                    .1
-                    .peer_certificates()
-                    .and_then(|certs| certs.first())
-                    .cloned();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    request.push(tls.read_u8().await.unwrap());
+                for _ in 0..if destination == 0 { 3 } else { 1 } {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let mut tls = acceptor.accept(tcp).await.unwrap();
+                    let peer = tls
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|certs| certs.first())
+                        .cloned();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(tls.read_u8().await.unwrap());
+                    }
+                    tls.write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+                    tls.shutdown().await.unwrap();
+                    observed.send((port, peer)).await.unwrap();
                 }
-                tls.write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
-                )
-                .await
-                .unwrap();
-                tls.shutdown().await.unwrap();
-                observed.send((port, peer)).await.unwrap();
             });
         }
 
@@ -3821,7 +4114,7 @@ pub(crate) mod tests {
         }
         let clients = WorkloadClients::with_tls_config_resolver(
             Arc::new(OneDestination {
-                plain,
+                plain: Arc::clone(&plain),
                 with_identity,
                 port: ports[0],
             }),
@@ -3843,6 +4136,41 @@ pub(crate) mod tests {
             assert_eq!(seen, *port);
             let expected = (*port == ports[0]).then(|| identity.cert[0].clone());
             assert_eq!(peer, expected, "port {port}");
+        }
+
+        struct Select(TlsSelection);
+        impl CallerTlsPolicy for Select {
+            fn select(&self, _: &TlsRequest<'_>) -> TlsSelection {
+                self.0.clone()
+            }
+        }
+        let uri: http::Uri = format!("https://127.0.0.1:{}/", ports[0]).parse().unwrap();
+        for selection in [
+            TlsSelection::WithoutIdentity,
+            TlsSelection::Selected {
+                key: "plugin-grant".into(),
+                config: plain,
+            },
+        ] {
+            // The workload resolver would present an identity here. An explicit
+            // plugin selection must authenticate with only its own grant.
+            let client = clients
+                .client_for("w1", &uri, Some(&Select(selection)))
+                .unwrap();
+            let (response, _io) = timeout(
+                Duration::from_secs(5),
+                client.send_request(request(&uri.to_string()), test_options()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            response.into_body().collect().await.unwrap();
+            let (seen, peer) = observations.recv().await.unwrap();
+            assert_eq!(seen, ports[0]);
+            assert!(
+                peer.is_none(),
+                "plugin selection inherited the resolver's identity"
+            );
         }
     }
 
@@ -4390,6 +4718,49 @@ pub(crate) mod tests {
         assert!(matches!(result, Err(HttpError::DestinationIpProhibited)));
         assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(meters.denied(crate::sockets::DenyReason::HostLoopbackNotPermitted) >= 1);
+    }
+
+    /// A caller whose policy selects its own TLS, or withholds an identity,
+    /// gets a pool of its own; that pool is behind the host's gate too.
+    #[tokio::test]
+    async fn a_callers_selected_pools_are_gated_too() {
+        struct Select(TlsSelection);
+        impl CallerTlsPolicy for Select {
+            fn select(&self, _request: &TlsRequest<'_>) -> TlsSelection {
+                self.0.clone()
+            }
+        }
+        let (addr, conns) = spawn_counting_server().await;
+        let (gate, _) = egress_gate(
+            crate::sockets::policy::EgressMode::Enforce,
+            Default::default(),
+        );
+        let clients = WorkloadClients::new(default_client_tls_config());
+        assert!(clients.install_egress_gate(gate));
+        let uri: http::Uri = format!("http://localhost:{}/", addr.port())
+            .parse()
+            .unwrap();
+        for selection in [
+            TlsSelection::WithoutIdentity,
+            TlsSelection::Selected {
+                key: "grant".into(),
+                config: default_client_tls_config(),
+            },
+        ] {
+            let client = clients
+                .client_for("plugin", &uri, Some(&Select(selection)))
+                .unwrap();
+            let err = client
+                .send_request(request(&uri.to_string()), test_options())
+                .await
+                .err()
+                .expect("loopback must be refused");
+            assert!(
+                matches!(err, HttpError::DestinationIpProhibited),
+                "expected DestinationIpProhibited, got {err:?}"
+            );
+        }
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

@@ -69,6 +69,8 @@ pub struct WasmcloudNats {
     /// Keeps every connection on its declared `servers`, with or without an
     /// egress policy.
     ignore_discovered_servers: bool,
+    /// TLS trust the `allowedHosts` grant declared, by server.
+    tls_policy: arc_swap::ArcSwapOption<crate::plugin::PluginTlsPolicy>,
     /// The host's guest-memory budget, when it told this plugin. Subscription
     /// byte budgets are per subscription and were never compared against it:
     /// seven subscriptions at the 32MiB default is 224MiB of potential backlog
@@ -121,6 +123,7 @@ impl WasmcloudNats {
             failure_sink: arc_swap::ArcSwapOption::empty(),
             egress_policy: arc_swap::ArcSwapOption::empty(),
             ignore_discovered_servers: false,
+            tls_policy: arc_swap::ArcSwapOption::empty(),
             memory_budget: None,
             host_backlog: Arc::new(subscriber::HostBacklogBudget::unbounded()),
             account_budget_requirements: std::sync::Mutex::default(),
@@ -226,6 +229,60 @@ impl WasmcloudNats {
     fn requires_account_budget(&self, binding: &str, policy: &super::config::PolicySpec) -> bool {
         !policy.bucket_create_allow.is_empty()
             && (policy.creates_any_bucket() || self.operator_requires_account_budget(binding))
+    }
+
+    /// The trust the grant declared for `config`'s servers, which one client
+    /// shares, so they must agree: all of them under the same `tls` block, or
+    /// none. A binding that brings its own `tls-*` keys as well is refused
+    /// rather than merged, since the two would each claim the connection.
+    fn grant_tls(
+        &self,
+        config: &NatsConfig,
+    ) -> anyhow::Result<Option<Arc<crate::plugin::TlsTrust>>> {
+        let Some(policy) = self.tls_policy.load_full() else {
+            return Ok(None);
+        };
+        let mut chosen: Option<(String, Option<Arc<crate::plugin::TlsTrust>>)> = None;
+        for server in &config.servers {
+            let addr = server
+                .parse::<async_nats::ServerAddr>()
+                .with_context(|| format!("NATS server {server:?} is invalid"))?;
+            // `nats://` and `tls://` are one protocol, which negotiates TLS
+            // itself; an entry for any other protocol on this port is not.
+            let schemes = &["nats", "tls"];
+            let trust = policy
+                .for_endpoint(addr.host(), addr.port(), schemes)
+                .with_context(|| format!("NATS server {server:?}"))?;
+            anyhow::ensure!(
+                !policy.requires_tls() || trust.is_some(),
+                "NATS server {server:?} has no TLS grant, but the plugin requires TLS"
+            );
+            match &chosen {
+                None => chosen = Some((server.clone(), trust)),
+                Some((first, first_trust)) => {
+                    let same = match (first_trust, &trust) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a.grant() == b.grant(),
+                        _ => false,
+                    };
+                    anyhow::ensure!(
+                        same,
+                        "NATS servers {first:?} and {server:?} share one connection but \
+                         allowedHosts declares different `tls` for them; declare the same `tls` \
+                         block for every server of a binding"
+                    );
+                }
+            }
+        }
+        let trust = chosen.and_then(|(_, trust)| trust);
+        if trust.is_some() {
+            anyhow::ensure!(
+                config.tls.ca.is_none() && config.tls.cert.is_none() && config.tls.key.is_none(),
+                "wasmcloud:nats binding sets `tls-ca`, `tls-cert` or `tls-key` for servers whose \
+                 allowedHosts entry already declares `tls`; declare the trust in one place"
+            );
+        }
+        Ok(trust)
     }
 
     /// Opens one connection per binding name.
@@ -336,6 +393,7 @@ impl WasmcloudNats {
             // An egress policy always excludes unchecked advertised servers.
             let ignore_discovered_servers =
                 self.ignore_discovered_servers || self.egress_policy.load().is_some();
+            let grant_tls = super::keys::guard_connection(&merged, self.grant_tls(&config))?;
             let acquired = self
                 .connections
                 .acquire(
@@ -344,6 +402,7 @@ impl WasmcloudNats {
                     &config,
                     self.lattice_prefixes.clone(),
                     ignore_discovered_servers,
+                    grant_tls.as_deref(),
                 )
                 .await;
             let handle = super::keys::guard_connection(&merged, acquired)?;
@@ -757,6 +816,16 @@ impl HostPlugin for WasmcloudNats {
              servers are not followed. List every member a connection may fail over to"
         );
         self.egress_policy.store(Some(policy));
+        Ok(())
+    }
+
+    /// A server the grant declares `tls` for is dialled with that trust and
+    /// with TLS required, so the client refuses a server that offers none.
+    fn configure_tls_policy(
+        &self,
+        policy: Arc<crate::plugin::PluginTlsPolicy>,
+    ) -> anyhow::Result<()> {
+        self.tls_policy.store(Some(policy));
         Ok(())
     }
 
@@ -1337,6 +1406,38 @@ mod tests {
     use crate::plugin::{PluginBindingSet, PluginEgressPolicy, WorkloadConfigPolicy};
 
     #[tokio::test]
+    async fn tls_grant_failures_redact_secret_servers() {
+        let server = "nats://nats.internal:4222,nats://other.internal:4222";
+        for secret in [false, true] {
+            let plugin = with_grant_tls("nats.internal:4222");
+            let mut config = Config::new();
+            if secret {
+                config.insert("servers", crate::plugin::SecretValue::new(server));
+            } else {
+                config.insert("servers", server);
+            }
+            let mut opened = false;
+            let err = plugin
+                .open_bindings("test", vec![(UNNAMED_BINDING, config)], &mut opened)
+                .await
+                .unwrap_err();
+            assert!(!opened);
+            for rendered in [format!("{err:#}"), format!("{err:?}")] {
+                assert_eq!(
+                    rendered.contains("nats.internal:4222"),
+                    !secret,
+                    "{rendered}"
+                );
+                if secret {
+                    assert!(rendered.contains("the reason is withheld"), "{rendered}");
+                } else {
+                    assert!(rendered.contains("different `tls`"), "{rendered}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn connection_failures_redact_secret_servers() {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -1389,6 +1490,99 @@ mod tests {
             host_owned_ports,
             ..Default::default()
         }
+    }
+
+    fn with_grant_tls(host: &str) -> WasmcloudNats {
+        crate::init_crypto();
+        let plugin = WasmcloudNats::new();
+        let policy = crate::plugin::PluginTlsPolicy::from_grants(
+            &[crate::plugin::PluginAllowedHost {
+                host: host.parse().unwrap(),
+                tls: Some(crate::plugin::TlsGrant::default()),
+            }],
+            &crate::plugin::TlsCatalog::empty().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        plugin.configure_tls_policy(Arc::new(policy)).unwrap();
+        plugin
+    }
+
+    #[test]
+    fn required_tls_refuses_a_binding_without_declared_trust() {
+        let plugin = WasmcloudNats::new();
+        let policy = crate::plugin::PluginTlsPolicy::from_grants(
+            &[crate::plugin::PluginAllowedHost {
+                host: "a.internal".parse().unwrap(),
+                tls: Some(crate::plugin::TlsGrant {
+                    required: true,
+                    ..Default::default()
+                }),
+            }],
+            &crate::plugin::TlsCatalog::empty().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        plugin.configure_tls_policy(Arc::new(policy)).unwrap();
+        assert!(
+            plugin
+                .grant_tls(&nats_config("nats://b.internal:4222"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_granted_server_gets_the_grant_trust() {
+        let plugin = with_grant_tls("nats.internal:4222");
+        assert!(
+            plugin
+                .grant_tls(&nats_config("tls://nats.internal:4222"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            plugin
+                .grant_tls(&nats_config("nats://other:4222"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// `nats://` and `tls://` are one protocol; a grant for another protocol on
+    /// the same port does not reach NATS.
+    #[test]
+    fn a_grant_applies_to_the_nats_schemes_only() {
+        let plugin = with_grant_tls("tls://nats.internal:4222");
+        for server in ["nats://nats.internal:4222", "tls://nats.internal:4222"] {
+            assert!(
+                plugin.grant_tls(&nats_config(server)).unwrap().is_some(),
+                "{server}"
+            );
+        }
+        let plugin = with_grant_tls("https://broker.internal:8443");
+        assert!(
+            plugin
+                .grant_tls(&nats_config("nats://broker.internal:8443"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn binding_tls_keys_beside_a_grant_are_refused() {
+        let plugin = with_grant_tls("nats.internal");
+        let mut values = Config::new();
+        values.insert("servers", "tls://nats.internal:4222");
+        values.insert("tls-ca", "/tmp/ca.pem");
+        let config = NatsConfig::from_map(&values).unwrap();
+        assert!(plugin.grant_tls(&config).is_err());
+    }
+
+    #[test]
+    fn servers_of_one_binding_must_agree_on_tls() {
+        let plugin = with_grant_tls("a.internal");
+        let config = nats_config("tls://a.internal:4222,nats://b.internal:4222");
+        assert!(plugin.grant_tls(&config).is_err());
     }
 
     #[test]

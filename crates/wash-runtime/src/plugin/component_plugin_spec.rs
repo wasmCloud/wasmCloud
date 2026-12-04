@@ -66,6 +66,13 @@ pub struct ComponentPluginSpec {
     /// Where the plugin sees each volume. Empty (the default) gives the plugin
     /// no filesystem.
     pub volume_mounts: Arc<[crate::types::VolumeMount]>,
+    /// The TLS trust the `tls` blocks on `allowed_hosts` declared, already
+    /// loaded. `None` (the default) declares none; a plugin declaring some must
+    /// import a supported HTTP or TLS client to load. Required TLS disables
+    /// raw sockets and requires HTTPS or the host-owned TLS dialer.
+    pub tls_policy: Option<Arc<crate::plugin::PluginTlsPolicy>>,
+    /// Operator-declared bindings permitted to use caller-delegated egress.
+    pub caller_identity_bindings: Arc<[String]>,
 }
 
 impl ComponentPluginSpec {
@@ -84,6 +91,8 @@ impl ComponentPluginSpec {
             ports: Arc::from([]),
             volumes: Arc::from([]),
             volume_mounts: Arc::from([]),
+            tls_policy: None,
+            caller_identity_bindings: Arc::from([]),
         }
     }
 }
@@ -233,6 +242,8 @@ impl FromStr for ComponentPluginSpec {
             ports: Arc::from([]),
             volumes: Arc::from([]),
             volume_mounts: Arc::from([]),
+            tls_policy: None,
+            caller_identity_bindings: Arc::from([]),
         })
     }
 }
