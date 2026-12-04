@@ -963,6 +963,7 @@ fn build_workload_host_interfaces(
                     version: None,
                     config: workload_config.clone().into(),
                     name: None,
+                    plugin_secrets: Vec::new(),
                 });
             }
         }
@@ -1348,6 +1349,7 @@ mod tests {
             version: None,
             config: Default::default(),
             name: None,
+            plugin_secrets: Vec::new(),
         }
     }
 

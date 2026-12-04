@@ -2328,6 +2328,14 @@ impl From<types::v2::WitInterface> for crate::wit::WitInterface {
             } else {
                 Some(wi.name)
             },
+            plugin_secrets: wi
+                .plugin_secrets
+                .into_iter()
+                .map(|secret| crate::plugin::PluginSecretFrom {
+                    name: secret.name.into(),
+                    keys: secret.keys.into_iter().collect(),
+                })
+                .collect(),
         }
     }
 }
@@ -2440,11 +2448,22 @@ pub const ACCEPTS_WORKLOAD_OWNER_LABEL: &str = "runtime.wasmcloud.dev/accepts-wo
 
 const ACCEPTS_WORKLOAD_IDENTITY_LABEL: &str = "runtime.wasmcloud.dev/accepts-workload-identity";
 
+/// Prefix of the heartbeat label naming each start-request feature this host
+/// acts on. Labels keep the heartbeat readable by operators that refuse an
+/// unknown protobuf field.
+pub const HOST_FEATURE_LABEL_PREFIX: &str = "runtime.wasmcloud.dev/feature.";
+
 impl From<crate::types::HostHeartbeat> for types::v2::HostHeartbeat {
     fn from(hb: crate::types::HostHeartbeat) -> Self {
         let mut labels = hb.labels;
         labels.insert(ACCEPTS_WORKLOAD_OWNER_LABEL.into(), "true".into());
         labels.insert(ACCEPTS_WORKLOAD_IDENTITY_LABEL.into(), "true".into());
+        for feature in hb.features {
+            labels.insert(
+                format!("{HOST_FEATURE_LABEL_PREFIX}{feature}"),
+                "true".into(),
+            );
+        }
         types::v2::HostHeartbeat {
             id: hb.id,
             hostname: hb.hostname,
@@ -2479,6 +2498,14 @@ impl From<crate::wit::WitInterface> for types::v2::WitInterface {
             interfaces: wi.interfaces.into_iter().collect(),
             config: wi.config.redacted().into_iter().collect(),
             name: wi.name.unwrap_or_default(),
+            plugin_secrets: wi
+                .plugin_secrets
+                .into_iter()
+                .map(|secret| types::v2::PluginSecretRef {
+                    name: secret.name.into_string(),
+                    keys: secret.keys.into_iter().collect(),
+                })
+                .collect(),
         }
     }
 }
@@ -2573,6 +2600,12 @@ mod tests {
         let wire = serde_json::to_value(heartbeat)?;
         assert_eq!(wire["labels"][ACCEPTS_WORKLOAD_IDENTITY_LABEL], "true");
         assert!(wire.get("workloadIdentity").is_none());
+        let feature_label = format!(
+            "{HOST_FEATURE_LABEL_PREFIX}{}",
+            crate::types::FEATURE_PLUGIN_SECRET_REFS
+        );
+        assert_eq!(wire["labels"][feature_label.as_str()], "true");
+        assert!(wire.get("features").is_none());
         Ok(())
     }
 
@@ -2683,6 +2716,51 @@ mod tests {
             let timestamp = heartbeat_timestamp(instant);
             assert_eq!((timestamp.seconds, timestamp.nanos), (seconds, nanos));
         }
+    }
+
+    /// A start request's plugin secret references reach the runtime as names
+    /// and renames, and go back onto the wire unchanged.
+    #[test]
+    fn plugin_secret_refs_cross_the_wire() {
+        let wire = types::v2::WitInterface {
+            namespace: "wasi".to_string(),
+            package: "config".to_string(),
+            interfaces: vec!["store".to_string()],
+            plugin_secrets: vec![
+                types::v2::PluginSecretRef {
+                    name: "billing-db".to_string(),
+                    keys: std::collections::HashMap::new(),
+                },
+                types::v2::PluginSecretRef {
+                    name: "billing-api".to_string(),
+                    keys: std::collections::HashMap::from([(
+                        "api-token".to_string(),
+                        "token".to_string(),
+                    )]),
+                },
+            ],
+            ..Default::default()
+        };
+        let runtime = crate::wit::WitInterface::from(wire.clone());
+        assert_eq!(
+            runtime.plugin_secrets,
+            vec![
+                crate::plugin::PluginSecretFrom {
+                    name: "billing-db".into(),
+                    keys: Default::default(),
+                },
+                crate::plugin::PluginSecretFrom {
+                    name: "billing-api".into(),
+                    keys: [("api-token".to_string(), "token".to_string())].into(),
+                },
+            ]
+        );
+        assert_eq!(types::v2::WitInterface::from(runtime), wire);
+    }
+
+    #[test]
+    fn host_heartbeat_advertises_plugin_secret_refs() {
+        assert!(crate::types::HOST_FEATURES.contains(&crate::types::FEATURE_PLUGIN_SECRET_REFS));
     }
 
     #[test]

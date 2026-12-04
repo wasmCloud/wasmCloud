@@ -219,6 +219,7 @@ fn workload() -> WorkloadStartRequest {
                     config
                 },
                 name: None,
+                plugin_secrets: Vec::new(),
             }],
             volumes: vec![],
         },

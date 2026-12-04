@@ -301,6 +301,7 @@ fn broker_import(package: &str, interface: &str, label: &str) -> WitInterface {
         version: Some(semver::Version::new(0, 1, 0)),
         config: Default::default(),
         name: Some(label.to_string()),
+        plugin_secrets: Vec::new(),
     }
 }
 

@@ -746,6 +746,7 @@ mod tests {
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect(),
             name: name.map(String::from),
+            plugin_secrets: Vec::new(),
         }
     }
 
@@ -928,6 +929,7 @@ mod tests {
                 ("url".to_string(), url.to_string()),
             ]),
             name: None,
+            plugin_secrets: Vec::new(),
         }
     }
 

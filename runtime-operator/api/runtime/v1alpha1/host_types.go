@@ -59,6 +59,20 @@ type Host struct {
 	Status HostStatus `json:"status,omitempty"`
 }
 
+// HostFeaturePluginSecretRefs is the feature of a host that resolves a host
+// interface's PluginSecretFrom at bind. An older host ignores the field and
+// starts the Workload without the secret.
+const HostFeaturePluginSecretRefs = "plugin-secret-refs"
+
+// HostFeatureLabelPrefix prefixes the heartbeat label, copied onto the
+// Host, that marks each start-request feature the host acts on.
+const HostFeatureLabelPrefix = "runtime.wasmcloud.dev/feature."
+
+// HasFeature reports whether the host's labels mark feature on.
+func (a *Host) HasFeature(feature string) bool {
+	return a.Labels[HostFeatureLabelPrefix+feature] == "true"
+}
+
 // fulfill the ConditionedStatus interface
 func (a *Host) ConditionedStatus() *condition.ConditionedStatus {
 	return &a.Status.ConditionedStatus

@@ -232,6 +232,7 @@ fn blob_iface(package_namespace: &str, interface: &str, name: &str) -> WitInterf
             ("prefix".to_string(), "tenant-a/".to_string()),
         ]),
         name: Some(name.to_string()),
+        plugin_secrets: Vec::new(),
     }
 }
 
