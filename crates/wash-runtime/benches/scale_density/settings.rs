@@ -361,7 +361,7 @@ pub(super) fn http_interface(host_header: &str, fixture: &str) -> WitInterface {
             "host".to_string(),
             host_header.to_string(),
         )]),
-        name: None,
+        ..Default::default()
     }
 }
 

@@ -126,14 +126,7 @@ const LIFECYCLE_WORKLOAD_ID: &str = "bench-lifecycle-workload";
 /// The bespoke capability the plugin exports and a workload matches on.
 #[cfg(feature = "host-component-plugins")]
 fn acme_kv_interface() -> WitInterface {
-    WitInterface {
-        namespace: "acme".to_string(),
-        package: "kv".to_string(),
-        interfaces: ["store".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.1.0").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("acme:kv/store@0.1.0")
 }
 
 /// One shape of capability call, exercised over the same HTTP harness so the
@@ -219,7 +212,7 @@ impl Call {
             interfaces: ["incoming-handler".to_string()].into_iter().collect(),
             version: Some(semver::Version::parse("0.2.2").unwrap()),
             config,
-            name: None,
+            ..Default::default()
         };
         if self.is_plugin() {
             vec![http, acme_kv_interface()]

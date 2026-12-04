@@ -156,7 +156,7 @@ async fn start(
                         config.insert("host".to_string(), "foo".to_string());
                         config
                     },
-                    name: None,
+                    ..Default::default()
                 },
                 WitInterface {
                     namespace: "wasi".to_string(),
@@ -176,7 +176,7 @@ async fn start(
                         config.insert("buckets".to_string(), "my-container-real".to_string());
                         config
                     },
-                    name: None,
+                    ..Default::default()
                 },
             ],
             volumes: vec![],

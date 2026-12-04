@@ -44,7 +44,7 @@ pub fn async_pg_interface(database: &str) -> WitInterface {
             "database".to_string(),
             database.to_string(),
         )]),
-        name: None,
+        ..Default::default()
     }
 }
 

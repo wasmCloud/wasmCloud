@@ -740,12 +740,12 @@ mod tests {
             namespace: "wasi".to_string(),
             package: "keyvalue".to_string(),
             interfaces: ["store".to_string()].into_iter().collect(),
-            version: None,
             config: config
                 .iter()
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect(),
             name: name.map(String::from),
+            ..Default::default()
         }
     }
 
@@ -922,12 +922,11 @@ mod tests {
             namespace: "wasi".to_string(),
             package: "keyvalue".to_string(),
             interfaces: ["store".to_string()].into_iter().collect(),
-            version: None,
             config: crate::wit::Config::from_iter([
                 ("backend".to_string(), backend.to_string()),
                 ("url".to_string(), url.to_string()),
             ]),
-            name: None,
+            ..Default::default()
         }
     }
 

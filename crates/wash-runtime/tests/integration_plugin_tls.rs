@@ -211,14 +211,7 @@ async fn start_echo(config: Arc<rustls::ServerConfig>) -> Result<SocketAddr> {
 }
 
 fn probe_interface() -> WitInterface {
-    WitInterface {
-        namespace: "acme".to_string(),
-        package: "tlsprobe".to_string(),
-        interfaces: ["probe".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.1.0").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("acme:tlsprobe/probe@0.1.0")
 }
 
 fn loopback_policy() -> Arc<SocketPolicy> {

@@ -42,30 +42,14 @@ const PLUGIN_ID: &str = "acme-cli-run-plugin";
 /// The plugin's control surface and the `probe` the plugin calls back into,
 /// both carried by the HTTP-serving component.
 fn acme_clirun_interface() -> WitInterface {
-    WitInterface {
-        namespace: "acme".to_string(),
-        package: "clirun".to_string(),
-        interfaces: ["control".to_string(), "probe".to_string()]
-            .into_iter()
-            .collect(),
-        version: Some(semver::Version::parse("0.1.0").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("acme:clirun/control,probe@0.1.0")
 }
 
 /// `wasi:cli/run`, exported by the callee component for the plugin to call.
 /// An interface entry is matched against ONE component at a time, so this is
 /// its own entry rather than being folded into the caller's.
 fn wasi_cli_run_interface() -> WitInterface {
-    WitInterface {
-        namespace: "wasi".to_string(),
-        package: "cli".to_string(),
-        interfaces: ["run".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.3.2").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("wasi:cli/run@0.3.2")
 }
 
 /// The same, with `PROBE_MODE` set on the HTTP-serving component so its

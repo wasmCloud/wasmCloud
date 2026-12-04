@@ -124,7 +124,7 @@ async fn start_msg_sleeper(
             "subscriptions".to_string(),
             subject.to_string(),
         )]),
-        name: None,
+        ..Default::default()
     });
 
     let workload_id = uuid::Uuid::new_v4().to_string();
