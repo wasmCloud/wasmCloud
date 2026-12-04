@@ -10,6 +10,7 @@
 //! the *policy* outcome (not the upstream's own status) as a string, driven
 //! end to end over HTTP through the `http-egress-plugin-caller` workload.
 
+#![cfg_attr(coverage_nightly, recursion_limit = "256")]
 #![cfg(feature = "host-component-plugins")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

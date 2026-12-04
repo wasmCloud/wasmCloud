@@ -4179,7 +4179,7 @@ async fn run_http_server<T: Router>(
                                 let guest_meter = guest_meter.clone();
                                 let scheme = client_scheme.clone();
                                 let connection = served_connection.get().cloned();
-                                async move {
+                                let request = async move {
                                     let extractor = opentelemetry_http::HeaderExtractor(req.headers());
                                     let remote_context =
                                         opentelemetry::global::get_text_map_propagator(|propagator| propagator.extract(&extractor));
@@ -4190,7 +4190,12 @@ async fn run_http_server<T: Router>(
                                     }
                                     .with_context(remote_context)
                                     .await
-                                }
+                                };
+                                // Keep Hyper's instrumented connection future within rustc's
+                                // trait recursion limit in crates that instantiate this server.
+                                #[cfg(coverage_nightly)]
+                                let request = futures::FutureExt::boxed(request);
+                                request
                             });
 
                             let mut builder = auto::Builder::new(TokioExecutor::new());
@@ -4888,8 +4893,7 @@ async fn invoke_component_handler(
                 let mut store = workload_handle
                     .new_store_as(component_id, Some(identity))
                     .await?;
-                let instance = instance_pre
-                    .instantiate_async(&mut store)
+                let instance = crate::engine::instantiate_for_dispatch(instance_pre, &mut store)
                     .await
                     .map_err(|e| {
                         crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
@@ -4957,9 +4961,13 @@ pub async fn handle_component_request(
             // Watched for as long as the store runs guest code.
             let _abandoned = watch_guard;
             // Run the http request itself by instantiating and calling the component
-            let proxy = pre.instantiate_async(&mut store).await.map_err(|e| {
-                crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
-            })?;
+            let proxy = crate::engine::store::dynamic_payload::instantiate_bindings!(
+                pre,
+                &mut store,
+                wasmtime_wasi_http::p2::bindings::Proxy
+            )
+            .await
+            .map_err(|e| crate::engine::pool_usage::explain_instantiate_failure(store.data(), e))?;
 
             guest_meter
                 .observe(&attributes, &mut store, async move |store| {

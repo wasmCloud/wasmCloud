@@ -319,3 +319,41 @@ async fn test_bridge_reader_drops_early() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn structured_nested_payloads_release_the_idle_backend() -> Result<()> {
+    let engine = wash_runtime::engine::Engine::builder()
+        .with_pooling_allocator(true)
+        .build()?;
+    let (addr, host) =
+        common::start_host_with_p3_http_handler_engine("127.0.0.1:0", engine.clone()).await?;
+    host.workload_start(bridge_workload("payloads")).await?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    assert_eq!(engine.pool_usage().unwrap().component_instances.in_use, 1);
+    for (path, expected) in [
+        ("/roundtrip", 42),
+        ("/nested-future", 42),
+        ("/drop-nested-future", 0),
+        ("/roundtrip", 42),
+    ] {
+        assert_eq!(
+            call(&client, &addr, "payloads", path).await?,
+            (expected, expected)
+        );
+        timeout(Duration::from_secs(5), async {
+            while engine.pool_usage().unwrap().component_instances.in_use != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "backend remained resident after payload drain: {:?}",
+                engine.pool_usage()
+            )
+        })?;
+    }
+    Ok(())
+}

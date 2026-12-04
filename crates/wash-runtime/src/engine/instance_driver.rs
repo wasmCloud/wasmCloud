@@ -46,7 +46,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use wasmtime::component::{Accessor, AccessorTask, ComponentExportIndex, Instance, Val};
+use wasmtime::component::{Accessor, ComponentExportIndex, Instance, Val};
 use wasmtime::error::Context as _;
 use wasmtime_wasi_http::p3::bindings::Service;
 
@@ -251,7 +251,7 @@ struct LinkedTask {
     slot: PoolSlot,
 }
 
-impl AccessorTask<SharedCtx> for LinkedTask {
+impl LinkedTask {
     async fn run(self, accessor: &Accessor<SharedCtx>) -> wasmtime::Result<()> {
         let LinkedTask {
             instance,
@@ -462,7 +462,6 @@ impl InstanceDriver {
         if !accepts.takes(job) {
             return Err(ComponentInstance { store, instance });
         }
-
         let (tx, mut rx) =
             tokio::sync::mpsc::channel::<(InstanceJob, InFlightGuard)>(max_concurrency.max(1));
         let state = Arc::new(DriverState {
@@ -516,14 +515,15 @@ impl InstanceDriver {
                                     )));
                                     continue;
                                 };
-                                accessor.spawn(HttpTask {
+                                let task = HttpTask {
                                     service,
                                     req,
                                     resp_tx: replies
                                         .lend(resp_tx, |err| Err(request_faulted(FAULTED, err))),
                                     abandoned,
                                     pool_slot: Some(slot),
-                                })
+                                };
+                                accessor.spawn(async move |accessor| task.run(accessor).await)
                             }
                             InstanceJob::Messaging(job) => {
                                 let crate::host::trigger_service::MessagingJob {
@@ -543,7 +543,7 @@ impl InstanceDriver {
                                             .into()));
                                     continue;
                                 };
-                                accessor.spawn(crate::host::trigger_service::MessagingTask {
+                                let task = crate::host::trigger_service::MessagingTask {
                                     handler,
                                     msg,
                                     result_tx: replies
@@ -551,26 +551,31 @@ impl InstanceDriver {
                                     abandoned,
                                     attributes,
                                     pool_slot: Some(slot),
-                                })
+                                };
+                                accessor.spawn(async move |accessor| task.run(accessor).await)
                             }
                             InstanceJob::Linked(job) => {
                                 let LinkedJob { call, reply } = *job;
-                                accessor.spawn(LinkedTask {
+                                let task = LinkedTask {
                                     instance,
                                     call,
                                     reply: replies.lend(reply, |err| {
                                         Err(wasmtime::format_err!("{FAULTED}: {err:#}"))
                                     }),
                                     slot,
-                                })
+                                };
+                                accessor.spawn(async move |accessor| task.run(accessor).await)
                             }
-                            InstanceJob::Guest(job) => accessor.spawn(GuestTask::new(
-                                instance,
-                                *job,
-                                Placement::Pooled(slot),
-                                &replies,
-                                FAULTED,
-                            )),
+                            InstanceJob::Guest(job) => {
+                                let task = GuestTask::new(
+                                    instance,
+                                    *job,
+                                    Placement::Pooled(slot),
+                                    &replies,
+                                    FAULTED,
+                                );
+                                accessor.spawn(async move |accessor| task.run(accessor).await)
+                            }
                         };
                         if let Err(e) = spawned {
                             tracing::error!(err = %e, "failed to spawn pooled invocation task");

@@ -3,16 +3,18 @@ package acme:events@0.1.0;
 /// A bespoke event package whose two interfaces run in opposite directions, the
 /// same shape `wasmcloud:messaging` has: the host component plugin *exports*
 /// `control` for workloads to call, and *imports* `handler` for workloads to
-/// serve. Everything is an `async func` over primitives, so both directions use
-/// the handle-free relocation fast path.
+/// serve.
 interface handler {
     /// The host's failure type, so a call it could not complete comes back as a
     /// value rather than trapping the plugin that made it.
     use wasmcloud:host/types@0.1.7.{call-error};
 
-    /// Handle one event. Exported by a workload; called by the plugin across
-    /// the store boundary. The reply carries the handling workload's own tag,
-    /// so a caller can tell which workload actually ran it.
+    resource session {
+        read: async func() -> result<u32, call-error>;
+    }
+    issue: async func(value: u32) -> result<session, call-error>;
+    redeem: async func(input: future<option<session>>) -> result<u32, call-error>;
+    /// Reply with the tag of the workload that handled the event.
     notify: async func(message: string) -> result<string, call-error>;
 }
 
@@ -61,6 +63,7 @@ interface bulk {
 }
 
 interface control {
+    resource-roundtrip: async func(id: string) -> result<u32, string>;
     /// Call `handler.notify` back on the CALLING workload, naming no target —
     /// the host routes it to whichever workload's capability call this is.
     echo: async func(message: string) -> string;

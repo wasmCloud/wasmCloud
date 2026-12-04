@@ -315,8 +315,7 @@ pub(crate) async fn deliver_pooled(
             .reserve_store_before_deadline(permit, component_id, subject)
             .await?;
         let mut store = workload.new_store(component_id).await?;
-        let instance = pre
-            .instantiate_async(&mut store)
+        let instance = crate::engine::instantiate_for_dispatch(pre, &mut store)
             .await
             .map_err(|e| crate::engine::pool_usage::explain_instantiate_failure(store.data(), e))?;
         anyhow::Ok((permit, ComponentInstance { store, instance }))
@@ -565,14 +564,24 @@ macro_rules! messaging_handler_dispatch {
                 store: &mut wasmtime::Store<$crate::engine::ctx::SharedCtx>,
             ) -> wasmtime::Result<HandlerProxy> {
                 let instantiated = match self {
-                    HandlerPre::V0_2(p) => p
-                        .instantiate_async(&mut *store)
+                    HandlerPre::V0_2(p) => {
+                        $crate::engine::store::dynamic_payload::instantiate_bindings!(
+                            p,
+                            store,
+                            $sync::Messaging
+                        )
                         .await
-                        .map(HandlerProxy::V0_2),
-                    HandlerPre::V0_3(p) => p
-                        .instantiate_async(&mut *store)
+                        .map(HandlerProxy::V0_2)
+                    }
+                    HandlerPre::V0_3(p) => {
+                        $crate::engine::store::dynamic_payload::instantiate_bindings!(
+                            p,
+                            store,
+                            $async::AsyncMessaging
+                        )
                         .await
-                        .map(HandlerProxy::V0_3),
+                        .map(HandlerProxy::V0_3)
+                    }
                 };
                 instantiated.map_err(|e| {
                     $crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)

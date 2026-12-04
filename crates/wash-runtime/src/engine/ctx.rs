@@ -11,7 +11,6 @@ use std::{
     sync::Arc,
 };
 
-use wasmtime::StoreContextMut;
 use wasmtime::component::{Accessor, Instance, Linker, ResourceTable};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView};
@@ -90,11 +89,21 @@ pub struct SharedCtx {
     pub active_ctx: Ctx,
     /// The resource table used to manage resources in the Wasmtime store.
     pub table: wasmtime::component::ResourceTable,
+    pub(crate) retired_native_borrows: Vec<super::companion::native_stream::BorrowSlot>,
     /// Contexts for linked components
     pub contexts: HashMap<Arc<str>, Ctx>,
     /// Store-owned linked-component instances, keyed by component id.
     /// Dropping the store reclaims the instances without external cleanup.
     pub exporter_instances: HashMap<Arc<str>, Instance>,
+    pub(crate) payload_codecs: Vec<super::store::dynamic_payload::Codec>,
+    pub(crate) error_context: Option<super::store::error_context::Operations>,
+    /// Owner of guest resources emitted while an async payload is being pumped.
+    pub(crate) payload_owner: Option<crate::engine::companion::PayloadOwner>,
+    #[cfg(feature = "host-component-plugins")]
+    /// Keeps the service resource-drop queue open between callbacks.
+    pub(super) service_resource_endpoint: Option<Arc<super::companion::CompanionEndpoint>>,
+    /// Dropping the root store tears down every companion in this group.
+    pub(crate) companion_group: Option<crate::engine::companion::CompanionGroupHandle>,
     /// Present only on a *host component plugin* store: the registry of real
     /// resources it has handed out across the bridge. Its presence also marks
     /// this store as the plugin (real) side when relocating `resource` handles —
@@ -116,6 +125,8 @@ pub struct SharedCtx {
     /// What [`crate::engine::store_settings::configure_store`] set this store
     /// up with, for the remediation hints to name.
     pub(crate) store_settings: crate::engine::store_settings::StoreSettings,
+    /// The active fiber limit inherited by companion stores.
+    pub(crate) effective_max_fibers: u32,
     /// Notifies waiters after all other store data is dropped.
     ///
     /// Wasmtime disposes guest fibers and host tasks before dropping store data.
@@ -123,8 +134,7 @@ pub struct SharedCtx {
     /// The component this store was built for, which [`Self::active_ctx`]
     /// returns to once no cross-component call is in flight.
     root_component_id: Arc<str>,
-    /// Cross-component calls in flight (see [`AccessorActiveCtxGuard`] and
-    /// [`StoreActiveCtxGuard`]).
+    /// Cross-component calls in flight (see [`AccessorActiveCtxGuard`]).
     linked_calls_in_flight: usize,
     /// What a component linked through [`link_denied_egress`] reaches, made
     /// on first use.
@@ -261,11 +271,19 @@ impl SharedCtx {
             table: ResourceTable::new(),
             contexts: Default::default(),
             exporter_instances: Default::default(),
+            payload_codecs: Vec::new(),
+            error_context: None,
+            payload_owner: None,
+            #[cfg(feature = "host-component-plugins")]
+            service_resource_endpoint: None,
+            companion_group: None,
+            retired_native_borrows: Vec::new(),
             resource_registry: None,
             abandoned: Arc::default(),
             executed: Arc::default(),
             memory_limiter: Default::default(),
             store_settings: Default::default(),
+            effective_max_fibers: super::store_settings::DEFAULT_MAX_FIBERS,
             dropped: StoreDropped::default(),
         }
     }
@@ -275,6 +293,25 @@ impl SharedCtx {
     pub fn with_resource_registry(mut self) -> Self {
         self.resource_registry = Some(Default::default());
         self
+    }
+
+    /// Returns the [`CompanionGroup`](crate::engine::companion::CompanionGroup)
+    /// for this store, lazily creating an owned group on the root store.
+    pub(crate) fn companion_group(
+        &mut self,
+    ) -> anyhow::Result<Arc<crate::engine::companion::CompanionGroup>> {
+        use crate::engine::companion::{CompanionGroup, CompanionGroupHandle};
+        match self.companion_group.as_ref() {
+            Some(CompanionGroupHandle::Owner(group)) => Ok(Arc::clone(group)),
+            Some(CompanionGroupHandle::Weak(group)) => group
+                .upgrade()
+                .ok_or_else(|| anyhow::anyhow!("companion group has already shut down")),
+            None => {
+                let group = Arc::new(CompanionGroup::with_max_fibers(self.effective_max_fibers));
+                self.companion_group = Some(CompanionGroupHandle::Owner(Arc::clone(&group)));
+                Ok(group)
+            }
+        }
     }
 
     /// Draws this store's linear memory from `budget`. Without this the store
@@ -373,37 +410,6 @@ impl Drop for AccessorActiveCtxGuard<'_> {
                 .data_mut()
                 .leave_linked_call(&self.previous_component_id)
         });
-    }
-}
-
-pub(crate) struct StoreActiveCtxGuard<'a> {
-    store: StoreContextMut<'a, SharedCtx>,
-    previous_component_id: Arc<str>,
-}
-
-impl<'a> StoreActiveCtxGuard<'a> {
-    pub(crate) fn new(
-        mut store: StoreContextMut<'a, SharedCtx>,
-        id: &Arc<str>,
-    ) -> wasmtime::Result<Self> {
-        let previous_component_id = store.data_mut().enter_linked_call(id)?;
-        Ok(Self {
-            store,
-            previous_component_id,
-        })
-    }
-
-    pub(crate) fn store_mut(&mut self) -> &mut StoreContextMut<'a, SharedCtx> {
-        &mut self.store
-    }
-}
-
-impl Drop for StoreActiveCtxGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self
-            .store
-            .data_mut()
-            .leave_linked_call(&self.previous_component_id);
     }
 }
 
@@ -1737,34 +1743,6 @@ mod tests {
         shared.set_active_ctx(&comp_a).unwrap();
         assert_eq!(shared.active_ctx.component_id.as_ref(), "comp-a");
         assert!(shared.contexts.is_empty());
-    }
-
-    #[test]
-    fn store_active_ctx_guard_restores_on_drop() {
-        setup();
-        use wasmtime::AsContextMut;
-
-        let mut config = wasmtime::Config::new();
-        config.wasm_component_model(true);
-        let engine = wasmtime::Engine::new(&config).unwrap();
-
-        let ctx_a = Ctx::builder("wk", "comp-a").build();
-        let ctx_b = Ctx::builder("wk", "comp-b").build();
-        let comp_b_id: Arc<str> = Arc::from("comp-b");
-
-        let mut shared = SharedCtx::new(ctx_a);
-        shared.contexts.insert(comp_b_id.clone(), ctx_b);
-        let mut store = wasmtime::Store::new(&engine, shared);
-
-        {
-            let mut guard = StoreActiveCtxGuard::new(store.as_context_mut(), &comp_b_id).unwrap();
-            assert_eq!(
-                guard.store_mut().data().active_ctx.component_id.as_ref(),
-                "comp-b"
-            );
-        }
-
-        assert_eq!(store.data().active_ctx.component_id.as_ref(), "comp-a");
     }
 
     /// A store an embedder built for itself must never be ended by

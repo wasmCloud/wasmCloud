@@ -56,10 +56,10 @@ enum TcpState {
         /// The raw tokio-basd TCP listener managing the underyling socket.
         listener: Arc<tokio::net::TcpListener>,
 
-        /// The last-accepted connection, set during the `ready` method and read
-        /// during the `accept` method. Note that this is only used for WASIp2
-        /// at this time.
-        pending_accept: Option<io::Result<tokio::net::TcpStream>>,
+        /// The last-accepted connection and peer address, set during the
+        /// `ready` method and read during the `accept` method. Note that this
+        /// is only used for WASIp2 at this time.
+        pending_accept: Option<io::Result<(tokio::net::TcpStream, SocketAddr)>>,
     },
 
     /// An outgoing connection is started.
@@ -84,10 +84,15 @@ enum TcpState {
     /// A connection has been established.
     ///
     /// This is created either via `finish_connect` or for freshly accepted
-    /// sockets from a TCP listener.
+    /// sockets from a TCP listener. `peer` caches the peer address from
+    /// `accept` so `remote_address` still succeeds after a peer reset
+    /// (matches Wasmtime PR #14443).
     ///
     /// From here a socket can transition to `Receiving` or `P2Streaming`.
-    Connected(Arc<tokio::net::TcpStream>),
+    Connected {
+        stream: Arc<tokio::net::TcpStream>,
+        peer: Option<SocketAddr>,
+    },
 
     /// This is a WASIp2-bound socket which stores some extra state for
     /// read/write streams to handle TCP shutdown.
@@ -174,12 +179,12 @@ impl NetworkTcpSocket {
     /// This will handle the `result` internally and `result` should be the raw
     /// result from a TCP listen operation.
     fn new_accept(
-        result: io::Result<tokio::net::TcpStream>,
+        result: io::Result<(tokio::net::TcpStream, SocketAddr)>,
         options: &NonInheritedOptions,
         family: SocketAddressFamily,
         loopback_owner: super::loopback::Owner,
     ) -> io::Result<Self> {
-        let client = result.map_err(|err| match Errno::from_io_error(&err) {
+        let (client, peer) = result.map_err(|err| match Errno::from_io_error(&err) {
             // From: https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-accept#:~:text=WSAEINPROGRESS
             // > WSAEINPROGRESS: A blocking Windows Sockets 1.1 call is in progress,
             // > or the service provider is still processing a callback function.
@@ -214,7 +219,10 @@ impl NetworkTcpSocket {
         })?;
         options.apply(family, &client);
         Ok(Self {
-            tcp_state: TcpState::Connected(Arc::new(client)),
+            tcp_state: TcpState::Connected {
+                stream: Arc::new(client),
+                peer: Some(peer),
+            },
             listen_backlog_size: DEFAULT_TCP_BACKLOG,
             family,
             options: Default::default(),
@@ -261,7 +269,7 @@ impl NetworkTcpSocket {
             | TcpState::BindStarted(socket)
             | TcpState::Bound(socket)
             | TcpState::ListenStarted(socket) => Ok(socket.as_socketlike_view()),
-            TcpState::Connected(stream) => Ok(stream.as_socketlike_view()),
+            TcpState::Connected { stream, .. } => Ok(stream.as_socketlike_view()),
             TcpState::Listening { listener, .. } => Ok(listener.as_socketlike_view()),
             TcpState::P2Streaming(state) => Ok(state.stream.as_socketlike_view()),
             TcpState::Connecting(..) | TcpState::ConnectReady(_) | TcpState::Closed => {
@@ -363,7 +371,11 @@ impl NetworkTcpSocket {
         }
         match result {
             Ok(ConnectingTcpStream::Network(stream)) => {
-                self.tcp_state = TcpState::Connected(Arc::new(stream));
+                let peer = stream.peer_addr().ok();
+                self.tcp_state = TcpState::Connected {
+                    stream: Arc::new(stream),
+                    peer,
+                };
                 Ok(())
             }
             Ok(ConnectingTcpStream::Loopback(..)) => Err(ErrorCode::InvalidState),
@@ -446,7 +458,7 @@ impl NetworkTcpSocket {
             Some(result) => result,
             None => {
                 let mut cx = std::task::Context::from_waker(Waker::noop());
-                match listener.poll_accept(&mut cx).map_ok(|(stream, _)| stream) {
+                match listener.poll_accept(&mut cx) {
                     Poll::Ready(result) => result,
                     Poll::Pending => return Ok(None),
                 }
@@ -464,7 +476,7 @@ impl NetworkTcpSocket {
     fn local_address(&self) -> Result<SocketAddr, ErrorCode> {
         match &self.tcp_state {
             TcpState::Bound(socket) => Ok(socket.local_addr()?),
-            TcpState::Connected(stream) => Ok(stream.local_addr()?),
+            TcpState::Connected { stream, .. } => Ok(stream.local_addr()?),
             TcpState::P2Streaming(state) => Ok(state.stream.local_addr()?),
             TcpState::Listening { listener, .. } => Ok(listener.local_addr()?),
             _ => Err(ErrorCode::InvalidState),
@@ -472,9 +484,15 @@ impl NetworkTcpSocket {
     }
 
     fn remote_address(&self) -> Result<SocketAddr, ErrorCode> {
-        let stream = self.tcp_stream_arc()?;
-        let addr = stream.peer_addr()?;
-        Ok(addr)
+        match &self.tcp_state {
+            TcpState::Connected {
+                peer: Some(peer), ..
+            } => Ok(*peer),
+            TcpState::P2Streaming(state) if let Some(peer) = state.peer => Ok(peer),
+            TcpState::Connected { stream, .. } => Ok(stream.peer_addr()?),
+            TcpState::P2Streaming(state) => Ok(state.stream.peer_addr()?),
+            _ => Err(ErrorCode::InvalidState),
+        }
     }
 
     fn is_listening(&self) -> bool {
@@ -671,7 +689,7 @@ impl NetworkTcpSocket {
             return Err(ErrorCode::InvalidState);
         }
         match &self.tcp_state {
-            TcpState::Connected(stream) => {
+            TcpState::Connected { stream, .. } => {
                 self.send_taken = true;
                 Ok(stream.clone())
             }
@@ -685,7 +703,7 @@ impl NetworkTcpSocket {
             return Err(ErrorCode::InvalidState);
         }
         match &self.tcp_state {
-            TcpState::Connected(stream) => {
+            TcpState::Connected { stream, .. } => {
                 self.receive_taken = true;
                 Ok(stream.clone())
             }
@@ -700,9 +718,17 @@ impl NetworkTcpSocket {
 
     pub(crate) fn tcp_stream_arc(&self) -> Result<&Arc<tokio::net::TcpStream>, ErrorCode> {
         match &self.tcp_state {
-            TcpState::Connected(socket) => Ok(socket),
+            TcpState::Connected { stream, .. } => Ok(stream),
             TcpState::P2Streaming(state) => Ok(&state.stream),
             _ => Err(ErrorCode::InvalidState),
+        }
+    }
+
+    pub(crate) fn cached_peer_addr(&self) -> Option<SocketAddr> {
+        match &self.tcp_state {
+            TcpState::Connected { peer, .. } => *peer,
+            TcpState::P2Streaming(state) => state.peer,
+            _ => None,
         }
     }
 
@@ -717,7 +743,7 @@ impl NetworkTcpSocket {
         &mut self,
         state: P2TcpStreamingState,
     ) -> Result<(), ErrorCode> {
-        if !matches!(self.tcp_state, TcpState::Connected(_)) {
+        if !matches!(self.tcp_state, TcpState::Connected { .. }) {
             return Err(ErrorCode::InvalidState);
         }
         self.tcp_state = TcpState::P2Streaming(Box::new(state));
@@ -753,10 +779,7 @@ impl NetworkTcpSocket {
                 listener,
                 pending_accept: slot @ None,
             } => {
-                let result = futures::future::poll_fn(|cx| {
-                    listener.poll_accept(cx).map_ok(|(stream, _)| stream)
-                })
-                .await;
+                let result = futures::future::poll_fn(|cx| listener.poll_accept(cx)).await;
                 *slot = Some(result);
             }
         }
@@ -978,7 +1001,7 @@ impl TcpSocket {
 
     #[allow(dead_code)]
     pub(crate) fn new_accept(
-        result: io::Result<tokio::net::TcpStream>,
+        result: io::Result<(tokio::net::TcpStream, SocketAddr)>,
         options: &NonInheritedOptions,
         family: SocketAddressFamily,
         loopback_owner: super::loopback::Owner,
@@ -1661,10 +1684,10 @@ mod tests {
         let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
-        let (stream, _) = listener.accept().await.unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
 
         let mut accepted = TcpSocket::new_accept(
-            Ok(stream),
+            Ok((stream, peer)),
             &NonInheritedOptions::default(),
             SocketAddressFamily::Ipv4,
             crate::sockets::loopback::Owner::new(),
@@ -1675,6 +1698,43 @@ mod tests {
         drop(accepted);
         assert_eq!(quota.inbound_sockets_available(), 1);
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn accepted_peer_address_survives_reset_and_p2_streaming() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        client.set_zero_linger().unwrap();
+        drop(client);
+        let mut accepted = TcpSocket::new_accept(
+            Ok((stream, peer)),
+            &NonInheritedOptions::default(),
+            SocketAddressFamily::Ipv4,
+            crate::sockets::loopback::Owner::new(),
+        )
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let TcpSocket::Network(network) = &accepted else {
+                unreachable!()
+            };
+            let stream = network.tcp_stream_arc().unwrap();
+            loop {
+                stream.readable().await.unwrap();
+                match stream.try_read(&mut [0]) {
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(_) | Ok(0) => break,
+                    Ok(_) => panic!("reset peer unexpectedly sent data"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(accepted.remote_address().unwrap(), peer);
+        let _streams = accepted.p2_streams().unwrap();
+        assert_eq!(accepted.remote_address().unwrap(), peer);
     }
 
     #[tokio::test]
@@ -1906,11 +1966,14 @@ mod tests {
             let local_addr = listener.local_addr().unwrap();
 
             let client = tokio::net::TcpStream::connect(local_addr).await.unwrap();
-            let (accepted, _) = listener.accept().await.unwrap();
+            let (accepted, peer) = listener.accept().await.unwrap();
 
             let mut connected = NetworkTcpSocket {
                 loopback_owner: crate::sockets::loopback::Owner::new(),
-                tcp_state: TcpState::Connected(std::sync::Arc::new(accepted)),
+                tcp_state: TcpState::Connected {
+                    stream: std::sync::Arc::new(accepted),
+                    peer: Some(peer),
+                },
                 listen_backlog_size: DEFAULT_TCP_BACKLOG,
                 family: SocketAddressFamily::Ipv4,
                 options: Default::default(),
@@ -1939,11 +2002,14 @@ mod tests {
             let local_addr = listener.local_addr().unwrap();
 
             let client = tokio::net::TcpStream::connect(local_addr).await.unwrap();
-            let (accepted, _) = listener.accept().await.unwrap();
+            let (accepted, peer) = listener.accept().await.unwrap();
 
             let mut connected = NetworkTcpSocket {
                 loopback_owner: crate::sockets::loopback::Owner::new(),
-                tcp_state: TcpState::Connected(std::sync::Arc::new(accepted)),
+                tcp_state: TcpState::Connected {
+                    stream: std::sync::Arc::new(accepted),
+                    peer: Some(peer),
+                },
                 listen_backlog_size: DEFAULT_TCP_BACKLOG,
                 family: SocketAddressFamily::Ipv4,
                 options: Default::default(),

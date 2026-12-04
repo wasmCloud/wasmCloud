@@ -364,20 +364,7 @@ fn constructor(exit_version: &str, start: Start, export: &str) -> Result<Vec<u8>
     ))?)
 }
 
-/// A library exporting `test:constructor/probe` with no start function.
-fn library() -> Result<Vec<u8>> {
-    Ok(wat::parse_str(
-        r#"(component
-        (core module $m (func (export "run") (result i32) i32.const 0))
-        (core instance $m (instantiate $m))
-        (func $run (result (result)) (canon lift (core func $m "run")))
-        (instance $probe (export "run" (func $run)))
-        (export "test:constructor/probe@1.0.0" (instance $probe)))"#,
-    )?)
-}
-
-/// A command that runs `test:constructor/probe` from a linked library as its
-/// own `wasi:cli/run@{run_version}`.
+/// A command that imports an unused library interface.
 fn linked_command(run_version: &str) -> Result<Vec<u8>> {
     Ok(wat::parse_str(format!(
         r#"(component
@@ -408,9 +395,8 @@ fn linked_pair(library: Vec<u8>, run_version: &str) -> Result<Vec<Component>> {
     ])
 }
 
-/// An exit from a core start function, in the command or in a library it
-/// links, is the command's outcome in both WASI previews. A trap there, or a
-/// host error raised under it, is still a command trap.
+/// A command's own core start function controls its outcome in both WASI
+/// previews. Libraries whose imports are unused are never instantiated.
 #[tokio::test]
 async fn constructor_exits_are_outcomes_and_traps_are_errors() -> Result<()> {
     let engine = Engine::builder().with_pooling_allocator(false).build()?;
@@ -426,6 +412,7 @@ async fn constructor_exits_are_outcomes_and_traps_are_errors() -> Result<()> {
                 (Start::Trap, None),
                 (Start::HostError, None),
             ] {
+                let expected = if linked { Some(0) } else { expected };
                 let case = format!("WASI {run_version}, linked={linked}, {start:?}");
                 let components = if linked {
                     linked_pair(
@@ -509,9 +496,9 @@ async fn setup_failures_are_not_traps() -> Result<()> {
     assert!(message.contains("type mismatch"), "{message}");
     assert!(!message.contains("command trapped"), "{message}");
 
-    // The pool admits one core instance, which the linked library takes, so
-    // instantiating the command itself is refused. Skipped where the host
-    // has no pooling allocator or the environment overrides the total.
+    // The command requires two core instances, but the pool admits only one.
+    // Skipped where the host has no pooling allocator or the environment
+    // overrides the total.
     let engine = Engine::builder()
         .with_pooling_allocator(true)
         .with_max_memories(2)
@@ -523,8 +510,26 @@ async fn setup_failures_are_not_traps() -> Result<()> {
     {
         return Ok(());
     }
-    let (resolved, id) =
-        resolve_components(&engine, linked_pair(library()?, "0.2.0")?, Vec::new(), None).await?;
+    let command = wat::parse_str(
+        r#"(component
+        (core module $m (func (export "run") (result i32) i32.const 0))
+        (core instance $m (instantiate $m))
+        (core instance (instantiate $m))
+        (func $run (result (result)) (canon lift (core func $m "run")))
+        (instance $cli (export "run" (func $run)))
+        (export "wasi:cli/run@0.2.0" (instance $cli)))"#,
+    )?;
+    let (resolved, id) = resolve_components(
+        &engine,
+        vec![Component {
+            name: "command".into(),
+            bytes: command.into(),
+            ..Default::default()
+        }],
+        Vec::new(),
+        None,
+    )
+    .await?;
     let result = resolved.run_command(&id, CommandOptions::new()).await;
     resolved.unbind_all_plugins().await?;
     let Err(error) = result else {

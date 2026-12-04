@@ -92,7 +92,7 @@ struct Collect(tokio::sync::mpsc::UnboundedSender<Entry>);
 // Buffering a complete stream anywhere along the round trip would deadlock.
 struct Gated {
     first: bool,
-    next: tokio::sync::oneshot::Receiver<()>,
+    next: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl StreamProducer<SharedCtx> for Gated {
@@ -102,7 +102,7 @@ impl StreamProducer<SharedCtx> for Gated {
     fn poll_produce<'a>(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        _: StoreContextMut<'a, SharedCtx>,
+        store: StoreContextMut<'a, SharedCtx>,
         mut dst: Destination<'a, Entry, Self::Buffer>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
@@ -110,16 +110,23 @@ impl StreamProducer<SharedCtx> for Gated {
         if finish {
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
+        if dst.remaining(store)? == Some(0) {
+            return Poll::Ready(Ok(StreamResult::Completed));
+        }
         if this.first {
             this.first = false;
             dst.set_buffer(vec![entry()].into());
             return Poll::Ready(Ok(StreamResult::Completed));
         }
-        match std::future::Future::poll(Pin::new(&mut this.next), cx) {
+        let Some(next) = this.next.as_mut() else {
+            return Poll::Ready(Ok(StreamResult::Dropped));
+        };
+        match std::future::Future::poll(Pin::new(next), cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(_) => {
+                this.next = None;
                 dst.set_buffer(vec![entry(); 31].into());
-                Poll::Ready(Ok(StreamResult::Dropped))
+                Poll::Ready(Ok(StreamResult::Completed))
             }
         }
     }
@@ -134,7 +141,7 @@ impl StreamConsumer<SharedCtx> for Collect {
         mut source: Source<'_, Entry>,
         _: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        let mut items = Vec::with_capacity(source.remaining(&mut store));
+        let mut items = Vec::with_capacity(source.remaining(&mut store)?);
         source.read(&mut store, &mut items)?;
         for item in items {
             if self.0.send(item).is_err() {
@@ -179,7 +186,7 @@ async fn structured_stream_and_future_cross_component_plugin_stores() -> Result<
 }
 
 #[tokio::test]
-async fn missing_payload_adapter_is_rejected() -> Result<()> {
+async fn unregistered_native_records_cross_plugin_stores() -> Result<()> {
     exercise(Registration::Missing).await
 }
 
@@ -231,11 +238,13 @@ async fn exercise(registration: Registration) -> Result<()> {
         let Some(Type::Future(future)) = reply.types().nth(1) else {
             anyhow::bail!("missing future");
         };
-        engine.stream_payloads().register::<Result<Entry, String>>(
-            future
-                .ty()
-                .ok_or_else(|| anyhow::anyhow!("missing outcome"))?,
-        )?;
+        if !matches!(registration, Registration::Missing) {
+            engine.stream_payloads().register::<Result<Entry, String>>(
+                future
+                    .ty()
+                    .ok_or_else(|| anyhow::anyhow!("missing outcome"))?,
+            )?;
+        }
 
         let native: Arc<dyn HostPlugin> = Arc::new(Native);
         let plugin = Arc::new(
@@ -293,7 +302,7 @@ async fn exercise(registration: Registration) -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("missing caller"))?;
         let mut store = resolved.new_store(&id).await?;
         let pre = resolved.instantiate_pre(&id).await?;
-        let instance = pre.instantiate_async(&mut store).await?;
+        let instance = wash_runtime::engine::instantiate_for_dispatch(&pre, &mut store).await?;
         let (_, api) = instance
             .get_export(&mut store, None, "test:payload/caller")
             .ok_or_else(|| anyhow::anyhow!("missing caller interface"))?;
@@ -304,8 +313,14 @@ async fn exercise(registration: Registration) -> Result<()> {
             .get_func(&mut store, index)
             .ok_or_else(|| anyhow::anyhow!("missing relay function"))?;
         let (advance, next) = tokio::sync::oneshot::channel();
-        let input = StreamReader::new(&mut store, Gated { first: true, next })?
-            .try_into_stream_any(&mut store)?;
+        let input = StreamReader::new(
+            &mut store,
+            Gated {
+                first: true,
+                next: Some(next),
+            },
+        )?
+        .try_into_stream_any(&mut store)?;
         let result = store
             .run_concurrent(async |accessor| {
                 let mut results = [Val::Bool(false)];
@@ -351,13 +366,7 @@ async fn exercise(registration: Registration) -> Result<()> {
         resolved.unbind_all_plugins().await?;
         plugin.stop().await?;
         match registration {
-            Registration::Valid => result?,
-            Registration::Missing => {
-                let Err(error) = result else {
-                    anyhow::bail!("unregistered payload crossed stores");
-                };
-                assert!(format!("{error:#}").contains("unregistered stream payload"));
-            }
+            Registration::Valid | Registration::Missing => result?,
             Registration::Mismatched => {
                 let Err(error) = result else {
                     anyhow::bail!("mismatched Rust payload type crossed stores");

@@ -18,6 +18,7 @@ readme = "README.md"
 # explicitly added here.
 include = [
     "src/**/*",
+    "build.rs",
     "wit/**/*",
     "wkg.lock",
     "README.md",
@@ -46,7 +47,7 @@ wasm_component_model_implements = []
 # Host component plugins: a component providing a host capability from its own
 # long-lived, supervised store, serving cross-store capability calls.
 # See `plugin::component_host` for the adapter and how it wires up.
-host-component-plugins = []
+host-component-plugins = ["wasmtime/task-group-hook"]
 # NATS-native capability: core pub/sub, JetStream, and KV.
 wasmcloud-nats = ["dep:nkeys"]
 wasi-webgpu = ["dep:wasi-webgpu-wasmtime"]
@@ -65,6 +66,7 @@ bench-mimalloc = ["dep:mimalloc"]
 bench-jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
+wat = { workspace = true, features = ["component-model"] }
 anyhow = { workspace = true }
 base64 = { workspace = true }
 arc-swap = { workspace = true }
@@ -106,13 +108,11 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["sync", "net", "macros", "time", "rt", "fs", "io-util"] }
 tracing = { workspace = true }
 zeroize = { workspace = true }
-# Every wasmtime feature this host relies on is named here rather than left to
-# a transitive dependency's defaults. `wasi-webgpu-wasmtime` takes `wasmtime`
-# with default features, but it is target-gated off Windows and s390x, so
-# anything only it supplies is absent from those two release binaries.
-# `.github/scripts/wasmtime-features.mjs` holds this list to that rule.
+# Name the engine features here so every release target gets the same set.
+# .github/scripts/wasmtime-features.mjs checks the resolved feature graph.
 wasmtime = { workspace = true, features = ["addr2line", "anyhow", "backtrace", "component-model", "component-model-async", "cranelift", "demangle", "gc", "gc-copying", "gc-drc", "gc-null", "parallel-compilation", "pooling-allocator", "threads"] }
 # Match Wasmtime's parser; source inspection accounts for GC pool allocations.
+wasm-encoder = { workspace = true, features = ["component-model", "wasmparser"] }
 wasmparser = { workspace = true, features = ["std", "component-model", "simd"] }
 wasmtime-wasi = { workspace = true, features = ["p3"] }
 wasmtime-wasi-io = { workspace = true }
@@ -199,6 +199,9 @@ tikv-jemallocator = { workspace = true, optional = true }
 [target.'cfg(all(not(target_os = "windows"), not(target_arch = "s390x")))'.dependencies]
 wasi-webgpu-wasmtime = { version = "0.7.0", optional = true }
 
+[build-dependencies]
+wat = { workspace = true, features = ["component-model"] }
+
 [dev-dependencies]
 sha2 = { workspace = true }
 bench-tools = { path = "../bench-tools" }
@@ -213,7 +216,6 @@ tracing-subscriber = { workspace = true }
 # integration tests; enable it explicitly rather than relying on another dep
 # transitively turning it on (oci-client 0.17 no longer does).
 reqwest = { workspace = true, features = ["stream"] }
-wat = { workspace = true, features = ["component-model"] }
 bytes = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
@@ -255,6 +257,10 @@ name = "integration_abandonment_grace_ratio"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
 
 [[test]]
+name = "integration_companion_idle"
+required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+
+[[test]]
 name = "integration_cross_store_bridge"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
 
@@ -269,6 +275,10 @@ required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-log
 [[test]]
 name = "integration_http_ip_name_lookup"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+
+[[test]]
+name = "integration_http_local_routing"
+required-features = ["wasi-config", "wasi-logging"]
 
 [[test]]
 name = "integration_http_tls"
@@ -291,7 +301,15 @@ name = "integration_messaging_concurrency"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
 
 [[test]]
+name = "integration_p2_borrow_passing"
+required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+
+[[test]]
 name = "integration_p2_p3_matrix"
+required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+
+[[test]]
+name = "integration_p3_borrow_passing"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
 
 [[test]]
@@ -304,6 +322,10 @@ required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-log
 
 [[test]]
 name = "integration_p3_resources"
+required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+
+[[test]]
+name = "integration_socket_name_grant"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
 
 [[test]]
