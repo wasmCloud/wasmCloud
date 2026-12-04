@@ -190,7 +190,7 @@ impl WitWorld {
 /// - `wasi:http` - Just namespace and package
 /// - `wasi:http/incoming-handler` - With a single interface
 /// - `wasi:http/incoming-handler,outgoing-handler@0.2.0` - Multiple interfaces with version
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WitInterface {
     /// The namespace of the interface (e.g., "wasi")
     pub namespace: String,
@@ -503,7 +503,7 @@ mod tests {
             ]
             .into_iter()
             .collect::<Config>(),
-            name: None,
+            ..Default::default()
         };
 
         let rendered = format!("{interface:?}");
@@ -524,9 +524,7 @@ mod tests {
             namespace: namespace.to_string(),
             package: package.to_string(),
             interfaces: interfaces.iter().map(|s| s.to_string()).collect(),
-            version: None,
-            config: Config::new(),
-            name: None,
+            ..Default::default()
         }
     }
 
@@ -541,8 +539,7 @@ mod tests {
             package: package.to_string(),
             interfaces: interfaces.iter().map(|s| s.to_string()).collect(),
             version: Some(semver::Version::parse(version).unwrap()),
-            config: Config::new(),
-            name: None,
+            ..Default::default()
         }
     }
 

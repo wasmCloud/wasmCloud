@@ -42,14 +42,7 @@ fn volume_plugin_path() -> PathBuf {
 }
 
 fn files_interface() -> WitInterface {
-    WitInterface {
-        namespace: "acme".to_string(),
-        package: "volume".to_string(),
-        interfaces: ["files".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.1.0").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("acme:volume/files@0.1.0")
 }
 
 /// A host-path volume named after its mount path, and its mount.

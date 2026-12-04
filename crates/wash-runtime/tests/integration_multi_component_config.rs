@@ -137,9 +137,8 @@ fn http_interface() -> WitInterface {
         namespace: "wasi".to_string(),
         package: "http".to_string(),
         interfaces: ["incoming-handler".to_string()].into_iter().collect(),
-        version: None,
         config: config(&[("host", "test")]),
-        name: None,
+        ..Default::default()
     }
 }
 

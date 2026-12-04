@@ -44,20 +44,7 @@ const BLOBSTORE_DEFAULT_P3_WASM: &[u8] = include_bytes!("wasm/blobstore_default_
 /// no backend override, so it is the workload's default route and falls back to
 /// the in-memory backend.
 fn default_blob_iface() -> WitInterface {
-    WitInterface {
-        namespace: "wasmcloud".to_string(),
-        package: "blobstore".to_string(),
-        interfaces: [
-            "blobstore".to_string(),
-            "container".to_string(),
-            "types".to_string(),
-        ]
-        .into_iter()
-        .collect(),
-        version: Some(semver::Version::parse("0.1.0").unwrap()),
-        config: Default::default(),
-        name: None,
-    }
+    WitInterface::from("wasmcloud:blobstore/blobstore,container,types@0.1.0")
 }
 
 #[tokio::test]

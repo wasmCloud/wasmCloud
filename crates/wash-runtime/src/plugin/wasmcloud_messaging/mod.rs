@@ -1857,8 +1857,7 @@ mod tests {
             package: "messaging".to_string(),
             interfaces: ["consumer".to_string()].into_iter().collect(),
             version: version.map(|v| semver::Version::parse(v).unwrap()),
-            config: Default::default(),
-            name: None,
+            ..Default::default()
         }
     }
 
