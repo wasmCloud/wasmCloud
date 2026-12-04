@@ -218,10 +218,12 @@ CPU index `5` is the last with `nosmt` (CPUs 0..5). Reserving the
 trailing CPU leaves 5 cores for the runner agent + system, which is
 plenty.
 
-**How it's used:** [`run-bench.sh`](./run-bench.sh) wraps `gungraun`
-(and only `gungraun` — the criterion benches are multi-threaded and
-would lose throughput) in `taskset -c 5`. The criterion benches run
-unpinned across CPUs 0–4. Override the CPU index via `WASMCLOUD_BENCH_ISOLATED_CPU=`
+**How it's used:** [`run-bench.sh`](./run-bench.sh) uses Cargo's target runner
+to wrap `gungraun` execution in `taskset -c 5`.
+Compilation stays on the non-isolated cores.
+The criterion benches are multi-threaded and would lose throughput under pinning,
+so they run unpinned across CPUs 0–4.
+Override the CPU index via `WASMCLOUD_BENCH_ISOLATED_CPU=`
 if the host was staged with a different reservation.
 
 **How it's wired:** the same `zz-bench.cfg` GRUB drop-in that appends

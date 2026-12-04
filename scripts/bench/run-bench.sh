@@ -146,14 +146,16 @@ if [[ "$bench" == gungraun* ]]; then
   fi
 fi
 
-# gungraun: pin to the isolated CPU. The criterion-style benches are
+# gungraun: pin execution to the isolated CPU through Cargo's runner, so
+# compilation can use the non-isolated cores. The criterion-style benches are
 # multi-threaded (tokio + hyper) and would lose throughput under taskset,
 # so they run unpinned across the non-isolated cores.
 prefix=()
 if [[ "$bench" == gungraun* ]]; then
   if [ -x "$(command -v taskset)" ]; then
-    prefix=(taskset -c "$isolated_cpu")
-    echo "pinning $bench to CPU $isolated_cpu via taskset" | tee -a "$log"
+    runner_target=$(rustc --print host-tuple | tr '[:lower:]-' '[:upper:]_')
+    prefix=(env "CARGO_TARGET_${runner_target}_RUNNER=taskset -c $isolated_cpu")
+    echo "pinning $bench execution to CPU $isolated_cpu via Cargo's runner" | tee -a "$log"
   else
     echo "::warning::taskset not installed; running $bench unpinned" | tee -a "$log"
   fi
