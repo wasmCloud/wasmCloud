@@ -85,8 +85,7 @@ impl CapturedResources {
         let mut pending = Vec::new();
         for val in params {
             visit_handles(val, &mut |leaf| {
-                if matches!(leaf, Val::Resource(r) if r.ty() == ResourceType::host::<CompanionResource>())
-                {
+                if !crate::engine::store::relocate::counts_extracted_handle(leaf) {
                     return;
                 }
                 if skip == 0 {
@@ -178,9 +177,7 @@ impl CapturedResources {
         let extracted = self.extract_value(store, val, ty)?;
         // Companion proxies were consumed at capture time. The other leaves
         // transfer in traversal order, including inside records and variants.
-        if matches!(val, Val::Stream(_) | Val::Future(_))
-            || matches!(val, Val::Resource(r) if r.ty() != ResourceType::host::<CompanionResource>())
-        {
+        if crate::engine::store::relocate::counts_extracted_handle(val) {
             self.extracted_handles += 1;
         }
         Ok(extracted)

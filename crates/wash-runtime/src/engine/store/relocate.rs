@@ -260,6 +260,11 @@ pub(crate) fn extract(
     extract_counted(store, val, ty, dones, &mut 0)
 }
 
+pub(crate) fn counts_extracted_handle(value: &Val) -> bool {
+    matches!(value, Val::Stream(_) | Val::Future(_))
+        || matches!(value, Val::Resource(resource) if resource.ty() != wasmtime::component::ResourceType::host::<crate::engine::companion::CompanionResource>())
+}
+
 pub(crate) fn extract_counted(
     mut store: StoreContextMut<SharedCtx>,
     val: &Val,
@@ -431,7 +436,7 @@ pub(crate) fn extract_counted(
         // A handle in a value/type mismatch (shouldn't happen for valid calls).
         _ => wasmtime::bail!("cross-store bridge: handle in an unexpected value/type position"),
     };
-    if result.is_ok() && matches!(val, Val::Resource(_) | Val::Stream(_) | Val::Future(_)) {
+    if result.is_ok() && counts_extracted_handle(val) {
         *extracted += 1;
     }
     result
