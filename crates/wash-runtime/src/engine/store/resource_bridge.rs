@@ -51,8 +51,9 @@ use crate::engine::ctx::SharedCtx;
 pub type NativeResourceTransfer<T> =
     Box<dyn FnOnce(StoreContextMut<SharedCtx>) -> wasmtime::Result<Resource<T>> + Send>;
 
-type NativeTransfer =
-    dyn Fn(StoreContextMut<SharedCtx>, ResourceAny) -> wasmtime::Result<ValFactory> + Send + Sync;
+type NativeTransfer = dyn Fn(StoreContextMut<SharedCtx>, ResourceAny, bool) -> wasmtime::Result<ValFactory>
+    + Send
+    + Sync;
 
 /// Engine-local adapters for transferring owned native resources across stores.
 ///
@@ -105,7 +106,15 @@ impl NativeResources {
         );
         adapters.push((
             ty,
-            Arc::new(move |mut source, resource| {
+            Arc::new(move |mut source, resource, owned| {
+                if !owned || !resource.owned() {
+                    // Converting a borrow releases Wasmtime's dynamic handle
+                    // bookkeeping without removing its value from the source table.
+                    if !resource.owned() {
+                        resource.try_into_resource::<T>(&mut source)?;
+                    }
+                    wasmtime::bail!("cross-store native resources require ownership transfer");
+                }
                 let handle = resource.try_into_resource::<T>(&mut source)?;
                 let rebuild = transfer(source, handle)?;
                 Ok(Box::new(move |mut destination| {
@@ -138,11 +147,7 @@ impl NativeResources {
         let Some(adapter) = adapter else {
             return Ok(None);
         };
-        wasmtime::ensure!(
-            owned && resource.owned(),
-            "cross-store native resources require ownership transfer"
-        );
-        adapter(source, resource).map(Some)
+        adapter(source, resource, owned).map(Some)
     }
 }
 
@@ -414,6 +419,8 @@ mod tests {
                         local.get 0
                         call $check
                         local.get 0
+                        call $check
+                        local.get 0
                         call $drop))
                 (core instance $instance (instantiate $module
                     (with "" (instance
@@ -432,40 +439,42 @@ mod tests {
             .unwrap()
             .resource("value", ResourceType::host::<String>(), |_, _| Ok(()))
             .unwrap();
+        let checks = Arc::new(AtomicUsize::new(0));
+        let checked = Arc::clone(&checks);
         linker
             .root()
             .func_wrap(
                 "check",
                 move |mut source: StoreContextMut<SharedCtx>, (resource,): (ResourceAny,)| {
                     assert!(!resource.owned());
-                    // Check both matching metadata and an export claiming ownership of
-                    // the caller's actual borrow. Neither may consume the source value.
-                    for ty in [Type::Borrow(resource.ty()), Type::Own(resource.ty())] {
-                        let result = relocate::extract(
-                            source.as_context_mut(),
-                            &Val::Resource(resource),
-                            &ty,
-                            &mut Vec::new(),
-                        );
-                        assert!(
-                            result
-                                .err()
-                                .unwrap()
-                                .to_string()
-                                .contains("require ownership transfer")
-                        );
-                        assert_eq!(
-                            source
-                                .data()
-                                .table
-                                .get(&Resource::<String>::new_borrow(rep))
-                                .unwrap(),
-                            "retained"
-                        );
-                    }
-                    // Release the dynamic borrow while its guest call scope is active.
-                    let borrowed = resource.try_into_resource::<String>(&mut source)?;
-                    assert!(!borrowed.owned());
+                    // Each invocation supplies a fresh dynamic borrow. Check both
+                    // matching metadata and an export claiming ownership of it.
+                    let ty = match checked.fetch_add(1, Ordering::SeqCst) {
+                        0 => Type::Borrow(resource.ty()),
+                        1 => Type::Own(resource.ty()),
+                        _ => unreachable!(),
+                    };
+                    let result = relocate::extract(
+                        source.as_context_mut(),
+                        &Val::Resource(resource),
+                        &ty,
+                        &mut Vec::new(),
+                    );
+                    assert!(
+                        result
+                            .err()
+                            .unwrap()
+                            .to_string()
+                            .contains("require ownership transfer")
+                    );
+                    assert_eq!(
+                        source
+                            .data()
+                            .table
+                            .get(&Resource::<String>::new_borrow(rep))
+                            .unwrap(),
+                        "retained"
+                    );
                     Ok(())
                 },
             )
@@ -475,6 +484,7 @@ mod tests {
             .get_typed_func::<(Resource<String>,), ()>(&mut source, "run")
             .unwrap();
         run.call(&mut source, (Resource::new_borrow(rep),)).unwrap();
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
         assert_eq!(source.data_mut().table.delete(handle).unwrap(), "retained");
     }
 
