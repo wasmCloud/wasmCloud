@@ -14,12 +14,17 @@ export function releaseArtifacts(washWorkflow) {
   return [...artifacts, 'wash-x86_64-pc-windows-msvc.zip'];
 }
 
+// The package URL of `image` at `version`, a tag or a manifest digest.
+export function ociPurl(image, version) {
+  const name = image.slice(image.lastIndexOf('/') + 1);
+  return `pkg:oci/${name}@${encodeURIComponent(version)}?repository_url=${encodeURIComponent(image)}`;
+}
+
 // Package URLs for every binary and wash image a release ships.
 export function releaseProducts(version, artifacts) {
   return [
     ...artifacts.map((name) => `pkg:github/wasmcloud/wasmcloud@v${version}?file_name=${name}`),
-    ...['', '-all-features'].map((suffix) =>
-      `pkg:oci/wash@${version}${suffix}?repository_url=ghcr.io%2Fwasmcloud%2Fwash`),
+    ...['', '-all-features'].map((suffix) => ociPurl('ghcr.io/wasmcloud/wash', `${version}${suffix}`)),
   ];
 }
 

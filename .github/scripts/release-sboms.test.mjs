@@ -47,6 +47,10 @@ test('generate writes normalized, reproducible SBOMs for every image platform an
   try {
     const first = run(tools, ['generate']);
     assert.equal(first.status, 0, first.stderr);
+    assert.equal(
+      readFileSync(tools.env.GITHUB_OUTPUT, 'utf8'),
+      `platforms=${JSON.stringify({ 'runtime-gateway': { amd64: 'sha256:amd64', arm64: 'sha256:arm64' } })}\n`,
+    );
     const docs = sboms(tools);
     assert.deepEqual(Object.keys(docs).sort(), [
       'runtime-gateway-image-linux-amd64.spdx.json',
@@ -94,6 +98,7 @@ test('image-subjects returns the scanned platform digests and refuses a changed 
   const tools = release();
   try {
     assert.equal(run(tools, ['generate']).status, 0);
+    writeFileSync(tools.env.GITHUB_OUTPUT, '');
     const env = { IMAGE, NAME: 'runtime-gateway', DIGEST: 'sha256:index' };
     const ok = run(tools, ['image-subjects'], env);
     assert.equal(ok.status, 0, ok.stderr);

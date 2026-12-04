@@ -304,6 +304,7 @@ jobs:
         uses: $/.github/actions/setup-syft
 
       - name: Generate and check release SBOMs
+        id: sboms
         env:
           PLAN: ${{ steps.images.outputs.plan }}
           TAG: ${{ steps.ver.outputs.tag }}
@@ -312,13 +313,18 @@ jobs:
           echo "STAGE=generate-sboms" >> "${GITHUB_ENV}"
           node .github/scripts/release-sboms.mjs generate
 
+      # Scanners match an image to VEX products by digest, so the published
+      # copy also names each wash image by the digests scanned above.
       - name: Check and stage release VEX
+        env:
+          PLAN: ${{ steps.images.outputs.plan }}
+          PLATFORMS: ${{ steps.sboms.outputs.platforms }}
         run: |
           set -euo pipefail
           echo "STAGE=check-vex" >> "${GITHUB_ENV}"
           node .github/scripts/check-vex.mjs --release
           mkdir -p ./artifacts/vex
-          cp vex/wasmcloud.openvex.json ./artifacts/vex/wasmcloud.openvex.json
+          node .github/scripts/release-vex.mjs --publish ./artifacts/vex/wasmcloud.openvex.json
 
       - name: Promote canary container images to release tag
         id: promote
