@@ -20,13 +20,48 @@ use std::task::{Context, Poll};
 
 use futures::StreamExt as _;
 use wasmtime::component::{
-    Destination, FutureConsumer, Lift, Lower, Source, StreamAny, StreamConsumer, StreamProducer,
-    StreamReader, StreamResult, VecBuffer, WriteBuffer,
+    Destination, FutureConsumer, Lift, Lower, ReadBuffer, Source, StreamAny, StreamConsumer,
+    StreamProducer, StreamReader, StreamResult, VecBuffer, WriteBuffer,
 };
 use wasmtime::{AsContextMut as _, StoreContextMut};
 
 /// Default in-flight chunk capacity of the cross-store channel (backpressure).
 pub const DEFAULT_CAPACITY: usize = 8;
+
+// Bound both the number of queued chunks and the allocation for one read.
+// Individual strings or lists may themselves own more data than this.
+const CHUNK_BYTES: usize = 64 * 1024;
+
+struct ReadChunk<T> {
+    values: Vec<T>,
+    limit: usize,
+}
+
+impl<T> ReadChunk<T> {
+    fn new(available: usize) -> Self {
+        let chunk_limit = (CHUNK_BYTES / size_of::<T>().max(1)).max(1);
+        let limit = available.min(chunk_limit);
+        Self {
+            values: Vec::with_capacity(limit),
+            limit,
+        }
+    }
+}
+
+impl<T: Send + Sync + 'static> ReadBuffer<T> for ReadChunk<T> {
+    fn remaining_capacity(&self) -> usize {
+        // Vec has usize::MAX capacity for zero-sized items such as stream<()>.
+        self.limit - self.values.len()
+    }
+
+    fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
+        Extend::extend(&mut self.values, items);
+    }
+
+    fn move_from(&mut self, input: &mut dyn WriteBuffer<T>, count: usize) {
+        self.values.move_from(input, count);
+    }
+}
 
 /// Destination side: yields chunks pulled from the channel.
 pub struct ChannelProducer<T> {
@@ -146,15 +181,15 @@ where
             Poll::Pending if finish => return Poll::Ready(Ok(StreamResult::Cancelled)),
             Poll::Pending => return Poll::Pending,
         }
-        let mut buf: Vec<T> = Vec::with_capacity(available);
+        let mut buf = ReadChunk::new(available);
         source.read(&mut store, &mut buf)?;
-        if buf.is_empty() {
+        if buf.values.is_empty() {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
         // `poll_ready` reserved a slot above, so this only fails if the receiver
         // disconnected in between; report the drop instead of losing the chunk
         // silently.
-        if this.tx.start_send(buf).is_err() {
+        if this.tx.start_send(buf.values).is_err() {
             this.done.finish();
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
@@ -252,9 +287,9 @@ where
                 "future bridge: consumer polled with no value available"
             )));
         }
-        let mut buf: Vec<T> = Vec::with_capacity(1);
-        source.read(&mut store, &mut buf)?;
-        if let Some(v) = buf.into_iter().next()
+        let mut value = None;
+        source.read(&mut store, &mut value)?;
+        if let Some(v) = value
             && let Some(tx) = this.tx.take()
         {
             let _ = tx.send(v);
@@ -421,6 +456,36 @@ mod tests {
         assert_eq!(results, [Val::U32(42)]);
         tokio::time::timeout(Duration::from_secs(5), drained).await??;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_large_write_is_split_even_for_zero_sized_items() -> anyhow::Result<()> {
+        async fn chunks<T>(values: Vec<T>, expected: &[usize]) -> anyhow::Result<()>
+        where
+            T: Lift + Lower + Send + Sync + Unpin + 'static,
+        {
+            let mut config = wasmtime::Config::new();
+            config.wasm_component_model_async(true);
+            let engine = wasmtime::Engine::new(&config)?;
+            let mut store = wasmtime::Store::new(&engine, ());
+            let (sink, mut dest, done) = channel::<T>(0);
+            StreamReader::new(&mut store, values)?.pipe(&mut store, sink)?;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                store.run_concurrent(async |_| {
+                    for size in expected {
+                        assert_eq!(dest.rx.next().await.map(|items| items.len()), Some(*size));
+                    }
+                    assert!(dest.rx.next().await.is_none());
+                    done.await
+                }),
+            )
+            .await???;
+            Ok(())
+        }
+        let words = CHUNK_BYTES / size_of::<u32>();
+        chunks(vec![0u32; words + 3], &[words, 3]).await?;
+        chunks(vec![(); CHUNK_BYTES + 3], &[CHUNK_BYTES, 3]).await
     }
 
     #[test]
