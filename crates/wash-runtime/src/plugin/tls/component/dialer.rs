@@ -9,11 +9,33 @@ type Io = Shared<ConnectionIo>;
 pub struct Connection {
     send: Option<Io>,
     receive: Option<Io>,
+    owner: Option<crate::plugin::component_host::caller_egress::Scope>,
 }
 
 struct ConnectionIo {
-    stream: tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    stream: Box<dyn ConnectionStream>,
     _permit: Option<crate::host::quota::ConnectionSlot>,
+}
+
+trait ConnectionStream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> ConnectionStream for T {}
+
+impl Connection {
+    pub(crate) fn scoped(
+        stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        permit: Option<crate::host::quota::ConnectionSlot>,
+        owner: Option<crate::plugin::component_host::caller_egress::Scope>,
+    ) -> Self {
+        let io = Shared::new(ConnectionIo {
+            stream: Box::new(stream),
+            _permit: permit,
+        });
+        Self {
+            send: Some(io.clone()),
+            receive: Some(io),
+            owner,
+        }
+    }
 }
 
 impl AsyncRead for ConnectionIo {
@@ -22,7 +44,7 @@ impl AsyncRead for ConnectionIo {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        Pin::new(&mut *self.stream).poll_read(cx, buf)
     }
 }
 
@@ -32,13 +54,13 @@ impl AsyncWrite for ConnectionIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        Pin::new(&mut *self.stream).poll_write(cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+        Pin::new(&mut *self.stream).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        Pin::new(&mut *self.stream).poll_shutdown(cx)
     }
 }
 
@@ -62,14 +84,7 @@ impl<T: 'static> dialer::HostWithStore<T> for PluginTls {
             let table = access.get().table;
             match result {
                 Ok((stream, permit)) => {
-                    let io = Shared::new(ConnectionIo {
-                        stream,
-                        _permit: permit,
-                    });
-                    Ok(Ok(table.push(Connection {
-                        send: Some(io.clone()),
-                        receive: Some(io),
-                    })?))
+                    Ok(Ok(table.push(Connection::scoped(stream, permit, None))?))
                 }
                 Err(err) => Ok(Err(
                     table.push(TlsError::msg(format!("TLS dial failed: {err:#}")))?
@@ -93,6 +108,16 @@ impl<T: 'static> dialer::HostConnectionWithStore<T> for PluginTls {
         mut data: StreamReader<u8>,
     ) -> wasmtime::Result<ResultFuture> {
         let getter = store.getter();
+        let owner = store.get().table.get(&this)?.owner.clone();
+        if let Some(owner) = owner
+            && let Err(err) = owner.validate(&mut store)
+        {
+            data.close(&mut store)?;
+            return FutureReader::new(
+                &mut store,
+                ResultProducer::ready(getter, Err(TlsError::msg(err.to_string()))),
+            );
+        }
         let Some(io) = store.get().table.get_mut(&this)?.send.take() else {
             data.close(&mut store)?;
             return FutureReader::new(
@@ -119,6 +144,18 @@ impl<T: 'static> dialer::HostConnectionWithStore<T> for PluginTls {
         this: Resource<Connection>,
     ) -> wasmtime::Result<(StreamReader<u8>, ResultFuture)> {
         let getter = store.getter();
+        let owner = store.get().table.get(&this)?.owner.clone();
+        if let Some(owner) = owner
+            && let Err(err) = owner.validate(&mut store)
+        {
+            return Ok((
+                StreamReader::new(&mut store, Closed)?,
+                FutureReader::new(
+                    &mut store,
+                    ResultProducer::ready(getter, Err(TlsError::msg(err.to_string()))),
+                )?,
+            ));
+        }
         let Some(io) = store.get().table.get_mut(&this)?.receive.take() else {
             return already_configured(store, getter, "receive already configured");
         };

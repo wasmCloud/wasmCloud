@@ -73,15 +73,21 @@ fn now_millis() -> u64 {
 pub struct AbandonFlag {
     armed_at: AtomicU64,
     /// Wakes [`Self::abandoned_for`] when arming happens.
-    armed: tokio::sync::Notify,
+    armed: tokio_util::sync::CancellationToken,
 }
 
 impl AbandonFlag {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             armed_at: AtomicU64::new(0),
-            armed: tokio::sync::Notify::new(),
+            armed: tokio_util::sync::CancellationToken::new(),
         })
+    }
+
+    /// Cancels delegated authority without cancelling the shared guest store.
+    #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
+    pub(crate) fn delegation_token(&self) -> tokio_util::sync::CancellationToken {
+        self.armed.child_token()
     }
 
     /// Record the abandonment instant; only the first arming counts.
@@ -91,7 +97,7 @@ impl AbandonFlag {
             .compare_exchange(0, now_millis(), Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
-            self.armed.notify_waiters();
+            self.armed.cancel();
         }
     }
 
@@ -102,9 +108,7 @@ impl AbandonFlag {
     /// [`watch_until_abandoned`].
     async fn abandoned_for(&self, grace: Duration) {
         loop {
-            // Registered before the check. `notify_waiters` stores no permit,
-            // so an arming in between would otherwise be missed.
-            let armed = self.armed.notified();
+            let armed = self.armed.cancelled();
             let Some(at) = self.armed_at() else {
                 armed.await;
                 continue;

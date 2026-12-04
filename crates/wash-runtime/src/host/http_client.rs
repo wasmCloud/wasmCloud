@@ -810,6 +810,65 @@ impl PooledClient {
         )
     }
 
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) fn delegated(
+        tls: DestinationTls,
+        gate: EgressAddressGate,
+        quota: crate::host::quota::GuestConnectionQuota,
+        ended: tokio_util::sync::CancellationToken,
+        workload: Arc<str>,
+    ) -> Self {
+        use futures::FutureExt as _;
+        struct ScopedTls {
+            config: Arc<rustls::ClientConfig>,
+            closes: futures::future::Shared<Closes>,
+        }
+        impl ClientTlsConfigResolver for ScopedTls {
+            fn host_config(&self) -> Arc<rustls::ClientConfig> {
+                Arc::clone(&self.config)
+            }
+            fn config_for(&self, _: &str) -> Arc<rustls::ClientConfig> {
+                Arc::clone(&self.config)
+            }
+            fn destination_tls(&self, _: &str, _: &str, _: u16) -> Option<DestinationTls> {
+                Some(DestinationTls {
+                    config: Arc::clone(&self.config),
+                    closes: Some(Box::pin(self.closes.clone())),
+                })
+            }
+        }
+        let closes: Closes = Box::pin(async move {
+            let credential = async move {
+                match tls.closes {
+                    Some(closes) => closes.await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! { () = credential => {}, () = ended.cancelled() => {} }
+        });
+        let resolver = Arc::new(ScopedTls {
+            config: Arc::clone(&tls.config),
+            closes: closes.shared(),
+        });
+        let gate = Arc::new(OnceLock::from(gate));
+        Self::bounded(
+            tls.config,
+            ClientBounds {
+                workload: Some(workload),
+                quota,
+                permit_wait: crate::host::quota::DEFAULT_HTTP_WAIT,
+                idle_per_authority: 0,
+                policy: ConnectPolicy {
+                    gate,
+                    destination_tls: Some(resolver),
+                },
+            },
+        )
+    }
+
     /// Charge both the workload's HTTP quota and the host-wide quota for
     /// each new connection's lifetime.
     fn bounded(tls: Arc<rustls::ClientConfig>, bounds: ClientBounds) -> Self {

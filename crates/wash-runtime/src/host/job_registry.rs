@@ -33,6 +33,7 @@ struct JobEntry {
     /// Set by [`JobRegistry::request_cancel`]; the running guest observes it (via
     /// `is-cancelled`) and unwinds cooperatively.
     cancelled: bool,
+    ended: tokio_util::sync::CancellationToken,
 }
 
 #[derive(Default)]
@@ -89,6 +90,14 @@ impl JobRegistry {
     /// Admit a job for `owner`, returning its id. Called in the serve loop as the
     /// task is spawned; a [`JobGuard`] built with the id retires it on drop.
     pub fn admit(&self, owner: CallerIdentity) -> JobId {
+        self.admit_scoped(owner, tokio_util::sync::CancellationToken::new())
+    }
+
+    pub(crate) fn admit_scoped(
+        &self,
+        owner: CallerIdentity,
+        ended: tokio_util::sync::CancellationToken,
+    ) -> JobId {
         let mut inner = self.lock();
         let job = inner.next;
         inner.next = inner.next.wrapping_add(1);
@@ -97,6 +106,7 @@ impl JobRegistry {
             JobEntry {
                 owner,
                 cancelled: false,
+                ended,
             },
         );
         job
@@ -123,6 +133,16 @@ impl JobRegistry {
             .map(|(_, caller)| caller.clone())
     }
 
+    pub(crate) fn delegation_for_task(
+        &self,
+        task: GuestTaskId,
+    ) -> Option<(JobId, CallerIdentity, tokio_util::sync::CancellationToken)> {
+        let inner = self.lock();
+        let (job, caller) = inner.by_task.get(&task)?;
+        let entry = inner.jobs.get(job)?;
+        (!entry.ended.is_cancelled()).then(|| (*job, caller.clone(), entry.ended.clone()))
+    }
+
     /// Ask `job` to cancel on behalf of `requester`; returns whether the request
     /// was accepted (not whether the guest has stopped). Accepted only when the
     /// requester acts for the job owner's workload — the cross-tenant guard; a
@@ -137,6 +157,7 @@ impl JobRegistry {
             return false;
         }
         entry.cancelled = true;
+        entry.ended.cancel();
         true
     }
 
@@ -184,7 +205,9 @@ impl JobRegistry {
     /// never reused within an incarnation, so this test cannot false-match.
     fn retire(&self, job: JobId, task: Option<GuestTaskId>) {
         let mut inner = self.lock();
-        inner.jobs.remove(&job);
+        if let Some(entry) = inner.jobs.remove(&job) {
+            entry.ended.cancel();
+        }
         if let Some(task) = task
             && inner
                 .by_task
@@ -254,11 +277,55 @@ mod tests {
 
     fn caller(workload: &str, component: &str) -> CallerIdentity {
         CallerIdentity::Workload(WorkloadCaller {
+            network: None,
             bind_generation: None,
             workload_id: Arc::from(workload),
             component_id: Some(Arc::from(component)),
             binding: None,
         })
+    }
+
+    #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
+    #[tokio::test]
+    async fn abandoning_the_dispatcher_ends_delegation_without_retiring_the_guest() {
+        let registry = JobRegistry::new();
+        let call = crate::engine::abandon::DispatchedCall::new(
+            "delegated test",
+            std::time::Duration::from_secs(60),
+        );
+        let ended = call.flag().delegation_token();
+        let job = registry.admit_scoped(caller("caller", "component"), ended.clone());
+        let guard = JobGuard::new(registry.clone(), job);
+        drop(call);
+        ended.cancelled().await;
+        assert_eq!(
+            registry.live_jobs(),
+            1,
+            "the shared store may keep serving the abandoned job"
+        );
+        drop(guard);
+        assert_eq!(registry.live_jobs(), 0);
+    }
+
+    #[test]
+    fn delegation_ends_on_cancel_completion_and_store_teardown() {
+        let registry = JobRegistry::new();
+        let owner = caller("caller", "component");
+        let job = registry.admit(owner.clone());
+        let ended = registry.lock().jobs[&job].ended.clone();
+        assert!(!registry.request_cancel(job, &caller("other", "component")));
+        assert!(!ended.is_cancelled());
+        assert!(registry.request_cancel(job, &owner));
+        assert!(ended.is_cancelled());
+        drop(JobGuard::new(registry.clone(), job));
+
+        let next = registry.admit(owner);
+        let next_ended = registry.lock().jobs[&next].ended.clone();
+        assert_ne!(job, next);
+        assert!(!next_ended.is_cancelled());
+        drop(JobGuard::new(registry.clone(), next));
+        assert!(next_ended.is_cancelled());
+        assert_eq!(registry.live_jobs(), 0);
     }
 
     #[test]

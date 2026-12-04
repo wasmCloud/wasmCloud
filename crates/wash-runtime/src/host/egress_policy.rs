@@ -101,6 +101,7 @@ fn embedded_ipv4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
 /// [`SocketPolicy`]: crate::sockets::policy::SocketPolicy
 #[derive(Debug, Clone)]
 pub struct EgressAddressGate {
+    peer: Option<Arc<EgressAddressGate>>,
     egress_addrs: EgressAddressPolicy,
     egress_mode: EgressMode,
     host_owned_ports: Option<Arc<PortTable>>,
@@ -130,12 +131,27 @@ impl EgressAddressGate {
     /// socket.
     pub fn from_socket_policy(policy: &SocketPolicy) -> Self {
         Self {
+            peer: None,
             egress_addrs: policy.egress_addrs,
             egress_mode: policy.egress_mode,
             host_owned_ports: policy.host_owned_ports.clone(),
             host_loopback_enabled: policy.host_loopback_enabled,
             meters: policy.meters.clone(),
         }
+    }
+
+    /// Require both policies, even when their ordinary traffic is in count mode.
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) fn intersect(mut self, other: Self) -> Self {
+        self.egress_mode = EgressMode::Enforce;
+        self.peer = Some(Arc::new(match self.peer.take() {
+            Some(peer) => (*peer).clone().intersect(other),
+            None => other,
+        }));
+        self
     }
 
     /// The candidates the connection may be made to, in the order given.
@@ -204,6 +220,9 @@ impl EgressAddressGate {
 
     /// One address, before the mode is applied.
     fn judge(&self, addr: SocketAddr) -> Result<(), DenyReason> {
+        if let Some(peer) = &self.peer {
+            peer.judge(addr)?;
+        }
         if !self.egress_addrs.permits(addr.ip()) {
             return Err(DenyReason::BlockedRange);
         }
@@ -215,6 +234,9 @@ impl EgressAddressGate {
     /// pooled reuse; this check retains the host's gate and port reservations
     /// when the transport opens a connection.
     pub(crate) fn check_host_loopback(&self, addr: SocketAddr) -> Result<(), EgressRefused> {
+        if let Some(peer) = &self.peer {
+            peer.check_host_loopback(addr)?;
+        }
         let decision = if self.host_loopback_enabled {
             self.check_host_owned_port(addr)
         } else {
@@ -323,6 +345,63 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().expect("test address should parse")
+    }
+
+    #[test]
+    fn delegation_enforces_both_policies_even_in_count_mode() -> anyhow::Result<()> {
+        let permissive = SocketPolicy {
+            egress_mode: EgressMode::Count,
+            egress_addrs: EgressAddressPolicy {
+                deny_special: false,
+                allow_private: true,
+            },
+            host_loopback_enabled: true,
+            ..Default::default()
+        };
+        let restricted = SocketPolicy {
+            egress_mode: EgressMode::Count,
+            ..Default::default()
+        };
+        let permitted = EgressAddressGate::from_socket_policy(&permissive);
+        let denied = EgressAddressGate::from_socket_policy(&restricted);
+        for gate in [
+            permitted.clone().intersect(denied.clone()),
+            denied.intersect(permitted),
+        ] {
+            assert!(gate.filter(["169.254.169.254:80".parse()?]).is_err());
+            assert!(
+                gate.filter(["[::ffff:169.254.169.254]:80".parse()?])
+                    .is_err()
+            );
+            assert!(gate.check_host_loopback("127.0.0.1:443".parse()?).is_err());
+            assert_eq!(gate.filter(["93.184.216.34:443".parse()?])?.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delegated_gate_intersections_retain_every_host_policy() -> anyhow::Result<()> {
+        let permissive = EgressAddressGate::from_socket_policy(&SocketPolicy {
+            egress_addrs: EgressAddressPolicy {
+                deny_special: false,
+                allow_private: true,
+            },
+            ..Default::default()
+        });
+        let ordinary = EgressAddressGate::from_socket_policy(&SocketPolicy::default());
+        let private = EgressAddressGate::from_socket_policy(&SocketPolicy {
+            egress_addrs: EgressAddressPolicy {
+                deny_special: false,
+                allow_private: false,
+            },
+            ..Default::default()
+        });
+        let gate = permissive.intersect(ordinary).intersect(private);
+        for address in ["169.254.169.254:80", "10.0.0.1:443"] {
+            assert!(gate.filter([address.parse()?]).is_err(), "{address}");
+        }
+        assert!(gate.filter(["93.184.216.34:443".parse()?]).is_ok());
+        Ok(())
     }
 
     #[test]

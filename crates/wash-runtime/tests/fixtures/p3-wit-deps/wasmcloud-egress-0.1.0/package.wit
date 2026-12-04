@@ -1,0 +1,25 @@
+package wasmcloud:egress@0.1.0;
+
+/// Caller-authorized egress for a host component plugin. Authority comes from
+/// the active invocation, never from a workload id supplied by the plugin.
+interface caller {
+    use wasi:http/types@0.3.2.{request, response, error-code};
+    use wasmcloud:tls/dialer@0.1.0.{connection};
+
+    /// Available only on an operator-authorized named binding during a
+    /// capability invocation from an attested component. No caller authority
+    /// exists during startup, lifecycle hooks, or detached background work.
+    open: func() -> result<session, string>;
+
+    /// A session belongs to the opening invocation. Other callers cannot use
+    /// it; invocation completion, cancellation, and credential revocation end
+    /// its connections. The host retains all private key material.
+    resource session {
+        /// HTTPS, including gRPC. Both the caller and plugin must grant the
+        /// destination, and the caller must have an mTLS destination grant.
+        send: async func(req: request) -> result<response, error-code>;
+        /// TLS for protocols other than HTTP. Both network grants must permit
+        /// tls://server-name:port, and both DNS and address policies apply.
+        connect: async func(server-name: string, port: u16) -> result<connection, string>;
+    }
+}

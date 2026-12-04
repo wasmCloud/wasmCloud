@@ -1053,7 +1053,7 @@ pub(crate) struct PluginNetwork {
 
 #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
 impl PluginNetwork {
-    fn check_address(&self, addr: std::net::SocketAddr) -> anyhow::Result<()> {
+    pub(crate) fn check_address(&self, addr: std::net::SocketAddr) -> anyhow::Result<()> {
         use crate::host::declared_port::Protocol;
         let ip = addr.ip().to_canonical();
         ensure!(
@@ -1176,7 +1176,10 @@ impl PluginNetwork {
 /// takes its ASCII form, and an address its canonical spelling however it was
 /// written (`0x7f.1` is `127.0.0.1`).
 #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
-fn dial_target(server_name: &str, port: u16) -> anyhow::Result<(url::Host, String, http::Uri)> {
+pub(crate) fn dial_target(
+    server_name: &str,
+    port: u16,
+) -> anyhow::Result<(url::Host, String, http::Uri)> {
     ensure!(port != 0, "TLS endpoint port must not be 0");
     let address = |ip: std::net::IpAddr| match ip.to_canonical() {
         std::net::IpAddr::V4(v4) => url::Host::Ipv4(v4),
