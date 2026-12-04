@@ -90,6 +90,7 @@ pub(crate) struct ComponentCtxTemplate {
     guest_memory: Arc<crate::engine::guest_memory::GuestMemoryBudget>,
     /// What every store built from this template is configured with.
     store_settings: crate::engine::store_settings::StoreSettings,
+    initial_fibers: u32,
     /// The workload deploy's trap hints.
     trap_hints: Arc<crate::engine::trap_remediation::TrapHints>,
     /// The run's teardown flag.
@@ -114,6 +115,7 @@ impl ComponentCtxTemplate {
             socket_policy: metadata.socket_policy.clone(),
             guest_memory: metadata.guest_memory.clone(),
             store_settings: metadata.store_settings,
+            initial_fibers: metadata.initial_fibers,
             trap_hints: metadata.trap_hints.clone(),
             run_released: metadata.run_released.clone(),
             #[cfg(feature = "wasi-tls")]
@@ -417,6 +419,7 @@ pub(crate) async fn new_store_from_templates(
         active.store_settings,
         AbandonedCallPolicy::Trap,
     );
+    super::store_settings::apply_fiber_budget(&mut store, active.initial_fibers);
 
     if let Some(adapter) = std::iter::once(active)
         .chain(linked)
@@ -651,14 +654,14 @@ pub(crate) async fn invoke_linked_async_export(
     results: &mut [Val],
     inv: &LinkedExportInvocation,
 ) -> wasmtime::Result<()> {
-    let resources = if matches!(inv.target, LinkedTarget::Companion(_)) {
+    let mut resources = if matches!(inv.target, LinkedTarget::Companion(_)) {
         accessor.with(|mut access| {
             super::companion::CapturedResources::capture(&mut access.as_context_mut(), params)
         })?
     } else {
         super::companion::CapturedResources::default()
     };
-    invoke_captured_export(accessor, params, results, inv, resources).await
+    invoke_captured_export(accessor, params, results, inv, &mut resources).await
 }
 
 pub(crate) async fn invoke_captured_export(
@@ -666,11 +669,19 @@ pub(crate) async fn invoke_captured_export(
     params: &[Val],
     results: &mut [Val],
     inv: &LinkedExportInvocation,
-    captured: super::companion::CapturedResources,
+    captured: &mut super::companion::CapturedResources,
 ) -> wasmtime::Result<()> {
     match &inv.target {
         LinkedTarget::Ephemeral(call) => {
-            invoke_ephemeral_linked_export(accessor, params, results, inv, call).await
+            invoke_ephemeral_linked_export(
+                accessor,
+                params,
+                results,
+                inv,
+                call,
+                &mut captured.extracted_handles,
+            )
+            .await
         }
         LinkedTarget::Companion(target) => {
             crate::engine::companion::invoke_companion_async_export(
@@ -697,6 +708,7 @@ pub(super) async fn invoke_ephemeral_linked_export(
     results: &mut [Val],
     inv: &LinkedExportInvocation,
     ephemeral_call: &Arc<EphemeralLinkedCall>,
+    extracted: &mut usize,
 ) -> wasmtime::Result<()> {
     match &ephemeral_call.mode {
         EphemeralCallMode::Relocated {
@@ -709,8 +721,8 @@ pub(super) async fn invoke_ephemeral_linked_export(
                 results,
                 inv,
                 ephemeral_call,
-                Arc::clone(param_tys),
-                Arc::clone(result_tys),
+                (param_tys, result_tys),
+                extracted,
             )
             .await
         }
@@ -734,16 +746,24 @@ async fn invoke_ephemeral_relocated(
     results: &mut [Val],
     inv: &LinkedExportInvocation,
     ephemeral_call: &Arc<EphemeralLinkedCall>,
-    param_tys: Arc<[Type]>,
-    result_tys: Arc<[Type]>,
+    types: (&Arc<[Type]>, &Arc<[Type]>),
+    extracted: &mut usize,
 ) -> wasmtime::Result<()> {
     // This path runs guest code like the plain one, so it is measured like it:
     // a signature carrying a `stream` or `future` is not a reason for a call to
     // be missing from the histogram.
+    let (param_tys, result_tys) = types;
+    let result_tys = Arc::clone(result_tys);
     let attributes = linked_attributes(ephemeral_call, inv).await;
     let args = accessor.with(|mut access| -> wasmtime::Result<_> {
         let mut pumps = Vec::new();
-        let args = extract_all(access.as_context_mut(), params, &param_tys, &mut pumps)?;
+        let args = extract_arguments(
+            access.as_context_mut(),
+            params,
+            param_tys,
+            &mut pumps,
+            extracted,
+        )?;
         // A callee can return an argument reader while its producer still has
         // work to do. Keep a companion caller alive until that reader drains.
         if let Some(owner) = &access.as_context().data().payload_owner {
@@ -1151,7 +1171,7 @@ async fn invoke_service_export(
     results: &mut [Val],
     inv: &LinkedExportInvocation,
     service_call: &Arc<ServiceExportCall>,
-    captured: super::companion::CapturedResources,
+    captured: &mut super::companion::CapturedResources,
 ) -> wasmtime::Result<()> {
     if service_call
         .param_tys
@@ -1178,11 +1198,12 @@ async fn invoke_service_export(
             // The drain signals belong to pumps running under the caller's
             // store, which outlives this call, so they are dropped rather than
             // awaited.
-            extract_all(
+            extract_arguments(
                 access.as_context_mut(),
                 params,
                 &service_call.param_tys,
                 &mut Vec::new(),
+                &mut captured.extracted_handles,
             )
         })?
     };
@@ -1347,14 +1368,30 @@ impl crate::engine::dispatch::GuestCall for ServiceExportTask {
 /// it differs by path: a store about to be torn down has to wait for its result
 /// streams to drain, while one that goes on running does not.
 fn extract_all(
-    mut access: StoreContextMut<'_, SharedCtx>,
+    access: StoreContextMut<'_, SharedCtx>,
     vals: &[Val],
     tys: &[Type],
     dones: &mut Vec<Done>,
 ) -> wasmtime::Result<Vec<Relocated>> {
+    extract_arguments(access, vals, tys, dones, &mut 0)
+}
+
+fn extract_arguments(
+    mut access: StoreContextMut<'_, SharedCtx>,
+    vals: &[Val],
+    tys: &[Type],
+    dones: &mut Vec<Done>,
+    extracted: &mut usize,
+) -> wasmtime::Result<Vec<Relocated>> {
     let mut out = Vec::with_capacity(vals.len());
     for (val, ty) in vals.iter().zip(tys.iter()) {
-        out.push(relocate::extract(access.as_context_mut(), val, ty, dones)?);
+        out.push(relocate::extract_counted(
+            access.as_context_mut(),
+            val,
+            ty,
+            dones,
+            extracted,
+        )?);
     }
     Ok(out)
 }

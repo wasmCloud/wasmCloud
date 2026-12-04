@@ -311,6 +311,7 @@ fn template(engine: &crate::engine::Engine, id: &str) -> ComponentCtxTemplate {
         socket_policy: Arc::new(crate::sockets::policy::SocketPolicy::default()),
         guest_memory: Arc::clone(engine.guest_memory()),
         store_settings: engine.store_settings,
+        initial_fibers: crate::engine::store_settings::DEFAULT_MAX_FIBERS,
         trap_hints: Arc::default(),
         run_released: Arc::default(),
         #[cfg(feature = "wasi-tls")]
@@ -352,7 +353,8 @@ async fn linked_store_templates_share_identity_and_restore_the_active_component(
 #[tokio::test]
 async fn linked_instantiation_runs_under_the_callees_context() -> anyhow::Result<()> {
     let engine = engine_builder().build()?;
-    let active = template(&engine, "caller");
+    let mut active = template(&engine, "caller");
+    active.initial_fibers = 320;
     let linked = template(&engine, "callee");
     let component = Component::new(
         engine.inner(),
@@ -372,7 +374,15 @@ async fn linked_instantiation_runs_under_the_callees_context() -> anyhow::Result
     let mut linker = wasmtime::component::Linker::<SharedCtx>::new(engine.inner());
     linker.root().func_wrap(
         "probe",
-        move |store: StoreContextMut<'_, SharedCtx>, (): ()| {
+        move |mut store: StoreContextMut<'_, SharedCtx>, (): ()| {
+            assert_eq!(
+                store
+                    .data_mut()
+                    .companion_group()
+                    .unwrap()
+                    .inherited_max_fibers(),
+                320
+            );
             probed
                 .lock()
                 .unwrap()
@@ -381,7 +391,7 @@ async fn linked_instantiation_runs_under_the_callees_context() -> anyhow::Result
         },
     )?;
     let pre = linker.instantiate_pre(&component)?;
-    let store = new_store_from_templates(
+    let mut store = new_store_from_templates(
         engine.inner(),
         engine.stream_payloads(),
         &crate::host::HostRef::detached(),
@@ -398,6 +408,8 @@ async fn linked_instantiation_runs_under_the_callees_context() -> anyhow::Result
         .map(|id| id.to_string())
         .collect::<Vec<_>>();
     assert_eq!(probed, ["callee"]);
+    crate::engine::store_settings::apply_fiber_budget(&mut store, 64);
+    assert_eq!(store.data().effective_max_fibers, 320);
     assert_eq!(store.data().active_ctx.component_id.as_ref(), "caller");
     Ok(())
 }

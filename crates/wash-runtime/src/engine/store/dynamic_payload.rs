@@ -266,7 +266,13 @@ pub(super) fn extract(
         let handle = call(accessor, codec.adopt, &args).await?;
         let handle = [handle];
         let result = async {
+            let mut nested = super::nested_drains::NestedDrains::default();
             while let Ok(permit) = tx.reserve().await {
+                tokio::select! {
+                    biased;
+                    () = futures::future::poll_fn(|cx| nested.poll_ready(cx)) => {}
+                    () = tx.closed() => break,
+                }
                 let closed = tx.clone();
                 let cancel = accessor.with(|mut a| -> wasmtime::Result<Val> {
                     let cancel = FutureReader::new(&mut a, async move {
@@ -282,15 +288,7 @@ pub(super) fn extract(
                     let value = accessor.with(|mut a| {
                         relocate::extract(a.as_context_mut(), &item, &codec.payload, &mut dones)
                     })?;
-                    if !dones.is_empty() {
-                        let lease = lifetime.clone();
-                        tokio::spawn(async move {
-                            for done in dones {
-                                let _ = done.await;
-                            }
-                            drop(lease);
-                        });
-                    }
+                    nested.track(&lifetime, dones);
                     permit.send(Ok(value));
                 }
                 if !stream || status != 0 {

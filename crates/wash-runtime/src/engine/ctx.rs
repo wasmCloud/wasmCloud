@@ -125,6 +125,8 @@ pub struct SharedCtx {
     /// What [`crate::engine::store_settings::configure_store`] set this store
     /// up with, for the remediation hints to name.
     pub(crate) store_settings: crate::engine::store_settings::StoreSettings,
+    /// The active fiber limit inherited by companion stores.
+    pub(crate) effective_max_fibers: u32,
     /// Notifies waiters after all other store data is dropped.
     ///
     /// Wasmtime disposes guest fibers and host tasks before dropping store data.
@@ -281,6 +283,7 @@ impl SharedCtx {
             executed: Arc::default(),
             memory_limiter: Default::default(),
             store_settings: Default::default(),
+            effective_max_fibers: super::store_settings::DEFAULT_MAX_FIBERS,
             dropped: StoreDropped::default(),
         }
     }
@@ -304,7 +307,7 @@ impl SharedCtx {
                 .upgrade()
                 .ok_or_else(|| anyhow::anyhow!("companion group has already shut down")),
             None => {
-                let group = Arc::new(CompanionGroup::new());
+                let group = Arc::new(CompanionGroup::with_max_fibers(self.effective_max_fibers));
                 self.companion_group = Some(CompanionGroupHandle::Owner(Arc::clone(&group)));
                 Ok(group)
             }

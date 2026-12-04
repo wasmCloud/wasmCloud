@@ -462,14 +462,6 @@ impl InstanceDriver {
         if !accepts.takes(job) {
             return Err(ComponentInstance { store, instance });
         }
-        // Wasmtime 51 caps a store at 64 active fibers by default. Raise the
-        // limit when a pooled instance is configured for higher concurrency so
-        // its concurrent calls are not refused early.
-        if max_concurrency > 64 {
-            let fiber_limit = u32::try_from(max_concurrency.saturating_add(16)).unwrap_or(u32::MAX);
-            store.set_max_fibers(fiber_limit);
-        }
-
         let (tx, mut rx) =
             tokio::sync::mpsc::channel::<(InstanceJob, InFlightGuard)>(max_concurrency.max(1));
         let state = Arc::new(DriverState {

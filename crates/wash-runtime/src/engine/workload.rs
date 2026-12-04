@@ -179,6 +179,7 @@ pub struct WorkloadMetadata {
     /// What every store built for this component is configured with, from
     /// the engine. [`Default`] here is wasmtime's own defaults.
     pub(crate) store_settings: crate::engine::store_settings::StoreSettings,
+    pub(crate) initial_fibers: u32,
     /// The remediation hints this workload deploy has already logged. One set
     /// is shared by every component of a deploy, so a redeploy starts fresh.
     pub(crate) trap_hints: Arc<crate::engine::trap_remediation::TrapHints>,
@@ -752,6 +753,7 @@ impl WorkloadService {
                 socket_policy: Arc::default(),
                 guest_memory: Arc::default(),
                 store_settings: Default::default(),
+                initial_fibers: crate::host::trigger_service::SERVICE_FIBERS,
                 trap_hints: Arc::default(),
                 run_released: Arc::default(),
                 linked_components: Default::default(),
@@ -893,6 +895,14 @@ impl WorkloadComponent {
                 socket_policy: Arc::default(),
                 guest_memory: Arc::default(),
                 store_settings: Default::default(),
+                initial_fibers: match &instances {
+                    InstancePolicy::Ephemeral => super::store_settings::DEFAULT_MAX_FIBERS,
+                    InstancePolicy::Warm {
+                        max_concurrency, ..
+                    } => {
+                        u32::try_from(max_concurrency.get().saturating_add(16)).unwrap_or(u32::MAX)
+                    }
+                },
                 trap_hints: Arc::default(),
                 run_released: Arc::default(),
                 linked_components: Default::default(),

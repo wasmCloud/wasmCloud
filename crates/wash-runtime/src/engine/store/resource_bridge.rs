@@ -114,12 +114,11 @@ impl ResourceRegistry {
         real: ResourceAny,
     ) -> wasmtime::Result<ProxyResource> {
         let registry = Self::from_ctx(store.data_mut())?;
-        let proxy_id = registry.register(real);
         let release = if let Some(sender) = &registry.released {
             sender.clone()
         } else {
             let (sender, mut releases) = mpsc::unbounded_channel();
-            if let Err(error) = store.as_context_mut().spawn(async move |accessor| {
+            store.as_context_mut().spawn(async move |accessor| {
                 while let Some(id) = releases.recv().await {
                     let real = accessor.with(|mut access| {
                         access
@@ -135,13 +134,11 @@ impl ResourceRegistry {
                     }
                 }
                 Ok(())
-            }) {
-                Self::from_ctx(store.data_mut())?.stage_drop(proxy_id);
-                return Err(error);
-            }
+            })?;
             Self::from_ctx(store.data_mut())?.released = Some(sender.clone());
             sender
         };
+        let proxy_id = Self::from_ctx(store.data_mut())?.register(real);
         Ok(ProxyResource {
             proxy_id,
             release: Some(release),

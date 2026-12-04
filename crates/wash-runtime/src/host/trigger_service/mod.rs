@@ -651,7 +651,7 @@ impl PreparedTriggerDriver {
         // `MAX_INFLIGHT_GUEST_CALLS` (512) concurrent calls alongside HTTP,
         // messaging, and `wasi:cli/run`, so give the store enough fiber budget
         // for its concurrency ceiling.
-        store.set_max_fibers(u32::try_from(MAX_INFLIGHT_GUEST_CALLS * 2).unwrap_or(1024));
+        crate::engine::store_settings::apply_fiber_budget(store, SERVICE_FIBERS);
         #[cfg(feature = "host-component-plugins")]
         for ingress in &ingresses {
             if let Ingress::Capability { registry, .. } = ingress {
@@ -793,6 +793,9 @@ impl Drop for InFlightGuard {
 /// *refuses* over the ceiling, never an awaited permit, so a dispatched call
 /// that re-enters the service cannot deadlock on a slot its own ancestor holds.
 pub(crate) const MAX_INFLIGHT_GUEST_CALLS: usize = 512;
+
+/// Budget for dispatched calls alongside HTTP, messaging and the service entry point.
+pub(crate) const SERVICE_FIBERS: u32 = (MAX_INFLIGHT_GUEST_CALLS * 2) as u32;
 
 /// Serves one dispatched call and gives its in-flight slot back, however it
 /// ends.

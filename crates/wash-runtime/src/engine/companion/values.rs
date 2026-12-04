@@ -68,9 +68,37 @@ pub(crate) async fn drop_unrouted_handles(
 }
 
 #[derive(Default)]
-pub(crate) struct CapturedResources(std::collections::VecDeque<(ResourceAny, CompanionVal)>);
+pub(crate) struct CapturedResources {
+    proxies: std::collections::VecDeque<(ResourceAny, CompanionVal)>,
+    pub(crate) extracted_handles: usize,
+}
 
 impl CapturedResources {
+    /// On a failed callback, only the unconsumed suffix still belongs to the plugin.
+    #[cfg(feature = "host-component-plugins")]
+    pub(crate) async fn release_remaining(
+        &mut self,
+        accessor: &Accessor<SharedCtx>,
+        params: &[Val],
+    ) -> wasmtime::Result<()> {
+        let mut skip = self.extracted_handles;
+        let mut pending = Vec::new();
+        for val in params {
+            visit_handles(val, &mut |leaf| {
+                if matches!(leaf, Val::Resource(r) if r.ty() == ResourceType::host::<CompanionResource>())
+                {
+                    return;
+                }
+                if skip == 0 {
+                    pending.push(leaf.clone());
+                } else {
+                    skip -= 1;
+                }
+            });
+        }
+        drop_unrouted_handles(accessor, &pending).await
+    }
+
     /// Release Wasmtime's lifted borrow slots before a callback can suspend.
     /// Ownership and borrow guards in transit are released even if routing fails.
     pub(crate) fn capture(
@@ -109,7 +137,7 @@ impl CapturedResources {
             visit_handles(value, &mut |value| {
                 if let Val::Resource(any) = value {
                     match capture(*any) {
-                        Ok(Some(v)) => resources.0.push_back((*any, v)),
+                        Ok(Some(v)) => resources.proxies.push_back((*any, v)),
                         Ok(None) => {}
                         Err(error) => {
                             first_error.get_or_insert(error);
@@ -147,12 +175,29 @@ impl CapturedResources {
         val: &Val,
         ty: &Type,
     ) -> wasmtime::Result<CompanionVal> {
+        let extracted = self.extract_value(store, val, ty)?;
+        // Companion proxies were consumed at capture time. The other leaves
+        // transfer in traversal order, including inside records and variants.
+        if matches!(val, Val::Stream(_) | Val::Future(_))
+            || matches!(val, Val::Resource(r) if r.ty() != ResourceType::host::<CompanionResource>())
+        {
+            self.extracted_handles += 1;
+        }
+        Ok(extracted)
+    }
+
+    fn extract_value(
+        &mut self,
+        store: &mut StoreContextMut<'_, SharedCtx>,
+        val: &Val,
+        ty: &Type,
+    ) -> wasmtime::Result<CompanionVal> {
         if let Val::Resource(any) = val
-            && let Some((captured, _)) = self.0.front()
+            && let Some((captured, _)) = self.proxies.front()
             && captured == any
         {
             return self
-                .0
+                .proxies
                 .pop_front()
                 .map(|(_, v)| v)
                 .context("missing captured resource");
