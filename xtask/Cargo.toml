@@ -23,7 +23,7 @@ toml = { workspace = true, features = ["parse"] }
 tonic-prost-build = { workspace = true, default-features = true }
 wasm-pkg-common = { version = "0.16.1", default-features = false }
 # Match the WIT grammar used by wasm-pkg-core in wash.
-wit-parser = { version = "0.254.2", default-features = false, features = ["std"] }
+wit-parser = { version = "0.263.0", default-features = false, features = ["std"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)"] }
