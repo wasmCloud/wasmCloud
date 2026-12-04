@@ -3,8 +3,8 @@
 //!
 //! `tls-plugin-p3` exports `acme:tlsprobe/probe`, which dials a local rustls
 //! echo server whose certificate a private CA issued, and handshakes through
-//! `wasmcloud:tls` or `wasi:tls` — the host serves both from one
-//! implementation. The `tls-plugin-caller-p3` workload drives it over HTTP.
+//! upstream `wasi:tls`. Additional probes exercise the host-owned TLS dialer
+//! and HTTP/gRPC egress. The `tls-plugin-caller-p3` workload drives them over HTTP.
 
 #![cfg(feature = "host-component-plugins")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -542,7 +542,7 @@ async fn http_only_p2_plugin_uses_the_grant_without_a_tls_import() -> Result<()>
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changed_plugin_tls_cannot_reuse_an_authenticated_http_connection() -> Result<()> {
     use http_body_util::BodyExt as _;
-    use wash_runtime::host::http::HostHandler as _;
+    use wash_runtime::host::http::HostEgress as _;
     let pki = Pki::new();
     let server = start_https(pki.server_config(true)).await?;
     let ingress = Ingress::builder(DevRouter::default(), "127.0.0.1:0".parse()?)

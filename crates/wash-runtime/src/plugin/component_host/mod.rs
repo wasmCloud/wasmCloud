@@ -953,12 +953,15 @@ impl HostPlugin for ComponentHostPlugin {
                 Some(policy) => Arc::clone(policy) as _,
                 None => Arc::new(crate::plugin::tls::NoGrantedIdentity),
             };
-            match handler.set_caller_tls(&plugin_egress_caller(self.id), Some(policy)) {
+            match handler
+                .egress()
+                .set_caller_tls(&plugin_egress_caller(self.id), Some(policy))
+            {
                 Ok(()) => {}
                 Err(err) if self.tls_policy.is_some() => {
                     return Err(err.context(format!("host component plugin '{}'", self.id)));
                 }
-                Err(_) if handler.never_presents_client_identity() => {}
+                Err(_) if handler.egress().never_presents_client_identity() => {}
                 Err(err) => {
                     return Err(err.context(format!(
                         "host component plugin '{}' imports wasi:http, and this host's HTTP \
@@ -1245,13 +1248,18 @@ impl HostPlugin for ComponentHostPlugin {
                 "host component plugin supervisor did not stop in time; aborting it"
             );
             handle.abort();
+            // Cancellation is complete only after the task has dropped its store.
+            // Keep the caller's TLS policy installed until then.
+            let _ = handle.await;
         }
         // Last: until the plugin has stopped it may still be sending, and must
         // not fall back to the host's default TLS while it does.
         if self.http_tls
             && let Some(handler) = self.http_handler()
         {
-            let _ = handler.set_caller_tls(&plugin_egress_caller(self.id), None);
+            let _ = handler
+                .egress()
+                .set_caller_tls(&plugin_egress_caller(self.id), None);
         }
         debug!(id = self.id, "stopped host component plugin");
         Ok(())
@@ -2637,10 +2645,7 @@ mod tests {
         Arc::new(registration)
     }
 
-    #[tokio::test]
-    async fn a_timed_out_plugin_stop_releases_its_store() -> anyhow::Result<()> {
-        let wasm = wat::parse_str(
-            r#"(component
+    const CANCELLATION_PROBE: &str = r#"(component
           (core module $m
             (func (export "f") (result i32) i32.const 0)
             (func (export "callback") (param i32 i32 i32) (result i32) i32.const 0))
@@ -2648,8 +2653,11 @@ mod tests {
           (func $f async (canon lift (core func $m "f") async
             (callback (core func $m "callback"))))
           (instance $api (export "f" (func $f)))
-          (export "test:probe/api@0.1.0" (instance $api)))"#,
-        )?;
+          (export "test:probe/api@0.1.0" (instance $api)))"#;
+
+    #[tokio::test]
+    async fn a_timed_out_plugin_stop_releases_its_store() -> anyhow::Result<()> {
+        let wasm = wat::parse_str(CANCELLATION_PROBE)?;
         let plugin = ComponentHostPlugin::builder()
             .id("supervisor-cancellation")
             .wasm(&wasm)
@@ -2682,6 +2690,106 @@ mod tests {
         })
         .await
         .context("a detached driver retained the plugin store")?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_stop_keeps_tls_policy_until_cancellation_finishes() -> anyhow::Result<()> {
+        use crate::host::http::{DefaultOutgoingHandler, HostHandler, Ingress, OutgoingHandler};
+        use crate::host::http_client::{CallerTlsPolicy, TlsSelection};
+
+        struct ForwardOutgoing(Arc<DefaultOutgoingHandler>);
+
+        impl OutgoingHandler for ForwardOutgoing {
+            fn send_request(
+                &self,
+                caller: &str,
+                request: hyper::Request<wasmtime_wasi_http::WasiBody>,
+                options: Option<wasmtime_wasi_http::RequestOptions>,
+                fut: crate::host::http::RequestIoFuture,
+            ) -> crate::host::http::SendFuture {
+                self.0.send_request(caller, request, options, fut)
+            }
+
+            fn set_caller_tls(
+                &self,
+                caller: &str,
+                policy: Option<Arc<dyn CallerTlsPolicy>>,
+            ) -> anyhow::Result<()> {
+                self.0.set_caller_tls(caller, policy)
+            }
+        }
+
+        struct CancellationEgress {
+            outgoing: Arc<DefaultOutgoingHandler>,
+            caller: String,
+            observed: Option<tokio::sync::oneshot::Sender<bool>>,
+        }
+
+        impl Drop for CancellationEgress {
+            fn drop(&mut self) {
+                let selection = self
+                    .outgoing
+                    .destination_tls(&self.caller, &"https://example.com/".parse().unwrap());
+                let _ = self
+                    .observed
+                    .take()
+                    .unwrap()
+                    .send(matches!(selection, TlsSelection::WithoutIdentity));
+            }
+        }
+
+        let outgoing = Arc::new(DefaultOutgoingHandler::default());
+        let handler: Arc<dyn HostHandler> = Arc::new(
+            Ingress::builder(
+                crate::host::http::DevRouter::default(),
+                "127.0.0.1:0".parse()?,
+            )
+            .outgoing_handler(ForwardOutgoing(Arc::clone(&outgoing)))
+            .build()
+            .await?,
+        );
+        let mut plugin = ComponentHostPlugin::builder()
+            .id("tls-policy-cancellation")
+            .wasm(&wat::parse_str(CANCELLATION_PROBE)?)
+            .engine(Engine::builder().with_pooling_allocator(false).build()?)
+            .maybe_host_ref(Some(crate::host::HostRef::from_handler(&handler)))
+            .build()
+            .await?;
+        // Model an HTTP plugin whose supervisor is parked until cancellation.
+        plugin.http_tls = true;
+        let caller = plugin_egress_caller(plugin.id);
+        handler.egress().set_caller_tls(
+            &caller,
+            Some(Arc::new(crate::plugin::tls::NoGrantedIdentity)),
+        )?;
+        let (observed, observation) = tokio::sync::oneshot::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let guard = CancellationEgress {
+            outgoing: Arc::clone(&outgoing),
+            caller: caller.clone(),
+            observed: Some(observed),
+        };
+        let supervisor = tokio::spawn(async move {
+            let _guard = guard;
+            let _ = started.send(());
+            std::future::pending::<()>().await;
+        });
+        *plugin.state.supervisor.lock().unwrap() = Some(supervisor);
+        ready.await?;
+
+        plugin.stop().await?;
+        assert!(
+            observation.await?,
+            "cancellation egress inherited default TLS"
+        );
+        assert!(
+            matches!(
+                outgoing.destination_tls(&caller, &"https://example.com/".parse()?),
+                TlsSelection::Default
+            ),
+            "the stopped caller's policy was not removed"
+        );
         Ok(())
     }
 
