@@ -2187,11 +2187,6 @@ impl HostHandler for NullServer {
         Ok(())
     }
 
-    /// It sends nothing at all.
-    fn never_presents_client_identity(&self) -> bool {
-        true
-    }
-
     async fn stop(&self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -2214,6 +2209,11 @@ impl HostHandler for NullServer {
 }
 
 impl HostEgress for NullServer {
+    /// It sends nothing at all.
+    fn never_presents_client_identity(&self) -> bool {
+        true
+    }
+
     fn install_egress_gate(&self, _: crate::host::egress_policy::EgressAddressGate) {}
 
     fn install_workload_credentials(&self, _: crate::host::workload_identity::WorkloadCredentials) {
