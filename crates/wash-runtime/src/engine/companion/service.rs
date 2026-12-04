@@ -1,7 +1,7 @@
 //! Resource-bearing plugin callbacks on the workload's running service instance.
 use super::*;
 use crate::engine::{dispatch, linked_call::ServiceExportCall};
-use wasmtime::component::{Instance, types::ComponentFunc};
+use wasmtime::component::Instance;
 
 /// The service owns its store independently of outstanding proxies. Its store
 /// loop processes resource drops, including drops between incoming calls.
@@ -51,7 +51,7 @@ fn owner(
 struct ResourceCall {
     invocation: LinkedExportInvocation,
     service: Arc<ServiceExportCall>,
-    signature: oneshot::Sender<ComponentFunc>,
+    ready: oneshot::Sender<()>,
     args: oneshot::Receiver<Vec<CompanionVal>>,
     reply: oneshot::Sender<wasmtime::Result<Vec<CompanionVal>>>,
 }
@@ -69,19 +69,12 @@ impl dispatch::GuestCall for ResourceCall {
             let Self {
                 invocation,
                 service,
-                signature,
+                ready,
                 args,
                 reply,
             } = *self;
-            let export = accessor
-                .with(|mut access| {
-                    instance
-                        .get_func(&mut access, invocation.func_idx)
-                        .map(|func| func.ty(&access))
-                })
-                .context("service resource export missing")?;
-            // Cancellation before the caller transfers its arguments has not entered the guest.
-            if signature.send(export).is_err() {
+            // Wait for admission before the caller transfers ownership of its arguments.
+            if ready.send(()).is_err() {
                 return Ok(None);
             }
             let Ok(args) = args.await else {
@@ -119,13 +112,13 @@ pub(crate) async fn invoke(
     service: &Arc<ServiceExportCall>,
     mut captured: CapturedResources,
 ) -> wasmtime::Result<()> {
-    let (signature_tx, signature) = oneshot::channel();
+    let (ready, accepted) = oneshot::channel();
     let (args_tx, args) = oneshot::channel();
     let (reply, response) = oneshot::channel();
     let job = ResourceCall {
         invocation: invocation.clone(),
         service: service.clone(),
-        signature: signature_tx,
+        ready,
         args,
         reply,
     };
@@ -135,10 +128,9 @@ pub(crate) async fn invoke(
             .map_err(|e| wasmtime::format_err!("service resource callback failed: {e:#}"))
     };
     let transfer = async {
-        let signature = signature.await.context("service did not accept callback")?;
-        let types = signature.params().map(|(_, ty)| ty).collect::<Vec<_>>();
+        accepted.await.context("service did not accept callback")?;
         let args = accessor.with(|mut access| {
-            captured.extract_params(&mut access.as_context_mut(), params, &types)
+            captured.extract_params(&mut access.as_context_mut(), params, &service.param_tys)
         })?;
         args_tx
             .send(args)
@@ -146,7 +138,7 @@ pub(crate) async fn invoke(
         let mut values = response
             .await
             .context("service stopped before callback reply")??;
-        values::prepare_values(accessor, &mut values).await?;
+        values::prepare_values(accessor, &mut values, &service.result_tys).await?;
         accessor.with(|mut access| inject_results(&mut access.as_context_mut(), values, results))
     };
     tokio::try_join!(dispatch, transfer)?;

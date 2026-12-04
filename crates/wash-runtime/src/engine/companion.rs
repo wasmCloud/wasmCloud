@@ -248,14 +248,6 @@ impl CompanionEndpoint {
                     .run_concurrent(async move |accessor| {
                         while let Some(command) = rx.recv().await {
                             match command {
-                                CompanionCommand::Signature(index, reply) => {
-                                    let signature = accessor.with(|mut access| {
-                                        instance
-                                            .get_func(&mut access, index)
-                                            .map(|func| func.ty(&access))
-                                    });
-                                    let _ = reply.send(signature);
-                                }
                                 CompanionCommand::Call(command) => {
                                     let resources = Arc::clone(&owned_resources);
                                     let sequence = Arc::clone(&next_resource_id);
@@ -331,10 +323,6 @@ impl CompanionEndpoint {
 }
 
 enum CompanionCommand {
-    Signature(
-        ComponentExportIndex,
-        oneshot::Sender<Option<wasmtime::component::types::ComponentFunc>>,
-    ),
     Call(CompanionCallCommand),
     DropResource {
         resource_id: u64,
@@ -534,31 +522,6 @@ enum CompanionVal {
     BorrowResource(Arc<CompanionResourceEntry>, BorrowGuard),
 }
 
-async fn argument_types(
-    endpoint: &CompanionEndpoint,
-    inv: &LinkedExportInvocation,
-    target: &CompanionTarget,
-) -> wasmtime::Result<Arc<[Type]>> {
-    if !target
-        .param_tys
-        .iter()
-        .any(super::value::resource_in_payload)
-    {
-        return Ok(target.param_tys.clone());
-    }
-    // A stream's nominal resource type must come from its receiving instance.
-    let (tx, rx) = oneshot::channel();
-    endpoint
-        .tx
-        .send(CompanionCommand::Signature(inv.func_idx, tx))
-        .map_err(|_| wasmtime::format_err!("companion stopped before type lookup"))?;
-    let signature = rx
-        .await
-        .context("companion stopped during type lookup")?
-        .context("missing companion export")?;
-    Ok(signature.params().map(|(_, ty)| ty).collect())
-}
-
 /// Invoke a companion-hosted export from a sync (`func_new_async`) host call.
 pub(crate) async fn invoke_companion_sync_export(
     mut store: StoreContextMut<'_, SharedCtx>,
@@ -623,7 +586,7 @@ pub(crate) async fn invoke_companion_async_export(
             .with(|mut access| captured.extract_params(&mut access.as_context_mut(), params, types))
     })
     .await?;
-    values::prepare_values(accessor, &mut out).await?;
+    values::prepare_values(accessor, &mut out, &target.result_tys).await?;
     accessor.with(|mut access| inject_results(&mut access.as_context_mut(), out, results))
 }
 
@@ -643,8 +606,7 @@ async fn dispatch_companion(
             Some(endpoint) => endpoint,
             None => group.get_or_start(&target.call, flag.clone()).await?,
         };
-        let types = argument_types(&endpoint, inv, target).await?;
-        let args = extract(&types)?;
+        let args = extract(&target.param_tys)?;
         send_companion_call(&endpoint, inv, target, args, flag).await
     })
     .await
@@ -779,16 +741,24 @@ async fn run_companion_call(
     if reply.is_closed() {
         return Ok(());
     }
-    if let Err(error) = values::prepare_values(accessor, &mut args).await {
+    let Some((func, signature)) = accessor.with(|mut access| {
+        instance
+            .get_func(&mut access, func_idx)
+            .map(|f| (f, f.ty(&access)))
+    }) else {
+        let _ = reply.send(Err(wasmtime::format_err!(
+            "function not found for companion {import_name}.{export_name}"
+        )));
+        return Ok(());
+    };
+    let params: Vec<_> = signature.params().map(|(_, ty)| ty).collect();
+    if let Err(error) = values::prepare_values(accessor, &mut args, &params).await {
         let _ = reply.send(Err(error));
         return Ok(());
     }
     let mut transfers = PreparedArguments::default();
 
     let prepared = accessor.with(|mut access| -> wasmtime::Result<_> {
-        let func = instance.get_func(&mut access, func_idx).with_context(|| {
-            format!("function not found for companion {import_name}.{export_name}")
-        })?;
         let mut arg_vals = Vec::with_capacity(args.len());
         for arg in args {
             arg_vals.push(inject_param_into_callee(
@@ -852,6 +822,13 @@ async fn run_companion_call(
             let _ = access.data_mut().table.delete(temp);
         }
         call_res?;
+        let concrete_types;
+        let result_tys = if result_tys.iter().any(super::value::resource_in_payload) {
+            concrete_types = signature.results().collect::<Vec<_>>();
+            concrete_types.as_slice()
+        } else {
+            result_tys.as_ref()
+        };
         extract_callee_results(
             &mut access.as_context_mut(),
             callee_id,
@@ -859,7 +836,7 @@ async fn run_companion_call(
             owned_resources,
             next_resource_id,
             results_buf,
-            &result_tys,
+            result_tys,
         )
     });
 

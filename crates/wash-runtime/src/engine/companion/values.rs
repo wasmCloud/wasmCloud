@@ -838,41 +838,87 @@ pub(super) fn extract_callee_result(
     }
 }
 
+/// Bind each dynamic channel to the receiving instance's nominal payload type.
 pub(super) async fn prepare_values(
     accessor: &Accessor<SharedCtx>,
     values: &mut [CompanionVal],
+    types: &[Type],
 ) -> wasmtime::Result<()> {
-    for value in values {
-        match value {
-            CompanionVal::Relocated(value) => {
-                crate::engine::store::relocate::prepare(accessor, std::slice::from_mut(value))
-                    .await?;
-            }
-            CompanionVal::List(items)
-            | CompanionVal::FixedLengthList(items)
-            | CompanionVal::Tuple(items) => Box::pin(prepare_values(accessor, items)).await?,
-            CompanionVal::Record(fields) => {
-                for (_, item) in fields {
-                    Box::pin(prepare_values(accessor, std::slice::from_mut(item))).await?;
-                }
-            }
-            CompanionVal::Variant(_, Some(item))
-            | CompanionVal::Option(Some(item))
-            | CompanionVal::Result(Ok(Some(item)) | Err(Some(item))) => {
-                Box::pin(prepare_values(
-                    accessor,
-                    std::slice::from_mut(item.as_mut()),
-                ))
-                .await?
-            }
-            CompanionVal::Map(entries) => {
-                for (key, val) in entries {
-                    Box::pin(prepare_values(accessor, std::slice::from_mut(key))).await?;
-                    Box::pin(prepare_values(accessor, std::slice::from_mut(val))).await?;
-                }
-            }
-            _ => {}
+    if values.len() != types.len() {
+        wasmtime::bail!("companion value count differs from its signature");
+    }
+    for (value, ty) in values.iter_mut().zip(types) {
+        prepare_one(accessor, value, ty).await?;
+    }
+    Ok(())
+}
+
+async fn prepare_one(
+    accessor: &Accessor<SharedCtx>,
+    value: &mut CompanionVal,
+    ty: &Type,
+) -> wasmtime::Result<()> {
+    match (value, ty) {
+        (CompanionVal::Relocated(value), ty) => {
+            crate::engine::store::relocate::prepare_typed(accessor, value, ty).await?;
         }
+        (CompanionVal::List(v), Type::List(t)) => {
+            let elem = t.ty();
+            for item in v {
+                Box::pin(prepare_one(accessor, item, &elem)).await?;
+            }
+        }
+        (CompanionVal::FixedLengthList(v), Type::FixedLengthList(t)) => {
+            let elem = t.ty();
+            for item in v {
+                Box::pin(prepare_one(accessor, item, &elem)).await?;
+            }
+        }
+        (CompanionVal::Tuple(v), Type::Tuple(t)) => {
+            for (item, ty) in v.iter_mut().zip(t.types()) {
+                Box::pin(prepare_one(accessor, item, &ty)).await?;
+            }
+        }
+        (CompanionVal::Record(v), Type::Record(t)) => {
+            for ((_, item), field) in v.iter_mut().zip(t.fields()) {
+                Box::pin(prepare_one(accessor, item, &field.ty)).await?;
+            }
+        }
+        (CompanionVal::Variant(name, Some(item)), Type::Variant(t)) => {
+            let ty = t
+                .cases()
+                .find(|c| c.name == name)
+                .and_then(|c| c.ty)
+                .context("missing variant payload type")?;
+            Box::pin(prepare_one(accessor, item, &ty)).await?;
+        }
+        (CompanionVal::Option(Some(item)), Type::Option(t)) => {
+            Box::pin(prepare_one(accessor, item, &t.ty())).await?;
+        }
+        (CompanionVal::Result(Ok(Some(item))), Type::Result(t)) => {
+            Box::pin(prepare_one(
+                accessor,
+                item,
+                &t.ok().context("missing ok payload")?,
+            ))
+            .await?;
+        }
+        (CompanionVal::Result(Err(Some(item))), Type::Result(t)) => {
+            Box::pin(prepare_one(
+                accessor,
+                item,
+                &t.err().context("missing err payload")?,
+            ))
+            .await?;
+        }
+        (CompanionVal::Map(entries), Type::Map(t)) => {
+            let (key_ty, val_ty) = (t.key(), t.value());
+            for (key, val) in entries {
+                Box::pin(prepare_one(accessor, key, &key_ty)).await?;
+                Box::pin(prepare_one(accessor, val, &val_ty)).await?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }

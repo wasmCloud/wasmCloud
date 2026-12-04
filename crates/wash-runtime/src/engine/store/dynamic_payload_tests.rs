@@ -155,3 +155,114 @@ async fn structured_stream_backpressures_and_releases_pending_transfers() -> any
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn futures_with_identical_layouts_use_the_receiving_resource_type() -> anyhow::Result<()> {
+    #[cfg(feature = "wasi-tls")]
+    crate::init_crypto();
+    let mut config = wasmtime::Config::new();
+    config.wasm_component_model_async(true);
+    let engine = wasmtime::Engine::new(&config)?;
+    let bytes = wat::parse_str(
+        r#"(component
+        (type $a (resource (rep i32))) (export $at "a" (type $a))
+        (type $b (resource (rep i32))) (export $bt "b" (type $b))
+        (core module $m (func (export "sink") (param i32)))
+        (core instance $m (instantiate $m))
+        (func (export "first") (param "input" (future (option (own $at))))
+          (canon lift (core func $m "sink")))
+        (func (export "second") (param "input" (future (option (own $bt))))
+          (canon lift (core func $m "sink"))))"#,
+    )?;
+    let original = Component::new(&engine, &bytes)?;
+    let component = Component::new(
+        &engine,
+        payload_codegen::attach(&original, &bytes, |_| true)?.unwrap(),
+    )?;
+    let pre = Linker::new(&engine).instantiate_pre(&component)?;
+    let store = || {
+        Store::new(
+            &engine,
+            SharedCtx::new(Ctx::builder("test", "nominal").build()),
+        )
+    };
+    let mut source = store();
+    let mut destination = store();
+    let sender = super::instantiate_for_dispatch(&pre, &mut source).await?;
+    let receiver = super::instantiate_for_dispatch(&pre, &mut destination).await?;
+    assert_eq!(destination.data().payload_codecs.len(), 2);
+    for name in ["first", "second"] {
+        let signature = |store: &mut Store<SharedCtx>, instance: wasmtime::component::Instance| {
+            instance
+                .get_func(&mut *store, name)
+                .unwrap()
+                .ty(store)
+                .params()
+                .next()
+                .unwrap()
+                .1
+        };
+        let from = signature(&mut source, sender);
+        let to = signature(&mut destination, receiver);
+        assert!(!payload_codegen::same_payload(&from, &to));
+        let wasmtime::component::Type::Future(future) = &to else {
+            unreachable!()
+        };
+        let payload = future.ty().unwrap();
+        let consumer = destination
+            .data()
+            .payload_codecs
+            .iter()
+            .find(|c| payload_codegen::same_payload(&c.payload, &payload))
+            .unwrap()
+            .clone();
+        let pending = FutureReader::new(&mut source, async {
+            Ok::<_, wasmtime::Error>(None::<wasmtime::component::ResourceAny>)
+        })?
+        .try_into_future_any(&mut source)?;
+        let mut leases = Vec::new();
+        let mut value = super::relocate::extract(
+            source.as_context_mut(),
+            &Val::Future(pending),
+            &from,
+            &mut leases,
+        )?;
+        let (read, written) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                source.run_concurrent(async |_| {
+                    for lease in leases {
+                        let _ = lease.await;
+                    }
+                }),
+                destination.run_concurrent(async |accessor| -> wasmtime::Result<()> {
+                    super::relocate::prepare_typed(accessor, &mut value, &to).await?;
+                    let reader = accessor
+                        .with(|mut a| super::relocate::inject(a.as_context_mut(), value))?;
+                    let handle = call(accessor, consumer.adopt, &[reader]).await?;
+                    let cancel = accessor.with(|mut a| {
+                        FutureReader::new(&mut a, std::future::pending::<wasmtime::Result<u32>>())?
+                            .try_into_future_any(&mut a)
+                    })?;
+                    let (_, items) = progress(
+                        call(
+                            accessor,
+                            consumer.read,
+                            &[handle.clone(), Val::Future(cancel)],
+                        )
+                        .await?,
+                    )?;
+                    assert_eq!(items, [Val::Option(None)]);
+                    consumer
+                        .close_reader
+                        .call_concurrent(accessor, &[handle], &mut [])
+                        .await?;
+                    Ok(())
+                })
+            )
+        })
+        .await?;
+        read?;
+        written??;
+    }
+    Ok(())
+}
