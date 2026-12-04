@@ -5,3 +5,7 @@ world broker {
     import wasmcloud:crypto/signer@0.1.0;
     import wasmcloud:crypto/verifier@0.1.0;
 }
+
+world caller-egress {
+    import wasmcloud:egress/caller@0.1.0;
+}

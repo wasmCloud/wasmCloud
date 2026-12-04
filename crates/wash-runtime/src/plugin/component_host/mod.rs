@@ -109,6 +109,7 @@ use crate::sockets::loopback;
 use crate::types::{LocalResources, Volume, VolumeMount};
 use crate::wit::{WitInterface, WitWorld, versions_compatible};
 
+pub(crate) mod caller_egress;
 mod lifecycle;
 mod secret_source;
 mod workload_call;
@@ -181,7 +182,8 @@ fn is_reserved(wit: &WitInterface) -> bool {
 
 /// Runtime state shared between the plugin, the linker shims it installs, and
 /// its supervisor task.
-struct ComponentHostPluginState {
+pub(crate) struct ComponentHostPluginState {
+    caller_identity_bindings: std::collections::BTreeSet<String>,
     id: &'static str,
     /// Sender for the *current* incarnation's capability channel. Swapped by the
     /// supervisor on a restart (so already-installed shims reach the new
@@ -295,6 +297,7 @@ struct PluginStoreContext {
     /// handles so it lives as long as any copy of them does, including the
     /// one a running supervisor holds.
     _volume_registration: Arc<crate::engine::volumes::PluginVolumeRegistration>,
+    delegation_state: Option<Arc<ComponentHostPluginState>>,
 }
 
 #[derive(Clone)]
@@ -385,6 +388,7 @@ impl ComponentHostPlugin {
         #[builder(default)] volume_mounts: Arc<[crate::types::VolumeMount]>,
         socket_policy: Option<Arc<crate::sockets::policy::SocketPolicy>>,
         tls_policy: Option<Arc<crate::plugin::PluginTlsPolicy>>,
+        #[builder(default)] caller_identity_bindings: Arc<[String]>,
     ) -> anyhow::Result<Self> {
         crate::host::declared_port::validate_plugin_ports(&ports, &format!("host plugin '{id}'"))?;
         let ResolvedPluginVolumes {
@@ -490,6 +494,7 @@ impl ComponentHostPlugin {
         );
 
         let state = Arc::new(ComponentHostPluginState {
+            caller_identity_bindings: caller_identity_bindings.iter().cloned().collect(),
             id,
             tx: ArcSwapOption::empty(),
             supervisor: Mutex::new(None),
@@ -566,6 +571,7 @@ impl ComponentHostPlugin {
                     socket_policy,
                     volumes,
                     _volume_registration: Arc::new(volume_registration),
+                    delegation_state: Some(Arc::clone(&state)),
                 },
             },
             egress_policy,
@@ -841,6 +847,7 @@ pub async fn load_component_plugin(
         .volumes(Arc::clone(&spec.volumes))
         .volume_mounts(Arc::clone(&spec.volume_mounts))
         .maybe_tls_policy(spec.tls_policy.clone())
+        .caller_identity_bindings(Arc::clone(&spec.caller_identity_bindings))
         .maybe_host_ref(host_ref)
         .socket_policy(socket_policy)
         .build()
@@ -1276,11 +1283,12 @@ fn is_base_wasi(wit: &WitInterface) -> bool {
     wit.namespace == "wasi" && crate::wit::WASI_BASE_PACKAGES.contains(&wit.package.as_str())
 }
 
-/// Whether an import is the TLS dialer at a version the host serves every plugin
-/// itself ([`crate::plugin::tls::component`]) with trust from the plugin's
-/// grant. Any other version is left to fail as an unserved import.
-fn is_host_tls(wit: &WitInterface) -> bool {
-    crate::plugin::tls::component::serves(&wit.namespace, &wit.package, wit.version.as_ref())
+/// Network interfaces served directly by the host rather than resolved as
+/// native plugin capabilities: the TLS dialer and caller-delegated egress.
+/// Other versions remain unserved.
+fn is_host_network_interface(wit: &WitInterface) -> bool {
+    caller_egress::serves(wit)
+        || crate::plugin::tls::component::serves(&wit.namespace, &wit.package, wit.version.as_ref())
 }
 
 /// Resolve a plugin's remaining unsatisfied imports against the host's native
@@ -1322,7 +1330,7 @@ async fn link_native_imports(
             continue;
         }
         let wit = imported.wit;
-        if is_reserved(&wit) || is_base_wasi(&wit) || is_host_tls(&wit) {
+        if is_reserved(&wit) || is_base_wasi(&wit) || is_host_network_interface(&wit) {
             continue;
         }
         merged
@@ -1436,7 +1444,7 @@ fn is_self_satisfied(imported: &ExportedInterface, exports: &[ExportedInterface]
     exports.iter().any(|e| e.name == imported.name)
         || is_reserved(&imported.wit)
         || is_base_wasi(&imported.wit)
-        || is_host_tls(&imported.wit)
+        || is_host_network_interface(&imported.wit)
 }
 
 /// Whether the plugin declares that it calls workloads, by importing
@@ -1578,6 +1586,7 @@ async fn build_plugin_linker(
     native_plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
     config: &HashMap<String, String>,
 ) -> anyhow::Result<InstancePre<SharedCtx>> {
+    caller_egress::add_to_linker(&mut linker)?;
     install_host_identity(&mut linker, state)
         .with_context(|| format!("failed to install host identity on plugin '{id}'"))?;
     install_host_cancel(&mut linker, state)
@@ -1648,7 +1657,7 @@ const HOST_IDENTITY_INTERFACE: &str = "wasmcloud:host/identity@0.1.0";
 /// [`StoreContextMut::async_call_stack`] only errors in unusual states (e.g.
 /// called outside a guest invocation); treat that as "no caller" but leave a
 /// trace so the degradation isn't silent. Its last item is the root call.
-fn caller_root_task(store: &mut StoreContextMut<'_, SharedCtx>) -> Option<GuestTaskId> {
+fn caller_root_task<T>(store: &mut StoreContextMut<'_, T>) -> Option<GuestTaskId> {
     match store.async_call_stack() {
         Ok(stack) => stack.last(),
         Err(e) => {
@@ -2086,8 +2095,14 @@ async fn route_capability_call(
     let (caller, args) = accessor.with(
         |mut access| -> wasmtime::Result<(CallerIdentity, Vec<Relocated>)> {
             let caller = {
-                let ctx = &access.data_mut().active_ctx;
+                let shared = access.data_mut();
+                let network = shared
+                    .caller_is_attested()
+                    .then(|| shared.active_ctx.delegated_network())
+                    .flatten();
+                let ctx = &shared.active_ctx;
                 CallerIdentity::Workload(WorkloadCaller {
+                    network,
                     bind_generation: None,
                     workload_id: Arc::clone(&ctx.workload_id),
                     component_id: Some(Arc::clone(&ctx.component_id)),
@@ -2409,6 +2424,7 @@ fn build_plugin_store(
         crate::plugin::tls::provider::PluginTlsProvider::new(store_context.tls_policy.clone()),
     ));
     let mut ctx = ctx_builder.build();
+    ctx.plugin_callers = store_context.delegation_state.clone();
     // The handles pinned at load, handed over the way a workload's store gets
     // its volume mounts.
     ctx.volume_mounts = store_context.volumes.to_vec();
@@ -2854,6 +2870,7 @@ mod tests {
             socket_policy: Arc::default(),
             volumes: Arc::from([]),
             _volume_registration: no_volume_registration(),
+            delegation_state: None,
         };
         let store = build_plugin_store(
             &engine,
@@ -2891,6 +2908,7 @@ mod tests {
             socket_policy: policy,
             volumes: Arc::from([]),
             _volume_registration: no_volume_registration(),
+            delegation_state: None,
         };
         let mut store = build_plugin_store(
             &engine,
@@ -3470,6 +3488,7 @@ mod tests {
                 workload_id: Arc::from("same-workload"),
                 component_id: None,
                 binding: None,
+                network: None,
                 bind_generation: Some(info.generation.clone()),
             })
         };
@@ -3620,6 +3639,7 @@ mod tests {
             lifecycle_timeout_ms: AtomicU64::new(1_000),
             native_plugins: HashMap::new(),
             workload_calls: WorkloadCalls::new(id, Vec::new()),
+            caller_identity_bindings: Default::default(),
         })
     }
 
@@ -4092,6 +4112,7 @@ mod tests {
             socket_policy: Arc::new(crate::sockets::policy::SocketPolicy::default()),
             volumes: resolved.mounts,
             _volume_registration: Arc::new(resolved.registration),
+            delegation_state: None,
         };
         let store = build_plugin_store(&engine, "vol", &HashMap::new(), &store_context);
         assert_eq!(store.data().active_ctx.volume_mounts.len(), 1);

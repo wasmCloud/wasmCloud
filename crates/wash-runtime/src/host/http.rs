@@ -1531,6 +1531,13 @@ pub trait OutgoingHandler: Send + Sync + 'static {
         false
     }
 
+    /// Permit host-owned, per-invocation transports for delegated caller
+    /// egress after router and network authorization. Custom transports deny
+    /// this by default so delegation cannot bypass their routing policy.
+    fn permits_delegated_transport(&self) -> bool {
+        false
+    }
+
     /// Called once, when the host is built with
     /// [`HostBuilder::with_workload_credentials`]. A handler that makes its
     /// own TLS connections presents each workload's X.509-SVID to its granted
@@ -1730,6 +1737,10 @@ impl DefaultOutgoingHandler {
 }
 
 impl OutgoingHandler for DefaultOutgoingHandler {
+    fn permits_delegated_transport(&self) -> bool {
+        true
+    }
+
     fn send_request(
         &self,
         workload_id: &str,
@@ -2130,6 +2141,22 @@ pub trait HostEgress: Send + Sync + 'static {
         &self,
         credentials: crate::host::workload_identity::WorkloadCredentials,
     );
+
+    /// Authorize caller-delegated mTLS using host-attested caller permissions.
+    /// Returns the credential lifetime and the host's address gate, both of
+    /// which the delegated transport must enforce. Custom implementations deny
+    /// delegation by default.
+    fn delegated_tls(
+        &self,
+        _caller: EgressCaller<'_>,
+        _request: &hyper::Request<WasiBody>,
+        _allowed_hosts: &[AllowedHost],
+    ) -> anyhow::Result<(
+        crate::host::http_client::DestinationTls,
+        crate::host::egress_policy::EgressAddressGate,
+    )> {
+        anyhow::bail!("the host egress handler does not support caller delegation")
+    }
 
     /// Install `caller`'s per-destination TLS policy for its outgoing
     /// requests, or remove it with `None`. See
@@ -3920,6 +3947,62 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
         request: &hyper::Request<WasiBody>,
     ) -> anyhow::Result<()> {
         self.router.allow_brokered_request(caller, call, request)
+    }
+
+    fn delegated_tls(
+        &self,
+        caller: EgressCaller<'_>,
+        request: &hyper::Request<WasiBody>,
+        allowed_hosts: &[AllowedHost],
+    ) -> anyhow::Result<(
+        crate::host::http_client::DestinationTls,
+        crate::host::egress_policy::EgressAddressGate,
+    )> {
+        anyhow::ensure!(
+            self.outgoing_handler.permits_delegated_transport(),
+            "the outgoing handler does not permit delegated transports"
+        );
+        anyhow::ensure!(
+            caller.component_id().is_some(),
+            "delegation requires an attested component"
+        );
+        anyhow::ensure!(
+            !carries_placeholder(request),
+            "delegated egress cannot resolve secret placeholders"
+        );
+        let uri = request.uri();
+        anyhow::ensure!(
+            matches!(uri.scheme_str(), Some("https" | "tls")),
+            "delegated egress requires TLS"
+        );
+        anyhow::ensure!(
+            uri.authority()
+                .is_some_and(|authority| !authority.as_str().contains('@')),
+            "delegated authorities cannot contain userinfo"
+        );
+        self.router
+            .allow_outgoing_request(caller.workload_id(), request, None, allowed_hosts)?;
+        let host = uri.host().context("delegated endpoint has no host")?;
+        let port = uri.port_u16().unwrap_or(443);
+        let credentials = self
+            .identity
+            .get()
+            .context("the host has no workload identity provider")?;
+        anyhow::ensure!(
+            credentials.grants_mtls_destination(caller.workload_id(), host, port),
+            "the caller has no mTLS grant for this endpoint"
+        );
+        let tls = credentials
+            .tls_resolver(Arc::new(
+                crate::host::http_client::default_client_tls_config(),
+            ))
+            .destination_tls(caller.workload_id(), host, port)
+            .context("the caller's identity is unavailable")?;
+        let gate = self
+            .egress_gate
+            .get()
+            .context("the host egress gate is unavailable")?;
+        Ok((tls, gate.clone()))
     }
 
     fn set_caller_tls(

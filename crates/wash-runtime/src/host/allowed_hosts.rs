@@ -251,7 +251,11 @@ impl AllowedHost {
             }
 
             AllowedHost::Url(url) => {
-                if is_http_loopback_host(request_host) || host_loopback {
+                // A host-owned TLS dialer checks raw loopback port grants
+                // separately. HTTP loopback remains an exact HTTP(S) URL grant.
+                if (is_http_loopback_host(request_host) || host_loopback)
+                    && request_scheme != Some("tls")
+                {
                     return self.matches_http_url(request);
                 }
                 let Some(policy_host) = url.host_str() else {
@@ -776,6 +780,21 @@ fn split_host_port(s: &str) -> anyhow::Result<(&str, Option<u16>)> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_loopback_urls_match_only_their_endpoint_and_scheme() {
+        let grant = entry("tls://127.0.0.1:4222");
+        assert!(grant.matches(&uri("tls://127.0.0.1:4222")));
+        for denied in [
+            "tls://127.0.0.1:4223",
+            "tls://127.0.0.2:4222",
+            "https://127.0.0.1:4222",
+            "http://127.0.0.1:4222",
+        ] {
+            assert!(!grant.matches(&uri(denied)), "{denied}");
+        }
+        assert!(!grant.grants_http_loopback(&uri("tls://127.0.0.1:4222")));
+    }
 
     #[test]
     fn http_loopback_grants_require_an_exact_url_and_effective_port() {

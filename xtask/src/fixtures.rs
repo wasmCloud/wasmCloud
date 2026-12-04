@@ -55,6 +55,7 @@ pub(crate) const P3_FIXTURES: &[&str] = &[
     "tls-echo-plugin-p3",
     "tls-plugin-p3",
     "tls-plugin-caller-p3",
+    "delegated-plugin-caller-p3",
     "inter-component-call-p3-caller",
     "inter-component-call-p3-callee",
     "stream-producer-p3",
