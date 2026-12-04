@@ -110,6 +110,7 @@ zeroize = { workspace = true }
 # .github/scripts/wasmtime-features.mjs checks the resolved feature graph.
 wasmtime = { workspace = true, features = ["addr2line", "anyhow", "backtrace", "component-model", "component-model-async", "cranelift", "demangle", "gc", "gc-copying", "gc-drc", "gc-null", "parallel-compilation", "pooling-allocator", "threads"] }
 # Match Wasmtime's parser; source inspection accounts for GC pool allocations.
+wasm-encoder = { workspace = true, features = ["component-model", "wasmparser"] }
 wasmparser = { workspace = true, features = ["std", "component-model", "simd"] }
 wasmtime-wasi = { workspace = true, features = ["p3"] }
 wasmtime-wasi-io = { workspace = true }

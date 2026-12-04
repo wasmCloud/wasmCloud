@@ -213,6 +213,8 @@ pub mod guest_memory;
 pub(crate) mod instance_driver;
 pub(crate) mod instance_pool;
 pub(crate) mod lent_reply;
+mod scheduled;
+mod scheduled_imports;
 pub mod stream_payload;
 pub use instance_pool::{InstancePolicy, ReclaimPolicy};
 #[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
@@ -494,6 +496,8 @@ pub(crate) fn content_digest(bytes: &[u8]) -> String {
 #[derive(Clone)]
 pub struct CacheValue {
     component: Component,
+    scheduled: Option<Arc<scheduled::ScheduledExports>>,
+    waiting_imports: bool,
     may_use_gc: Arc<std::sync::OnceLock<bool>>,
 }
 
@@ -502,7 +506,9 @@ impl CacheValue {
     /// initializes GC metadata from the source when a workload first needs it.
     pub fn new(component: Component) -> Self {
         Self {
+            waiting_imports: scheduled::has_waiting_import(&component),
             component,
+            scheduled: None,
             may_use_gc: Arc::default(),
         }
     }
@@ -535,6 +541,7 @@ type LiveCompiles =
 pub(crate) struct LiveCompile {
     digest: String,
     compiled: CacheValue,
+    linked_compiles: std::sync::OnceLock<scheduled::LinkedCompiles>,
     live: std::sync::Weak<LiveCompiles>,
 }
 
@@ -1393,6 +1400,7 @@ impl Engine {
             }
         }
 
+        let source = service.bytes;
         let mut service = WorkloadService::new(
             workload_id.as_ref(),
             workload_name.as_ref(),
@@ -1408,7 +1416,7 @@ impl Engine {
         service.metadata.socket_policy = Arc::clone(&self.socket_policy);
         service.metadata.guest_memory = Arc::clone(&self.guest_memory);
         service.metadata.store_settings = self.store_settings;
-        service.metadata.compiled = Some(compiled);
+        service.metadata.attach_compile(compiled, source);
 
         let world = service.world();
 
@@ -1452,7 +1460,12 @@ impl Engine {
         let component = Component::new(&self.inner, bytes)
             .map_err(|e| self.explain_compile_failure(e))
             .context("failed to compile component from bytes")?;
-        Ok(CacheValue::new(component))
+        let (component, scheduled) = scheduled::prepare(component, bytes)?;
+        let mut value = CacheValue::new(component);
+        if !scheduled.is_empty() {
+            value.scheduled = Some(Arc::new(scheduled));
+        }
+        Ok(value)
     }
 
     /// [`Self::may_use_gc`] for `compiled`, read off `bytes`, its source,
@@ -1685,6 +1698,7 @@ impl Engine {
         let entry = Arc::new(LiveCompile {
             digest: digest.to_string(),
             compiled,
+            linked_compiles: Default::default(),
             live: Arc::downgrade(&self.live_compiles),
         });
         live.insert(digest.to_string(), Arc::downgrade(&entry));
@@ -1760,6 +1774,7 @@ impl Engine {
         }
 
         // Create the WorkloadComponent with volume mounts
+        let source = component.bytes;
         let mut workload_component = WorkloadComponent::new(
             workload_id.as_ref(),
             workload_name.as_ref(),
@@ -1776,7 +1791,7 @@ impl Engine {
         workload_component.metadata.socket_policy = Arc::clone(&self.socket_policy);
         workload_component.metadata.guest_memory = Arc::clone(&self.guest_memory);
         workload_component.metadata.store_settings = self.store_settings;
-        workload_component.metadata.compiled = Some(compiled);
+        workload_component.metadata.attach_compile(compiled, source);
         // From the source alone. A component wasmtime cannot cost
         // (`resources_required` is `None`) imports a core module, which no
         // linker here provides, so it never instantiates to need a heap.
