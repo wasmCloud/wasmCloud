@@ -1,11 +1,20 @@
 (component
   (core module $heap
     (memory (export "mem") 1)
-    (global $next (mut i32) (i32.const 128))
-    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
-      (local $p i32)
-      global.get $next local.tee $p local.get 3 i32.add
-      i32.const 15 i32.add i32.const -16 i32.and global.set $next local.get $p))
+    ;; Each synchronous lift converts one string. Wasmtime copies the result
+    ;; before the next lift, so the same scratch range serves every message.
+    ;; The first eight bytes hold the pointer and length returned by read.
+    (func (export "realloc") (param $old i32) (param i32 i32) (param $len i32) (result i32)
+      (local $pages i32)
+      (if (local.get $old) (then unreachable))
+      (if (i32.gt_u (local.get $len) (i32.const -9)) (then unreachable))
+      (local.set $pages (i32.add (i32.const 1)
+        (i32.shr_u (i32.add (local.get $len) (i32.const 7)) (i32.const 16))))
+      (if (i32.gt_u (local.get $pages) (memory.size))
+        (then
+          (if (i32.eq (memory.grow (i32.sub (local.get $pages) (memory.size))) (i32.const -1))
+            (then unreachable))))
+      i32.const 8))
   (core instance $heap (instantiate $heap))
   (alias core export $heap "mem" (core memory $mem))
   (alias core export $heap "realloc" (core func $alloc))

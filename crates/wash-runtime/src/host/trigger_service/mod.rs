@@ -659,8 +659,7 @@ impl PreparedTriggerDriver {
                 break;
             }
         }
-        let instance = pre
-            .instantiate_async(&mut *store)
+        let instance = crate::engine::instantiate_for_dispatch(pre, &mut *store)
             .await
             .map_err(|e| crate::engine::pool_usage::explain_instantiate_failure(store.data(), e))
             .context("failed to instantiate trigger service")?;

@@ -95,6 +95,8 @@ pub struct SharedCtx {
     /// Store-owned linked-component instances, keyed by component id.
     /// Dropping the store reclaims the instances without external cleanup.
     pub exporter_instances: HashMap<Arc<str>, Instance>,
+    pub(crate) payload_codecs: Vec<super::store::dynamic_payload::Codec>,
+    pub(crate) error_context: Option<super::store::error_context::Operations>,
     /// Owner of guest resources emitted while an async payload is being pumped.
     pub(crate) payload_owner: Option<crate::engine::companion::PayloadOwner>,
     #[cfg(feature = "host-component-plugins")]
@@ -267,6 +269,8 @@ impl SharedCtx {
             table: ResourceTable::new(),
             contexts: Default::default(),
             exporter_instances: Default::default(),
+            payload_codecs: Vec::new(),
+            error_context: None,
             payload_owner: None,
             #[cfg(feature = "host-component-plugins")]
             service_resource_endpoint: None,

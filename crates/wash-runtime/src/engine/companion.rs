@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 #[cfg(test)]
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
@@ -45,7 +45,6 @@ pub(crate) mod native_stream;
 pub(super) mod service;
 mod values;
 pub(crate) use values::CapturedResources;
-#[cfg(feature = "host-component-plugins")]
 pub(crate) use values::drop_unrouted_handles;
 use values::{extract_callee_results, inject_param_into_callee, inject_results};
 
@@ -75,6 +74,7 @@ pub(crate) struct CompanionGroup {
 pub(super) struct CompanionEndpoint {
     tx: mpsc::UnboundedSender<CompanionCommand>,
     task: Option<AbortOnDropHandle<()>>,
+    failure: Option<watch::Receiver<Option<String>>>,
     deployment: Weak<super::linked_call::ComponentMap>,
 }
 
@@ -130,13 +130,12 @@ impl CompanionGroup {
         store.data_mut().companion_group = Some(CompanionGroupHandle::Weak(Arc::downgrade(self)));
         let _initializing = store.data().abandoned.watch(flag);
         rearm_for_call(&mut store);
-        let instance = call
-            .pre
-            .instantiate_async(&mut store)
+        let instance = crate::engine::instantiate_for_dispatch(&call.pre, &mut store)
             .await
             .map_err(|error| {
                 crate::engine::pool_usage::explain_instantiate_failure(store.data(), error)
             })?;
+
         let endpoint = CompanionEndpoint::start(
             store,
             instance,
@@ -235,6 +234,7 @@ impl CompanionEndpoint {
         Arc::new_cyclic(|owner: &Weak<Self>| {
             let owner = owner.clone();
             let (tx, mut rx) = mpsc::unbounded_channel();
+            let (failure_tx, failure) = watch::channel(None);
             let task = AbortOnDropHandle::new(tokio::spawn(async move {
                 let owned_resources = Arc::new(Mutex::new(HashMap::new()));
                 let next_resource_id = Arc::new(AtomicU64::new(1));
@@ -244,7 +244,7 @@ impl CompanionEndpoint {
                     resources: owned_resources.clone(),
                     sequence: next_resource_id.clone(),
                 });
-                let _ = store
+                let ran = store
                     .run_concurrent(async move |accessor| {
                         while let Some(command) = rx.recv().await {
                             match command {
@@ -287,13 +287,37 @@ impl CompanionEndpoint {
                         Ok::<(), wasmtime::Error>(())
                     })
                     .await;
+                if let Err(error) = ran.and_then(std::convert::identity) {
+                    failure_tx.send_replace(Some(format!("{error:#}")));
+                }
             }));
             Self {
                 tx,
+                failure: Some(failure),
                 task: Some(task),
                 deployment,
             }
         })
+    }
+
+    async fn receive_reply(
+        &self,
+        reply: oneshot::Receiver<wasmtime::Result<Vec<CompanionVal>>>,
+    ) -> wasmtime::Result<Vec<CompanionVal>> {
+        match reply.await {
+            Ok(result) => result,
+            Err(_) => {
+                // A Wasm trap exits run_concurrent before the spawned call can
+                // reply. Every pending caller must see the store's terminal error.
+                if let Some(mut failure) = self.failure.clone()
+                    && let Ok(reason) = failure.wait_for(Option::is_some).await
+                    && let Some(reason) = reason.as_deref()
+                {
+                    wasmtime::bail!("{reason}");
+                }
+                wasmtime::bail!("companion stopped before replying")
+            }
+        }
     }
 
     /// A result producer keeps its store alive until consumption or cancellation.
@@ -594,11 +618,12 @@ pub(crate) async fn invoke_companion_async_export(
     } else {
         None
     };
-    let out = dispatch_companion(&group, active, inv, target, |types| {
+    let mut out = dispatch_companion(&group, active, inv, target, |types| {
         accessor
             .with(|mut access| captured.extract_params(&mut access.as_context_mut(), params, types))
     })
     .await?;
+    values::prepare_values(accessor, &mut out).await?;
     accessor.with(|mut access| inject_results(&mut access.as_context_mut(), out, results))
 }
 
@@ -664,14 +689,12 @@ async fn send_companion_call(
                 inv.export_name
             )
         })?;
-    let out = reply_rx.await.map_err(|_| {
-        wasmtime::format_err!(
-            "companion store for '{}' dropped before replying to {}.{}",
-            inv.plugin_component_id,
-            inv.import_name,
-            inv.export_name
+    let out = endpoint.receive_reply(reply_rx).await.with_context(|| {
+        format!(
+            "companion '{}' failed while invoking {}.{}",
+            inv.plugin_component_id, inv.import_name, inv.export_name
         )
-    })??;
+    })?;
     trace!(
         name = %inv.import_name,
         fn_name = %inv.export_name,
@@ -683,6 +706,7 @@ async fn send_companion_call(
 
 #[derive(Default)]
 struct PreparedArguments {
+    readers: Vec<Val>,
     owners: Vec<OwnedEntryGuard>,
     proxies: Vec<ResourceAny>,
     borrows: Vec<BorrowGuard>,
@@ -699,6 +723,7 @@ impl PreparedArguments {
             }
         }
         self.proxies.clear();
+        self.readers.clear();
     }
 
     fn release_native(&mut self, ctx: &mut SharedCtx) {
@@ -708,6 +733,13 @@ impl PreparedArguments {
 
     fn rollback(&mut self, store: &mut StoreContextMut<'_, SharedCtx>) -> wasmtime::Result<()> {
         self.release_native(store.data_mut());
+        for reader in self.readers.drain(..) {
+            match reader {
+                Val::Stream(mut stream) => stream.close(store.as_context_mut())?,
+                Val::Future(mut future) => future.close(store.as_context_mut())?,
+                _ => unreachable!(),
+            }
+        }
         for any in self.proxies.drain(..) {
             let proxy = any.try_into_resource::<CompanionResource>(store.as_context_mut())?;
             store.data_mut().table.delete(proxy)?;
@@ -733,7 +765,7 @@ async fn run_companion_call(
         func_idx,
         import_name,
         export_name,
-        args,
+        mut args,
         result_tys,
         mut reply,
     } = cmd;
@@ -745,6 +777,10 @@ async fn run_companion_call(
         })
     });
     if reply.is_closed() {
+        return Ok(());
+    }
+    if let Err(error) = values::prepare_values(accessor, &mut args).await {
+        let _ = reply.send(Err(error));
         return Ok(());
     }
     let mut transfers = PreparedArguments::default();
@@ -837,6 +873,7 @@ fn test_endpoint(tx: mpsc::UnboundedSender<CompanionCommand>) -> Arc<CompanionEn
     Arc::new(CompanionEndpoint {
         tx,
         task: Some(AbortOnDropHandle::new(tokio::spawn(std::future::pending()))),
+        failure: None,
         deployment: Weak::new(),
     })
 }
@@ -862,6 +899,7 @@ mod tests {
         let endpoint = Arc::new(CompanionEndpoint {
             tx,
             task: Some(task),
+            failure: None,
             deployment: Weak::new(),
         });
         group

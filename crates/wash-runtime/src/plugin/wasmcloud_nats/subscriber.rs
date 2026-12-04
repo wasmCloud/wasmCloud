@@ -59,7 +59,11 @@ macro_rules! handler_pre {
                 &self,
                 store: &mut crate::wasmtime::Store<SharedCtx>,
             ) -> anyhow::Result<$proxy> {
-                let instance = self.0.instantiate_async(&mut *store).await.map_err(|e| {
+                let instance = crate::engine::store::dynamic_payload::instantiate_bindings!(
+                    self.0, store, $instance
+                )
+                .await
+                .map_err(|e| {
                     crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
                 })?;
                 Ok($proxy(instance))
@@ -290,7 +294,7 @@ async fn build_instance(
         _ = cancel_token.cancelled() => return Ok(None),
     };
     let instantiated = tokio::select! {
-        instantiated = target.pre.instantiate_async(&mut store) => instantiated,
+        instantiated = crate::engine::instantiate_for_dispatch(&target.pre, &mut store) => instantiated,
         _ = cancel_token.cancelled() => return Ok(None),
     };
     let instance = instantiated

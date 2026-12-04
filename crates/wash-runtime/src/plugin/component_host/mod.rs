@@ -297,6 +297,7 @@ struct PluginStoreContext {
 
 #[derive(Clone)]
 struct PluginRuntime {
+    error_context: Option<crate::engine::store::error_context::Adapter>,
     engine: Engine,
     pre: InstancePre<SharedCtx>,
     store: PluginStoreContext,
@@ -512,6 +513,9 @@ impl ComponentHostPlugin {
         Ok(Self {
             id,
             runtime: PluginRuntime {
+                error_context: crate::engine::store::error_context::Adapter::for_component(
+                    pre.component(),
+                ),
                 engine,
                 pre,
                 store: PluginStoreContext {
@@ -1976,6 +1980,8 @@ async fn route_capability_call(
             wasmtime::format_err!("host component plugin '{}' dropped the reply", state.id)
         })??;
 
+    let mut produced = produced;
+    relocate::prepare(accessor, &mut produced).await?;
     // Inject the relocated results into the caller store.
     accessor.with(|mut access| -> wasmtime::Result<()> {
         for (slot, relocated) in results.iter_mut().zip(produced) {
@@ -2036,15 +2042,13 @@ async fn run_supervisor(
         };
         // The supervisor owns the store through driver shutdown and cancellation.
         let started = tokio::time::Instant::now();
-        match AssertUnwindSafe(run_trigger_driver(
-            &mut store,
-            &runtime.pre,
-            vec![ingress],
-            CliRunError::Logged,
-        ))
-        .catch_unwind()
-        .await
-        {
+        let driver = async {
+            if let Some(adapter) = &runtime.error_context {
+                adapter.install(&mut store).await?;
+            }
+            run_trigger_driver(&mut store, &runtime.pre, vec![ingress], CliRunError::Logged).await
+        };
+        match AssertUnwindSafe(driver).catch_unwind().await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => error!(id = state.id, err = ?e, "trigger service driver faulted"),
             Err(_) => error!(id = state.id, "trigger service driver panicked"),
@@ -2331,7 +2335,11 @@ fn component_plugin_socket_policy(
 /// its component type.
 fn introspect_exports(component: &Component) -> anyhow::Result<Vec<ExportedInterface>> {
     let ty = component.component_type();
-    introspect_interfaces(component, ty.exports(component.engine()))
+    introspect_interfaces(
+        component,
+        ty.exports(component.engine())
+            .filter(|(name, _)| !crate::engine::store::payload_codegen::is_codec_export(name)),
+    )
 }
 
 /// Introspect a plugin component's *imported* interfaces and their functions.

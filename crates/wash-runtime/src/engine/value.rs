@@ -50,7 +50,6 @@ pub(crate) fn carries_cross_store_handle(ty: &Type) -> bool {
         | Type::Float64
         | Type::Char
         | Type::String
-        | Type::ErrorContext
         | Type::Enum(_)
         | Type::Flags(_) => false,
         Type::List(list) => carries_cross_store_handle(&list.ty()),
@@ -73,7 +72,9 @@ pub(crate) fn carries_cross_store_handle(ty: &Type) -> bool {
                     .as_ref()
                     .is_some_and(carries_cross_store_handle)
         }
-        Type::Own(_) | Type::Borrow(_) | Type::Future(_) | Type::Stream(_) => true,
+        Type::Own(_) | Type::Borrow(_) | Type::Future(_) | Type::Stream(_) | Type::ErrorContext => {
+            true
+        }
     }
 }
 

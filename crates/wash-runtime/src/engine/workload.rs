@@ -144,6 +144,7 @@ pub struct WorkloadMetadata {
     workload_namespace: Arc<str>,
     /// The actual wasmtime [`Component`] that can be instantiated
     component: Component,
+    pub(super) error_context: Option<super::store::error_context::Adapter>,
     /// Whether a store of this component may need a GC heap, as the engine
     /// read off its source; `true`, the safe answer, until the engine says.
     pub(crate) may_use_gc: bool,
@@ -596,6 +597,7 @@ impl WorkloadMetadata {
             .component
             .component_type()
             .exports(self.component.engine())
+            .filter(|(name, _)| !super::store::payload_codegen::is_codec_export(name))
             .map(|(name, item)| (name, item.ty))
             .filter_map(|(name, item)| {
                 if matches!(item, ComponentItem::ComponentInstance(_)) {
@@ -670,6 +672,7 @@ impl WorkloadMetadata {
             .component
             .component_type()
             .exports(self.component.engine())
+            .filter(|(name, _)| !super::store::payload_codegen::is_codec_export(name))
         {
             if let ComponentItem::ComponentInstance(_) = export_item.ty {
                 let interface = WitInterface::from(export_name);
@@ -732,6 +735,7 @@ impl WorkloadService {
                 workload_id: workload_id.into(),
                 workload_name: workload_name.into(),
                 workload_namespace: workload_namespace.into(),
+                error_context: super::store::error_context::Adapter::for_component(&component),
                 component,
                 may_use_gc: true,
                 link: LinkState::Open {
@@ -872,6 +876,7 @@ impl WorkloadComponent {
                 workload_id: workload_id.into(),
                 workload_name: workload_name.into(),
                 workload_namespace: workload_namespace.into(),
+                error_context: super::store::error_context::Adapter::for_component(&component),
                 component,
                 may_use_gc: true,
                 link: LinkState::Open {
@@ -1376,10 +1381,13 @@ impl ResolvedWorkload {
         };
         let recipe = self.service_store_recipe(&service.metadata).await?;
         let mut store = recipe.build().await?;
-        let mut instance = pre
-            .instantiate_async(&mut store)
-            .await
-            .map_err(|e| crate::engine::pool_usage::explain_instantiate_failure(store.data(), e))?;
+        let mut instance = crate::engine::store::dynamic_payload::instantiate_bindings!(
+            pre,
+            &mut store,
+            wasmtime_wasi::p2::bindings::Command
+        )
+        .await
+        .map_err(|e| crate::engine::pool_usage::explain_instantiate_failure(store.data(), e))?;
         let handle = tokio::spawn(async move {
             loop {
                 match instance.wasi_cli_run().call_run(&mut store).await {
@@ -1405,7 +1413,13 @@ impl ResolvedWorkload {
                         break;
                     }
                 };
-                instance = match pre.instantiate_async(&mut store).await.map_err(|e| {
+                instance = match crate::engine::store::dynamic_payload::instantiate_bindings!(
+                    pre,
+                    &mut store,
+                    wasmtime_wasi::p2::bindings::Command
+                )
+                .await
+                .map_err(|e| {
                     crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
                 }) {
                     Ok(instance) => instance,
@@ -1454,13 +1468,14 @@ impl ResolvedWorkload {
                 self.service_store_recipe(&service.metadata).await?
             };
             let mut store = recipe.build().await?;
-            let mut instance = pre
-                .instantiate_async(&mut store)
-                .await
-                .map_err(|e| {
-                    crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
-                })
-                .context("failed to instantiate P3 service")?;
+            let mut instance = crate::engine::store::dynamic_payload::instantiate_bindings!(
+                pre,
+                &mut store,
+                wasmtime_wasi::p3::bindings::Command
+            )
+            .await
+            .map_err(|e| crate::engine::pool_usage::explain_instantiate_failure(store.data(), e))
+            .context("failed to instantiate P3 service")?;
             let handle = tokio::spawn(async move {
                 loop {
                     let result = store
@@ -1499,7 +1514,13 @@ impl ResolvedWorkload {
                             break;
                         }
                     }
-                    instance = match pre.instantiate_async(&mut store).await.map_err(|e| {
+                    instance = match crate::engine::store::dynamic_payload::instantiate_bindings!(
+                        pre,
+                        &mut store,
+                        wasmtime_wasi::p3::bindings::Command
+                    )
+                    .await
+                    .map_err(|e| {
                         crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
                     }) {
                         Ok(instance) => instance,

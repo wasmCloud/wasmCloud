@@ -29,7 +29,6 @@ fn visit_handles(value: &Val, visit: &mut dyn FnMut(&Val)) {
 }
 
 /// Release handles lifted from a plugin when no workload accepts the call.
-#[cfg(feature = "host-component-plugins")]
 pub(crate) async fn drop_unrouted_handles(
     accessor: &Accessor<SharedCtx>,
     params: &[Val],
@@ -174,8 +173,10 @@ impl CapturedResources {
             )
             .map(CompanionVal::Relocated);
         }
-        if matches!(ty, Type::Own(_) | Type::Stream(_) | Type::Future(_))
-            && let Some(owner) = store.data().payload_owner.clone()
+        if matches!(
+            ty,
+            Type::Own(_) | Type::Stream(_) | Type::Future(_) | Type::ErrorContext
+        ) && let Some(owner) = store.data().payload_owner.clone()
         {
             // A companion can produce arguments for another callee as well as
             // results for its caller. Both need the same ownership and drain leases.
@@ -189,7 +190,7 @@ impl CapturedResources {
                 ty,
             );
         }
-        if matches!(ty, Type::Stream(_) | Type::Future(_)) {
+        if matches!(ty, Type::Stream(_) | Type::Future(_) | Type::ErrorContext) {
             // Both stores remain driven by their owning event loops, so the pump
             // does not need an additional task to retain either store until drain.
             let relocated = crate::engine::store::relocate::extract(
@@ -378,7 +379,13 @@ pub(super) fn inject_param_into_callee(
             loan.install(store, &mut prepared.native).map(Val::Resource)
         }
         CompanionVal::Relocated(value) => {
-            crate::engine::store::relocate::inject(store.as_context_mut(), value)
+            let val = crate::engine::store::relocate::inject(store.as_context_mut(), value)?;
+            visit_handles(&val, &mut |handle| {
+                if matches!(handle, Val::Stream(_) | Val::Future(_)) {
+                    prepared.readers.push(handle.clone());
+                }
+            });
+            Ok(val)
         }
         CompanionVal::List(vs) => Ok(Val::List(
             vs.into_iter()
@@ -590,7 +597,7 @@ pub(super) fn extract_callee_result(
         )
         .map(CompanionVal::Relocated);
     }
-    if matches!(ty, Type::Stream(_) | Type::Future(_)) {
+    if matches!(ty, Type::Stream(_) | Type::Future(_) | Type::ErrorContext) {
         // An outstanding result pump leases the producer store until drain.
         let mut dones = Vec::new();
         let relocated =
@@ -829,6 +836,45 @@ pub(super) fn extract_callee_result(
             "unsupported result handle type across companion boundary"
         )),
     }
+}
+
+pub(super) async fn prepare_values(
+    accessor: &Accessor<SharedCtx>,
+    values: &mut [CompanionVal],
+) -> wasmtime::Result<()> {
+    for value in values {
+        match value {
+            CompanionVal::Relocated(value) => {
+                crate::engine::store::relocate::prepare(accessor, std::slice::from_mut(value))
+                    .await?;
+            }
+            CompanionVal::List(items)
+            | CompanionVal::FixedLengthList(items)
+            | CompanionVal::Tuple(items) => Box::pin(prepare_values(accessor, items)).await?,
+            CompanionVal::Record(fields) => {
+                for (_, item) in fields {
+                    Box::pin(prepare_values(accessor, std::slice::from_mut(item))).await?;
+                }
+            }
+            CompanionVal::Variant(_, Some(item))
+            | CompanionVal::Option(Some(item))
+            | CompanionVal::Result(Ok(Some(item)) | Err(Some(item))) => {
+                Box::pin(prepare_values(
+                    accessor,
+                    std::slice::from_mut(item.as_mut()),
+                ))
+                .await?
+            }
+            CompanionVal::Map(entries) => {
+                for (key, val) in entries {
+                    Box::pin(prepare_values(accessor, std::slice::from_mut(key))).await?;
+                    Box::pin(prepare_values(accessor, std::slice::from_mut(val))).await?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn inject_results(

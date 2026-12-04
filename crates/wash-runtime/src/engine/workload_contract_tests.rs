@@ -500,6 +500,11 @@ mod external_calls {
             engine.inner(),
             SharedCtx::new(Ctx::builder("typed", "native").build()),
         );
+        crate::engine::store_settings::configure_store(
+            &mut caller,
+            Default::default(),
+            crate::engine::abandon::AbandonedCallPolicy::Trap,
+        );
         for resource in [false, true, false, true] {
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -546,14 +551,19 @@ mod external_calls {
                 }),
             )
             .await???;
+            // This native store owns one Wasm instance for each distinct canonical codec.
+            // Every other component instance belongs to a callee of this request.
+            let resident = u64::try_from(caller.data().payload_codecs.len())?;
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while engine.pool_usage().unwrap().component_instances.in_use != 0 {
+                while engine.pool_usage().unwrap().component_instances.in_use != resident {
                     tokio::task::yield_now().await;
                 }
             })
             .await
             .context("native caller retained an idle Wasm callee")?;
         }
+        drop(caller);
+        assert_eq!(engine.pool_usage().unwrap().component_instances.in_use, 0);
         Ok(())
     }
 
@@ -650,7 +660,7 @@ mod external_calls {
                 };
                 match &call.mode {
                     EphemeralCallMode::PlainValue => {
-                        assert!(matches!(payload, "u32" | "error-context"))
+                        assert!(payload == "u32")
                     }
                     EphemeralCallMode::Relocated {
                         param_tys,
@@ -665,7 +675,7 @@ mod external_calls {
                 let LinkedTarget::Service(call) = &service_routes["f"].target else {
                     panic!("expected service route")
                 };
-                assert_eq!(call.plain, matches!(payload, "u32" | "error-context"));
+                assert_eq!(call.plain, payload == "u32");
                 assert_eq!(&*call.param_tys, params);
                 assert_eq!(&*call.result_tys, results);
                 assert!(Arc::ptr_eq(&call.calls, claim.calls()));

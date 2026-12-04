@@ -407,6 +407,12 @@ impl CapabilityTask {
             Arc::clone(&access.get().abandoned)
         });
 
+        let mut args = args;
+        if let Err(error) = relocate::prepare(accessor, &mut args).await {
+            reply.send(Err(error));
+            return Ok(());
+        }
+
         // Look up the export and inject the relocated arguments — in one discrete
         // sync block, never holding the borrow across the await below.
         let prepared = accessor.with(|mut access| -> wasmtime::Result<_> {

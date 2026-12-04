@@ -229,6 +229,8 @@ pub mod pool_usage;
 pub mod process_memory;
 mod scratch;
 pub(crate) mod store;
+pub use store::dynamic_payload::instantiate_for_dispatch;
+
 pub(crate) mod store_settings;
 pub(crate) mod trap_remediation;
 mod value;

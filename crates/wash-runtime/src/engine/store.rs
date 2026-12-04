@@ -8,7 +8,9 @@
 //! - [`resource_bridge`] proxies a `resource` handle so its real lives in one
 //!   store while callers hold an opaque proxy.
 
-mod dynamic_payload;
+pub(crate) mod dynamic_payload;
+pub(crate) mod error_context;
+pub(crate) mod payload_codegen;
 pub(crate) mod relocate;
 pub(crate) mod resource_bridge;
 pub(crate) mod stream_pump;

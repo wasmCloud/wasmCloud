@@ -7,7 +7,7 @@
 //! values when each item becomes available. Resource proxies retain the
 //! owning instance and route drops to its table.
 //!
-//! Host error-context values own their messages and can be copied between stores.
+//! Error contexts cross as messages and are recreated in the receiving store.
 
 use wasmtime::component::{
     FutureAny, FutureReader, Lift, Lower, ResourceAny, StreamAny, StreamReader, Type, Val,
@@ -18,16 +18,13 @@ use crate::engine::ctx::SharedCtx;
 use crate::engine::store::resource_bridge::{self, ProxyResource};
 use crate::engine::store::stream_pump::{self, Done};
 
-// Error contexts are copied between stores. Require the patched host ownership
-// API at build time: upstream 51's opaque indices are not portable.
-const _: fn(&wasmtime::component::ErrorContext) -> &str =
-    wasmtime::component::ErrorContext::debug_message;
-
 /// A value prepared to cross the store boundary: a copyable `Val`, or a
 /// `stream<T>` carried as its producer (the source was `pipe`d in the origin
 /// store). Aggregates recurse so streams nested anywhere are handled.
 pub enum Relocated {
     Val(Val),
+    ErrorMessage(super::error_context::Message),
+    Payload(super::dynamic_payload::Transfer),
     /// A `stream<T>`, carried as a closure that builds the destination stream
     /// (it captures the typed producer; inject just calls it).
     Stream(ValFactory),
@@ -112,14 +109,16 @@ macro_rules! bridgeable_elements {
             src: StoreContextMut<SharedCtx>,
             any: StreamAny,
             payload: &Type,
-        ) -> wasmtime::Result<(ValFactory, Done)> {
-            match payload {
+        ) -> wasmtime::Result<(Relocated, Done)> {
+            let (factory, done) = match payload {
                 $(Type::$variant => bridge_stream::<$t>(src, any),)*
+                Type::ErrorContext => super::error_context::stream(src, any),
                 other => match src.data().stream_payloads.stream(other) {
                     Some(factory) => factory(src, any),
-                    None => super::dynamic_payload::stream(src, any, other),
+                    None => return super::dynamic_payload::extract(src, Val::Stream(any), other),
                 },
-            }
+            }?;
+            Ok((Relocated::Stream(factory), done))
         }
 
         /// Dispatch a `future<T>` to a typed pump by its element type.
@@ -127,14 +126,16 @@ macro_rules! bridgeable_elements {
             src: StoreContextMut<SharedCtx>,
             any: FutureAny,
             payload: &Type,
-        ) -> wasmtime::Result<(ValFactory, Done)> {
-            match payload {
+        ) -> wasmtime::Result<(Relocated, Done)> {
+            let (factory, done) = match payload {
                 $(Type::$variant => bridge_future::<$t>(src, any),)*
+                Type::ErrorContext => super::error_context::future(src, any),
                 other => match src.data().stream_payloads.future(other) {
                     Some(factory) => factory(src, any),
-                    None => super::dynamic_payload::future(src, any, other),
+                    None => return super::dynamic_payload::extract(src, Val::Future(any), other),
                 },
-            }
+            }?;
+            Ok((Relocated::Future(factory), done))
         }
     };
 }
@@ -143,7 +144,6 @@ bridgeable_elements!(
     Bool => bool, S8 => i8, U8 => u8, S16 => i16, U16 => u16,
     S32 => i32, U32 => u32, S64 => i64, U64 => u64,
     Float32 => f32, Float64 => f64, Char => char, String => String,
-    ErrorContext => wasmtime::component::ErrorContext,
 );
 
 /// Whether `val` contains a store-bound handle (`stream`/`future`/`resource`)
@@ -151,7 +151,7 @@ bridgeable_elements!(
 /// needed or the value can be copied wholesale.
 fn contains_handle(val: &Val) -> bool {
     match val {
-        Val::Stream(_) | Val::Future(_) | Val::Resource(_) => true,
+        Val::Stream(_) | Val::Future(_) | Val::Resource(_) | Val::ErrorContext(_) => true,
         Val::List(vs) | Val::FixedLengthList(vs) | Val::Tuple(vs) => vs.iter().any(contains_handle),
         Val::Record(fs) => fs.iter().any(|(_, v)| contains_handle(v)),
         Val::Variant(_, Some(v)) | Val::Option(Some(v)) => contains_handle(v),
@@ -257,21 +257,33 @@ pub(crate) fn extract(
         return Ok(Relocated::Val(val.clone()));
     }
     match (val, ty) {
+        (Val::ErrorContext(_), Type::ErrorContext) => {
+            let error = wasmtime::component::ErrorContext::from_val(store.as_context_mut(), val)?;
+            let (message, done) = super::error_context::capture(store, error)?;
+            dones.push(done);
+            Ok(Relocated::ErrorMessage(message))
+        }
         (Val::Stream(any), Type::Stream(st)) => {
             let (factory, done) = match st.ty() {
                 Some(payload) => stream_factory(store, any.clone(), &payload)?,
-                None => bridge_stream::<()>(store, any.clone())?,
+                None => {
+                    let (f, d) = bridge_stream::<()>(store, any.clone())?;
+                    (Relocated::Stream(f), d)
+                }
             };
             dones.push(done);
-            Ok(Relocated::Stream(factory))
+            Ok(factory)
         }
         (Val::Future(any), Type::Future(ft)) => {
             let (factory, done) = match ft.ty() {
                 Some(payload) => future_factory(store, any.clone(), &payload)?,
-                None => bridge_future::<()>(store, any.clone())?,
+                None => {
+                    let (f, d) = bridge_future::<()>(store, any.clone())?;
+                    (Relocated::Future(f), d)
+                }
             };
             dones.push(done);
-            Ok(Relocated::Future(factory))
+            Ok(factory)
         }
         (Val::Resource(any), Type::Own(_))
             if any.ty() == resource_bridge::proxy_resource_type() =>
@@ -381,11 +393,68 @@ pub(crate) fn extract(
     }
 }
 
+/// Materialize store-local handles that require a canonical guest call before
+/// the synchronous argument transaction takes ownership of any resources.
+pub(crate) async fn prepare(
+    accessor: &wasmtime::component::Accessor<SharedCtx>,
+    values: &mut [Relocated],
+) -> wasmtime::Result<()> {
+    for value in values {
+        prepare_one(accessor, value).await?;
+    }
+    Ok(())
+}
+
+async fn prepare_one(
+    accessor: &wasmtime::component::Accessor<SharedCtx>,
+    value: &mut Relocated,
+) -> wasmtime::Result<()> {
+    match value {
+        Relocated::Payload(_) => {
+            let Relocated::Payload(transfer) =
+                std::mem::replace(value, Relocated::Val(Val::Bool(false)))
+            else {
+                unreachable!()
+            };
+            *value = transfer.materialize(accessor).await?;
+        }
+        Relocated::ErrorMessage(message) => {
+            *value = Relocated::Val(
+                super::error_context::restore(accessor, message)
+                    .await?
+                    .into_val(),
+            );
+        }
+        Relocated::List(items) | Relocated::FixedLengthList(items) | Relocated::Tuple(items) => {
+            Box::pin(prepare(accessor, items)).await?;
+        }
+        Relocated::Record(fields) => {
+            for (_, field) in fields {
+                Box::pin(prepare_one(accessor, field)).await?;
+            }
+        }
+        Relocated::Variant(_, item)
+        | Relocated::Option(item)
+        | Relocated::Result(Ok(item) | Err(item)) => Box::pin(prepare_one(accessor, item)).await?,
+        Relocated::Map(entries) => {
+            for (key, val) in entries {
+                Box::pin(prepare_one(accessor, key)).await?;
+                Box::pin(prepare_one(accessor, val)).await?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Inject a relocated value into `store` (its destination), creating a fresh
 /// `stream<T>` from each producer.
 pub(crate) fn inject(mut store: StoreContextMut<SharedCtx>, r: Relocated) -> wasmtime::Result<Val> {
     match r {
         Relocated::Val(v) => Ok(v),
+        Relocated::ErrorMessage(_) | Relocated::Payload(_) => {
+            wasmtime::bail!("error-context requires concurrent value transfer")
+        }
         Relocated::CompanionResource(factory) => factory(store),
         Relocated::Stream(factory) | Relocated::Future(factory) => factory(store),
         Relocated::Resource { proxy, owned } => inject_resource(store, proxy, owned),

@@ -11,7 +11,7 @@ async fn error_context_fixture(
     let engine = store.engine();
     let component = Component::new(
         engine,
-        wat::parse_str(include_str!("error_context_fixture.wat"))?,
+        wat::parse_str(include_str!("../store/error_context.wat"))?,
     )?;
     Ok(wasmtime::component::Linker::new(engine)
         .instantiate_async(store, &component)
@@ -106,6 +106,11 @@ where
         let ctx = || SharedCtx::new(Ctx::builder("test", "companion").build());
         let mut source = wasmtime::Store::new(&engine, ctx());
         let mut destination = wasmtime::Store::new(&engine, ctx());
+        if payload == "error-context" {
+            let adapter = crate::engine::store::error_context::Adapter::default();
+            adapter.install(&mut source).await?;
+            adapter.install(&mut destination).await?;
+        }
         seed_destination(&mut destination, payload).await?;
         let value = make(&mut source).await?;
         let reader =
@@ -278,6 +283,11 @@ where
     let context = || SharedCtx::new(Ctx::builder("test", "errors").build());
     let mut source = wasmtime::Store::new(&engine, context());
     let mut destination = wasmtime::Store::new(&engine, context());
+    if payload == "error-context" {
+        let adapter = crate::engine::store::error_context::Adapter::default();
+        adapter.install(&mut source).await?;
+        adapter.install(&mut destination).await?;
+    }
     seed_destination(&mut destination, payload).await?;
     let values = make(&mut source).await?;
     let reader = StreamReader::new(&mut source, values)?;
@@ -320,7 +330,8 @@ where
 /// The service stays live between calls. The resource destructor reports to
 /// the host so losing the entire callee store cannot masquerade as cleanup.
 #[tokio::test]
-async fn failed_and_cancelled_calls_drop_resources_and_retire_the_callee() -> anyhow::Result<()> {
+async fn service_reuses_its_store_after_callee_success_failure_and_cancellation()
+-> anyhow::Result<()> {
     use wasmtime::component::Linker;
     #[cfg(feature = "wasi-tls")]
     crate::init_crypto();
@@ -341,17 +352,21 @@ async fn failed_and_cancelled_calls_drop_resources_and_retire_the_callee() -> an
         (type $token (resource (rep i32) (dtor (core func $drop))))
         (export $t "token" (type $token))
         (core func $new (canon resource.new $token))
+        (core func $release (canon resource.drop $token))
+        (func (export "release") (param "token" (own $t)) (canon lift (core func $release)))
         (func (export "make") (param "rep" u32) (result (own $t))
             (canon lift (core func $new)))
         (core module $m
             (import "" "pause" (func $pause))
             (import "" "return" (func $return))
             (func (export "consume") (param i32 i32) unreachable)
+            (func (export "trap") (param i32) unreachable)
             (func (export "hold") (param i32) call $pause call $return))
         (core instance $m (instantiate $m (with "" (instance
             (export "pause" (func $pause)) (export "return" (func $return))))))
         (func (export "hold") async (param "token" (borrow $t))
             (canon lift (core func $m "hold") async))
+        (func (export "trap") (param "token" (own $t)) (canon lift (core func $m "trap")))
         (func (export "consume") (param "first" (own $t)) (param "second" (own $t))
             (canon lift (core func $m "consume"))))"#,
         )?,
@@ -379,23 +394,38 @@ async fn failed_and_cancelled_calls_drop_resources_and_retire_the_callee() -> an
             })
         })?;
     let make = component.get_export_index(None, "make").unwrap();
-    let consume = component.get_export_index(None, "consume").unwrap();
     let context = |id| SharedCtx::new(Ctx::builder("test", id).build());
     let mut service = wasmtime::Store::new(&engine, context("service"));
     let group = service.data_mut().companion_group()?;
+    #[derive(Clone, Copy, Debug)]
     enum Outcome {
-        Failed,
+        Success,
+        ArgumentFailure,
+        GuestTrap,
         CancelledBeforeEntry,
         CancelledInGuest,
         AbandonedInGuest,
     }
     let deadline = std::time::Duration::from_secs(5);
-    for outcome in [
-        Outcome::Failed,
+    // A successful resource round trip after each failure proves the original
+    // service store can dispatch to a fresh incarnation of the same callee.
+    for (sequence, outcome) in [
+        Outcome::Success,
+        Outcome::ArgumentFailure,
+        Outcome::Success,
+        Outcome::GuestTrap,
+        Outcome::Success,
         Outcome::CancelledBeforeEntry,
+        Outcome::Success,
         Outcome::CancelledInGuest,
+        Outcome::Success,
         Outcome::AbandonedInGuest,
-    ] {
+        Outcome::Success,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rep = u32::try_from(sequence)?;
         let mut store = wasmtime::Store::new(&engine, context("callee"));
         let (lifetime, released) = oneshot::channel::<()>();
         store.data_mut().table.push(lifetime)?;
@@ -422,7 +452,7 @@ async fn failed_and_cancelled_calls_drop_resources_and_retire_the_callee() -> an
                 func_idx: make,
                 import_name: Arc::from("test"),
                 export_name: Arc::from("make"),
-                args: vec![CompanionVal::Plain(Val::U32(42))],
+                args: vec![CompanionVal::Plain(Val::U32(rep))],
                 result_tys: result_types.clone(),
                 reply,
             }))
@@ -442,7 +472,7 @@ async fn failed_and_cancelled_calls_drop_resources_and_retire_the_callee() -> an
             let entry = guard.0.as_ref().unwrap().clone();
             let borrow = entry.acquire_borrow()?;
             (
-                component.get_export_index(None, "hold").unwrap(),
+                "hold",
                 vec![CompanionVal::BorrowResource(entry, borrow)],
                 Some(guard),
             )
@@ -454,28 +484,34 @@ async fn failed_and_cancelled_calls_drop_resources_and_retire_the_callee() -> an
             )?;
             let token =
                 captured.extract_val(&mut service.as_context_mut(), &token, &result_types[0])?;
-            // The second resource's owner has the same component ID but belongs to
-            // another incarnation. Preparation must roll back the first transfer.
-            let (tx, _commands) = mpsc::unbounded_channel();
-            let stale = CompanionResourceEntry::new(Arc::from("callee"), 1, test_endpoint(tx));
-            let stale = CompanionVal::OwnResource(OwnedEntryGuard::new(Arc::new(stale)));
-            (consume, vec![token, stale], None)
+            if matches!(outcome, Outcome::ArgumentFailure) {
+                // The second owner has the same component ID but belongs to another
+                // incarnation. Preparing it must roll back the first transfer.
+                let (tx, _commands) = mpsc::unbounded_channel();
+                let stale = CompanionResourceEntry::new(Arc::from("callee"), 1, test_endpoint(tx));
+                let stale = CompanionVal::OwnResource(OwnedEntryGuard::new(Arc::new(stale)));
+                ("consume", vec![token, stale], None)
+            } else if matches!(outcome, Outcome::GuestTrap) {
+                ("trap", vec![token], None)
+            } else {
+                ("release", vec![token], None)
+            }
         };
         let (reply, response) = oneshot::channel();
         callee
             .tx
             .send(CompanionCommand::Call(CompanionCallCommand {
                 flag: None,
-                func_idx: export,
+                func_idx: component.get_export_index(None, export).unwrap(),
                 import_name: Arc::from("test"),
-                export_name: Arc::from("consume"),
+                export_name: Arc::from(export),
                 args,
                 result_tys: Arc::from([]),
                 reply,
             }))
             .ok()
             .context("callee stopped before dispatch")?;
-        drop(callee);
+        let mut lease = Some(callee);
         if matches!(
             outcome,
             Outcome::CancelledInGuest | Outcome::AbandonedInGuest
@@ -489,6 +525,7 @@ async fn failed_and_cancelled_calls_drop_resources_and_retire_the_callee() -> an
                 "borrow allowed a premature destructor"
             );
             drop(response);
+            drop(lease.take());
             tokio::task::yield_now().await;
             assert!(drops.try_recv().is_err(), "guest still holds the borrow");
             if matches!(outcome, Outcome::AbandonedInGuest) {
@@ -514,9 +551,19 @@ async fn failed_and_cancelled_calls_drop_resources_and_retire_the_callee() -> an
             // The current-thread executor cannot begin this queued call until
             // after the receiver has closed.
             drop(response);
-        } else {
-            let error = response
+            drop(lease.take());
+        } else if matches!(outcome, Outcome::Success) {
+            assert!(timeout(deadline, response).await???.is_empty());
+        } else if matches!(outcome, Outcome::GuestTrap) {
+            let endpoint = lease.as_ref().expect("caller owns its active callee");
+            let error = timeout(deadline, endpoint.receive_reply(response))
                 .await?
+                .err()
+                .context("guest trap returned success")?;
+            assert!(format!("{error:#}").contains("unreachable"), "{error:#}");
+        } else {
+            let error = timeout(deadline, response)
+                .await??
                 .err()
                 .context("stale resource was accepted")?;
             assert!(
@@ -524,12 +571,17 @@ async fn failed_and_cancelled_calls_drop_resources_and_retire_the_callee() -> an
                 "{error:#}"
             );
         }
-        assert_eq!(
-            timeout(deadline, drops.recv())
-                .await
-                .context("guest destructor did not run")?,
-            Some(42)
-        );
+        drop(lease);
+        // A trapping guest has already taken ownership and cannot run its
+        // remaining destructors. Store teardown releases its resource table.
+        if !matches!(outcome, Outcome::GuestTrap) {
+            assert_eq!(
+                timeout(deadline, drops.recv())
+                    .await
+                    .with_context(|| format!("guest destructor did not run after {outcome:?}"))?,
+                Some(rep)
+            );
+        }
         timeout(deadline, async {
             while weak.upgrade().is_some() {
                 tokio::task::yield_now().await;
@@ -952,5 +1004,94 @@ async fn sync_native_stream_borrow_releases_companion_after_return_trap_or_cance
     assert_eq!(pipe.contents(), b"xyxyxy"[..]);
     service.data_mut().table.delete(output)?;
     assert!(service.data().table.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_error_context_is_rebuilt_without_reusing_a_destination_index() -> anyhow::Result<()>
+{
+    use crate::engine::store::{error_context::Adapter, relocate};
+    use wasmtime::component::ErrorContext;
+
+    #[cfg(feature = "wasi-tls")]
+    crate::init_crypto();
+    let mut config = wasmtime::Config::new();
+    config
+        .wasm_component_model_async(true)
+        .wasm_component_model_error_context(true);
+    let engine = wasmtime::Engine::new(&config)?;
+    let shape = Component::new(
+        &engine,
+        wat::parse_str(
+            r#"(component
+        (import "log" (func (param "errors" (list error-context)))))"#,
+        )?,
+    )?;
+    let ComponentItem::ComponentFunc(log) =
+        shape.component_type().imports(&engine).next().unwrap().1.ty
+    else {
+        unreachable!()
+    };
+    let ty = log.params().next().unwrap().1;
+    let adapter = Adapter::for_component(&shape).context("missing error-context adapter")?;
+    let mut origin = TestStore::new(
+        &engine,
+        SharedCtx::new(Ctx::builder("test", "origin").build()),
+    );
+    let mut dest = TestStore::new(
+        &engine,
+        SharedCtx::new(Ctx::builder("test", "destination").build()),
+    );
+    adapter.install(&mut origin).await?;
+    adapter.install(&mut dest).await?;
+    let src_guest = error_context_fixture(&mut origin).await?;
+    let dst_guest = error_context_fixture(&mut dest).await?;
+    let src_make = src_guest.get_typed_func::<(String,), (ErrorContext,)>(&mut origin, "make")?;
+    let dst_make = dst_guest.get_typed_func::<(String,), (ErrorContext,)>(&mut dest, "make")?;
+    let dst_read = dst_guest.get_typed_func::<(ErrorContext,), (String,)>(&mut dest, "read")?;
+    let sentinel = dst_make
+        .call_async(&mut dest, ("other error".into(),))
+        .await?;
+    let messages = [String::new(), "α".repeat(65536), "stream 🦀".into()];
+    let mut values = Vec::new();
+    for text in &messages {
+        values.push(
+            src_make
+                .call_async(&mut origin, (text.clone(),))
+                .await?
+                .0
+                .into_val(),
+        );
+    }
+    let mut dones = Vec::new();
+    let mut value =
+        relocate::extract(origin.as_context_mut(), &Val::List(values), &ty, &mut dones)?;
+    let (read, rebuilt) = timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            origin.run_concurrent(async |_| {
+                for done in dones {
+                    let _ = done.await;
+                }
+            }),
+            dest.run_concurrent(async |accessor| {
+                relocate::prepare(accessor, std::slice::from_mut(&mut value)).await
+            })
+        )
+    })
+    .await?;
+    read?;
+    rebuilt??;
+    let Val::List(errors) = relocate::inject(dest.as_context_mut(), value)? else {
+        unreachable!()
+    };
+    assert_eq!(errors.len(), messages.len());
+    for (error, text) in errors.into_iter().zip(messages) {
+        let error = ErrorContext::from_val(&mut dest, &error)?;
+        assert_eq!(dst_read.call_async(&mut dest, (error,)).await?.0, text);
+    }
+    assert_eq!(
+        dst_read.call_async(&mut dest, sentinel).await?.0,
+        "other error"
+    );
     Ok(())
 }
