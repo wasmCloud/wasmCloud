@@ -139,7 +139,7 @@ impl NativeResources {
             return Ok(None);
         };
         wasmtime::ensure!(
-            owned,
+            owned && resource.owned(),
             "cross-store native resources require ownership transfer"
         );
         adapter(source, resource).map(Some)
@@ -386,6 +386,8 @@ mod tests {
 
     #[test]
     fn borrowing_a_registered_native_resource_keeps_it_in_the_source() {
+        use wasmtime::component::{Component, Linker};
+
         let (mut source, _) = stores();
         source.data().native_resources.register::<String>().unwrap();
         let handle = source
@@ -394,30 +396,86 @@ mod tests {
             .push(String::from("retained"))
             .unwrap();
         let rep = handle.rep();
-        let borrow = handle.try_into_resource_any(&mut source).unwrap();
-        let result = relocate::extract(
-            source.as_context_mut(),
-            &Val::Resource(borrow),
-            &Type::Borrow(borrow.ty()),
-            &mut Vec::new(),
-        );
-        assert!(
-            result
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("require ownership transfer")
-        );
-        assert_eq!(
-            source
-                .data()
-                .table
-                .get(&Resource::<String>::new_borrow(rep))
-                .unwrap(),
-            "retained"
-        );
-        let handle = borrow.try_into_resource::<String>(&mut source).unwrap();
-        source.data_mut().table.delete(handle).unwrap();
+        let component = Component::new(
+            source.engine(),
+            wat::parse_str(
+                r#"
+            (component
+                (import "types" (instance $types
+                    (export "value" (type (sub resource)))))
+                (alias export $types "value" (type $value))
+                (import "check" (func $check (param "value" (borrow $value))))
+                (core func $lower (canon lower (func $check)))
+                (core func $drop (canon resource.drop $value))
+                (core module $module
+                    (import "" "check" (func $check (param i32)))
+                    (import "" "drop" (func $drop (param i32)))
+                    (func (export "run") (param i32)
+                        local.get 0
+                        call $check
+                        local.get 0
+                        call $drop))
+                (core instance $instance (instantiate $module
+                    (with "" (instance
+                        (export "check" (func $lower))
+                        (export "drop" (func $drop))))))
+                (func (export "run") (param "value" (borrow $value))
+                    (canon lift (core func $instance "run"))))
+        "#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut linker = Linker::new(source.engine());
+        linker
+            .instance("types")
+            .unwrap()
+            .resource("value", ResourceType::host::<String>(), |_, _| Ok(()))
+            .unwrap();
+        linker
+            .root()
+            .func_wrap(
+                "check",
+                move |mut source: StoreContextMut<SharedCtx>, (resource,): (ResourceAny,)| {
+                    assert!(!resource.owned());
+                    // Check both matching metadata and an export claiming ownership of
+                    // the caller's actual borrow. Neither may consume the source value.
+                    for ty in [Type::Borrow(resource.ty()), Type::Own(resource.ty())] {
+                        let result = relocate::extract(
+                            source.as_context_mut(),
+                            &Val::Resource(resource),
+                            &ty,
+                            &mut Vec::new(),
+                        );
+                        assert!(
+                            result
+                                .err()
+                                .unwrap()
+                                .to_string()
+                                .contains("require ownership transfer")
+                        );
+                        assert_eq!(
+                            source
+                                .data()
+                                .table
+                                .get(&Resource::<String>::new_borrow(rep))
+                                .unwrap(),
+                            "retained"
+                        );
+                    }
+                    // Release the dynamic borrow while its guest call scope is active.
+                    let borrowed = resource.try_into_resource::<String>(&mut source)?;
+                    assert!(!borrowed.owned());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let instance = linker.instantiate(&mut source, &component).unwrap();
+        let run = instance
+            .get_typed_func::<(Resource<String>,), ()>(&mut source, "run")
+            .unwrap();
+        run.call(&mut source, (Resource::new_borrow(rep),)).unwrap();
+        assert_eq!(source.data_mut().table.delete(handle).unwrap(), "retained");
     }
 
     #[test]
