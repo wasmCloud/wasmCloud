@@ -18,6 +18,7 @@ readme = "README.md"
 # explicitly added here.
 include = [
     "src/**/*",
+    "build.rs",
     "wit/**/*",
     "wkg.lock",
     "README.md",
@@ -65,6 +66,7 @@ bench-mimalloc = ["dep:mimalloc"]
 bench-jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
+wat = { workspace = true, features = ["component-model"] }
 anyhow = { workspace = true }
 base64 = { workspace = true }
 arc-swap = { workspace = true }
@@ -197,6 +199,9 @@ tikv-jemallocator = { workspace = true, optional = true }
 [target.'cfg(all(not(target_os = "windows"), not(target_arch = "s390x")))'.dependencies]
 wasi-webgpu-wasmtime = { version = "0.7.0", optional = true }
 
+[build-dependencies]
+wat = { workspace = true, features = ["component-model"] }
+
 [dev-dependencies]
 sha2 = { workspace = true }
 bench-tools = { path = "../bench-tools" }
@@ -211,7 +216,6 @@ tracing-subscriber = { workspace = true }
 # integration tests; enable it explicitly rather than relying on another dep
 # transitively turning it on (oci-client 0.17 no longer does).
 reqwest = { workspace = true, features = ["stream"] }
-wat = { workspace = true, features = ["component-model"] }
 bytes = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }

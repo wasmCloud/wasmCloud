@@ -48,7 +48,9 @@ pub(super) fn rewrite(bytes: &[u8], routes: &Routes) -> Result<Vec<u8>> {
         let Chunk::Parsed { consumed, payload } = parser.parse(rest, true)? else {
             anyhow::bail!("incomplete component");
         };
-        rest = &rest[consumed..];
+        rest = rest
+            .get(consumed..)
+            .context("component section exceeds input length")?;
         match payload {
             Payload::ModuleSection {
                 unchecked_range, ..
@@ -143,7 +145,7 @@ impl Specialize<'_> {
             ty.async_ = true;
             let index = instance.type_count();
             self.parse_component_func_type(instance.ty().function(), ty)?;
-            instance.export(name.clone(), ComponentTypeRef::Func(index));
+            instance.export(*name, ComponentTypeRef::Func(index));
         }
         self.pop_depth();
         Ok(instance)

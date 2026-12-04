@@ -1390,8 +1390,7 @@ async fn build_instance(
 ) -> Option<anyhow::Result<ComponentInstance>> {
     let build = async {
         let mut store = workload.new_store(component_id).await?;
-        let instance = pre
-            .instantiate_async(&mut store)
+        let instance = crate::engine::instantiate_for_dispatch(pre, &mut store)
             .await
             .map_err(|e| crate::engine::pool_usage::explain_instantiate_failure(store.data(), e))?;
         anyhow::Ok(ComponentInstance { store, instance })

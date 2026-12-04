@@ -92,7 +92,7 @@ struct Collect(tokio::sync::mpsc::UnboundedSender<Entry>);
 // Buffering a complete stream anywhere along the round trip would deadlock.
 struct Gated {
     first: bool,
-    next: tokio::sync::oneshot::Receiver<()>,
+    next: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl StreamProducer<SharedCtx> for Gated {
@@ -102,7 +102,7 @@ impl StreamProducer<SharedCtx> for Gated {
     fn poll_produce<'a>(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        _: StoreContextMut<'a, SharedCtx>,
+        store: StoreContextMut<'a, SharedCtx>,
         mut dst: Destination<'a, Entry, Self::Buffer>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
@@ -110,16 +110,23 @@ impl StreamProducer<SharedCtx> for Gated {
         if finish {
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
+        if dst.remaining(store)? == Some(0) {
+            return Poll::Ready(Ok(StreamResult::Completed));
+        }
         if this.first {
             this.first = false;
             dst.set_buffer(vec![entry()].into());
             return Poll::Ready(Ok(StreamResult::Completed));
         }
-        match std::future::Future::poll(Pin::new(&mut this.next), cx) {
+        let Some(next) = this.next.as_mut() else {
+            return Poll::Ready(Ok(StreamResult::Dropped));
+        };
+        match std::future::Future::poll(Pin::new(next), cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(_) => {
+                this.next = None;
                 dst.set_buffer(vec![entry(); 31].into());
-                Poll::Ready(Ok(StreamResult::Dropped))
+                Poll::Ready(Ok(StreamResult::Completed))
             }
         }
     }
@@ -295,7 +302,7 @@ async fn exercise(registration: Registration) -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("missing caller"))?;
         let mut store = resolved.new_store(&id).await?;
         let pre = resolved.instantiate_pre(&id).await?;
-        let instance = pre.instantiate_async(&mut store).await?;
+        let instance = wash_runtime::engine::instantiate_for_dispatch(&pre, &mut store).await?;
         let (_, api) = instance
             .get_export(&mut store, None, "test:payload/caller")
             .ok_or_else(|| anyhow::anyhow!("missing caller interface"))?;
@@ -306,8 +313,14 @@ async fn exercise(registration: Registration) -> Result<()> {
             .get_func(&mut store, index)
             .ok_or_else(|| anyhow::anyhow!("missing relay function"))?;
         let (advance, next) = tokio::sync::oneshot::channel();
-        let input = StreamReader::new(&mut store, Gated { first: true, next })?
-            .try_into_stream_any(&mut store)?;
+        let input = StreamReader::new(
+            &mut store,
+            Gated {
+                first: true,
+                next: Some(next),
+            },
+        )?
+        .try_into_stream_any(&mut store)?;
         let result = store
             .run_concurrent(async |accessor| {
                 let mut results = [Val::Bool(false)];

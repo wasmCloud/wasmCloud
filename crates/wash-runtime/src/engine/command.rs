@@ -139,9 +139,12 @@ impl ResolvedWorkload {
         // contexts and their retained directory handles intact.
         *store.data_mut().active_ctx.ctx.cli() = std::mem::take(cli.build().cli());
         let result = if p3 {
-            let command = match wasmtime_wasi::p3::bindings::CommandPre::new(pre)?
-                .instantiate_async(&mut store)
-                .await
+            let command = match crate::engine::store::dynamic_payload::instantiate_bindings!(
+                wasmtime_wasi::p3::bindings::CommandPre::new(pre)?,
+                &mut store,
+                wasmtime_wasi::p3::bindings::Command
+            )
+            .await
             {
                 Ok(command) => command,
                 Err(e) => return instantiate_failure(&store, e),
@@ -153,9 +156,12 @@ impl ResolvedWorkload {
                 .await
                 .and_then(|result| result)
         } else {
-            let command = match wasmtime_wasi::p2::bindings::CommandPre::new(pre)?
-                .instantiate_async(&mut store)
-                .await
+            let command = match crate::engine::store::dynamic_payload::instantiate_bindings!(
+                wasmtime_wasi::p2::bindings::CommandPre::new(pre)?,
+                &mut store,
+                wasmtime_wasi::p2::bindings::Command
+            )
+            .await
             {
                 Ok(command) => command,
                 Err(e) => return instantiate_failure(&store, e),

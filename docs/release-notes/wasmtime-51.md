@@ -42,10 +42,11 @@ rather than merely because a caller imports its interface.
 Applications that need startup side effects should call an explicit initialization export.
 
 The workspace resolves Wasmtime 51.0.0 from crates.io.
-The cross-store bridge for unregistered stream and future payloads still depends on APIs absent from that release.
-This prevents the runtime from compiling.
-Stock Wasmtime also scopes error contexts to the originating store.
-The adapter must transfer their messages before recreating them in the receiving store.
+For unregistered WIT payloads, wasmCloud generates guest helpers that use canonical stream and future operations.
+Each helper uses the resource types of the component that owns the handles.
+A bounded channel limits how far the producer can advance while the receiver is busy.
+The receiving store creates a fresh error context from the original message.
+Registered Rust payload types and scalar values keep their typed transfer paths.
 
 Synchronous linked calls can lend native WASI 0.2 input and output streams to a companion.
 The stream returns to its original resource table slot when the call finishes or is cancelled,
@@ -55,7 +56,9 @@ including unread items from a partially consumed chunk.
 The callee reads from that channel while the caller is suspended.
 Rust plugins invoking a synchronous export that can wait for a producer must resolve it
 through `WorkloadMetadata::dispatch_export(interface, function)` during item binding.
-Keep that index, pass it to `Instance::get_func` and use `Func::call_concurrent`
+When instantiating the component directly, pass its pre-instantiation and store to
+`wash_runtime::engine::instantiate_for_dispatch` to bind its canonical payload helpers.
+Keep the dispatch index, pass it to `Instance::get_func` and use `Func::call_concurrent`
 inside the running store's `run_concurrent` loop.
 The guest retains its WIT signature.
 Calling the public synchronous export by name can trap when the guest needs to wait.

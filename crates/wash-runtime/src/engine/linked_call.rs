@@ -70,6 +70,7 @@ use crate::sockets::{self, loopback};
 /// TLS support that the request path has.
 #[derive(Clone)]
 pub(crate) struct ComponentCtxTemplate {
+    error_context: Option<super::store::error_context::Adapter>,
     shared_store_components: std::collections::HashSet<Arc<str>>,
     component_id: Arc<str>,
     workload_id: Arc<str>,
@@ -101,6 +102,7 @@ impl ComponentCtxTemplate {
     fn from_metadata(metadata: &WorkloadMetadata) -> Self {
         Self {
             shared_store_components: metadata.shared_store_components.clone(),
+            error_context: metadata.error_context.clone(),
             component_id: metadata.id.clone(),
             workload_id: metadata.workload_id.clone(),
             workload_namespace: Arc::from(metadata.workload_namespace()),
@@ -416,11 +418,17 @@ pub(crate) async fn new_store_from_templates(
         AbandonedCallPolicy::Trap,
     );
 
+    if let Some(adapter) = std::iter::once(active)
+        .chain(linked)
+        .find_map(|t| t.error_context.as_ref())
+    {
+        adapter.install(&mut store).await?;
+    }
+
     let active_id = active.component_id.clone();
     for (linked_id, linked_pre) in linked_instances {
         store.data_mut().set_active_ctx(linked_id)?;
-        let instantiate_result = linked_pre
-            .instantiate_async(&mut store)
+        let instantiate_result = crate::engine::instantiate_for_dispatch(linked_pre, &mut store)
             .await
             .map_err(|e| crate::engine::pool_usage::explain_instantiate_failure(store.data(), e));
         store.data_mut().set_active_ctx(&active_id)?;
@@ -428,6 +436,7 @@ pub(crate) async fn new_store_from_templates(
         // stay in the chain underneath.
         let instance = instantiate_result
             .with_context(|| format!("failed to instantiate linked component '{linked_id}'"))?;
+
         store
             .data_mut()
             .exporter_instances
@@ -779,16 +788,16 @@ async fn invoke_ephemeral_relocated(
         // included.
         let drain_flag = Arc::clone(&call_flag);
         let _abandoned = store.data().abandoned.watch(call_flag);
-        let instance =
-            match callee_pre.instantiate_async(&mut store).await.map_err(|e| {
-                crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
-            }) {
-                Ok(i) => i,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                    return;
-                }
-            };
+        let instance = match crate::engine::instantiate_for_dispatch(&callee_pre, &mut store)
+            .await
+            .map_err(|e| crate::engine::pool_usage::explain_instantiate_failure(store.data(), e))
+        {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+        };
         // Lent to the call rather than moved into it: a trap ends
         // `run_concurrent` before the call can report it, so a failure before
         // the results are handed over is answered below. A trap while they
@@ -798,6 +807,8 @@ async fn invoke_ephemeral_relocated(
         let ran = store
             .run_concurrent(async move |accessor| {
                 let (relocated, dones) = async {
+                    let mut args = args;
+                    relocate::prepare(accessor, &mut args).await?;
                     // get_func + arg injection inside run_concurrent: the store is
                     // in async-required mode after instantiate.
                     let (func, arg_vals, executed) =
@@ -896,6 +907,8 @@ async fn invoke_ephemeral_relocated(
 
     // Inject results into the caller store; result-stream producers pull from
     // the still-draining ephemeral store.
+    let mut relocated = relocated;
+    relocate::prepare(accessor, &mut relocated).await?;
     accessor.with(|mut access| inject_results(access.as_context_mut(), relocated, results))?;
 
     trace!(
@@ -1016,13 +1029,12 @@ async fn invoke_ephemeral_plain(
             let mut store = new_ephemeral_store(ephemeral_call)
                 .await
                 .map_err(|e| wasmtime::format_err!("new ephemeral store creation failed: {e:#}"))?;
-            let instance = ephemeral_call
-                .pre
-                .instantiate_async(&mut store)
+            let instance = crate::engine::instantiate_for_dispatch(&ephemeral_call.pre, &mut store)
                 .await
                 .map_err(|e| {
                     crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
                 })?;
+
             ComponentInstance { store, instance }
         }
     };
@@ -1208,6 +1220,8 @@ async fn invoke_service_export(
         .await
         .map_err(|_| wasmtime::format_err!("the service dropped the call before replying"))?;
 
+    let mut relocated = relocated;
+    relocate::prepare(accessor, &mut relocated).await?;
     accessor.with(|mut access| inject_results(access.as_context_mut(), relocated, results))?;
 
     trace!(
@@ -1266,6 +1280,10 @@ impl crate::engine::dispatch::GuestCall for ServiceExportTask {
                 ..
             } = *self;
 
+            let mut args = args;
+            if !plain {
+                relocate::prepare(accessor, &mut args).await?;
+            }
             let prepared = accessor.with(|mut access| -> wasmtime::Result<_> {
                 let func = instance.get_func(&mut access, func_idx).with_context(|| {
                     format!("function not found for service export {import_name}.{export_name}")

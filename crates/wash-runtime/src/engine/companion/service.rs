@@ -17,6 +17,7 @@ fn owner(
     let endpoint = Arc::new(CompanionEndpoint {
         tx,
         task: None,
+        failure: None,
         deployment: call.components.clone(),
     });
     let owner = PayloadOwner {
@@ -142,9 +143,10 @@ pub(crate) async fn invoke(
         args_tx
             .send(args)
             .map_err(|_| wasmtime::format_err!("service callback cancelled"))?;
-        let values = response
+        let mut values = response
             .await
             .context("service stopped before callback reply")??;
+        values::prepare_values(accessor, &mut values).await?;
         accessor.with(|mut access| inject_results(&mut access.as_context_mut(), values, results))
     };
     tokio::try_join!(dispatch, transfer)?;

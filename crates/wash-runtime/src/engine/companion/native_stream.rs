@@ -54,22 +54,24 @@ impl<T: Pollable> Loan<T> {
         if pending.take().is_some() {
             self.wake.0.notify_waiters();
         }
-        let mut stream = self
-            .stream
-            .try_lock()
-            .expect("ready future released its lock");
+        let mut stream = self.stream.try_lock().map_err(|_| {
+            StreamError::Trap(wasmtime::format_err!("stream is still being polled"))
+        })?;
         f(stream.as_mut().ok_or(StreamError::Closed)?)
     }
 
-    fn recall(&self) -> T {
+    fn restore(&self, slot: Result<&mut T, ResourceTableError>) -> wasmtime::Result<()> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.take();
         self.wake.0.notify_waiters();
-        self.stream
+        let stream = self
+            .stream
             .try_lock()
-            .expect("ready future released its lock")
+            .map_err(|_| wasmtime::format_err!("stream is still being polled during recall"))?
             .take()
-            .expect("stream was lent once")
+            .ok_or_else(|| wasmtime::format_err!("stream already recalled"))?;
+        *slot? = stream;
+        Ok(())
     }
 }
 
@@ -191,17 +193,16 @@ impl Drop for Lender<'_> {
     fn drop(&mut self) {
         let table = &mut self.store.data_mut().table;
         for (rep, stream) in self.streams.drain() {
-            match stream {
+            let result = match stream {
                 NativeStream::Input(loan) => {
-                    *table
-                        .get_mut(&Resource::<DynInputStream>::new_borrow(rep))
-                        .expect("lender retains stream slot") = loan.recall();
+                    loan.restore(table.get_mut(&Resource::<DynInputStream>::new_borrow(rep)))
                 }
                 NativeStream::Output(loan) => {
-                    *table
-                        .get_mut(&Resource::<DynOutputStream>::new_borrow(rep))
-                        .expect("lender retains stream slot") = loan.recall();
+                    loan.restore(table.get_mut(&Resource::<DynOutputStream>::new_borrow(rep)))
                 }
+            };
+            if let Err(error) = result {
+                tracing::error!(rep, %error,"failed to restore borrowed WASI stream");
             }
         }
     }

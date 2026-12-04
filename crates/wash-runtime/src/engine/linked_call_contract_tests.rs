@@ -112,7 +112,7 @@ fn linked_signature_routing_checks_nested_streams_and_store_bound_handles() {
             ("(stream u8)", false, true),
             ("(future)", false, true),
             ("(future string)", false, true),
-            ("error-context", true, true),
+            ("error-context", false, true),
             ("(own $resource)", false, false),
         ] {
             for position in POSITIONS {
@@ -298,6 +298,7 @@ fn engine_builder() -> crate::engine::EngineBuilder {
 
 fn template(engine: &crate::engine::Engine, id: &str) -> ComponentCtxTemplate {
     ComponentCtxTemplate {
+        error_context: None,
         shared_store_components: Default::default(),
         component_id: id.into(),
         workload_id: "contract-workload".into(),

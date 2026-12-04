@@ -79,7 +79,7 @@ impl LinkedCompiles {
 fn waiting(ty: &wasmtime::component::Type) -> bool {
     use wasmtime::component::Type;
     match ty {
-        Type::Future(_) | Type::Stream(_) => true,
+        Type::Future(_) | Type::Stream(_) | Type::ErrorContext => true,
         Type::List(list) => waiting(&list.ty()),
         Type::FixedLengthList(list) => waiting(&list.ty()),
         Type::Map(map) => waiting(&map.key()) || waiting(&map.value()),
@@ -113,6 +113,9 @@ fn candidates(component: &Component, linked_imports: bool) -> Vec<ExportPath> {
     let eligible = |item: &ComponentItem| matches!(item,ComponentItem::ComponentFunc(f) if !f.async_() && (linked_imports || may_wait(item)));
     let mut paths = Vec::new();
     for (name, item) in world.exports(engine) {
+        if super::store::payload_codegen::is_codec_export(name) {
+            continue;
+        }
         if let ComponentItem::ComponentInstance(i) = item.ty {
             for (field, item) in i.exports(engine) {
                 if eligible(&item.ty) {
@@ -166,7 +169,9 @@ impl<'a> Definitions<'a> {
             let Chunk::Parsed { consumed, payload } = parser.parse(rest, true)? else {
                 anyhow::bail!("incomplete component");
             };
-            rest = &rest[consumed..];
+            rest = rest
+                .get(consumed..)
+                .context("component section exceeds input length")?;
             match payload {
                 // The parent parser resumes after the nested binary. Its code and
                 // data sections need no decoding to find the surrounding lifts.
@@ -278,7 +283,14 @@ impl<'a> Definitions<'a> {
 /// components keep their compile; selected components share the extra lifts
 /// across every store instantiated from this compile.
 pub(super) fn prepare(original: Component, bytes: &[u8]) -> Result<(Component, ScheduledExports)> {
-    compile_entries(original, bytes, false)
+    anyhow::ensure!(
+        !original
+            .component_type()
+            .exports(original.engine())
+            .any(|(name, _)| super::store::payload_codegen::is_codec_export(name)),
+        "component uses a reserved canonical payload export"
+    );
+    compile_entries(original, bytes, None)
 }
 
 pub(super) fn prepare_imports(
@@ -287,16 +299,26 @@ pub(super) fn prepare_imports(
     routes: &super::scheduled_imports::Routes,
 ) -> Result<(Component, ScheduledExports)> {
     let bytes = super::scheduled_imports::rewrite(bytes, routes)?;
-    compile_entries(original, &bytes, true)
+    compile_entries(original, &bytes, Some(routes))
 }
 
 fn compile_entries(
     original: Component,
     bytes: &[u8],
-    imports_changed: bool,
+    routes: Option<&super::scheduled_imports::Routes>,
 ) -> Result<(Component, ScheduledExports)> {
+    let imports_changed = routes.is_some();
+    // The host's WASI implementation handles its async values inside the store.
+    // A workload override of a WASI import goes through the linked route.
+    let payload_bytes = super::store::payload_codegen::attach(&original, bytes, |name| {
+        !name.starts_with("wasi:")
+            || !crate::wit::WitInterface::from(name).is_host_builtin()
+            || routes.is_some_and(|routes| routes.contains_key(name))
+    })?;
+    let changed = imports_changed || payload_bytes.is_some();
+    let bytes = payload_bytes.as_deref().unwrap_or(bytes);
     let without_entries = || -> Result<_> {
-        let component = if imports_changed {
+        let component = if changed {
             Component::new(original.engine(), bytes)?
         } else {
             original.clone()
