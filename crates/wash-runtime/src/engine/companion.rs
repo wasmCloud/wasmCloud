@@ -90,11 +90,6 @@ impl Drop for CompanionGroup {
 }
 
 impl CompanionGroup {
-    #[cfg(feature = "host-component-plugins")]
-    pub(crate) fn new() -> Self {
-        Self::with_max_fibers(super::store_settings::DEFAULT_MAX_FIBERS)
-    }
-
     pub(crate) fn with_max_fibers(inherited_max_fibers: u32) -> Self {
         Self {
             inherited_max_fibers,

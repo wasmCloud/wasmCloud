@@ -32,9 +32,12 @@ impl NestedDrains {
             let (tx, rx) = mpsc::channel::<Batch>(0);
             tokio::spawn(
                 rx.for_each_concurrent(DEFAULT_CAPACITY, |(lease, dones)| async move {
-                    for done in dones {
-                        let _ = done.await;
-                    }
+                    let _ = tokio::time::timeout(crate::timeouts::stream_drain(), async {
+                        for done in dones {
+                            let _ = done.await;
+                        }
+                    })
+                    .await;
                     drop(lease);
                 }),
             );
@@ -46,8 +49,33 @@ impl NestedDrains {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn stalled_nested_batches_release_capacity_and_their_store_lease() {
+        let mut drains = NestedDrains::default();
+        let (lease, released) = oneshot::channel();
+        let lease = Arc::new(lease);
+        let mut held = Vec::new();
+        for _ in 0..=DEFAULT_CAPACITY {
+            futures::future::poll_fn(|cx| drains.poll_ready(cx)).await;
+            let (end, done) = oneshot::channel();
+            held.push(end);
+            drains.track(&lease, vec![done]);
+        }
+        assert!(futures::poll!(futures::future::poll_fn(|cx| drains.poll_ready(cx))).is_pending());
+        drop(lease);
+        let deadline = crate::timeouts::stream_drain();
+        tokio::time::advance(deadline).await;
+        futures::future::poll_fn(|cx| drains.poll_ready(cx)).await;
+        tokio::time::timeout(deadline * 2, released)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(held.iter().all(oneshot::Sender::is_canceled));
+    }
+
     #[tokio::test]
     async fn idle_collector_releases_its_store_and_bounds_pending_batches() {
         let mut drains = NestedDrains::default();

@@ -4591,7 +4591,9 @@ impl UnresolvedWorkload {
             service_calls: Arc::default(),
             #[cfg(feature = "host-component-plugins")]
             callback_group: Arc::new(std::sync::Mutex::new(Some(Arc::new(
-                super::companion::CompanionGroup::new(),
+                super::companion::CompanionGroup::with_max_fibers(
+                    crate::host::trigger_service::SERVICE_FIBERS,
+                ),
             )))),
             released,
             host_interfaces: Arc::new(self.host_interfaces),
