@@ -462,20 +462,24 @@ mod tests {
     async fn a_large_write_is_split_even_for_zero_sized_items() -> anyhow::Result<()> {
         async fn chunks<T>(values: Vec<T>, expected: &[usize]) -> anyhow::Result<()>
         where
-            T: Lift + Lower + Send + Sync + Unpin + 'static,
+            T: Lift + Lower + Clone + std::fmt::Debug + PartialEq + Unpin + 'static,
         {
             let mut config = wasmtime::Config::new();
             config.wasm_component_model_async(true);
             let engine = wasmtime::Engine::new(&config)?;
             let mut store = wasmtime::Store::new(&engine, ());
             let (sink, mut dest, done) = channel::<T>(0);
-            StreamReader::new(&mut store, values)?.pipe(&mut store, sink)?;
+            StreamReader::new(&mut store, values.clone())?.pipe(&mut store, sink)?;
             tokio::time::timeout(
                 Duration::from_secs(5),
                 store.run_concurrent(async |_| {
-                    for size in expected {
-                        assert_eq!(dest.rx.next().await.map(|items| items.len()), Some(*size));
+                    let mut remaining = values.as_slice();
+                    for &size in expected {
+                        let (chunk, tail) = remaining.split_at(size);
+                        assert_eq!(dest.rx.next().await.as_deref(), Some(chunk));
+                        remaining = tail;
                     }
+                    assert!(remaining.is_empty());
                     assert!(dest.rx.next().await.is_none());
                     done.await
                 }),
@@ -484,7 +488,7 @@ mod tests {
             Ok(())
         }
         let words = CHUNK_BYTES / size_of::<u32>();
-        chunks(vec![0u32; words + 3], &[words, 3]).await?;
+        chunks((0..u32::try_from(words + 3)?).collect(), &[words, 3]).await?;
         chunks(vec![(); CHUNK_BYTES + 3], &[CHUNK_BYTES, 3]).await
     }
 
