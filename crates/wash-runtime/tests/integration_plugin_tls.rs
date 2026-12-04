@@ -45,6 +45,8 @@ const SERVER_NAME: &str = "cluster.internal";
 
 /// A private CA, and PEM files for it and for a client certificate it issued.
 struct Pki {
+    #[cfg(feature = "wasm_component_model_implements")]
+    issuer: Issuer<'static, KeyPair>,
     dir: tempfile::TempDir,
     ca_der: CertificateDer<'static>,
     server_chain: Vec<CertificateDer<'static>>,
@@ -59,7 +61,7 @@ impl Pki {
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca_key = KeyPair::generate().unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-        let issuer = Issuer::from_params(&ca_params, &ca_key);
+        let issuer = Issuer::new(ca_params, ca_key);
 
         let server_key = KeyPair::generate().unwrap();
         let server_cert =
@@ -77,6 +79,8 @@ impl Pki {
         std::fs::write(dir.path().join("client.key"), client_key.serialize_pem()).unwrap();
 
         Self {
+            #[cfg(feature = "wasm_component_model_implements")]
+            issuer,
             ca_der: ca_cert.der().clone(),
             server_chain: vec![server_cert.der().clone()],
             server_key: PrivateKeyDer::from_pem_slice(server_key.serialize_pem().as_bytes())
@@ -582,3 +586,7 @@ async fn changed_plugin_tls_cannot_reuse_an_authenticated_http_connection() -> R
     active_response.into_body().collect().await?;
     Ok(())
 }
+
+#[cfg(feature = "wasm_component_model_implements")]
+#[path = "plugin_tls/delegation.rs"]
+mod delegation;

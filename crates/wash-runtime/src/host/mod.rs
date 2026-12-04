@@ -63,6 +63,8 @@ pub(crate) mod accept;
 pub mod allowed_loopback;
 mod cleanup;
 pub mod declared_port;
+mod delegation;
+pub use delegation::CallerNetwork;
 pub mod egress_policy;
 pub mod loopback_http;
 pub mod ports;

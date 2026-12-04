@@ -10,3 +10,5 @@
 # the fixture cannot drift from what the host serves.
 "wasmcloud:tls" = { path = "../../../../../wit/tls/wit" }
 "acme:tlsprobe" = { path = "../acme-tlsprobe" }
+
+"wasmcloud:egress" = { path = "../p3-wit-deps/wasmcloud-egress-0.1.0" }

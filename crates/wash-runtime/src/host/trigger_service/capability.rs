@@ -197,7 +197,7 @@ pub(super) fn admit_and_spawn_call(
     // handle is not retained: wasmtime cannot hard-cancel the guest subtask,
     // so cancellation is cooperative — `request-cancel` marks the job and the
     // guest unwinds itself.
-    let job = registry.admit(call.caller.clone());
+    let job = registry.admit_scoped(call.caller.clone(), call.abandoned.delegation_token());
     let job_guard = JobGuard::new(Arc::clone(registry), job);
     let CapabilityCall {
         interface,

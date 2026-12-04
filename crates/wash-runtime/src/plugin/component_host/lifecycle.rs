@@ -204,6 +204,7 @@ pub(super) fn replay_snapshot(
             // nor any one of its bindings, which are listed on the
             // `workload-info` the hook is handed.
             caller: WorkloadCaller {
+                network: None,
                 bind_generation: Some(info.generation.clone()),
                 workload_id: Arc::clone(workload_id),
                 component_id: None,
@@ -328,6 +329,7 @@ pub(super) async fn send_lifecycle_job(
         interface: Arc::clone(&lifecycle.interface),
         func: Arc::clone(&func.name),
         caller: CallerIdentity::Workload(WorkloadCaller {
+            network: None,
             bind_generation: generation
                 .map(|generation| generation.for_call(state.lifecycle_timeout())),
             workload_id: Arc::clone(workload_id),
