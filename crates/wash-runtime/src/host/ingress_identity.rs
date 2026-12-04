@@ -27,7 +27,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use hyper::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use hyper::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -45,6 +45,9 @@ pub const PEER_ID_HEADER: &str = "wasmcloud-peer-spiffe-id";
 /// bearer JWT-SVID, which anyone holding the token can replay to this
 /// audience until it expires.
 pub const PEER_SVID_HEADER: &str = "wasmcloud-peer-svid";
+
+const PEER_ID_NAME: HeaderName = HeaderName::from_static(PEER_ID_HEADER);
+const PEER_SVID_NAME: HeaderName = HeaderName::from_static(PEER_SVID_HEADER);
 
 /// How long a client X.509-SVID's verification is reused while its bundle
 /// is unchanged.
@@ -150,8 +153,8 @@ pub(crate) async fn accept(
 
 /// Remove the peer headers a client sent, so only the host ever sets them.
 pub(crate) fn strip(headers: &mut HeaderMap) {
-    headers.remove(PEER_ID_HEADER);
-    headers.remove(PEER_SVID_HEADER);
+    headers.remove(&PEER_ID_NAME);
+    headers.remove(&PEER_SVID_NAME);
 }
 
 /// Pass the verified caller to `workload_id`. Refuses, with 421, a request
@@ -182,8 +185,8 @@ pub(crate) fn admit(
     if let Some((id, svid)) = verified
         && let Ok(value) = HeaderValue::from_str(id.as_str())
     {
-        headers.insert(PEER_ID_HEADER, value);
-        headers.insert(PEER_SVID_HEADER, HeaderValue::from_static(svid));
+        headers.insert(PEER_ID_NAME, value);
+        headers.insert(PEER_SVID_NAME, HeaderValue::from_static(svid));
     }
     Ok(())
 }
@@ -256,5 +259,39 @@ fn jwt_peer(
             debug!(workload_id, %err, "a bearer token did not verify as a JWT-SVID");
             None
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_removes_all_peer_values_and_preserves_other_headers() -> anyhow::Result<()> {
+        let mut headers = HeaderMap::new();
+        for name in [
+            "WasmCloud-Peer-Spiffe-Id",
+            PEER_ID_HEADER,
+            "WasmCloud-Peer-Svid",
+            PEER_SVID_HEADER,
+        ] {
+            headers.append(
+                name.parse::<HeaderName>()?,
+                HeaderValue::from_static("forged"),
+            );
+        }
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer token"));
+        headers.insert("x-custom", HeaderValue::from_static("keep"));
+
+        strip(&mut headers);
+        strip(&mut headers);
+
+        assert!(!headers.contains_key(PEER_ID_HEADER));
+        assert!(!headers.contains_key(PEER_SVID_HEADER));
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[AUTHORIZATION], "Bearer token");
+        assert_eq!(headers["x-custom"], "keep");
+        Ok(())
     }
 }
