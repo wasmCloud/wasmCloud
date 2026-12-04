@@ -146,6 +146,14 @@ pub fn fmt_thousands(n: u64) -> String {
     out
 }
 
+pub fn fmt_instruction_count(value: f64) -> String {
+    if value.fract() == 0.0 {
+        fmt_thousands(value as u64)
+    } else {
+        format!("{value:.2}")
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod metric_tests {

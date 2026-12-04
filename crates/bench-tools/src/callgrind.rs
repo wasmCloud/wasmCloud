@@ -46,8 +46,47 @@ pub struct Row {
     pub group: String,
     /// `<function>.<id>` — the per-bench identity.
     pub param: String,
-    /// Instruction count (`Ir`).
+    /// Median instruction count (`Ir`) before normalization.
     pub ir: u64,
+    /// Sorted process samples, each summed across all threads and parts.
+    pub sample_ir: Vec<u64>,
+}
+
+impl Row {
+    pub fn value(&self) -> f64 {
+        self.ir as f64 / requests_per_sample(&self.param) as f64
+    }
+
+    pub fn sample_values(&self) -> impl Iterator<Item = f64> + '_ {
+        let requests = requests_per_sample(&self.param) as f64;
+        self.sample_ir.iter().map(move |ir| *ir as f64 / requests)
+    }
+}
+
+/// Batched hot paths have distinct identities from historical single calls.
+pub fn requests_per_sample(param: &str) -> u64 {
+    match param.split('.').next() {
+        Some("hot_invocation_batch32" | "hot_service_batch32" | "service_to_component_batch32") => {
+            32
+        }
+        _ => 1,
+    }
+}
+
+pub fn metric(param: &str) -> &'static str {
+    if requests_per_sample(param) > 1 {
+        "Ir_per_request"
+    } else {
+        "Ir"
+    }
+}
+
+pub fn unit(param: &str) -> &'static str {
+    if requests_per_sample(param) > 1 {
+        "instructions/request"
+    } else {
+        "instructions"
+    }
 }
 
 /// Walk `gungraun_dir`, returning one [`Row`] per bench `(group, param)`.
@@ -56,12 +95,13 @@ pub struct Row {
 /// named `callgrind.<id>.t<thread>.p<part>.out` (older versions wrote a
 /// single `callgrind.out`). A bench's `Ir` is the **sum** across all of its
 /// files, since idle secondary threads still write a `totals: 0` file. We
-/// therefore group by the containing directory — which uniquely identifies
-/// one `(group, param)` bench — and sum.
+/// therefore sum by containing directory before grouping repeated directories
+/// by `(group, param)` as independent samples. The row retains those samples
+/// and their median; thread files never become separate samples.
 ///
 /// Every accepted file is logged to stderr as
 /// `bench-tools callgrind: <path> Ir=<ir>`, and every emitted bench as
-/// `bench-tools callgrind: (<group>, <param>) Ir=<ir>`, so an operator can
+/// `bench-tools callgrind: (<group>, <param>) Ir=[<samples>]; median=<ir>`, so an operator can
 /// audit exactly which files contributed — because we derive `(group, param)`
 /// from path components, a stray `callgrind.*.out` in the tree (e.g. leftover
 /// from manual debugging) would otherwise silently appear as a real row.
@@ -90,13 +130,26 @@ pub fn walk(gungraun_dir: &Path) -> Result<Vec<Row>> {
         *totals.entry(dir.to_path_buf()).or_insert(0) += ir;
     }
 
-    let mut rows = Vec::new();
+    let mut samples: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
     for (dir, ir) in totals {
         let Some((group, param)) = group_param_from_dir(gungraun_dir, &dir) else {
             continue;
         };
-        eprintln!("bench-tools callgrind: ({group}, {param}) Ir={ir}");
-        rows.push(Row { group, param, ir });
+        samples.entry((group, param)).or_default().push(ir);
+    }
+    let mut rows = Vec::new();
+    for ((group, param), mut sample_ir) in samples {
+        sample_ir.sort_unstable();
+        let Some(ir) = sample_ir.get(sample_ir.len() / 2).copied() else {
+            continue;
+        };
+        eprintln!("bench-tools callgrind: ({group}, {param}) Ir={sample_ir:?}; median={ir}");
+        rows.push(Row {
+            group,
+            param,
+            ir,
+            sample_ir,
+        });
     }
     Ok(rows)
 }

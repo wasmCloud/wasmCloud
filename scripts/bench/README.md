@@ -200,9 +200,9 @@ pin a bench process to it.
 
 **Why:** even with `nosmt` and the performance governor, the kernel can
 still preempt a bench thread for IRQ handling, RCU callbacks, or the
-periodic scheduler tick. For `gungraun` (deterministic instruction
-counts via valgrind/cachegrind) preemption doesn't affect the *result*,
-but it bloats runtime by ~2–3×. For wall-clock benches that we may pin
+periodic scheduler tick. For `gungraun`, pinning reduces interference and measurement runtime.
+Valgrind counts executed instructions precisely, but async scheduling and background work
+can still change which instructions execute. For wall-clock benches that we may pin
 later, scheduler interference is a direct source of p99 variance.
 
 The three flags together give us:
@@ -218,10 +218,12 @@ CPU index `5` is the last with `nosmt` (CPUs 0..5). Reserving the
 trailing CPU leaves 5 cores for the runner agent + system, which is
 plenty.
 
-**How it's used:** [`run-bench.sh`](./run-bench.sh) wraps `gungraun`
-(and only `gungraun` — the criterion benches are multi-threaded and
-would lose throughput) in `taskset -c 5`. The criterion benches run
-unpinned across CPUs 0–4. Override the CPU index via `WASMCLOUD_BENCH_ISOLATED_CPU=`
+**How it's used:** [`run-bench.sh`](./run-bench.sh) uses Cargo's target runner
+to wrap `gungraun` execution in `taskset -c 5`.
+Compilation stays on the non-isolated cores.
+The criterion benches are multi-threaded and would lose throughput under pinning,
+so they run unpinned across CPUs 0–4.
+Override the CPU index via `WASMCLOUD_BENCH_ISOLATED_CPU=`
 if the host was staged with a different reservation.
 
 **How it's wired:** the same `zz-bench.cfg` GRUB drop-in that appends
@@ -785,7 +787,7 @@ against its baseline rather than read its absolute numbers, use **bench-compare*
 | Bench               | Harness       | Measures                           | Notes                                                                                                                                                          |
 | ------------------- | ------------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `http_invoke`       | criterion     | wall-clock (ns / req/s)            | wash-runtime HTTP path; cold + hot invocations                                                                                                                 |
-| `gungraun`          | gungraun      | CPU instruction count (cachegrind) | deterministic regression detection; not subject to shared-runner timing noise. `gungraun` is the renamed/refreshed `iai-callgrind` (rename landed upstream at 0.17.0) |
+| `gungraun`          | gungraun      | CPU instruction count (cachegrind) | instruction profiles with repeated process samples; hot request batches are normalized per request. `gungraun` is the renamed/refreshed `iai-callgrind` (rename landed upstream at 0.17.0) |
 | `wasmtime_baseline` | criterion     | wall-clock                         | wasmtime-only baseline for context                                                                                                                             |
 | `wasmtime_serve`    | criterion     | wall-clock                         | wasmtime serve subcommand baseline                                                                                                                             |
 | `ids`               | criterion     | wall-clock (ns / IDs/s)            | runtime UUID minting (`wash_runtime::ids::now_v7`): a tight loop at 1, 2, 4 and all-cores threads, and one ID per millisecond tick, the rate most host threads mint at |
@@ -884,11 +886,21 @@ Instruction comparisons also require both refs to include the corrected profilin
 
 **Variance handling:**
 
-- `gungraun`: **1×** per ref. Instruction counts via valgrind are
-  deterministic, so repeats don't reduce noise.
-- Criterion benches (`http_invoke`, `wasmtime_*`, `ids`): **3× interleaved**
-  (a₁ b₁ a₂ b₂ a₃ b₃); the median of the three is what the delta is
-  computed from. ~30 min per bench.
+All benches run **3× interleaved** (a₁ b₁ a₂ b₂ a₃ b₃).
+The comparison reports the median, observed min–max range, and actual sample count for each row.
+Async instruction measurements vary with scheduling and background work too;
+a single instruction window does not establish a regression.
+The ranges are observations, not confidence intervals.
+Each comparison iteration runs one process sample, rather than nesting the ordinary runner’s repetitions.
+`WASMCLOUD_BENCH_COMPARE_ITERS` overrides the number of interleaved iterations locally.
+
+Ordinary `gungraun*` runs collect three independent process samples by default;
+`WASMCLOUD_BENCH_SAMPLES` overrides that count locally.
+Their raw profiles are retained under `target/gungraun/sample-<n>/`.
+The `gungraun` hot paths measure 32 sequential requests per sample, with setup and teardown excluded.
+They use new `*_batch32` identities and the `Ir_per_request` metric,
+so normalized results never mix with historical single-request counts.
+Cold paths and plugin measurements keep their existing identities and `Ir` metric.
 
 Output: a markdown delta table on the run's step summary,
 plus an artifact containing the measurement snapshots, per-run logs, and shared inputs.
@@ -1158,8 +1170,11 @@ conditional writes if another publisher updates it first.
 **Row schema.** Every row carries `metric` (the measurement name) and
 `value` (the measurement). Criterion rows additionally carry the
 original sibling statistics so older renderers keep working through
-the schema bump; gungraun rows carry only `metric`/`value` because the
-callgrind summary line doesn't produce per-iteration CIs.
+the schema bump.
+Gungraun rows carry the sample median in `value`, plus `sample_count`,
+`min_value`, `max_value`, and `requests_per_sample`.
+Batched hot paths use `Ir_per_request` and `instructions/request`; other instruction rows use `Ir` and `instructions`.
+These ranges are not confidence intervals.
 
 Criterion row (`metric: "mean_ns"`):
 
@@ -1186,13 +1201,13 @@ Criterion row (`metric: "mean_ns"`):
 }
 ```
 
-gungraun row (`metric: "Ir"`):
+gungraun hot-path row (`metric: "Ir_per_request"`):
 
 ```json
 {
   "bench": "gungraun",
   "group": "http",
-  "param": "iaps_hot_invocation.p2",
+  "param": "hot_invocation_batch32.p2",
   "sha": "...", "short_sha": "...", "ref": "main",
   "run_id": "...", "run_attempt": "1",
   "timestamp": "2026-05-08T17:21:20Z",
@@ -1200,8 +1215,14 @@ gungraun row (`metric: "Ir"`):
   "host_label": "hetzner",
   "kernel": "6.8.0-100-generic",
   "cpus_online": 6,
-  "metric": "Ir",
-  "value": 12345678
+  "metric": "Ir_per_request",
+  "value": 234567.5,
+  "unit": "instructions/request",
+  "better": "lower",
+  "requests_per_sample": 32,
+  "sample_count": 3,
+  "min_value": 234100.0,
+  "max_value": 235000.0
 }
 ```
 
@@ -1394,7 +1415,7 @@ cache). For longer staleness:
 | [`run-bench.sh`](./run-bench.sh)                                                                               | CI step + local: invokes `cargo bench`, writes a run log. Stays bash because compare-bench.sh invokes it on the host for local operator runs.                                                                             |
 | [`../../.github/scripts/bench-sessions.mjs`](../../.github/scripts/bench-sessions.mjs)                         | Pre-flight helper: finds processes left in a closed login session (§2.1).                                                                                                                                                                        |
 | [`../../.github/scripts/bench-push-results.mjs`](../../.github/scripts/bench-push-results.mjs)                 | Prepares the data artifact on the bench host, then publishes it to S3 from a hosted job.                                                                                    |
-| [`compare-bench.sh`](./compare-bench.sh)                                                                       | Pair-bench script: runs one bench against two refs (interleaved for criterion, 1× for gungraun) and snapshots per-iteration data                                                                                               |
+| [`compare-bench.sh`](./compare-bench.sh)                                                                       | Pair-bench script: runs one bench against two refs with three interleaved samples per side and snapshots per-iteration data                                                                                               |
 | [`../../crates/bench-tools/`](../../crates/bench-tools/)                                                       | Rust binary that parses criterion + gungraun output and renders the JSONL trend rows, the step-summary markdown, and comparison deltas — see "Data processing" below                                                     |
 | [`build-history.sh`](./build-history.sh)                                                                       | Maintenance: rebuild `history.json` from scratch by scanning all per-run JSONL in S3                                                                                                                                      |
 | [`aws/setup-aws.sh`](./aws/setup-aws.sh)                                                                       | One-shot: bucket + OAC + CloudFront + WRITE role                                                                                                                                                                          |
