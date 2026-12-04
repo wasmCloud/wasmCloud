@@ -235,6 +235,8 @@ impl BindGeneration {
 /// does not exist, and would collide with a genuinely unresolvable caller.
 #[derive(Clone, Debug)]
 pub struct WorkloadCaller {
+    /// Host-captured network authority of the calling component, absent for lifecycle or unattested calls.
+    pub network: Option<Arc<crate::host::CallerNetwork>>,
     /// Present only for an on-workload-bind call or its replay.
     pub bind_generation: Option<BindGeneration>,
     pub workload_id: Arc<str>,
@@ -542,9 +544,10 @@ pub struct Ctx {
     /// The cumulative metric totals this guest instance has reported.
     #[cfg(feature = "wasi-otel")]
     pub(crate) cumulative_totals: crate::plugin::wasi_otel::CumulativeTotals,
-    /// The TLS trust a host component plugin's `allowedHosts` declared, read
-    /// by its host-owned TLS dialer. `None` outside a plugin
-    /// store, and for a plugin that declared none.
+    /// Invocation registry of this component plugin, absent in workload stores.
+    #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
+    pub(crate) plugin_callers: Option<Arc<crate::plugin::component_host::ComponentHostPluginState>>,
+    /// The TLS trust declared by this plugin's allowedHosts.
     #[cfg_attr(
         not(all(feature = "host-component-plugins", feature = "oci")),
         allow(dead_code)
@@ -558,6 +561,26 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
+    pub(crate) fn delegated_network(&self) -> Option<Arc<crate::host::CallerNetwork>> {
+        Some(Arc::new(crate::host::CallerNetwork::new(
+            Arc::clone(&self.http_hooks.allowed_hosts),
+            Arc::clone(&self.sockets.allowed_ip_name_lookups),
+            self.sockets.socket_addr_check.clone(),
+            self.sockets.http_egress_gate.clone()?,
+            Arc::clone(self.http_hooks.run_released.as_ref()?),
+            crate::host::egress_credential::EgressCaller::new(
+                &self.workload_id,
+                &self.http_hooks.workload_namespace,
+                self.http_hooks.workload_owner.as_ref(),
+                Some(&self.component_id),
+            ),
+            self.sockets.quota.clone().unwrap_or_else(|| {
+                crate::host::quota::default_registry().for_guest(&self.workload_id)
+            }),
+        )))
+    }
+
     /// Get a plugin by its string ID and downcast to the expected type
     ///
     /// **Panics** if the plugin is not found or does not match the expected type.
@@ -1154,6 +1177,8 @@ impl CtxBuilder {
             trap_hints: Arc::default(),
             #[cfg(feature = "wasi-otel")]
             cumulative_totals: Default::default(),
+            #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
+            plugin_callers: None,
             plugin_tls: self.plugin_tls,
             plugin_network: self.plugin_network,
         }

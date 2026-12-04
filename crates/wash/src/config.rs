@@ -665,6 +665,9 @@ pub struct HostPluginConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginBindingConfig {
+    /// Permit the plugin to use this binding's attested caller identity during an active call.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegate_identity: bool,
     /// This binding's own keys, layered over the plugin entry's. Resolved
     /// through the same `configs:`/`secrets:` catalogs as everything else.
     #[serde(flatten)]
@@ -812,6 +815,13 @@ impl HostPluginConfig {
         }
         if !self.volume_mounts.is_empty() {
             set.push("volumeMounts");
+        }
+        if self
+            .bindings
+            .values()
+            .any(|binding| binding.delegate_identity)
+        {
+            set.push("bindings.delegateIdentity");
         }
         if set.is_empty() {
             return Ok(());
@@ -977,6 +987,13 @@ impl HostPluginConfig {
             volumes: volumes.into(),
             volume_mounts: volume_mounts.into(),
             tls_policy: None,
+            caller_identity_bindings: self
+                .bindings
+                .iter()
+                .filter(|(_, binding)| binding.delegate_identity)
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+                .into(),
         })
     }
 
@@ -3365,6 +3382,33 @@ host:
     }
 
     /// A native entry may declare egress, but not component lifecycle fields.
+    #[test]
+    fn caller_identity_delegation_is_an_explicit_component_binding_grant() {
+        let yaml = r#"
+host:
+  plugins:
+    - id: application-plugin
+      file: plugin.wasm
+      bindings:
+        enabled:
+          delegateIdentity: true
+        disabled:
+          delegateIdentity: false
+        ordinary: {}
+"#;
+        let config: Config = serde_saphyr::from_str(yaml).unwrap();
+        let spec = config.host().plugins[0].to_spec_unresolved().unwrap();
+        assert_eq!(&*spec.caller_identity_bindings, &["enabled"]);
+        let config: Config =
+            serde_saphyr::from_str(&yaml.replace("      file: plugin.wasm\n", "")).unwrap();
+        let error = config
+            .host()
+            .to_plugin_bindings(&config, Path::new("."), None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("bindings.delegateIdentity"), "{error}");
+    }
+
     #[test]
     fn a_native_entry_refuses_component_only_fields() {
         let yaml = r#"

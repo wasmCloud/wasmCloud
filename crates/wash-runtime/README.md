@@ -787,6 +787,71 @@ that host, which is the cost of a handshake that cannot say which port it is
 on. A plugin that should reach only one port can use `wasmcloud:tls/dialer`,
 whose grants are per endpoint.
 
+## Egress as the calling workload
+
+A host component plugin can import `wasmcloud:egress/caller@0.1.0`
+([WIT](../../wit/egress/wit/egress.wit)) to connect using its active caller's X.509-SVID.
+The operator must enable identity delegation for the exact named plugin binding:
+
+```yaml
+host:
+  plugins:
+    - id: application-plugin
+      file: application-plugin.wasm
+      allowedHosts:
+        - "https://api.internal:443"
+        - "tls://broker.internal:4222"
+      allowedIpNameLookups:
+        - "broker.internal"
+      bindings:
+        application:
+          delegateIdentity: true
+```
+
+The calling component uses that name on its capability import, for example
+`import application: example:application/client@0.1.0;`.
+Its own `allowedHosts` must grant the destination,
+and its workload identity grant must approve the endpoint in `mtls_destinations`.
+Delegation intersects the component's and plugin's network permissions,
+including resolved address checks, DNS grants for raw TLS, loopback permissions,
+and host-owned port exclusions.
+Address restrictions remain enforced in count mode.
+Connections consume the caller workload's quota and the host-wide quota.
+
+Inside the capability invocation, the plugin calls `caller.open()` and uses the returned session's
+`send(request)` for HTTPS or gRPC,
+or `connect(server-name, port)` for a TLS connection carrying another protocol.
+Raw TLS requires matching `tls://host:port` grants for both caller and plugin;
+it uses the caller's approved mTLS host and port and does not implement STARTTLS.
+The host chooses the caller from its task registry and retains the private key.
+The guest supplies no caller ID, certificate, or key.
+The session uses the workload's existing identity;
+component permissions constrain its use without creating a distinct component SVID.
+
+Sessions and connections belong to one invocation.
+Completion, cancellation, credential expiration, revocation, and workload teardown close their transports.
+A later call cannot reuse a saved session or connection, even for the same workload ID after redeployment.
+There is no cross-request connection pooling.
+Streaming operations must finish before the capability invocation returns.
+Startup, lifecycle hooks, detached background tasks, and stores shared by linked components without an attested active caller cannot open a session.
+Bindings default to `delegateIdentity: false`; native plugins cannot enable it through this component interface.
+An absent identity or destination grant fails closed without falling back to the plugin's or host's static identity.
+
+Custom `HostEgress` implementations refuse delegation by default.
+`Ingress` requires its `OutgoingHandler` to permit host-owned delegated transports
+and checks its router before authorizing a connection.
+Raw TLS authorization presents the router with `CONNECT` and a `tls://host:port` URI,
+so a policy restricting HTTP methods can refuse an opaque TLS tunnel.
+A custom transport that requires a proxy must retain this default unless it can enforce the equivalent policy.
+
+Rust embedders constructing `WorkloadCaller` directly must set the new `network` field to `None`;
+only the host captures delegated network authority.
+The captured hooks also remove `UnwindSafe` and `RefUnwindSafe` from `WorkloadCaller` and `CallerIdentity`.
+Embedders constructing `ComponentPluginSpec` directly must initialize `caller_identity_bindings`
+(use an empty slice for ordinary bindings),
+or construct the spec with `from_plugin_source` and set the grants explicitly.
+
+
 ## License
 
 This project is licensed under the Apache License 2.0 - see the [LICENSE](https://github.com/wasmCloud/wasmCloud/blob/main/LICENSE) file for details.

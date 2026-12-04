@@ -46,6 +46,9 @@ pub(crate) const MAX_UDP_DATAGRAM_SIZE: usize = u16::MAX as usize;
 #[derive(Default)]
 pub struct WasiSocketsCtx {
     pub(crate) socket_addr_check: SocketAddrCheck,
+    /// The caller's existing quota, shared with delegated egress.
+    #[cfg_attr(not(feature = "host-component-plugins"), allow(dead_code))]
+    pub(crate) quota: Option<crate::host::quota::GuestConnectionQuota>,
     /// HTTP loopback uses the host's gate without the raw socket port grant.
     pub(crate) http_egress_gate: Option<crate::host::egress_policy::EgressAddressGate>,
     pub(crate) allowed_network_uses: AllowedNetworkUses,
@@ -76,6 +79,7 @@ impl WasiSocketsCtx {
         let names = Arc::clone(&resolved_names);
         let allowed_hosts = Arc::clone(&policy.allowed_hosts);
         Self {
+            quota: policy.quota.clone(),
             http_egress_gate: Some(
                 crate::host::egress_policy::EgressAddressGate::from_socket_policy(&policy),
             ),
