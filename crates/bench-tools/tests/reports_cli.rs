@@ -301,7 +301,9 @@ fn gungraun_exports_sum_threads_and_render_instruction_counts() -> Result<()> {
             .args(["--bench", "gungraun_plugin", "--target-dir"])
             .arg(repo.target()),
     )?;
-    assert!(summary.contains("| invoke | p2 | 1,234,567 |"));
+    assert!(
+        summary.contains("| invoke | p2 | instructions | 1,234,567 | 1,234,567–1,234,567 | 1 |")
+    );
     assert!(summary.contains("bench-gungraun_plugin-fixture-run"));
     fs::remove_dir_all(repo.target().join("gungraun"))?;
     assert!(success(repo.command("jsonl").args(["--bench", "gungraun_plugin"]))?.is_empty());
@@ -574,10 +576,12 @@ fn criterion_delta_uses_iteration_medians_and_a_sorted_union_of_measurements() -
     )?;
     write(&compare.join("a/not-a-directory"), b"ignored")?;
     let text = delta(&repo, "http_invoke", &compare)?;
-    assert!(text.contains("| group | shared | 200 | 250 | 25.00% |"));
-    assert!(text.contains("| group | removed | 10 | — | — |"));
-    assert!(text.contains("| group | added | — | 20 | — |"));
-    assert!(text.contains("| group | zero | 0 | 5 | — |"));
+    assert!(
+        text.contains("| group | shared | ns | 200 [100–300]; n=3 | 250 [150–500]; n=3 | 25.00% |")
+    );
+    assert!(text.contains("| group | removed | ns | 10 [10–10]; n=1 | — | — |"));
+    assert!(text.contains("| group | added | ns | — | 20 [20–20]; n=1 | — |"));
+    assert!(text.contains("| group | zero | ns | 0 [0–0]; n=1 | 5 [5–5]; n=1 | — |"));
     assert!(text.find("| group | added |") < text.find("| group | removed |"));
     assert_eq!(text, fs::read_to_string(compare.join("delta.md"))?);
     assert!(text.contains("mean time (ns)"));
@@ -612,15 +616,78 @@ fn gungraun_delta_compares_summed_counts_and_handles_missing_sides() -> Result<(
     )?;
     let text = delta(&repo, "gungraun_new_target", &compare)?;
     assert!(text.contains("Ir (instructions) (instr)"));
-    assert!(text.contains("| invoke | p2 | 150 | 120 | -20.00% |"));
+    assert!(text.contains(
+        "| invoke | p2 | instructions | 150 [150–150]; n=1 | 120 [120–120]; n=1 | -20.00% |"
+    ));
     fs::remove_dir_all(compare.join("a"))?;
     assert!(
-        delta(&repo, "gungraun_new_target", &compare)?.contains("| invoke | p2 | — | 120 | — |")
+        delta(&repo, "gungraun_new_target", &compare)?
+            .contains("| invoke | p2 | instructions | — | 120 [120–120]; n=1 | — |")
     );
     fs::remove_dir_all(compare.join("b"))?;
     let empty = delta(&repo, "gungraun_new_target", &compare)?;
     assert!(empty.contains("no measurement output found"));
     assert_eq!(empty, fs::read_to_string(compare.join("delta.md"))?);
+    Ok(())
+}
+
+#[test]
+fn batched_instructions_sum_threads_before_normalizing_and_summarizing_samples() -> Result<()> {
+    let repo = Repository::new()?;
+    for (sample, total) in [3201, 6401, 4801].into_iter().enumerate() {
+        for (group, param) in [
+            ("http", "hot_invocation_batch32.p2"),
+            ("service", "hot_service_batch32.direct"),
+            ("service", "service_to_component_batch32.p3"),
+        ] {
+            let path = repo.target().join(format!(
+                "gungraun/sample-{sample}/pkg/bench/{group}/{param}"
+            ));
+            write(
+                &path.join("callgrind.t1.p1.out"),
+                format!("events: Ir\ntotals: {}\n", total - 100),
+            )?;
+            write(
+                &path.join("callgrind.t2.p1.out"),
+                "events: Ir\ntotals: 100\n",
+            )?;
+        }
+    }
+    let data = rows(&success(
+        repo.command("jsonl").args(["--bench", "gungraun"]),
+    )?)?;
+    assert_eq!(data.len(), 3);
+    for row in data {
+        assert_eq!(row["metric"], "Ir_per_request");
+        assert_eq!(row["unit"], "instructions/request");
+        assert_eq!(row["better"], "lower");
+        assert_eq!(row["requests_per_sample"], 32);
+        assert_eq!(row["sample_count"], 3);
+        assert_eq!(row["value"], 150.03125);
+        assert_eq!(row["min_value"], 100.03125);
+        assert_eq!(row["max_value"], 200.03125);
+    }
+    let summary = success(repo.command("summary").args(["--bench", "gungraun"]))?;
+    assert!(summary.contains("instructions/request | 150.03 | 100.03–200.03 | 3 |"));
+
+    let compare = repo.path().join("comparison");
+    for (side, totals) in [("a", [3200, 6400, 4800]), ("b", [3520, 7040, 5280])] {
+        for (sample, total) in totals.into_iter().enumerate() {
+            callgrind(
+                &compare.join(side).join(format!("iter-{sample}")),
+                "service",
+                "hot_service_batch32.direct",
+                "callgrind.out",
+                total,
+            )?;
+        }
+    }
+    let comparison = delta(&repo, "gungraun", &compare)?;
+    assert!(
+        comparison
+            .contains("instructions/request | 150 [100–200]; n=3 | 165 [110–220]; n=3 | 10.00% |")
+    );
+    assert!(!comparison.contains("are deterministic"));
     Ok(())
 }
 
@@ -770,6 +837,6 @@ fn environment_target_directory_and_comparison_arguments_are_supported() -> Resu
             .env("WASMCLOUD_BENCH_SHORT_B", "bbbb")
             .env("WASMCLOUD_BENCH_ITERS", "1"),
     )?;
-    assert!(output.contains("| group | param | 10 | — | — |"));
+    assert!(output.contains("| group | param | instructions | 10 [10–10]; n=1 | — | — |"));
     Ok(())
 }

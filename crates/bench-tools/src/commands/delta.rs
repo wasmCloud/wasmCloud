@@ -7,7 +7,7 @@
 //! $WASMCLOUD_BENCH_COMPARE_DIR/
 //!   a/iter-1/criterion/ …
 //!   a/iter-1/gungraun/       …
-//!   a/iter-2/…          (when criterion benches run 3× interleaved)
+//!   a/iter-2/…          (three interleaved iterations by default)
 //!   b/iter-1/criterion/ …
 //!   b/iter-1/gungraun/       …
 //! ```
@@ -25,6 +25,7 @@ use anyhow::{Context, Result};
 
 use crate::callgrind;
 use crate::criterion;
+use crate::markdown;
 use crate::meta::Meta;
 
 #[derive(Debug, clap::Args)]
@@ -145,10 +146,11 @@ fn collect_gungraun(iter_dir: &Path, series: &mut Series) -> Result<()> {
     let gungraun_dir = iter_dir.join("gungraun");
     let rows = callgrind::walk(&gungraun_dir)?;
     for row in rows {
+        let values: Vec<f64> = row.sample_values().collect();
         series
             .entry((row.group, row.param))
             .or_default()
-            .push(row.ir as f64);
+            .extend(values);
     }
     Ok(())
 }
@@ -161,7 +163,7 @@ fn median(values: &[f64]) -> Option<f64> {
     sorted.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
     let mid = sorted.len() / 2;
     // Matches the jq implementation we replaced: pick the upper-middle for
-    // even-length series. Single-iteration runs (gungraun) hit the mid=0 path.
+    // even-length series.
     sorted.get(mid).copied()
 }
 
@@ -212,8 +214,11 @@ fn render(args: &Args, kind: Kind, meta: &Meta, a: &Series, b: &Series) -> Strin
         return out;
     }
 
-    let _ = writeln!(out, "| group | param | A | B | Δ |");
-    let _ = writeln!(out, "|---|---|---:|---:|---:|");
+    let _ = writeln!(
+        out,
+        "| group | param | unit | A median [min–max]; n | B median [min–max]; n | Δ |"
+    );
+    let _ = writeln!(out, "|---|---|---|---:|---:|---:|");
     for key in keys {
         let am = a.get(key).and_then(|v| median(v));
         let bm = b.get(key).and_then(|v| median(v));
@@ -223,11 +228,15 @@ fn render(args: &Args, kind: Kind, meta: &Meta, a: &Series, b: &Series) -> Strin
         };
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} |",
             key.0,
             key.1,
-            fmt_value(am, kind),
-            fmt_value(bm, kind),
+            match kind {
+                Kind::Time => "ns",
+                Kind::Instructions => callgrind::unit(&key.1),
+            },
+            fmt_samples(a.get(key).map(Vec::as_slice), kind),
+            fmt_samples(b.get(key).map(Vec::as_slice), kind),
             fmt_delta(delta),
         );
     }
@@ -235,8 +244,9 @@ fn render(args: &Args, kind: Kind, meta: &Meta, a: &Series, b: &Series) -> Strin
     let _ = writeln!(
         out,
         "_Δ is `(B − A) / A · 100` of the median across {} iteration(s). \
-         Single-iteration comparisons (`gungraun`) are deterministic; \
-         multi-iteration comparisons use the median to dampen run-to-run noise._",
+         Ranges show the observed minimum and maximum, not confidence intervals. \
+         Async instruction counts also vary with scheduling and background work; \
+         a single sample does not establish a regression._",
         args.iters
     );
     out
@@ -245,9 +255,22 @@ fn render(args: &Args, kind: Kind, meta: &Meta, a: &Series, b: &Series) -> Strin
 fn fmt_value(v: Option<f64>, kind: Kind) -> String {
     match (v, kind) {
         (Some(v), Kind::Time) => format!("{v:.0}"),
-        (Some(v), Kind::Instructions) => format!("{}", v as u64),
+        (Some(v), Kind::Instructions) => markdown::fmt_instruction_count(v),
         (None, _) => "—".to_string(),
     }
+}
+
+fn fmt_samples(values: Option<&[f64]>, kind: Kind) -> String {
+    let Some(values) = values.filter(|values| !values.is_empty()) else {
+        return "—".to_string();
+    };
+    format!(
+        "{} [{}–{}]; n={}",
+        fmt_value(median(values), kind),
+        fmt_value(values.iter().copied().reduce(f64::min), kind),
+        fmt_value(values.iter().copied().reduce(f64::max), kind),
+        values.len(),
+    )
 }
 
 fn fmt_delta(v: Option<f64>) -> String {

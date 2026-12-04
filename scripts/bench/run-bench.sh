@@ -33,6 +33,15 @@ set -euo pipefail
 # avoid maintaining the bench list in two places.
 bench="${1:?bench name required}"
 
+samples=1
+if [[ "$bench" == gungraun* ]]; then
+  samples="${WASMCLOUD_BENCH_SAMPLES:-3}"
+  if ! [[ "$samples" =~ ^[1-9][0-9]*$ ]]; then
+    echo "WASMCLOUD_BENCH_SAMPLES must be a positive integer" >&2
+    exit 1
+  fi
+fi
+
 # Benches that take arguments after the bench name: memory_pressure's runner
 # flags, and scale_density's flavour filters and presets. Any other bench
 # refuses them.
@@ -195,8 +204,29 @@ if [[ "$bench" == memory_pressure ]]; then
   cargo run -p bench-tools --quiet -- memory-pressure --target-dir "$CARGO_TARGET_DIR" "${@:2}" 2>&1 \
     | tee -a "$log"
 else
-  "${prefix[@]}" cargo bench -p wash-runtime "${features[@]}" --bench "$bench" -- "${@:2}" 2>&1 \
-    | tee -a "$log"
+  sample_root=""
+  if [[ "$bench" == gungraun* ]]; then
+    sample_root=$(mktemp -d "${CARGO_TARGET_DIR}/.gungraun-samples.XXXXXX")
+    # Retain completed samples for diagnosis if a later process fails.
+    trap 'if [ -n "$sample_root" ] && [ -d "$sample_root" ]; then
+      rm -rf "${CARGO_TARGET_DIR}/gungraun"
+      mv "$sample_root" "${CARGO_TARGET_DIR}/gungraun"
+    fi' EXIT
+  fi
+  for sample in $(seq 1 "$samples"); do
+    if [ -n "$sample_root" ]; then
+      echo "instruction sample ${sample}/${samples}" | tee -a "$log"
+    fi
+    "${prefix[@]}" cargo bench -p wash-runtime "${features[@]}" --bench "$bench" -- "${@:2}" 2>&1 \
+      | tee -a "$log"
+    if [ -n "$sample_root" ]; then
+      mv "${CARGO_TARGET_DIR}/gungraun" "${sample_root}/sample-${sample}"
+    fi
+  done
+  if [ -n "$sample_root" ]; then
+    mv "$sample_root" "${CARGO_TARGET_DIR}/gungraun"
+    sample_root=""
+  fi
 fi
 
 # The hashes logged above describe the measured guests only if nothing in
