@@ -340,7 +340,6 @@ jobs:
     timeout-minutes: 180
     outputs:
       pr_url: ${{ steps.pr.outputs.pr_url }}
-      stage: ${{ steps.status.outputs.stage }}
     permissions:
       contents: write
       pull-requests: write
@@ -439,21 +438,6 @@ jobs:
           # canary-binaries trigger both depend on that subject prefix.
           gh pr merge "${PR_URL}" --auto --rebase
 
-      - name: Notify Slack — train started
-        if: steps.pr.outputs.pr_url != ''
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_RELEASE_WEBHOOK_URL }}
-          PR_URL: ${{ steps.pr.outputs.pr_url }}
-          NEW: ${{ needs.prepare.outputs.version }}
-        run: |
-          if [[ -z "${SLACK_WEBHOOK_URL}" ]]; then
-            echo "SLACK_RELEASE_WEBHOOK_URL not set — skipping notification"
-            exit 0
-          fi
-          curl -sSf -X POST -H 'Content-Type: application/json' \
-            --data "$(jq -nc --arg text ":train2: release train started for v${NEW}: ${PR_URL}" '{text: $text}')" \
-            "${SLACK_WEBHOOK_URL}"
-
       - name: Wait for required checks on release PR
         if: steps.pr.outputs.pr_url != ''
         env:
@@ -485,7 +469,7 @@ jobs:
             exit 1
           fi
           # --watch blocks until all required checks complete and exits
-          # non-zero on failure — the failure step below pages Slack.
+          # non-zero on failure, which fails the train.
           gh pr checks "${PR_URL}" --watch --fail-fast --interval 30 --required
 
       - name: Wait for PR auto-merge to complete
@@ -532,7 +516,7 @@ jobs:
           RELEASE_SHA: ${{ steps.merge.outputs.sha }}
         run: echo "${RELEASE_SHA}" > "${RUNNER_TEMP}/release-sha"
       # release-tag refuses to promote without this, so a failed upload fails
-      # the train and pages Slack.
+      # the train.
       - name: Upload the merged release commit
         if: steps.merge.outputs.sha != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -561,38 +545,3 @@ jobs:
           RELEASE_SHA: ${{ steps.merge.outputs.sha }}
           FUZZ_TOKEN: ${{ steps.fuzz-token.outputs.token }}
         run: node .github/scripts/release-fuzz.mjs
-
-      - name: Record final stage
-        id: status
-        if: always()
-        run: echo "stage=${STAGE:-release}" >> "${GITHUB_OUTPUT}"
-
-  notify-failure:
-    needs:
-      - prepare
-      - verify-packages
-      - release
-    if: failure() && github.repository == 'wasmCloud/wasmCloud' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions: {}
-    steps:
-      - name: Notify Slack — train failed
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_RELEASE_WEBHOOK_URL }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          PR_URL: ${{ needs.release.outputs.pr_url }}
-          NEW: ${{ needs.prepare.outputs.version }}
-          STAGE: ${{ needs.release.outputs.stage || (needs.verify-packages.result == 'failure' && 'crates-dryrun' || 'prepare') }}
-        run: |
-          if [[ -z "${SLACK_WEBHOOK_URL}" ]]; then
-            echo "SLACK_RELEASE_WEBHOOK_URL not set — skipping notification"
-            exit 0
-          fi
-          TEXT=":x: release train failed for v${NEW:-?} at stage \`${STAGE:-unknown}\` — human intervention needed."
-          if [[ -n "${PR_URL}" ]]; then
-            TEXT="${TEXT} PR: ${PR_URL}"
-          fi
-          TEXT="${TEXT} Run: ${RUN_URL}"
-          curl -sSf -X POST -H 'Content-Type: application/json' \
-            --data "$(jq -nc --arg text "${TEXT}" '{text: $text}')" \
-            "${SLACK_WEBHOOK_URL}"

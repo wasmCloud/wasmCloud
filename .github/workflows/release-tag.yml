@@ -587,7 +587,7 @@ jobs:
       # Package-manager publishing (homebrew + winget) is best-effort: the
       # release is already shipped above (tag pushed, images promoted, GH
       # release created). A failure here should not fail the run state or
-      # suppress the success Slack — re-run the step or republish manually.
+      # block the rest of the job. Re-run the step or republish manually.
       # The wasmcloud-release-dispatch trust policies live in the receiving
       # repositories and grant only this workflow on main.
       - name: Get a Homebrew dispatch token from octo-sts
@@ -683,39 +683,6 @@ jobs:
           release-tag: ${{ steps.ver.outputs.tag }}
           token: ${{ secrets.WASMCLOUD_BOT_PAT }}
 
-      - name: Notify Slack — release published
-        if: success()
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_RELEASE_WEBHOOK_URL }}
-          TAG: ${{ steps.ver.outputs.tag }}
-          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
-        run: |
-          if [[ -z "${SLACK_WEBHOOK_URL}" ]]; then
-            echo "SLACK_RELEASE_WEBHOOK_URL not set — skipping notification"
-            exit 0
-          fi
-          TEXT=":rocket: release ${TAG} promoted from canary digest and tagged: ${REPO_URL}/releases/tag/${TAG}"
-          curl -sSf -X POST -H 'Content-Type: application/json' \
-            --data "$(jq -nc --arg text "${TEXT}" '{text: $text}')" \
-            "${SLACK_WEBHOOK_URL}"
-
-      - name: Notify Slack — release-tag failed
-        if: failure()
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_RELEASE_WEBHOOK_URL }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          TAG: ${{ steps.ver.outputs.tag }}
-          STAGE: ${{ env.STAGE }}
-        run: |
-          if [[ -z "${SLACK_WEBHOOK_URL}" ]]; then
-            echo "SLACK_RELEASE_WEBHOOK_URL not set — skipping notification"
-            exit 0
-          fi
-          TEXT=":x: release-tag failed for ${TAG:-?} at stage \`${STAGE:-unknown}\` — Run: ${RUN_URL}"
-          curl -sSf -X POST -H 'Content-Type: application/json' \
-            --data "$(jq -nc --arg text "${TEXT}" '{text: $text}')" \
-            "${SLACK_WEBHOOK_URL}"
-
   gate:
     name: gate-release-tag
     # Mirror release-train's ISO-week parity gate. workflow_run fires on
@@ -810,18 +777,3 @@ jobs:
           fi
           echo "pinned ${REF} to ${SHA}"
           echo "sha=${SHA}" >> "${GITHUB_OUTPUT}"
-      # promote is skipped when the gate fails, so its Slack step never runs.
-      - name: Notify Slack — release-tag gate failed
-        if: failure()
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_RELEASE_WEBHOOK_URL }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          if [[ -z "${SLACK_WEBHOOK_URL}" ]]; then
-            echo "SLACK_RELEASE_WEBHOOK_URL not set — skipping notification"
-            exit 0
-          fi
-          TEXT=":x: release-tag could not pin the release commit, so nothing was promoted — Run: ${RUN_URL}"
-          curl -sSf -X POST -H 'Content-Type: application/json' \
-            --data "$(jq -nc --arg text "${TEXT}" '{text: $text}')" \
-            "${SLACK_WEBHOOK_URL}"
