@@ -9,8 +9,7 @@
 #   See resolve_sha below for how each form is resolved.
 #
 # Variance handling (per the design call — see scripts/bench/README.md §9.4):
-#   - gungraun* benches: 1 run per ref (instruction counts are deterministic).
-#   - criterion benches: 3 interleaved runs per ref (a₁ b₁ a₂ b₂ a₃ b₃);
+#   - All benches: 3 interleaved runs per ref (a₁ b₁ a₂ b₂ a₃ b₃);
 #     median of the three is what the delta is computed from.
 #
 # Side effects:
@@ -43,14 +42,17 @@ ref_b="${3:?ref_b required (the candidate)}"
 compare_dir="${WASMCLOUD_BENCH_COMPARE_DIR:-/tmp/bench-compare-${GITHUB_RUN_ID:-local}}"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Variance regime: instruction-count benches don't benefit from repeats;
-# wall-clock benches do. Override via WASMCLOUD_BENCH_COMPARE_ITERS=N for testing.
+# Repeat both wall-clock and instruction measurements: async scheduling and
+# background work vary even when Valgrind counts the executed instructions.
+# Override via WASMCLOUD_BENCH_COMPARE_ITERS=N for testing.
 if [ -n "${WASMCLOUD_BENCH_COMPARE_ITERS:-}" ]; then
   iters="$WASMCLOUD_BENCH_COMPARE_ITERS"
-elif [[ "$bench" == gungraun* ]]; then
-  iters=1
 else
   iters=3
+fi
+if ! [[ "$iters" =~ ^[1-9][0-9]*$ ]]; then
+  echo "WASMCLOUD_BENCH_COMPARE_ITERS must be a positive integer" >&2
+  exit 1
 fi
 
 # Resolve a ref to a full commit sha, accepting more than a literal revision:
@@ -251,7 +253,8 @@ run_one() {
   local side="$1" sha="$2" iter="$3"
   step "[${side} iter ${iter}] checkout ${sha:0:12} and run ${bench}"
   git checkout --quiet --detach --force "$sha"
-  "$run_bench" "$bench"
+  # Each interleaved iteration contributes one process sample per side.
+  WASMCLOUD_BENCH_SAMPLES=1 "$run_bench" "$bench"
   snapshot "$side" "$iter"
 }
 

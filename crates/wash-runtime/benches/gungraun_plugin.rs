@@ -6,8 +6,8 @@
 //! land inside each other's confidence intervals, so the cross-store hop is
 //! smaller than that harness's noise floor — and its between-run variance was
 //! wide enough to produce a confident-looking result that did not reproduce.
-//! Cachegrind counts are deterministic, so the deltas below are exactly the
-//! costs timing could not see.
+//! Instruction profiles expose these costs, but async scheduling still varies.
+//! Use repeated process samples to assess a delta.
 //!
 //! Three measurements, covering the plugin's whole surface:
 //!

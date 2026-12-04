@@ -105,9 +105,22 @@ if (name === 'cargo' && args[0] === 'build' && args.includes('wash')) {
   const binaries = guests.map((guest) => readFileSync('crates/wash-runtime/tests/wasm/' + guest + '.wasm', 'utf8'));
   record({ kind: 'bench', ref: ref(), compiler: process.env.RUSTUP_TOOLCHAIN || readFileSync('compiler', 'utf8'), binaries,
     runner: process.env.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER,
+    samples: process.env.BENCH_TEST_CAPTURE_SAMPLES ? process.env.WASMCLOUD_BENCH_SAMPLES : undefined,
   });
   if (process.env.BENCH_TEST_REBUILD_GUESTS) writeFileSync('crates/wash-runtime/tests/wasm/' + guests[0] + '.wasm', 'rebuilt');
-  mkdirSync(join(process.env.CARGO_TARGET_DIR, 'criterion'), { recursive: true });
+  if (args.some((arg) => arg.startsWith('gungraun'))) {
+    const records = readFileSync(process.env.BENCH_TEST_RECORDS, 'utf8').trim().split('\\n').map(JSON.parse);
+    const sample = records.filter((record) => record.kind === 'bench').length;
+    if (sample === Number(process.env.BENCH_TEST_FAIL_SAMPLE)) {
+      process.exitCode = 17;
+    } else {
+      const dir = join(process.env.CARGO_TARGET_DIR, 'gungraun/pkg/bench/service/hot_service_batch32.direct');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'callgrind.out'), 'events: Ir\\ntotals: ' + (sample * 3200) + '\\n');
+    }
+  } else {
+    mkdirSync(join(process.env.CARGO_TARGET_DIR, 'criterion'), { recursive: true });
+  }
 } else if (name === 'renderer') {
   writeFileSync(join(process.env.WASMCLOUD_BENCH_COMPARE_DIR, 'delta.md'), 'comparison\\n');
 } else if (name === 'sha256sum') {
@@ -134,7 +147,7 @@ if (name === 'cargo' && args[0] === 'build' && args.includes('wash')) {
   }
   return {
     a, b, head, git, data,
-    repo,
+    repo, target: env.CARGO_TARGET_DIR,
     runBench(bench, extra = {}) {
       return spawnSync('bash', ['scripts/bench/run-bench.sh', bench], {
         cwd: repo, env: { ...env, ...extra }, encoding: 'utf8',
@@ -185,6 +198,44 @@ test('leaves wall-clock benchmarks without a CPU runner', (t) => {
   const result = c.runBench('http_invoke');
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(c.records().find((record) => record.kind === 'bench').runner, undefined);
+  assert.equal(c.records().filter((record) => record.kind === 'bench').length, 1);
+});
+
+test('keeps three independent instruction profiles for aggregation', (t) => {
+  const c = comparison(t);
+  const result = c.runBench('gungraun');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(c.records().filter((record) => record.kind === 'bench').length, 3);
+  for (const sample of [1, 2, 3]) {
+    const path = join(c.target, 'gungraun', `sample-${sample}`, 'pkg/bench/service/hot_service_batch32.direct/callgrind.out');
+    assert.match(readFileSync(path, 'utf8'), new RegExp(`totals: ${sample * 3200}`));
+  }
+});
+
+test('preserves completed profiles and fails when a later sample fails', (t) => {
+  const c = comparison(t);
+  const result = c.runBench('gungraun', { BENCH_TEST_FAIL_SAMPLE: '2' });
+  assert.equal(result.status, 17, result.stdout + result.stderr);
+  assert.equal(c.records().filter((record) => record.kind === 'bench').length, 2);
+  assert.equal(existsSync(join(c.target, 'gungraun/sample-1')), true);
+  assert.equal(existsSync(join(c.target, 'gungraun/sample-2')), false);
+});
+
+test('instruction comparisons interleave three single-process samples per side', (t) => {
+  const c = comparison(t);
+  const result = c.run({ WASMCLOUD_BENCH_COMPARE_ITERS: '', BENCH_TEST_CAPTURE_SAMPLES: '1' }, 'gungraun');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const benches = c.records().filter((record) => record.kind === 'bench');
+  assert.deepEqual(benches.map((record) => record.ref), [c.a, c.b, c.a, c.b, c.a, c.b]);
+  assert.ok(benches.every((record) => record.samples === '1'));
+});
+
+test('rejects invalid sample and iteration counts before running a benchmark', (t) => {
+  const c = comparison(t);
+  for (const value of ['0', '-1', 'invalid']) {
+    assert.notEqual(c.runBench('gungraun', { WASMCLOUD_BENCH_SAMPLES: value }).status, 0);
+    assert.notEqual(c.run({ WASMCLOUD_BENCH_COMPARE_ITERS: value }, 'gungraun').status, 0);
+  }
 });
 
 test('keeps per-ref compilers and guests when no controls are selected', (t) => {
