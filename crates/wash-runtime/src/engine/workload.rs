@@ -196,6 +196,9 @@ pub struct WorkloadMetadata {
     /// Keeps the engine reusing this compile for any workload that loads the
     /// same digest while this one runs (see [`super::LiveCompile`]).
     pub(crate) compiled: Option<Arc<super::LiveCompile>>,
+    scheduled: Option<Arc<super::scheduled::ScheduledExports>>,
+    schedule_source: Option<bytes::Bytes>,
+    linked_compile: Option<Arc<super::scheduled::LinkedCompile>>,
 }
 
 /// The component's linker, cached link, and write access in one state.
@@ -456,6 +459,106 @@ impl WorkloadMetadata {
         &self.component
     }
 
+    /// Resolve an exported function for calls through a concurrently driven store.
+    /// A host plugin can keep the returned index when binding a workload and use
+    /// it with `Instance::get_func` or `Instance::get_typed_func` in each call.
+    pub fn dispatch_export(
+        &self,
+        interface: Option<&str>,
+        name: &str,
+    ) -> Option<wasmtime::component::ComponentExportIndex> {
+        let interface = match interface {
+            Some(interface) => Some(self.component.get_export_index(None, interface)?),
+            None => None,
+        };
+        let (ComponentItem::ComponentFunc(_), index) =
+            self.component.get_export(interface.as_ref(), name)?
+        else {
+            return None;
+        };
+        Some(self.dispatch_index(index))
+    }
+
+    fn dispatch_index(
+        &self,
+        index: wasmtime::component::ComponentExportIndex,
+    ) -> wasmtime::component::ComponentExportIndex {
+        self.scheduled
+            .as_ref()
+            .map_or(index, |entries| entries.entry(index))
+    }
+
+    pub(super) fn attach_compile(
+        &mut self,
+        compiled: Arc<super::LiveCompile>,
+        source: bytes::Bytes,
+    ) {
+        self.scheduled = compiled.compiled.scheduled.clone();
+        if compiled.compiled.waiting_imports {
+            self.schedule_source = Some(source);
+        }
+        self.compiled = Some(compiled);
+    }
+
+    async fn schedule_links(
+        &mut self,
+        exports: &ExportMaps,
+        host_bindings: Option<&HashSet<WitInterface>>,
+    ) -> anyhow::Result<()> {
+        let Some(bytes) = self.schedule_source.take() else {
+            return Ok(());
+        };
+        let assigned = host_bindings
+            .into_iter()
+            .flatten()
+            .flat_map(plugin_bound_instance_names)
+            .collect::<HashSet<_>>();
+        let mut routes = super::scheduled_imports::Routes::new();
+        let engine = self.component.engine();
+        for (name, item) in self.component.component_type().imports(engine) {
+            let ComponentItem::ComponentInstance(instance) = item.ty else {
+                continue;
+            };
+            if assigned.contains(name) || self.plugin_bound_instances.contains(name) {
+                continue;
+            }
+            let (interface, label) = resolve_import(name, item.implements);
+            let target = match label {
+                Some(label) => {
+                    labelled_exporter(&exports.exporters, interface, label)?.map(|(id, _)| id)
+                }
+                None => exports.unambiguous.get(interface),
+            };
+            if !target.is_some_and(|target| target != &self.id) {
+                continue;
+            }
+            for (field, ty) in instance.exports(engine) {
+                if super::scheduled::may_wait(&ty.ty) {
+                    routes
+                        .entry(name.to_owned())
+                        .or_default()
+                        .insert(field.to_owned());
+                }
+            }
+        }
+        if !routes.is_empty() {
+            let compiled = self.compiled.as_ref().context("missing workload compile")?;
+            let linked = compiled
+                .linked_compiles
+                .get_or_init(Default::default)
+                .load(self.component.clone(), bytes, routes)
+                .await?;
+            let (component, scheduled) = linked.get().context("missing linked compile")?;
+            self.component = component.clone();
+            self.scheduled = scheduled.clone();
+            self.linked_compile = Some(linked);
+            if let LinkState::Open { pre, .. } = &mut self.link {
+                pre.take();
+            }
+        }
+        Ok(())
+    }
+
     /// Returns a reference to component local resources.
     pub fn local_resources(&self) -> &LocalResources {
         &self.local_resources
@@ -652,6 +755,9 @@ impl WorkloadService {
                 owner: None,
                 plugin_bound_instances: Default::default(),
                 compiled: None,
+                schedule_source: None,
+                linked_compile: None,
+                scheduled: None,
             },
             handle: None,
             max_restarts,
@@ -789,6 +895,9 @@ impl WorkloadComponent {
                 owner: None,
                 plugin_bound_instances: Default::default(),
                 compiled: None,
+                schedule_source: None,
+                linked_compile: None,
+                scheduled: None,
             },
             name: component_name.into(),
             instances: Arc::new(InstancePool::new(instances)),
@@ -2015,14 +2124,21 @@ impl ResolvedWorkload {
 
         for (id, wc) in components.iter() {
             scan(
-                &wc.metadata.component,
+                wc.metadata
+                    .compiled
+                    .as_ref()
+                    .map_or(&wc.metadata.component, |c| c.compiled.component()),
                 &wc.metadata.plugin_bound_instances,
                 Some(id.as_ref()),
             )?;
         }
         if let Some(service) = self.service.as_ref() {
             scan(
-                &service.metadata.component,
+                service
+                    .metadata
+                    .compiled
+                    .as_ref()
+                    .map_or(&service.metadata.component, |c| c.compiled.component()),
                 &service.metadata.plugin_bound_instances,
                 None,
             )?;
@@ -2206,6 +2322,7 @@ impl ResolvedWorkload {
                                     fn_name = export_name,
                                     "linking function import"
                                 );
+                                let func_idx = plugin_component.metadata.dispatch_index(func_idx);
                                 let export_is_async = func_ty.async_();
                                 // Without a companion, plain-value calls (sync and
                                 // async alike) run ephemerally, so stateless
@@ -2976,13 +3093,14 @@ impl ResolvedWorkload {
         interface: &str,
         funcs: &[ExternalCallFunc<'_>],
     ) -> anyhow::Result<BTreeMap<Arc<str>, LinkedExportInvocation>> {
-        let (component, engine, linked_component_ids) = {
+        let (component, scheduled, engine, linked_component_ids) = {
             let components = self.components.read().await;
             let component = components
                 .get(component_id)
                 .context("component ID not found in workload")?;
             (
                 component.metadata.component.clone(),
+                component.metadata.scheduled.clone(),
                 component.metadata.engine().clone(),
                 component
                     .metadata
@@ -3074,7 +3192,7 @@ impl ResolvedWorkload {
                     import_name: Arc::from(interface),
                     export_name: Arc::from(func.name),
                     plugin_component_id: Arc::clone(&component_id),
-                    func_idx,
+                    func_idx: scheduled.as_ref().map_or(func_idx, |s| s.entry(func_idx)),
                     param_tys: Arc::default(),
                     target,
                 },
@@ -3139,7 +3257,7 @@ impl ResolvedWorkload {
                     import_name: Arc::from(interface),
                     export_name: Arc::from(func.name),
                     plugin_component_id: Arc::clone(&service_id),
-                    func_idx,
+                    func_idx: service.metadata.dispatch_index(func_idx),
                     param_tys: Arc::default(),
                     target: LinkedTarget::Service(Arc::new(ServiceExportCall {
                         calls: Arc::clone(claim.calls()),
@@ -3636,6 +3754,53 @@ impl UnresolvedWorkload {
             .await
     }
 
+    async fn schedule_links(
+        &mut self,
+        host: &HashMap<IdFlavor, HashSet<WitInterface>>,
+    ) -> anyhow::Result<()> {
+        if self
+            .components
+            .values()
+            .all(|c| c.metadata.schedule_source.is_none())
+            && self
+                .service
+                .as_ref()
+                .is_none_or(|s| s.metadata.schedule_source.is_none())
+        {
+            return Ok(());
+        }
+        let mut exported = Vec::new();
+        for (id, component) in &self.components {
+            let names = component
+                .component_exports()?
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| {
+                    name != "wasmcloud:wash/plugin" && !name.starts_with("wasmcloud:wash/plugin@")
+                })
+                .collect();
+            exported.push((
+                ComponentExporter {
+                    id: id.clone(),
+                    name: component.name().into(),
+                },
+                names,
+            ));
+        }
+        let exports = build_export_map(&exported);
+        for (id, component) in &mut self.components {
+            component
+                .metadata
+                .schedule_links(&exports, host.get(&IdFlavor::Component(id.clone())))
+                .await?;
+        }
+        if let Some(service) = &mut self.service {
+            let assigned = host.get(&IdFlavor::Service(service.metadata.id.clone()));
+            service.metadata.schedule_links(&exports, assigned).await?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::type_complexity)]
     #[instrument(name = "bind_plugins", skip_all)]
     async fn bind_plugins_for_start(
@@ -3793,6 +3958,10 @@ impl UnresolvedWorkload {
                 }
             }
         }
+
+        // Every required host interface below must bind for the deployment to
+        // succeed. Finalize guest dispatch before plugins can cache export indexes.
+        self.schedule_links(&unmatched_interfaces).await?;
 
         // Entries the spec declares that no workload item uses. No item links
         // them, but declaring one still asks for the plugin serving it, so that
@@ -4360,6 +4529,7 @@ impl UnresolvedWorkload {
             self.bind_plugins_for_start(plugins, plugin_bindings, cleanup)
                 .await?
         } else {
+            self.schedule_links(&HashMap::new()).await?;
             Vec::new()
         };
 
@@ -10302,3 +10472,8 @@ pub(super) mod runtime_tests;
 #[cfg(test)]
 #[path = "workload_companion_startup_tests.rs"]
 mod companion_startup_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "workload_producer_tests.rs"]
+mod producer_tests;

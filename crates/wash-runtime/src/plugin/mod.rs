@@ -654,6 +654,10 @@ pub trait HostPlugin: std::any::Any + Send + Sync + 'static {
     /// plugin provides. The plugin should configure the component's linker
     /// with the necessary implementations.
     ///
+    /// To invoke a guest export that may wait for a stream or future, resolve
+    /// its [dispatch index](crate::engine::workload::WorkloadMetadata::dispatch_export)
+    /// here and use it with `Func::call_concurrent` in the store's event loop.
+    ///
     /// # Arguments
     /// * `component` - The workload component to bind to this plugin
     /// * `interfaces` - The specific WIT interfaces the component requires

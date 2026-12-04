@@ -148,6 +148,7 @@ wasmtime-wasi-http = { version = "51.0.0", default-features = false }
 wasmtime-wasi-tls = { version = "51.0.0", default-features = false }
 # The parser wasmtime-environ 51 depends on: GC admission reads components
 # with the operator set wasmtime compiles them with, so bump it with wasmtime.
+wasm-encoder = { version = "0.263.0", default-features = false }
 wasmparser = { version = "0.263.0", default-features = false }
 windows-sys = { version = "0.61", default-features = false }
 wit-component = { version = "0.263.0", default-features = false }

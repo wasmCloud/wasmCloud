@@ -8,8 +8,10 @@ Previously serialized Wasmtime artifacts must be regenerated with the new engine
 ## Linked components and services
 
 Wasmtime now rejects recursive entry into one store's concurrent event loop.
-A synchronous WIT import still uses an async host callback,
-but that callback cannot call a linked guest by recursively driving the same store.
+A host callback holding an exclusive store borrow cannot recursively drive that store.
+For a synchronous linked import that carries a stream or future,
+the loader can give the existing guest lowering a concurrent host callback.
+This lets a guest or Rust producer in the caller's store run while the callee waits.
 Wasmtime 50 permits nested event loops for different stores.
 
 Plain-value linked calls, whether synchronous or asynchronous,
@@ -51,7 +53,12 @@ so existing subscriptions in the caller stay attached.
 A synchronous import can forward a stream already carried by the wasmCloud channel,
 including unread items from a partially consumed chunk.
 The callee reads from that channel while the caller is suspended.
-An unresolved producer that still requires the caller's own store to run can stall.
+Rust plugins invoking a synchronous export that can wait for a producer must resolve it
+through `WorkloadMetadata::dispatch_export(interface, function)` during item binding.
+Keep that index, pass it to `Instance::get_func` and use `Func::call_concurrent`
+inside the running store's `run_concurrent` loop.
+The guest retains its WIT signature.
+Calling the public synchronous export by name can trap when the guest needs to wait.
 
 Owned guest resources in async payloads follow the same companion ownership rules as direct handles.
 When returning a resource to its owner the bridge restores the original handle.
