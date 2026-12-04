@@ -43,8 +43,7 @@ Wed–Thu as a buffer for any same-week follow-up patch.
    apply the original prepared changes, and push the release branch.
 3. A PR labeled `release-train` is opened; the job enables **rebase auto-merge** (not squash —
    see [Why rebase merge](#why-rebase-merge)) and watches the PR's required checks. If checks
-   fail, the job fails loudly with a stage-tagged Slack message to `#release-bot` so a human
-   can fix forward the same day.
+   fail, the job fails so a human can fix forward the same day.
 4. The job then waits for the PR to actually merge. Once merged, the merge commit's subject is
    exactly `release: vX.Y.Z` (rebase preserves the branch's commit subject; no `(#NNN)`
    PR ref is appended). That subject is what `wash.yml`'s `canary-binaries` job keys off to run
@@ -128,8 +127,8 @@ release-train PRs. The train will:
 Maintainers should treat release-train PRs as a normal review item: read the diff (only
 `Cargo.toml`, `Cargo.lock`, `Chart.yaml`, and `vex/wasmcloud.openvex.json` should change),
 confirm the version bump matches expectations, confirm each carried VEX statement still holds
-(see [Release SBOMs](#release-sboms)), approve. If the PR sits unapproved past the 2h timeout, the train fails with a
-Slack page; resolve and re-dispatch.
+(see [Release SBOMs](#release-sboms)), approve. If the PR sits unapproved past the 2h timeout, the train fails;
+resolve and re-dispatch.
 
 ### Bumping minor or major
 
@@ -378,7 +377,7 @@ it). That means a release commit can land on `main` and *then* fail the matrix b
 this happens:
 
 - `release-tag.yml` will fail at `Wait for canary builds on the merge commit` (stage
-  `wait-for-canary`) and Slack-page `#release-bot`.
+  `wait-for-canary`).
 - The release commit is already on `main`, so `Cargo.toml`/`Cargo.lock`/`Chart.yaml` already
   show the bumped version.
 - **Recovery: fix forward, do not revert.** Open a PR fixing the build issue with subject
@@ -475,7 +474,7 @@ gets its own canary cycle as part of the GA cut.
 ### What the cron does during an RC cycle
 
 If a release commit on main is currently an RC (e.g. `2.1.0-rc.1`) when the Tuesday cron
-fires, `bump=patch` will refuse with a Slack page: "current version is a release candidate;
+fires, `bump=patch` will refuse with the error "current version is a release candidate;
 finalize it by dispatching with version=X.Y.Z, or cut another RC with bump=rc." This is
 intentional — the train won't bury an in-flight RC under a quiet patch. Maintainers should
 respond by either:
