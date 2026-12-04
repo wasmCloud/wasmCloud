@@ -10,6 +10,7 @@
 
 pub(crate) mod dynamic_payload;
 pub(crate) mod error_context;
+mod nested_drains;
 pub(crate) mod payload_codegen;
 pub(crate) mod relocate;
 pub(crate) mod resource_bridge;

@@ -67,6 +67,7 @@ pub(crate) enum CompanionGroupHandle {
 
 /// Companion directory. Only active calls and exported handles own endpoints.
 pub(crate) struct CompanionGroup {
+    inherited_max_fibers: u32,
     companions: tokio::sync::Mutex<HashMap<Arc<str>, Weak<CompanionEndpoint>>>,
     starts: tokio::sync::Mutex<HashMap<Arc<str>, Weak<tokio::sync::Mutex<()>>>>,
 }
@@ -89,11 +90,22 @@ impl Drop for CompanionGroup {
 }
 
 impl CompanionGroup {
+    #[cfg(feature = "host-component-plugins")]
     pub(crate) fn new() -> Self {
+        Self::with_max_fibers(super::store_settings::DEFAULT_MAX_FIBERS)
+    }
+
+    pub(crate) fn with_max_fibers(inherited_max_fibers: u32) -> Self {
         Self {
+            inherited_max_fibers,
             companions: tokio::sync::Mutex::new(HashMap::new()),
             starts: tokio::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inherited_max_fibers(&self) -> u32 {
+        self.inherited_max_fibers
     }
 
     async fn get_or_start(
@@ -127,6 +139,7 @@ impl CompanionGroup {
         let mut store = new_ephemeral_store(call)
             .await
             .map_err(|error| wasmtime::format_err!("companion store creation failed: {error:#}"))?;
+        super::store_settings::apply_fiber_budget(&mut store, self.inherited_max_fibers);
         store.data_mut().companion_group = Some(CompanionGroupHandle::Weak(Arc::downgrade(self)));
         let _initializing = store.data().abandoned.watch(flag);
         rearm_for_call(&mut store);
@@ -550,7 +563,7 @@ pub(crate) async fn invoke_companion_async_export(
     results: &mut [Val],
     inv: &LinkedExportInvocation,
     target: &CompanionTarget,
-    mut captured: CapturedResources,
+    captured: &mut CapturedResources,
 ) -> wasmtime::Result<()> {
     let group = if let Some(group) = &target.callback_group {
         group.upgrade().context("callback workload has stopped")?
@@ -574,6 +587,7 @@ pub(crate) async fn invoke_companion_async_export(
                     results,
                     inv,
                     &target.call,
+                    &mut captured.extracted_handles,
                 )
                 .await;
             }

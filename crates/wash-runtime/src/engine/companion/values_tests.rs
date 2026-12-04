@@ -655,9 +655,7 @@ async fn failed_nested_argument_drops_foreign_proxy_before_the_callee_retires() 
 }
 
 #[cfg(feature = "host-component-plugins")]
-#[tokio::test]
-async fn callback_without_a_route_releases_the_lifted_borrow() -> anyhow::Result<()> {
-    use wasmtime::component::Linker;
+fn borrow_callback_component() -> anyhow::Result<(wasmtime::Engine, Component)> {
     #[cfg(feature = "wasi-tls")]
     crate::init_crypto();
     let mut config = wasmtime::Config::new();
@@ -687,6 +685,14 @@ async fn callback_without_a_route_releases_the_lifted_borrow() -> anyhow::Result
             (canon lift (core func $m "invoke") async)))"#,
         )?,
     )?;
+    Ok((engine, component))
+}
+
+#[cfg(feature = "host-component-plugins")]
+#[tokio::test]
+async fn callback_without_a_route_releases_the_lifted_borrow() -> anyhow::Result<()> {
+    use wasmtime::component::Linker;
+    let (engine, component) = borrow_callback_component()?;
     let mut linker = Linker::<SharedCtx>::new(&engine);
     link_resource(&mut linker.root(), "token")?;
     linker
@@ -732,6 +738,57 @@ async fn callback_without_a_route_releases_the_lifted_borrow() -> anyhow::Result
         }
     ));
     assert!(owner.upgrade().is_none());
+    Ok(())
+}
+
+#[cfg(feature = "host-component-plugins")]
+#[tokio::test]
+async fn rejected_plugin_borrow_returns_to_the_guest_with_the_owner_intact() -> anyhow::Result<()> {
+    let (engine, component) = borrow_callback_component()?;
+    let mut linker = wasmtime::component::Linker::<SharedCtx>::new(&engine);
+    linker
+        .root()
+        .resource("token", ResourceType::host::<u32>(), |_, _| Ok(()))?;
+    linker
+        .root()
+        .func_new_concurrent("route", |accessor, signature, args, _| {
+            Box::pin(async move {
+                let mut captured = accessor.with(|mut access| {
+                    let mut store = access.as_context_mut();
+                    let mut captured = CapturedResources::capture(&mut store, args)?;
+                    let (_, ty) = signature.params().next().unwrap();
+                    assert!(captured.extract_val(&mut store, &args[0], &ty).is_err());
+                    Ok::<_, wasmtime::Error>(captured)
+                })?;
+                captured.release_remaining(accessor, args).await
+            })
+        })?;
+    let mut store = wasmtime::Store::new(
+        &engine,
+        SharedCtx::new(Ctx::builder("test", "plugin").build()).with_resource_registry(),
+    );
+    let instance = linker.instantiate_async(&mut store, &component).await?;
+    let invoke = instance.get_func(&mut store, "invoke").unwrap();
+    let token = Resource::<u32>::new_own(7).try_into_resource_any(&mut store)?;
+    for _ in 0..2 {
+        store
+            .run_concurrent(async |accessor| {
+                invoke
+                    .call_concurrent(accessor, &[Val::Resource(token)], &mut [])
+                    .await
+            })
+            .await??;
+    }
+    token.resource_drop_async(&mut store).await?;
+    assert!(
+        store
+            .data_mut()
+            .resource_registry
+            .as_mut()
+            .unwrap()
+            .drain_all()
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -1093,5 +1150,71 @@ async fn nested_error_context_is_rebuilt_without_reusing_a_destination_index() -
         dst_read.call_async(&mut dest, sentinel).await?.0,
         "other error"
     );
+    Ok(())
+}
+
+#[cfg(feature = "host-component-plugins")]
+#[tokio::test]
+async fn failed_callback_releases_only_untransferred_handles() -> anyhow::Result<()> {
+    use wasmtime::component::StreamReader;
+    let (mut store, make, mut drops) = plugin_with_resource_destructor().await?;
+    let token_ty = make.ty(&store).results().next().unwrap();
+    for partial in [false, true] {
+        let mut token = [Val::Bool(false)];
+        let rep = u32::from(partial);
+        make.call_async(&mut store, &[Val::U32(rep)], &mut token)
+            .await?;
+        let borrow = Resource::<u32>::new_borrow(7).try_into_resource_any(&mut store)?;
+        let mut stream =
+            StreamReader::new(&mut store, vec![1u32])?.try_into_stream_any(&mut store)?;
+        let mut future =
+            FutureReader::new(&mut store, std::future::pending::<wasmtime::Result<u32>>())?
+                .try_into_future_any(&mut store)?;
+        let args = [
+            token[0].clone(),
+            Val::Resource(borrow),
+            Val::Tuple(vec![
+                Val::Stream(stream.clone()),
+                Val::Future(future.clone()),
+            ]),
+        ];
+        let mut captured = CapturedResources::capture(&mut store.as_context_mut(), &args)?;
+        if partial {
+            let err = captured
+                .extract_params(
+                    &mut store.as_context_mut(),
+                    &args[..2],
+                    &[token_ty.clone(), Type::Borrow(borrow.ty())],
+                )
+                .err()
+                .unwrap();
+            assert!(
+                err.to_string()
+                    .contains("cannot cross into a workload as a borrow")
+            );
+            assert_eq!(captured.extracted_handles, 1);
+        }
+        store
+            .run_concurrent(async |accessor| captured.release_remaining(accessor, &args).await)
+            .await??;
+        let dropped = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.run_concurrent(async |_| drops.recv().await),
+        )
+        .await??;
+        assert_eq!(dropped, Some(rep));
+        assert!(drops.try_recv().is_err());
+        assert!(
+            store
+                .data_mut()
+                .resource_registry
+                .as_mut()
+                .unwrap()
+                .drain_all()
+                .is_empty()
+        );
+        assert!(stream.close(&mut store).is_err());
+        assert!(future.close(&mut store).is_err());
+    }
     Ok(())
 }

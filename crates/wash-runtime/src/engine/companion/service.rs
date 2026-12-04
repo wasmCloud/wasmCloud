@@ -110,7 +110,7 @@ pub(crate) async fn invoke(
     results: &mut [Val],
     invocation: &LinkedExportInvocation,
     service: &Arc<ServiceExportCall>,
-    mut captured: CapturedResources,
+    captured: &mut CapturedResources,
 ) -> wasmtime::Result<()> {
     let (ready, accepted) = oneshot::channel();
     let (args_tx, args) = oneshot::channel();

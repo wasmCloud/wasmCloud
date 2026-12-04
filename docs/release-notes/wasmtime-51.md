@@ -70,6 +70,8 @@ The payload type is taken from the receiving instance so Wasmtime can check nomi
 A host plugin calling into a workload can borrow, return, and drop guest resources.
 The plugin holds a proxy to the component or service that created the handle.
 The deployment and store identity are checked before the bridge restores that handle.
+For resources defined by the plugin itself, pass an owned handle to the workload.
+Passing a borrowed handle in that direction returns a callback error because a cancelled workload call can outlive the plugin import.
 
 ## HTTP, sockets, and async execution
 

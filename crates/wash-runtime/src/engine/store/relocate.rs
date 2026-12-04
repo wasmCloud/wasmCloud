@@ -186,12 +186,13 @@ fn extract_resource(
             ProxyResource::borrowed(proxy.proxy_id)
         };
         Ok(Relocated::Resource { proxy, owned })
-    } else if let Some(registry) = store.data_mut().resource_registry.as_mut() {
-        let proxy = if owned {
-            resource_bridge::ResourceRegistry::owned_proxy(store, any)?
-        } else {
-            ProxyResource::borrowed(registry.register(any))
-        };
+    } else if store.data().resource_registry.is_some() {
+        // A plugin borrow is valid only until this import returns. A cancelled
+        // workload call may still be using its arguments after that point.
+        if !owned {
+            wasmtime::bail!("a plugin-defined resource cannot cross into a workload as a borrow");
+        }
+        let proxy = resource_bridge::ResourceRegistry::owned_proxy(store, any)?;
         Ok(Relocated::Resource { proxy, owned })
     } else {
         wasmtime::bail!(
@@ -229,6 +230,9 @@ fn inject_resource(
         proxy.disarm();
         Ok(Val::Resource(real))
     } else {
+        if !owned {
+            wasmtime::bail!("cannot create a workload proxy from a borrowed plugin resource");
+        }
         let res = store.data_mut().table.push(proxy)?;
         let rep = res.rep();
         match res.try_into_resource_any(store.as_context_mut()) {
@@ -248,15 +252,25 @@ fn inject_resource(
 /// each `stream<T>` (`reader.pipe` → no buffering) and pushing the pump's drain
 /// signal into `dones`. Handle-free values/subtrees are copied wholesale.
 pub(crate) fn extract(
-    mut store: StoreContextMut<SharedCtx>,
+    store: StoreContextMut<SharedCtx>,
     val: &Val,
     ty: &Type,
     dones: &mut Vec<Done>,
 ) -> wasmtime::Result<Relocated> {
+    extract_counted(store, val, ty, dones, &mut 0)
+}
+
+pub(crate) fn extract_counted(
+    mut store: StoreContextMut<SharedCtx>,
+    val: &Val,
+    ty: &Type,
+    dones: &mut Vec<Done>,
+    extracted: &mut usize,
+) -> wasmtime::Result<Relocated> {
     if !contains_handle(val) {
         return Ok(Relocated::Val(val.clone()));
     }
-    match (val, ty) {
+    let result = match (val, ty) {
         (Val::ErrorContext(_), Type::ErrorContext) => {
             let error = wasmtime::component::ErrorContext::from_val(store.as_context_mut(), val)?;
             let (message, done) = super::error_context::capture(store, error)?;
@@ -308,7 +322,13 @@ pub(crate) fn extract(
             let et = lt.ty();
             let mut out = Vec::with_capacity(vs.len());
             for v in vs {
-                out.push(extract(store.as_context_mut(), v, &et, dones)?);
+                out.push(extract_counted(
+                    store.as_context_mut(),
+                    v,
+                    &et,
+                    dones,
+                    extracted,
+                )?);
             }
             Ok(Relocated::List(out))
         }
@@ -316,7 +336,13 @@ pub(crate) fn extract(
             let et = lt.ty();
             let mut out = Vec::with_capacity(vs.len());
             for v in vs {
-                out.push(extract(store.as_context_mut(), v, &et, dones)?);
+                out.push(extract_counted(
+                    store.as_context_mut(),
+                    v,
+                    &et,
+                    dones,
+                    extracted,
+                )?);
             }
             Ok(Relocated::FixedLengthList(out))
         }
@@ -324,7 +350,13 @@ pub(crate) fn extract(
             let tys: Vec<Type> = tt.types().collect();
             let mut out = Vec::with_capacity(vs.len());
             for (v, t) in vs.iter().zip(tys.iter()) {
-                out.push(extract(store.as_context_mut(), v, t, dones)?);
+                out.push(extract_counted(
+                    store.as_context_mut(),
+                    v,
+                    t,
+                    dones,
+                    extracted,
+                )?);
             }
             Ok(Relocated::Tuple(out))
         }
@@ -332,36 +364,38 @@ pub(crate) fn extract(
             let ftys: Vec<Type> = rt.fields().map(|f| f.ty).collect();
             let mut out = Vec::with_capacity(vs.len());
             for ((n, v), t) in vs.iter().zip(ftys.iter()) {
-                out.push((n.clone(), extract(store.as_context_mut(), v, t, dones)?));
+                out.push((
+                    n.clone(),
+                    extract_counted(store.as_context_mut(), v, t, dones, extracted)?,
+                ));
             }
             Ok(Relocated::Record(out))
         }
-        (Val::Option(Some(v)), Type::Option(ot)) => Ok(Relocated::Option(Box::new(extract(
-            store.as_context_mut(),
-            v,
-            &ot.ty(),
-            dones,
-        )?))),
+        (Val::Option(Some(v)), Type::Option(ot)) => Ok(Relocated::Option(Box::new(
+            extract_counted(store.as_context_mut(), v, &ot.ty(), dones, extracted)?,
+        ))),
         (Val::Result(Ok(Some(v))), Type::Result(rt)) => {
             let it = rt
                 .ok()
                 .ok_or_else(|| wasmtime::format_err!("result `ok` is missing its type"))?;
-            Ok(Relocated::Result(Ok(Box::new(extract(
+            Ok(Relocated::Result(Ok(Box::new(extract_counted(
                 store.as_context_mut(),
                 v,
                 &it,
                 dones,
+                extracted,
             )?))))
         }
         (Val::Result(Err(Some(v))), Type::Result(rt)) => {
             let it = rt
                 .err()
                 .ok_or_else(|| wasmtime::format_err!("result `err` is missing its type"))?;
-            Ok(Relocated::Result(Err(Box::new(extract(
+            Ok(Relocated::Result(Err(Box::new(extract_counted(
                 store.as_context_mut(),
                 v,
                 &it,
                 dones,
+                extracted,
             )?))))
         }
         (Val::Variant(case, Some(v)), Type::Variant(vt)) => {
@@ -374,7 +408,13 @@ pub(crate) fn extract(
                 })?;
             Ok(Relocated::Variant(
                 case.clone(),
-                Box::new(extract(store.as_context_mut(), v, &case_ty, dones)?),
+                Box::new(extract_counted(
+                    store.as_context_mut(),
+                    v,
+                    &case_ty,
+                    dones,
+                    extracted,
+                )?),
             ))
         }
         (Val::Map(es), Type::Map(mt)) => {
@@ -382,15 +422,19 @@ pub(crate) fn extract(
             let vt = mt.value();
             let mut out = Vec::with_capacity(es.len());
             for (k, v) in es {
-                let k = extract(store.as_context_mut(), k, &kt, dones)?;
-                let v = extract(store.as_context_mut(), v, &vt, dones)?;
+                let k = extract_counted(store.as_context_mut(), k, &kt, dones, extracted)?;
+                let v = extract_counted(store.as_context_mut(), v, &vt, dones, extracted)?;
                 out.push((k, v));
             }
             Ok(Relocated::Map(out))
         }
         // A handle in a value/type mismatch (shouldn't happen for valid calls).
         _ => wasmtime::bail!("cross-store bridge: handle in an unexpected value/type position"),
+    };
+    if result.is_ok() && matches!(val, Val::Resource(_) | Val::Stream(_) | Val::Future(_)) {
+        *extracted += 1;
     }
+    result
 }
 
 /// Materialize store-local handles that require a canonical guest call before

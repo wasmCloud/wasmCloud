@@ -972,7 +972,7 @@ async fn route_workload_call(
         .await;
     };
 
-    let captured = accessor.with(|mut access| {
+    let mut captured = accessor.with(|mut access| {
         crate::engine::companion::CapturedResources::capture(&mut access.as_context_mut(), params)
     })?;
     if let Err(e) = invoke_captured_export(
@@ -980,10 +980,11 @@ async fn route_workload_call(
         params,
         results,
         &invocation.for_caller(signature),
-        captured,
+        &mut captured,
     )
     .await
     {
+        captured.release_remaining(accessor, params).await?;
         // The callee's own failure — a guest trap, a store that could not be
         // built, a call past the host's ceiling. Reported rather than
         // propagated: this is the case the whole no-trap contract exists for.
