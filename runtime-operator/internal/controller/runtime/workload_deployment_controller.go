@@ -112,6 +112,14 @@ func (r *WorkloadDeploymentReconciler) reconcileSync(ctx context.Context, deploy
 
 	digest := currentReplica.Spec.Template.Digest()
 	if want := templateCopy.Digest(); want != digest {
+		deployment.Status.SetConditions(condition.Condition{
+			Type:               condition.TypeReady,
+			Status:             condition.ConditionUnknown,
+			LastTransitionTime: metav1.Now(),
+			Reason:             condition.ConditionReason("RollingOut"),
+			Message:            fmt.Sprintf("template hash mismatch: want %s, got %s", want, digest),
+		})
+		condition.ForceStatusUpdate(ctx)
 		return fmt.Errorf("template hash mismatch: want %s, got %s", want, digest)
 	}
 
@@ -214,6 +222,15 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 	if previous := deployment.Status.PreviousReplicaSet; previous != nil && previous.Name == replicaSetName {
 		deployment.Status.PreviousReplicaSet = nil
 	}
+
+	// Clear Ready while rolling out the new ReplicaSet so waiters do not observe stale Ready=True.
+	deployment.Status.SetConditions(condition.Condition{
+		Type:               condition.TypeReady,
+		Status:             condition.ConditionUnknown,
+		LastTransitionTime: metav1.Now(),
+		Reason:             condition.ConditionReason("RollingOut"),
+		Message:            fmt.Sprintf("rolling out WorkloadReplicaSet %s", created.Name),
+	})
 
 	// Skip remaining reconciliation steps & update API Server because we touched a '.Status' field
 	condition.ForceStatusUpdate(ctx)
@@ -491,7 +508,7 @@ func (r *WorkloadDeploymentReconciler) reconcileScale(ctx context.Context, deplo
 	// reconcile, Scale keeps saying what it said, so a replica change does not
 	// flicker it. A ReplicaSet with no conditions yet has never been
 	// reconciled, and falls through to the gate below.
-	if len(currentReplica.Status.Conditions) > 0 {
+	if len(currentReplica.Status.Conditions) > 0 && currentReplica.Status.GetCondition(condition.TypeReady).Status == condition.ConditionTrue {
 		for _, ct := range []condition.ConditionType{
 			runtimev1alpha1.WorkloadReplicaSetConditionScaleUp,
 			runtimev1alpha1.WorkloadReplicaSetConditionScaleDown,
