@@ -419,10 +419,8 @@ func (r *ConditionedReconciler[T]) reconcileConditions(ctx context.Context, obj 
 				c.ObservedGeneration = reconcilerCtx.generation
 			case r.trackGeneration:
 				c.ObservedGeneration = obj.GetGeneration()
-			default:
-				return c
 			}
-			// A restamp is not a transition.
+			// A restamp, or a dropped stamp, is not a transition.
 			if restampOnly(currentCondition, c) {
 				c.LastTransitionTime = currentCondition.LastTransitionTime
 			}
