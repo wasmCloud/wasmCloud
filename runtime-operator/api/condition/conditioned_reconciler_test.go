@@ -847,6 +847,15 @@ func TestConditionedReconcilerStampGeneration(t *testing.T) {
 	if first, _ = pass(); first.ObservedGeneration != 3 {
 		t.Fatalf("generation = %d after ErrNoop; want 3", first.ObservedGeneration)
 	}
+
+	// Dropping the stamp is not a transition either.
+	keep, stampAt = false, 0
+	if first, _ = pass(); first.ObservedGeneration != 0 {
+		t.Fatalf("generation = %d after the stamp was dropped; want 0", first.ObservedGeneration)
+	}
+	if !first.LastTransitionTime.Equal(&transitioned) {
+		t.Errorf("dropping the stamp moved LastTransitionTime from %v to %v", transitioned, first.LastTransitionTime)
+	}
 }
 
 func TestForcedStatusUpdateSkipsEmptyPatch(t *testing.T) {
