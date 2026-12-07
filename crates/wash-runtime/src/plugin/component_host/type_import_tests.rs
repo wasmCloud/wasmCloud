@@ -291,3 +291,67 @@ async fn plain_shared_types_link_with_only_named_bindings() -> anyhow::Result<()
     component.pre_instantiate()?;
     Ok(())
 }
+
+fn streaming_fixture(payload: &str) -> anyhow::Result<Vec<u8>> {
+    Ok(wat::parse_str(format!(
+        r#"(component
+            (core module $m (func (export "f") (result i32) unreachable))
+            (core instance $i (instantiate $m))
+            (type $f (func (result (stream {payload}))))
+            (func $f (type $f) (canon lift (core func $i "f")))
+            (instance $api (export "f" (func $f)))
+            (export "example:plugin/service@1.0.0" (instance $api))
+        )"#
+    ))?)
+}
+
+async fn load_streaming(engine: Engine, payload: &str) -> anyhow::Result<ComponentHostPlugin> {
+    ComponentHostPlugin::builder()
+        .id("streaming")
+        .wasm(&streaming_fixture(payload)?)
+        .engine(engine)
+        .build()
+        .await
+}
+
+#[tokio::test]
+async fn an_unregistered_export_stream_payload_fails_the_load() -> anyhow::Result<()> {
+    let engine = Engine::builder().with_pooling_allocator(false).build()?;
+    let Err(error) = load_streaming(engine, "(list u8)").await else {
+        panic!("a stream<list<u8>> export loaded without a registered payload");
+    };
+    assert!(
+        format!("{error:#}").contains("Engine::stream_payloads().register"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn built_in_and_registered_export_stream_payloads_load() -> anyhow::Result<()> {
+    let engine = Engine::builder().with_pooling_allocator(false).build()?;
+    load_streaming(engine.clone(), "u32").await?;
+
+    let component = Component::new(engine.inner(), streaming_fixture("(list u8)")?)?;
+    let payload =
+        component
+            .component_type()
+            .exports(engine.inner())
+            .find_map(|(_, item)| match item.ty {
+                ComponentItem::ComponentInstance(instance) => instance
+                    .exports(engine.inner())
+                    .find_map(|(_, item)| match item.ty {
+                        ComponentItem::ComponentFunc(func) => func.results().next(),
+                        _ => None,
+                    }),
+                _ => None,
+            });
+    let Some(Type::Stream(stream)) = payload else {
+        panic!("the fixture exports no stream");
+    };
+    engine
+        .stream_payloads()
+        .register::<Vec<u8>>(stream.ty().expect("stream payload"))?;
+    load_streaming(engine, "(list u8)").await?;
+    Ok(())
+}

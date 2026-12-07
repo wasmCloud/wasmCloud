@@ -494,6 +494,7 @@ impl ComponentHostPlugin {
         }
         let (exports, (lifecycle, secret_source), exports_cli_run) =
             introspect_capability_exports(id, &component)?;
+        check_export_payloads(id, &exports, engine.stream_payloads())?;
         let workload_imports = classify_workload_imports(
             id,
             &component,
@@ -1559,6 +1560,72 @@ fn introspect_capability_exports(
         }
     }
     Ok((exports, (lifecycle, secret_source), exports_cli_run))
+}
+
+/// Refuses a capability export whose `stream<T>`/`future<T>` payload the host
+/// cannot copy between the plugin's store and a caller's, so the plugin fails
+/// to load instead of every call that carries one faulting the instance.
+/// Resource handles are left to the resource bridge.
+fn check_export_payloads(
+    id: &str,
+    exports: &[ExportedInterface],
+    payloads: &crate::engine::stream_payload::StreamPayloads,
+) -> anyhow::Result<()> {
+    for export in exports {
+        for func in &export.funcs {
+            let unbridgeable = func
+                .param_tys
+                .iter()
+                .chain(func.result_tys.iter())
+                .find_map(|ty| unbridgeable_payload(ty, payloads));
+            if let Some(payload) = unbridgeable {
+                anyhow::bail!(
+                    "host component plugin '{id}' exports {}#{}, whose signature carries a \
+                     `stream<T>`/`future<T>` of {payload:?}, which cannot cross the boundary \
+                     between a plugin's store and a caller's; an application-defined payload \
+                     needs `Engine::stream_payloads().register`",
+                    export.name,
+                    func.name
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The first `stream<T>`/`future<T>` payload in `ty` that `payloads` cannot
+/// relocate.
+fn unbridgeable_payload(
+    ty: &Type,
+    payloads: &crate::engine::stream_payload::StreamPayloads,
+) -> Option<Type> {
+    match ty {
+        Type::Stream(stream) => stream.ty().filter(|t| !payloads.supports(t)),
+        Type::Future(future) => future.ty().filter(|t| !payloads.supports(t)),
+        Type::List(list) => unbridgeable_payload(&list.ty(), payloads),
+        Type::FixedLengthList(list) => unbridgeable_payload(&list.ty(), payloads),
+        Type::Option(option) => unbridgeable_payload(&option.ty(), payloads),
+        Type::Tuple(tuple) => tuple
+            .types()
+            .find_map(|t| unbridgeable_payload(&t, payloads)),
+        Type::Record(record) => record
+            .fields()
+            .find_map(|f| unbridgeable_payload(&f.ty, payloads)),
+        Type::Variant(variant) => variant
+            .cases()
+            .find_map(|c| c.ty.and_then(|t| unbridgeable_payload(&t, payloads))),
+        Type::Result(result) => result
+            .ok()
+            .and_then(|t| unbridgeable_payload(&t, payloads))
+            .or_else(|| {
+                result
+                    .err()
+                    .and_then(|t| unbridgeable_payload(&t, payloads))
+            }),
+        Type::Map(map) => unbridgeable_payload(&map.key(), payloads)
+            .or_else(|| unbridgeable_payload(&map.value(), payloads)),
+        _ => None,
+    }
 }
 
 /// Whether an import is already accounted for by something other than a
