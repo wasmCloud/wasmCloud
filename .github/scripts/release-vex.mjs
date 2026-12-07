@@ -10,6 +10,7 @@
 // which also names each released image by its digests.
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -124,14 +125,23 @@ export function carriedSummary(carried, from, to) {
 // product for an image tag matches no scan. Each one is followed by a product
 // per digest of that image, with the same subcomponents. `images` lists
 // `{ image, tag, digests }` for every image the release promotes.
-export function publishedVex(doc, version, artifacts, images) {
+export function publishedVex(doc, version, artifacts, images, { repo, created }) {
   const aliases = new Map(images.map(({ image, tag, digests }) =>
     [ociPurl(image, tag), digests.map((digest) => ociPurl(image, digest))]));
   for (const id of releaseProducts(version, artifacts)) {
     assert.ok(!id.startsWith('pkg:oci/') || aliases.has(id), `release product ${id} is not an image this release promotes`);
   }
+
+  // The release asset is a separate document, with reproducible issuance metadata.
   const next = structuredClone(doc);
+  next['@id'] = `https://github.com/${repo}/releases/download/v${version}/wasmcloud.openvex.json`;
+  next.version = 1;
+  next.timestamp = created;
+  next.last_updated = created;
+
   for (const statement of next.statements) {
+    // Keep the assessment time when replacing its inherited document timestamp.
+    statement.timestamp ??= doc.timestamp;
     const ids = new Set(statement.products.map((product) => product['@id']));
     statement.products = statement.products.flatMap((product) => {
       const added = (aliases.get(product['@id']) ?? []).filter((id) => !ids.has(id));
@@ -145,8 +155,12 @@ export function publishedVex(doc, version, artifacts, images) {
 // Writes the published copy to `out`. PLAN is the release-tag `images` step
 // output, with each image's index digest; PLATFORMS is the `sboms` step
 // output, with the platform manifest digests release-sboms.mjs scanned.
+// GITHUB_REPOSITORY and MERGE_SHA identify the release asset and commit time.
 function publish(out) {
   assert.ok(process.env.PLAN && process.env.PLATFORMS, 'PLAN and PLATFORMS are required to publish');
+  const repo = process.env.GITHUB_REPOSITORY;
+  const mergeSha = process.env.MERGE_SHA;
+  assert.ok(repo && mergeSha, 'GITHUB_REPOSITORY and MERGE_SHA are required to publish');
   const platforms = JSON.parse(process.env.PLATFORMS);
   const images = JSON.parse(process.env.PLAN).map(({ image, tag, digest, name }) => {
     const scanned = platforms[name];
@@ -155,7 +169,9 @@ function publish(out) {
     return { image, tag, digests: [digest, ...byArch] };
   });
   const { version } = readCargo('.');
-  const doc = publishedVex(readVex('.'), version, readArtifacts('.'), images);
+  const epoch = execFileSync('git', ['show', '-s', '--format=%ct', mergeSha], { encoding: 'utf8' }).trim();
+  const created = new Date(Number(epoch) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const doc = publishedVex(readVex('.'), version, readArtifacts('.'), images, { repo, created });
   writeFileSync(out, `${JSON.stringify(doc, null, 2)}\n`);
   console.log(`published the ${version} VEX, naming each release image by its digests`);
 }
