@@ -583,8 +583,8 @@ func replicaSetCaughtUp(rs *runtimev1alpha1.WorkloadReplicaSet) bool {
 	return true
 }
 
-// stampVerifiedScale stamps Scale with the deployment's generation. A cached set
-// can show a spec since changed, so a new stamp reads the set past the cache first.
+// stampVerifiedScale stamps Scale with the deployment's generation. A new stamp
+// first reads the set past the cache, where it may be newer, gone or replaced.
 func (r *WorkloadDeploymentReconciler) stampVerifiedScale(
 	ctx context.Context, deployment *runtimev1alpha1.WorkloadDeployment, cached *runtimev1alpha1.WorkloadReplicaSet,
 ) error {
@@ -592,10 +592,16 @@ func (r *WorkloadDeploymentReconciler) stampVerifiedScale(
 	if scale.ObservedGeneration != deployment.Generation && r.APIReader != nil {
 		current := &runtimev1alpha1.WorkloadReplicaSet{}
 		err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(cached), current)
-		if client.IgnoreNotFound(err) != nil {
+		if apierrors.IsNotFound(err) {
+			return condition.ErrStatusUnknown(fmt.Errorf("current ReplicaSet not found"))
+		}
+		if err != nil {
 			return err
 		}
-		if err != nil || current.Generation != cached.Generation {
+		if current.UID != cached.UID {
+			return condition.ErrStatusUnknown(fmt.Errorf("current ReplicaSet %s differs from the set this deployment recorded", current.Name))
+		}
+		if current.Generation != cached.Generation {
 			condition.ForceRequeue(ctx)
 			return condition.ErrNoop()
 		}

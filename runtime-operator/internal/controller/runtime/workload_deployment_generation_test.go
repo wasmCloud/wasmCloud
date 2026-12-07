@@ -316,29 +316,37 @@ func TestDeploymentReadyGenerationIgnoresAStaleCachedReplicaSet(t *testing.T) {
 	}
 }
 
-// A set the API server no longer has keeps the old stamp until the next pass;
-// any other read error is the pass's error.
+// A set the API server no longer has, or has as another object under the same
+// name, is Unknown; any other read error is the pass's error.
 func TestStampVerifiedScaleReadErrors(t *testing.T) {
 	_, _, got := rolledOut(t)
 	got.Generation++
-	cached := &runtimev1alpha1.WorkloadReplicaSet{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testReplicaSetName}}
+	cached := &runtimev1alpha1.WorkloadReplicaSet{ObjectMeta: metav1.ObjectMeta{
+		Namespace: testNamespace, Name: testReplicaSetName, UID: "recorded", Generation: 1,
+	}}
+	notFound := apierrors.NewNotFound(runtimev1alpha1.GroupVersion.WithResource("workloadreplicasets").GroupResource(), cached.Name)
 	boom := errors.New("boom")
 	for _, tc := range []struct {
 		name string
-		read error
-		want error
+		read func(client.Object) error
+		want func(error) bool
 	}{
-		{"set deleted", apierrors.NewNotFound(runtimev1alpha1.GroupVersion.WithResource("workloadreplicasets").GroupResource(), cached.Name), condition.ErrNoop()},
-		{"other read error", boom, boom},
+		{"set deleted", func(client.Object) error { return notFound }, condition.IsStatusUnknown},
+		{"set replaced under its name", func(obj client.Object) error {
+			obj.SetUID("replacement")
+			obj.SetGeneration(cached.Generation)
+			return nil
+		}, condition.IsStatusUnknown},
+		{"other read error", func(client.Object) error { return boom }, func(err error) bool { return errors.Is(err, boom) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &WorkloadDeploymentReconciler{APIReader: interceptor.NewClient(fake.NewClientBuilder().Build(), interceptor.Funcs{
-				Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
-					return tc.read
+				Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+					return tc.read(obj)
 				},
 			})}
-			if err := r.stampVerifiedScale(t.Context(), got, cached); !errors.Is(err, tc.want) {
-				t.Fatalf("err = %v, want %v", err, tc.want)
+			if err := r.stampVerifiedScale(t.Context(), got, cached); !tc.want(err) {
+				t.Fatalf("err = %v", err)
 			}
 		})
 	}
