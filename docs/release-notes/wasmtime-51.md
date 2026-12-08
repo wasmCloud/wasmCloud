@@ -1,6 +1,6 @@
 # Wasmtime 51 migration
 
-The runtime moves from Wasmtime 48.0.10 to 51.0.0.
+The runtime moves from Wasmtime 48.0.11 to 51.0.1.
 Rebuild components that use the experimental WASI P3 async ABI with compatible tooling;
 Wasmtime 49–51 changed cancellation intrinsics and stream/future lifetime validation.
 Previously serialized Wasmtime artifacts must be regenerated with the new engine.
@@ -41,7 +41,7 @@ Library start functions therefore run when the callee first instantiates,
 rather than merely because a caller imports its interface.
 Applications that need startup side effects should call an explicit initialization export.
 
-The workspace resolves Wasmtime 51.0.0 from crates.io.
+The workspace resolves Wasmtime 51.0.1 from crates.io.
 For unregistered WIT payloads, wasmCloud generates guest helpers that use canonical stream and future operations.
 Each helper uses the resource types of the component that owns the handles.
 A bounded channel limits how far the producer can advance while the receiver is busy.
