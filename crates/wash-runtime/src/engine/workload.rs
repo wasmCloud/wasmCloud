@@ -1651,43 +1651,27 @@ impl ResolvedWorkload {
     }
 
     /// Unbind plugins and HTTP, then remove the scratch if HTTP unbound cleanly.
-    /// Retry failed HTTP hooks while keeping their individual completion state,
-    /// so requests still routed to this workload do not see a missing directory.
+    /// A failed HTTP hook leaves the scratch for the last handle's drop, so
+    /// requests still routed to this workload do not see a missing directory.
     /// Keep the workload id reserved over the call; see [`crate::host::HostApi::workload_stop`].
-    pub(crate) async fn release_unjournaled(&self) {
+    pub(crate) async fn release_unjournaled(&self) -> anyhow::Result<()> {
         self.begin_teardown();
+        // A failed hook is returned immediately. In particular, do not retry
+        // here: rollback runs before the caller has returned its error and a
+        // persistent handler failure must not hold that future forever. The
+        // handler's retained workload clone keeps scratch alive until its last
+        // handle drops.
+        self.unbind_all_plugins().await?;
+        self.remove_scratch().await;
+        Ok(())
+    }
+
+    async fn close_instances(&self) {
         for component in self.components.read().await.values() {
+            // Warm instances hold guest resources while parked. Close the pool
+            // against calls that are building one now.
             component.instances.close();
         }
-        self.unbind_plugins().await;
-
-        let Some(handler) = self.http_handler.handler() else {
-            self.remove_scratch().await;
-            return;
-        };
-
-        let mut pending = self.http_unbind_steps();
-        let mut backoff = std::time::Duration::from_millis(250);
-        while !pending.is_empty() {
-            let mut retry = Vec::new();
-            for step in pending {
-                if let Err(error) = Self::unbind_http_step(&handler, self.id(), step).await {
-                    warn!(
-                        workload_id = %self.id,
-                        error = ?error,
-                        retry_in = ?backoff,
-                        "HTTP handler unbind failed during rollback; retrying"
-                    );
-                    retry.push(step);
-                }
-            }
-            pending = retry;
-            if !pending.is_empty() {
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
-            }
-        }
-        self.remove_scratch().await;
     }
 
     /// The service, for one of the few writes after resolution. Copies it
@@ -3070,14 +3054,7 @@ impl ResolvedWorkload {
             "unbinding all plugins from workload"
         );
 
-        for component in self.components.read().await.values() {
-            // Warm instances hold guest resources (sockets, open files) for as
-            // long as they stay parked, so release them with the rest of the
-            // workload's teardown, and close the pool against a call that is
-            // building one right now. Calls still in flight own their own
-            // stores and are unaffected.
-            component.instances.close();
-        }
+        self.close_instances().await;
 
         // Newest first, the reverse of bind order, as a failed bind rolls back.
         self.unbind_plugins().await;
@@ -3309,9 +3286,7 @@ impl WorkloadResources {
         // workload holds its volumes open, and Windows cannot remove them.
         if let Some(resolved) = state.resolved.take() {
             resolved.begin_teardown();
-            for component in resolved.components.read().await.values() {
-                component.instances.close();
-            }
+            resolved.close_instances().await;
             if let Some(handler) = resolved.http_handler.handler() {
                 // Each hook tolerates an ID that was never registered.
                 for step in state.http_unbinds {
@@ -4339,7 +4314,9 @@ impl UnresolvedWorkload {
                 "failed to link components, unbinding all plugins"
             );
             if cleanup.is_none() {
-                resolved_workload.release_unjournaled().await;
+                if let Err(error) = resolved_workload.release_unjournaled().await {
+                    warn!(error = ?error, "failed to finish unjournaled workload rollback");
+                }
             }
             bail!(e);
         }
@@ -4366,7 +4343,9 @@ impl UnresolvedWorkload {
                 "failed to resolve component volume mounts, unbinding all plugins"
             );
             if cleanup.is_none() {
-                resolved_workload.release_unjournaled().await;
+                if let Err(error) = resolved_workload.release_unjournaled().await {
+                    warn!(error = ?error, "failed to finish unjournaled workload rollback");
+                }
             }
             bail!(e);
         }
@@ -4405,7 +4384,9 @@ impl UnresolvedWorkload {
                         "failed to notify plugin of resolved workload, unbinding all plugins"
                     );
                     if cleanup.is_none() {
-                        resolved_workload.release_unjournaled().await;
+                        if let Err(error) = resolved_workload.release_unjournaled().await {
+                            warn!(error = ?error, "failed to finish unjournaled workload rollback");
+                        }
                     }
                     bail!(e);
                 }
@@ -4424,7 +4405,9 @@ impl UnresolvedWorkload {
                 "failed to notify HTTP handler of resolved workload, unbinding all plugins"
             );
             if cleanup.is_none() {
-                resolved_workload.release_unjournaled().await;
+                if let Err(error) = resolved_workload.release_unjournaled().await {
+                    warn!(error = ?error, "failed to finish unjournaled workload rollback");
+                }
             }
             bail!(e);
         }

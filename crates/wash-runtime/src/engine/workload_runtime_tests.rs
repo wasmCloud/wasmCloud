@@ -1662,7 +1662,7 @@ async fn the_unjournaled_teardown_unbinds_http() -> anyhow::Result<()> {
         .await;
         assert_eq!(resolved.is_err(), fail_registration);
         if let Ok(resolved) = resolved {
-            resolved.release_unjournaled().await;
+            resolved.release_unjournaled().await?;
         }
         assert_eq!(
             recording.unbinds.load(Ordering::SeqCst),
@@ -1673,10 +1673,10 @@ async fn the_unjournaled_teardown_unbinds_http() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Unjournaled teardown retries failed HTTP hooks before removing scratch, both
-/// on direct release and while rolling back a failed `resolve`.
+/// Unjournaled teardown makes one HTTP unbind attempt and keeps scratch when
+/// the route refuses it, both on direct release and while rolling back.
 #[tokio::test]
-async fn a_failed_http_unbind_in_unjournaled_teardown_retries_before_removing_scratch()
+async fn a_failed_http_unbind_in_unjournaled_teardown_keeps_scratch_until_route_drops()
 -> anyhow::Result<()> {
     for fail_registration in [false, true] {
         let tmp = crate::engine::scratch::test_root()?;
@@ -1709,28 +1709,81 @@ async fn a_failed_http_unbind_in_unjournaled_teardown_retries_before_removing_sc
         .await;
         assert_eq!(resolved.is_err(), fail_registration);
         if let Ok(ref resolved) = resolved {
-            resolved.release_unjournaled().await;
+            let result = resolved.release_unjournaled().await;
+            if !fail_registration {
+                assert!(result.is_err(), "failed HTTP unbind should be returned");
+            }
         }
         assert_eq!(
             recording.unbinds.load(Ordering::SeqCst),
-            2,
-            "fail_registration={fail_registration}: unjournaled teardown did not retry the failed HTTP unbind"
+            1,
+            "fail_registration={fail_registration}: unjournaled teardown retried a failed HTTP unbind"
         );
         assert!(
-            recording.kept.lock().unwrap().is_none(),
-            "fail_registration={fail_registration}: router still retained the workload after unbind succeeded"
+            dir.exists(),
+            "fail_registration={fail_registration}: scratch was removed while HTTP remained bound"
         );
+        recording.kept.lock().unwrap().take();
+        drop(resolved);
         assert!(
             gone(&dir).await,
-            "fail_registration={fail_registration}: scratch remained after HTTP unbind succeeded"
+            "fail_registration={fail_registration}: scratch was not removed after the last handle dropped"
         );
     }
     Ok(())
 }
 
+/// A handler that never accepts unbind must not make rollback retry forever.
+#[tokio::test]
+async fn persistent_http_unbind_failure_returns_without_waiting() -> anyhow::Result<()> {
+    let tmp = crate::engine::scratch::test_root()?;
+    let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
+    let dir = scratch.path().to_path_buf();
+    let recording = Arc::new(RecordingHttp::default());
+    recording
+        .unbind_failures
+        .store(usize::MAX, Ordering::SeqCst);
+    let handler: Arc<dyn crate::host::http::HostHandler> = recording.clone();
+    let http = r#"(component
+        (instance $http)
+        (export "wasi:http/incoming-handler@0.2.0" (instance $http)))"#;
+    let resolved = UnresolvedWorkload::new(
+        "contracts",
+        "contracts",
+        "test",
+        None,
+        [component("served", http)],
+        vec![WitInterface::from("wasi:http/incoming-handler@0.2.0")],
+    )
+    .with_scratch(Some(scratch))
+    .resolve(
+        None,
+        &Default::default(),
+        &crate::host::HostRef::from_handler(&handler),
+        &Default::default(),
+    )
+    .await?;
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        resolved.release_unjournaled(),
+    )
+    .await
+    .expect("persistent unbind failure must return promptly");
+    assert!(result.is_err());
+    assert_eq!(recording.unbinds.load(Ordering::SeqCst), 1);
+    assert!(
+        dir.exists(),
+        "scratch must remain while the route is retained"
+    );
+    recording.kept.lock().unwrap().take();
+    drop(resolved);
+    assert!(gone(&dir).await);
+    Ok(())
+}
+
 /// `unbind_all_plugins` attempts every HTTP unbind hook on a service workload
-/// without short-circuiting, reports any HTTP unbind failure as `Err` (which
-/// lets `release_unjournaled` retry that hook before removing scratch), and keeps
+/// without short-circuiting, reports any HTTP unbind failure as `Err`, and keeps
 /// plugin-only unbind failures logged-and-continued so scratch is still removed.
 #[tokio::test]
 async fn unbind_all_plugins_reports_failed_http_unbind_and_attempts_all_hooks() -> anyhow::Result<()>
@@ -1775,8 +1828,8 @@ async fn unbind_all_plugins_reports_failed_http_unbind_and_attempts_all_hooks() 
         recording.kept.lock().unwrap().take();
     }
 
-    // 2. A failed service hook is retried by itself; successful HTTP hooks are
-    //    not repeated, and scratch is removed once every hook succeeds.
+    // 2. A failed service hook is reported promptly; no hook is retried and
+    //    scratch stays until the handler's last workload handle is dropped.
     for fail_service_http in [true, false] {
         let tmp = crate::engine::scratch::test_root()?;
         let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
@@ -1809,26 +1862,25 @@ async fn unbind_all_plugins_reports_failed_http_unbind_and_attempts_all_hooks() 
         )
         .await?;
 
-        resolved.release_unjournaled().await;
+        let result = resolved.release_unjournaled().await;
+        assert!(result.is_err());
         assert_eq!(recording.unbinds.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            recording.service_http_unbinds.load(Ordering::SeqCst),
-            if fail_service_http { 2 } else { 1 }
-        );
+        assert_eq!(recording.service_http_unbinds.load(Ordering::SeqCst), 1);
         assert_eq!(
             recording.service_messaging_unbinds.load(Ordering::SeqCst),
-            if fail_service_http { 1 } else { 2 }
+            1
         );
         assert!(
-            !dir.exists(),
-            "fail_service_http={fail_service_http}: scratch remained after all HTTP hooks succeeded"
+            dir.exists(),
+            "fail_service_http={fail_service_http}: scratch was removed after a failed HTTP hook"
         );
+        recording.kept.lock().unwrap().take();
         drop(resolved);
+        assert!(gone(&dir).await);
     }
 
     // 3. A plugin-only unbind failure while HTTP unbinds succeed returns `Ok(())`
-    //    and `release_unjournaled` eagerly removes the scratch even while a
-    //    handle is still alive.
+    //    and eagerly removes the scratch.
     {
         let tmp = crate::engine::scratch::test_root()?;
         let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
@@ -1867,7 +1919,7 @@ async fn unbind_all_plugins_reports_failed_http_unbind_and_attempts_all_hooks() 
             resolved.unbind_all_plugins().await.is_ok(),
             "plugin-only unbind failure must remain logged-and-continued"
         );
-        resolved.release_unjournaled().await;
+        resolved.release_unjournaled().await?;
         assert!(
             !dir.exists(),
             "scratch should be eagerly removed when all HTTP unbinds succeed"

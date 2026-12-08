@@ -262,9 +262,10 @@ pub enum HostWorkload {
     /// arrived while the workload was still starting — the start that has yet
     /// to hand its work over.
     Stopping(Reservation),
-    /// A plugin failed the workload while it was still starting. The start
-    /// that holds the [`Reservation`] releases what it built and then leaves
-    /// the reason as the workload's `Error`; until then the id stays reserved.
+    /// A plugin failed the workload while it was starting, or a plugin failed
+    /// a running workload. The owner of the [`Reservation`] releases what it
+    /// built and then leaves the reason as the workload's `Error`; until then
+    /// the id stays reserved.
     Failing(Reservation, String),
     Error(String),
 }
