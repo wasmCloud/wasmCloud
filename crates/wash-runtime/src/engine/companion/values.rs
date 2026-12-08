@@ -71,9 +71,44 @@ pub(crate) async fn drop_unrouted_handles(
 pub(crate) struct CapturedResources {
     proxies: std::collections::VecDeque<(ResourceAny, CompanionVal)>,
     pub(crate) extracted_handles: usize,
+    plugin_loans: Vec<(u64, tokio::sync::oneshot::Receiver<()>)>,
 }
 
 impl CapturedResources {
+    pub(crate) async fn finish_loans(
+        &mut self,
+        accessor: &Accessor<SharedCtx>,
+    ) -> wasmtime::Result<()> {
+        if self.plugin_loans.is_empty() {
+            return Ok(());
+        }
+        let revoked = accessor.with(|mut access| {
+            let registry = access.data_mut().resource_registry.as_mut();
+            let Some(registry) = registry else {
+                return Err(wasmtime::format_err!("callback borrow registry missing"));
+            };
+            Ok(self
+                .plugin_loans
+                .drain(..)
+                .map(|(id, drained)| (registry.revoke(id), drained))
+                .collect::<Vec<_>>())
+        })?;
+        let mut first_error = None;
+        for (real, drained) in revoked {
+            let _ = drained.await;
+            let result = match real {
+                Some(real) => real.resource_drop_concurrent(accessor).await,
+                None => Err(wasmtime::format_err!(
+                    "callback borrow missing from its source store"
+                )),
+            };
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     /// On a failed callback, only the unconsumed suffix still belongs to the plugin.
     #[cfg(feature = "host-component-plugins")]
     pub(crate) async fn release_remaining(
@@ -201,6 +236,20 @@ impl CapturedResources {
         }
         if !carries_cross_store_handle(ty) {
             return Ok(CompanionVal::Plain(val.clone()));
+        }
+        if let (Val::Resource(any), Type::Borrow(_)) = (val, ty)
+            && any.ty() != ResourceType::host::<CompanionResource>()
+            && any.ty() != crate::engine::store::resource_bridge::proxy_resource_type()
+            && let Some(registry) = store.data_mut().resource_registry.as_mut()
+        {
+            let (proxy, drained) = registry.lend(*any);
+            self.plugin_loans.push((proxy.proxy_id, drained));
+            return Ok(CompanionVal::Relocated(
+                crate::engine::store::relocate::Relocated::Resource {
+                    proxy,
+                    owned: false,
+                },
+            ));
         }
         if let Val::Resource(any) = val
             && any.ty() != ResourceType::host::<CompanionResource>()
@@ -419,6 +468,20 @@ pub(super) fn inject_param_into_callee(
         CompanionVal::Plain(v) => Ok(v),
         CompanionVal::NativeBorrow(loan) => {
             loan.install(store, &mut prepared.native).map(Val::Resource)
+        }
+        CompanionVal::Relocated(crate::engine::store::relocate::Relocated::Resource {
+            proxy,
+            owned: false,
+        }) if store.data().resource_registry.is_none() => {
+            let slot = store.data_mut().table.push(proxy)?;
+            let borrow =
+                Resource::<crate::engine::store::resource_bridge::ProxyResource>::new_borrow(
+                    slot.rep(),
+                );
+            prepared.plugin_slots.push(slot);
+            Ok(Val::Resource(
+                borrow.try_into_resource_any(store.as_context_mut())?,
+            ))
         }
         CompanionVal::Relocated(value) => {
             let val = crate::engine::store::relocate::inject(store.as_context_mut(), value)?;

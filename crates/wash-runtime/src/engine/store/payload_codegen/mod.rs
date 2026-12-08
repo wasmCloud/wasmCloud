@@ -2,6 +2,8 @@
 //! Host calls use list<T> so each item has the same pointer/length core ABI.
 
 mod attach;
+#[cfg(feature = "host-component-plugins")]
+pub(crate) mod borrow_guard;
 pub(crate) use attach::{attach, interface, is_codec_export};
 
 use std::alloc::Layout;
@@ -24,6 +26,8 @@ struct Value {
 
 #[derive(Default)]
 struct Types {
+    guarded: bool,
+    named: Vec<(String, Type)>,
     seen: Vec<(Type, Value)>,
     resources: Vec<ResourceType>,
     declarations: String,
@@ -158,10 +162,17 @@ impl Types {
                 } else {
                     let idx = self.resources.len();
                     self.resources.push(*resource);
-                    writeln!(
-                        self.declarations,
-                        "(import \"resource{idx}\" (type $import{idx} (sub resource))) (export $resource{idx} \"resource{idx}\" (type $import{idx}))"
-                    )?;
+                    if self.guarded {
+                        writeln!(
+                            self.declarations,
+                            "(import \"resource{idx}\" (type $resource{idx} (sub resource)))"
+                        )?;
+                    } else {
+                        writeln!(
+                            self.declarations,
+                            "(import \"resource{idx}\" (type $import{idx} (sub resource))) (export $resource{idx} \"resource{idx}\" (type $import{idx}))"
+                        )?;
+                    }
                     idx
                 };
                 let ownership = if matches!(ty, Type::Own(_)) {
@@ -172,7 +183,11 @@ impl Types {
                 (
                     format!("({ownership} $resource{idx})"),
                     Layout::new::<u32>(),
-                    String::new(),
+                    if self.guarded && matches!(ty, Type::Borrow(_)) {
+                        format!("(call $drop{idx} (i32.load (local.get $p)))")
+                    } else {
+                        String::new()
+                    },
                 )
             }
             Type::List(list) => {
@@ -317,7 +332,15 @@ impl Types {
             Type::Record(_) | Type::Enum(_) | Type::Flags(_) | Type::Variant(_)
         );
         writeln!(self.declarations, "(type $t{idx} {body})")?;
-        let tyname = if named {
+        let tyname = if named && self.guarded {
+            let name = format!("payload{idx}");
+            self.named.push((name.clone(), ty.clone()));
+            writeln!(
+                self.declarations,
+                "(import \"{name}\" (type $named{idx} (eq $t{idx})))"
+            )?;
+            format!("$named{idx}")
+        } else if named {
             writeln!(
                 self.declarations,
                 "(export $named{idx} \"payload{idx}\" (type $t{idx}))"

@@ -430,10 +430,13 @@ impl ComponentHostPlugin {
         // so this is a no-op today, but it makes the cycle-safety invariant
         // hold by construction here too, not just at the caller.
         let native_plugins = native_only(&native_plugins);
-        let (component, base_linker) = engine.prepare_host_component(wasm).await?;
-        let (exports, (lifecycle, secret_source)) = introspect_capability_exports(id, &component)?;
-        let workload_imports =
-            classify_workload_imports(id, &component, &exports, &native_plugins)?;
+        let PreparedPlugin {
+            component,
+            base_linker,
+            exports,
+            hooks: (lifecycle, secret_source),
+            workload_imports,
+        } = prepare_plugin(&engine, id, wasm, &native_plugins).await?;
         // A plugin has to participate somehow: serve a capability a workload
         // imports, call an interface a workload exports, or serve the host
         // secrets. A plugin doing only the second is a legitimate shape — a
@@ -1399,6 +1402,64 @@ fn classify_workload_imports(
         workload_imports.push(imported);
     }
     Ok(workload_imports)
+}
+
+struct PreparedPlugin {
+    component: Component,
+    base_linker: Linker<SharedCtx>,
+    exports: Vec<ExportedInterface>,
+    hooks: HostInvokedExports,
+    workload_imports: Vec<ExportedInterface>,
+}
+
+/// Generate a guest cancellation boundary for each workload import carrying a
+/// borrow. Introspect the final component so resource identities match its linker.
+async fn prepare_plugin(
+    engine: &Engine,
+    id: &str,
+    wasm: &[u8],
+    native_plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
+) -> anyhow::Result<PreparedPlugin> {
+    let (mut component, mut base_linker) = engine.prepare_host_component(wasm).await?;
+    let inspect = |component: &Component| -> anyhow::Result<_> {
+        let (exports, hooks) = introspect_capability_exports(id, component)?;
+        let imports = classify_workload_imports(id, component, &exports, native_plugins)?;
+        Ok((exports, hooks, imports))
+    };
+    let (exports, hooks, workload_imports) = inspect(&component)?;
+    let guarded = workload_imports
+        .iter()
+        .filter(|iface| {
+            iface.funcs.iter().any(|f| {
+                f.param_tys
+                    .iter()
+                    .any(crate::engine::store::payload_codegen::borrow_guard::has_borrow)
+            })
+        })
+        .map(|iface| iface.name.to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    let (exports, hooks, workload_imports) = if guarded.is_empty() {
+        (exports, hooks, workload_imports)
+    } else {
+        let source = bytes::Bytes::copy_from_slice(wasm);
+        let original = component.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            crate::engine::store::payload_codegen::borrow_guard::prepare(
+                &original, &source, &guarded,
+            )
+        })
+        .await??;
+        (component, base_linker) = engine.prepare_host_component(&bytes).await?;
+        crate::engine::store::payload_codegen::borrow_guard::control::install(&mut base_linker)?;
+        inspect(&component)?
+    };
+    Ok(PreparedPlugin {
+        component,
+        base_linker,
+        exports,
+        hooks,
+        workload_imports,
+    })
 }
 
 /// Wire the plugin store's linker and pre-instantiate the component against it.

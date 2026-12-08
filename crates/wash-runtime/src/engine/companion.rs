@@ -683,6 +683,7 @@ struct PreparedArguments {
     borrows: Vec<BorrowGuard>,
     temporary: Vec<Resource<CompanionResource>>,
     native: Vec<native_stream::BorrowSlot>,
+    plugin_slots: Vec<Resource<super::store::resource_bridge::ProxyResource>>,
 }
 
 impl PreparedArguments {
@@ -697,13 +698,16 @@ impl PreparedArguments {
         self.readers.clear();
     }
 
-    fn release_native(&mut self, ctx: &mut SharedCtx) {
+    fn release_borrow_slots(&mut self, ctx: &mut SharedCtx) {
+        for slot in self.plugin_slots.drain(..) {
+            let _ = ctx.table.delete(slot);
+        }
         ctx.retired_native_borrows.append(&mut self.native);
         native_stream::BorrowSlot::reap(&mut ctx.table, &mut ctx.retired_native_borrows);
     }
 
     fn rollback(&mut self, store: &mut StoreContextMut<'_, SharedCtx>) -> wasmtime::Result<()> {
-        self.release_native(store.data_mut());
+        self.release_borrow_slots(store.data_mut());
         for reader in self.readers.drain(..) {
             match reader {
                 Val::Stream(mut stream) => stream.close(store.as_context_mut())?,
@@ -826,7 +830,7 @@ async fn run_companion_call(
         .filter(|_| !reply.is_closed())
         .map(|error| anyhow::anyhow!("{import_name}.{export_name}: {error:#}"));
     let extracted = accessor.with(|mut access| -> wasmtime::Result<Vec<CompanionVal>> {
-        transfers.release_native(access.data_mut());
+        transfers.release_borrow_slots(access.data_mut());
         for temp in transfers.temporary.drain(..) {
             let _ = access.data_mut().table.delete(temp);
         }

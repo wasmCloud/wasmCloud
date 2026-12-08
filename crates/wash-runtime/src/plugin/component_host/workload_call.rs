@@ -45,6 +45,7 @@ use crate::engine::linked_call::{LinkedExportInvocation, invoke_captured_export}
 use crate::engine::workload::{ExternalCallFunc, ItemExport, ResolvedWorkload};
 
 use super::{ComponentHostPluginState, ExportedInterface, caller_root_task};
+use crate::engine::store::payload_codegen::borrow_guard::{self, control::Call};
 
 /// Interface name of the host workload-call import a plugin uses to name the
 /// workload its calls go to. Versioned at the release that introduced the
@@ -789,6 +790,7 @@ pub(super) fn add_workload_calls_to_linker(
                 iface.name, func.name
             )
         })?;
+        let guarded = func.param_tys.iter().any(borrow_guard::has_borrow);
         let state = Arc::clone(state);
         let interface = Arc::clone(&iface.name);
         let func_name = Arc::clone(&func.name);
@@ -801,8 +803,10 @@ pub(super) fn add_workload_calls_to_linker(
                     let func = Arc::clone(&func_name);
                     let shape = shape.clone();
                     Box::pin(async move {
+                        let guard = guarded.then(|| Call::claim(accessor)).transpose()?;
                         route_workload_call(
                             accessor,
+                            guard,
                             &state,
                             (interface, func),
                             &shape,
@@ -848,8 +852,10 @@ pub(super) fn add_workload_calls_to_linker(
 /// because none of what can go wrong — another workload's guest trapping,
 /// stopping mid-call, or never exporting the interface — is the plugin's fault,
 /// and the store it would fault is shared by every workload the plugin serves.
+#[allow(clippy::too_many_arguments)]
 async fn route_workload_call(
     accessor: &Accessor<SharedCtx>,
+    guard: Option<Call>,
     state: &ComponentHostPluginState,
     (interface, func): (Arc<str>, Arc<str>),
     shape: &ErrorShape,
@@ -975,35 +981,34 @@ async fn route_workload_call(
     let mut captured = accessor.with(|mut access| {
         crate::engine::companion::CapturedResources::capture(&mut access.as_context_mut(), params)
     })?;
-    if let Err(e) = invoke_captured_export(
-        accessor,
-        params,
-        results,
-        &invocation.for_caller(signature),
-        &mut captured,
-    )
-    .await
-    {
-        captured.release_remaining(accessor, params).await?;
-        // The callee's own failure — a guest trap, a store that could not be
-        // built, a call past the host's ceiling. Reported rather than
-        // propagated: this is the case the whole no-trap contract exists for.
-        warn!(
-            id = state.id,
-            %target,
-            %interface,
-            %func,
-            err = ?e,
-            "call into a workload failed; reporting it to the plugin"
-        );
-        return report_failure(
-            results,
-            shape,
-            CallFailure::Failed,
-            format!("call to {interface}#{func} on workload '{target}' failed: {e:#}"),
-        );
+    let invocation = invocation.for_caller(signature);
+    let outcome = {
+        let call = invoke_captured_export(accessor, params, results, &invocation, &mut captured);
+        if let Some(guard) = guard {
+            tokio::select! {
+                biased;
+                result = call => Some(result),
+                () = guard.cancelled(accessor) => None,
+            }
+        } else {
+            Some(call.await)
+        }
+    };
+    let loans = captured.finish_loans(accessor).await;
+    if matches!(outcome, Some(Ok(()))) {
+        return loans;
     }
-    Ok(())
+    captured.release_remaining(accessor, params).await?;
+    loans?;
+    let detail = if let Some(Err(error)) = outcome {
+        warn!(id = state.id, %target, %interface, %func, ?error,
+            "call into a workload failed; reporting it to the plugin");
+        format!("call to {interface}#{func} on workload '{target}' failed: {error:#}")
+    } else {
+        // The guest guard discards this value after the host has released the borrow.
+        "workload callback cancelled".into()
+    };
+    report_failure(results, shape, CallFailure::Failed, detail)
 }
 
 /// Install the `wasmcloud:host/workload-call` import on the plugin's own
@@ -1526,3 +1531,8 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "borrow_callback_tests.rs"]
+mod borrow_callback_tests;

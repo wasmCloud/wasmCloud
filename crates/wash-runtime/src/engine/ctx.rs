@@ -104,6 +104,8 @@ pub struct SharedCtx {
     pub(super) service_resource_endpoint: Option<Arc<super::companion::CompanionEndpoint>>,
     /// Dropping the root store tears down every companion in this group.
     pub(crate) companion_group: Option<crate::engine::companion::CompanionGroupHandle>,
+    #[cfg(feature = "host-component-plugins")]
+    pub(crate) borrow_calls: super::store::payload_codegen::borrow_guard::control::Calls,
     /// Present only on a *host component plugin* store: the registry of real
     /// resources it has handed out across the bridge. Its presence also marks
     /// this store as the plugin (real) side when relocating `resource` handles —
@@ -278,6 +280,8 @@ impl SharedCtx {
             service_resource_endpoint: None,
             companion_group: None,
             retired_native_borrows: Vec::new(),
+            #[cfg(feature = "host-component-plugins")]
+            borrow_calls: Default::default(),
             resource_registry: None,
             abandoned: Arc::default(),
             executed: Arc::default(),

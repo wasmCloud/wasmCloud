@@ -661,7 +661,9 @@ pub(crate) async fn invoke_linked_async_export(
     } else {
         super::companion::CapturedResources::default()
     };
-    invoke_captured_export(accessor, params, results, inv, &mut resources).await
+    let result = invoke_captured_export(accessor, params, results, inv, &mut resources).await;
+    resources.finish_loans(accessor).await?;
+    result
 }
 
 pub(crate) async fn invoke_captured_export(

@@ -415,13 +415,18 @@ impl CapabilityTask {
 
         // Look up the export and inject the relocated arguments — in one discrete
         // sync block, never holding the borrow across the await below.
+        let mut loans = Vec::new();
         let prepared = accessor.with(|mut access| -> wasmtime::Result<_> {
             let func_handle = instance
                 .get_func(&mut access, func_idx)
                 .with_context(|| format!("capability function {interface}/{func} not found"))?;
             let mut arg_vals = Vec::with_capacity(args.len());
             for arg in args {
-                arg_vals.push(relocate::inject(access.as_context_mut(), arg)?);
+                arg_vals.push(relocate::inject_argument(
+                    access.as_context_mut(),
+                    arg,
+                    &mut loans,
+                )?);
             }
             Ok((func_handle, arg_vals))
         });
@@ -470,6 +475,7 @@ impl CapabilityTask {
             func_handle.finish_call_concurrent(accessor, call),
         )
         .await;
+        drop(loans);
         if let Err(e) = call_result {
             reply.send(Err(
                 e.context(format!("capability call {interface}/{func} trapped"))

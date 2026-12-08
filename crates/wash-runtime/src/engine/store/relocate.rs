@@ -190,7 +190,7 @@ fn extract_resource(
         // A plugin borrow is valid only until this import returns. A cancelled
         // workload call may still be using its arguments after that point.
         if !owned {
-            wasmtime::bail!("a plugin-defined resource cannot cross into a workload as a borrow");
+            wasmtime::bail!("relocating a plugin borrow requires a scoped callback loan");
         }
         let proxy = resource_bridge::ResourceRegistry::owned_proxy(store, any)?;
         Ok(Relocated::Resource { proxy, owned })
@@ -231,7 +231,7 @@ fn inject_resource(
         Ok(Val::Resource(real))
     } else {
         if !owned {
-            wasmtime::bail!("cannot create a workload proxy from a borrowed plugin resource");
+            wasmtime::bail!("installing a borrowed plugin proxy requires a scoped argument slot");
         }
         let res = store.data_mut().table.push(proxy)?;
         let rep = res.rep();
@@ -569,7 +569,15 @@ async fn prepare_one(
 
 /// Inject a relocated value into `store` (its destination), creating a fresh
 /// `stream<T>` from each producer.
-pub(crate) fn inject(mut store: StoreContextMut<SharedCtx>, r: Relocated) -> wasmtime::Result<Val> {
+pub(crate) fn inject(store: StoreContextMut<SharedCtx>, r: Relocated) -> wasmtime::Result<Val> {
+    inject_argument(store, r, &mut Vec::new())
+}
+
+pub(crate) fn inject_argument(
+    mut store: StoreContextMut<SharedCtx>,
+    r: Relocated,
+    loans: &mut Vec<std::sync::Arc<tokio::sync::oneshot::Sender<()>>>,
+) -> wasmtime::Result<Val> {
     match r {
         Relocated::Val(v) => Ok(v),
         Relocated::ErrorMessage(_) | Relocated::Payload(_) => {
@@ -577,56 +585,73 @@ pub(crate) fn inject(mut store: StoreContextMut<SharedCtx>, r: Relocated) -> was
         }
         Relocated::CompanionResource(factory) => factory(store),
         Relocated::Stream(factory) | Relocated::Future(factory) => factory(store),
-        Relocated::Resource { proxy, owned } => inject_resource(store, proxy, owned),
+        Relocated::Resource { proxy, owned } => {
+            if let Some(loan) = store
+                .data()
+                .resource_registry
+                .as_ref()
+                .and_then(|r| r.active_loan(proxy.proxy_id))
+            {
+                loans.push(loan);
+            }
+            inject_resource(store, proxy, owned)
+        }
         Relocated::List(rs) => {
             let mut out = Vec::with_capacity(rs.len());
             for r in rs {
-                out.push(inject(store.as_context_mut(), r)?);
+                out.push(inject_argument(store.as_context_mut(), r, loans)?);
             }
             Ok(Val::List(out))
         }
         Relocated::FixedLengthList(rs) => {
             let mut out = Vec::with_capacity(rs.len());
             for r in rs {
-                out.push(inject(store.as_context_mut(), r)?);
+                out.push(inject_argument(store.as_context_mut(), r, loans)?);
             }
             Ok(Val::FixedLengthList(out))
         }
         Relocated::Tuple(rs) => {
             let mut out = Vec::with_capacity(rs.len());
             for r in rs {
-                out.push(inject(store.as_context_mut(), r)?);
+                out.push(inject_argument(store.as_context_mut(), r, loans)?);
             }
             Ok(Val::Tuple(out))
         }
         Relocated::Record(fs) => {
             let mut out = Vec::with_capacity(fs.len());
             for (n, r) in fs {
-                out.push((n, inject(store.as_context_mut(), r)?));
+                out.push((n, inject_argument(store.as_context_mut(), r, loans)?));
             }
             Ok(Val::Record(out))
         }
         Relocated::Variant(case, r) => Ok(Val::Variant(
             case,
-            Some(Box::new(inject(store.as_context_mut(), *r)?)),
+            Some(Box::new(inject_argument(
+                store.as_context_mut(),
+                *r,
+                loans,
+            )?)),
         )),
-        Relocated::Option(r) => Ok(Val::Option(Some(Box::new(inject(
+        Relocated::Option(r) => Ok(Val::Option(Some(Box::new(inject_argument(
             store.as_context_mut(),
             *r,
+            loans,
         )?)))),
-        Relocated::Result(Ok(r)) => Ok(Val::Result(Ok(Some(Box::new(inject(
+        Relocated::Result(Ok(r)) => Ok(Val::Result(Ok(Some(Box::new(inject_argument(
             store.as_context_mut(),
             *r,
+            loans,
         )?))))),
-        Relocated::Result(Err(r)) => Ok(Val::Result(Err(Some(Box::new(inject(
+        Relocated::Result(Err(r)) => Ok(Val::Result(Err(Some(Box::new(inject_argument(
             store.as_context_mut(),
             *r,
+            loans,
         )?))))),
         Relocated::Map(es) => {
             let mut out = Vec::with_capacity(es.len());
             for (k, v) in es {
-                let k = inject(store.as_context_mut(), k)?;
-                let v = inject(store.as_context_mut(), v)?;
+                let k = inject_argument(store.as_context_mut(), k, loans)?;
+                let v = inject_argument(store.as_context_mut(), v, loans)?;
                 out.push((k, v));
             }
             Ok(Val::Map(out))

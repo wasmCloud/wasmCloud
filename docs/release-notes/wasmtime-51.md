@@ -70,8 +70,13 @@ The payload type is taken from the receiving instance so Wasmtime can check nomi
 A host plugin calling into a workload can borrow, return, and drop guest resources.
 The plugin holds a proxy to the component or service that created the handle.
 The deployment and store identity are checked before the bridge restores that handle.
-For resources defined by the plugin itself, pass an owned handle to the workload.
-Passing a borrowed handle in that direction returns a callback error because a cancelled workload call can outlive the plugin import.
+A component plugin can also lend a resource it defines to a workload using `borrow<R>`.
+The plugin linker generates a guest adapter for each workload import with a borrowed parameter,
+including borrows nested in records, variants, and lists.
+Each adapter starts with one 64 KiB page of linear memory and reuses its argument and result buffers across calls.
+When the guest calls `subtask.cancel`, the adapter waits for the host to revoke the loan
+and release the lifted borrow before acknowledging cancellation.
+The plugin can then reuse its owner while the runtime releases the idle callee.
 
 ## HTTP, sockets, and async execution
 
