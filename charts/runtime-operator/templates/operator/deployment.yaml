@@ -56,6 +56,11 @@ spec:
             - "-host-namespaces={{ . }}"
             {{- end }}
             - "-allow-shared-hosts={{ .Values.operator.allowSharedHosts }}"
+            {{- $strategy := dig "scheduling" "strategy" "random" .Values.operator }}
+            {{- if not (has $strategy (list "random" "leastSiblings")) }}
+            {{- fail (printf "operator.scheduling.strategy must be random or leastSiblings, not %q" $strategy) }}
+            {{- end }}
+            - "-scheduling-strategy={{ $strategy }}"
             # Always leader-gate the operator. Harmless at the default
             # replicas: 1, and required if replicas is ever raised.
             - "-leader-elect"

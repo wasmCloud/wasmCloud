@@ -114,6 +114,9 @@ type WorkloadReconciler struct {
 	// Spec.Environment). When false, cross-tenant scheduling is rejected
 	// and a Warning Event is recorded on the Workload.
 	AllowSharedHosts bool
+	// Scheduling chooses among eligible hosts; "" is random.
+	Scheduling        HostScheduling
+	siblingPlacements siblingPlacements
 	// EvictionLimiter paces stopping workloads placed outside the
 	// Environment they may run in. Nil stops them all as they are found.
 	EvictionLimiter *rate.Limiter
@@ -322,18 +325,21 @@ func (r *WorkloadReconciler) findFreeHost(ctx context.Context, workload *runtime
 		return nil, err
 	}
 
-	// Shuffle the host list
 	rand.Shuffle(len(hostList.Items), func(i, j int) {
 		hostList.Items[i], hostList.Items[j] = hostList.Items[j], hostList.Items[i]
 	})
+	candidates := make([]*runtimev1alpha1.Host, 0, len(hostList.Items))
 	for i := range hostList.Items {
 		host := &hostList.Items[i]
 		if isSchedulable(host) && supportsIdentity(host, &workload.Spec, r.IdentityLeases != nil) {
-			return host, nil
+			candidates = append(candidates, host)
 		}
 	}
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no suitable host found")
+	}
 
-	return nil, fmt.Errorf("no suitable host found")
+	return r.chooseHost(ctx, workload, candidates)
 }
 
 // startSpec prepares a workload for a compatible host after recording its verified owner.
@@ -1539,6 +1545,15 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			}
 			return []string{host.Environment}
 		},
+	); err != nil {
+		return err
+	}
+
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(),
+		&runtimev1alpha1.Workload{},
+		workloadSiblingIndex,
+		workloadSiblingIndexValue,
 	); err != nil {
 		return err
 	}

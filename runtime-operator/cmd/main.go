@@ -103,6 +103,7 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 		watchNamespaces             string
 		hostNamespaces              string
 		allowSharedHosts            bool
+		schedulingStrategy          string
 		workloadConcurrency         int
 		cleanupConcurrency          int
 		hostConcurrency             int
@@ -169,6 +170,14 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 			"If false, scheduling is locked to the workload's own namespace and any non-matching "+
 			"environment is rejected.",
 	)
+	fs.StringVar(
+		&schedulingStrategy,
+		"scheduling-strategy",
+		string(runtime_operator.HostSchedulingRandom),
+		"How the operator chooses among eligible hosts for an unpinned Workload: "+
+			"\"random\" picks any, \"leastSiblings\" picks the host running the fewest "+
+			"replicas of the same WorkloadReplicaSet.",
+	)
 
 	fs.IntVar(&workloadConcurrency, "workload-concurrency", 8,
 		"Maximum concurrent Workload reconciliations in each of the live and start pools.")
@@ -187,6 +196,10 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 	if workloadConcurrency < 1 || cleanupConcurrency < 1 || hostConcurrency < 1 ||
 		replicaBatchSize < 1 || replicaConcurrency < 1 || readyRequeueInterval < 0 {
 		return errors.New("scaling concurrency and batch sizes must be positive; ready requeue interval must be nonnegative")
+	}
+	scheduling, err := runtime_operator.ParseHostScheduling(schedulingStrategy)
+	if err != nil {
+		return err
 	}
 	logger, err := logOptions.Logger(os.Stderr)
 	if err != nil {
@@ -216,6 +229,7 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 		Namespace:                 operatorNamespace,
 		HostNamespaces:            splitCSVList(hostNamespaces),
 		AllowSharedHosts:          allowSharedHosts,
+		Scheduling:                scheduling,
 	}
 
 	if identityConfig != "" {

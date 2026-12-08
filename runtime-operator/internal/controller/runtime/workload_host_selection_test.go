@@ -47,6 +47,7 @@ func schedulingClient(t *testing.T, funcs interceptor.Funcs, objs ...client.Obje
 	for _, index := range []string{hostIDIndex, workloadSchedulableHostsIndex, hostEnvironmentIndex} {
 		builder = builder.WithIndex(&runtimev1alpha1.Host{}, index, indexes[index])
 	}
+	builder = builder.WithIndex(&runtimev1alpha1.Workload{}, workloadSiblingIndex, indexes[workloadSiblingIndex])
 	return builder.Build()
 }
 
