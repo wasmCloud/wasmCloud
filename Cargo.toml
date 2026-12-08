@@ -119,7 +119,7 @@ http-body-util = { version = "0.1.3", default-features = false }
 names = { version = "0.14", default-features = false }
 semver = { version = "1.0.26", default-features = false }
 serde = { version = "1.0.219", default-features = false }
-serde_json = { version = "1.0.140", default-features = false }
+serde_json = { version = "1.0.157", default-features = false }
 serde-saphyr = { version = "2.0", default-features = false }
 sha2 = { version = "0.10.8", default-features = false }
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }
@@ -142,11 +142,11 @@ uuid = { version = "1.17.0", default-features = false }
 wasm-pkg-client = { version = "0.16.1", default-features = false }
 wasm-pkg-core = { version = "0.16.1", default-features = false }
 wasm-metadata = { version = "0.263.0", default-features = false, features = ["oci"] }
-wasmtime = { version = "48.0.10", default-features = false }
-wasmtime-wasi = { version = "48.0.10", default-features = false }
-wasmtime-wasi-io = { version = "48.0.10", default-features = false }
-wasmtime-wasi-http = { version = "48.0.10", default-features = false }
-wasmtime-wasi-tls = { version = "48.0.10", default-features = false }
+wasmtime = { version = "48.0.11", default-features = false }
+wasmtime-wasi = { version = "48.0.11", default-features = false }
+wasmtime-wasi-io = { version = "48.0.11", default-features = false }
+wasmtime-wasi-http = { version = "48.0.11", default-features = false }
+wasmtime-wasi-tls = { version = "48.0.11", default-features = false }
 # The parser wasmtime-environ 48 depends on: GC admission reads components
 # with the operator set wasmtime compiles them with, so bump it with wasmtime.
 wasmparser = { version = "0.254.2", default-features = false }

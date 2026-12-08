@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +16,7 @@ const ARTIFACTS = [BINARY, 'wash-x86_64-pc-windows-msvc.zip'];
 const DEPENDENCY = 'pkg:cargo/zstd@0.13.3';
 const NOW = '2026-11-05T00:00:00Z';
 const WASH = 'ghcr.io/wasmcloud/wash';
+const RELEASE = { repo: 'wasmCloud/wasmCloud', created: NOW };
 
 function document(version = '2.0.0') {
   return {
@@ -147,7 +148,7 @@ function images(version) {
 
 test('the published copy also names each wash image by its digests', () => {
   const doc = document('2.0.1');
-  const published = publishedVex(doc, '2.0.1', ARTIFACTS, images('2.0.1'));
+  const published = publishedVex(doc, '2.0.1', ARTIFACTS, images('2.0.1'), RELEASE);
   checkVex(published, [ADVISORY], '2.0.1', ARTIFACTS);
   assert.deepEqual(doc, document('2.0.1'));
   const product = (id) => ({ '@id': id, subcomponents: [{ '@id': DEPENDENCY }] });
@@ -163,11 +164,36 @@ test('the published copy also names each wash image by its digests', () => {
   ]);
 });
 
+test('published documents have release identities and preserve assessment times', () => {
+  const doc = document('2.0.1');
+  doc.version = 8;
+  doc.last_updated = '2026-11-04T21:00:00Z';
+  const explicit = structuredClone(doc.statements[0]);
+  explicit.vulnerability.name = 'RUSTSEC-2026-0002';
+  explicit.timestamp = '2026-11-04T19:00:00Z';
+  doc.statements.push(explicit);
+  const original = structuredClone(doc);
+
+  const published = publishedVex(doc, '2.0.1', ARTIFACTS, images('2.0.1'), RELEASE);
+  assert.equal(published['@id'], 'https://github.com/wasmCloud/wasmCloud/releases/download/v2.0.1/wasmcloud.openvex.json');
+  assert.equal(published.version, 1);
+  assert.equal(published.timestamp, NOW);
+  assert.equal(published.last_updated, NOW);
+  assert.equal(published.statements[0].timestamp, doc.timestamp);
+  assert.equal(published.statements[1].timestamp, explicit.timestamp);
+  assert.deepEqual(doc, original);
+  assert.deepEqual(publishedVex(doc, '2.0.1', ARTIFACTS, images('2.0.1'), RELEASE), published);
+
+  const later = publishedVex(document('2.0.2'), '2.0.2', ARTIFACTS, images('2.0.2'), RELEASE);
+  assert.notEqual(later['@id'], published['@id']);
+  assert.equal(later.version, 1);
+});
+
 test('a digest product already in the statement is kept as written', () => {
   const doc = document('2.0.1');
   const written = { '@id': ociPurl(WASH, 'sha256:amd64'), subcomponents: [{ '@id': 'pkg:cargo/zstd@0.13.2' }] };
   doc.statements[0].products.push(written);
-  const products = publishedVex(doc, '2.0.1', ARTIFACTS, images('2.0.1')).statements[0].products;
+  const products = publishedVex(doc, '2.0.1', ARTIFACTS, images('2.0.1'), RELEASE).statements[0].products;
   assert.deepEqual(products.filter((product) => product['@id'] === written['@id']), [written]);
 });
 
@@ -175,7 +201,7 @@ test('a digest product copies its tag product, and earlier releases gain none', 
   const doc = document('2.0.1');
   const earlier = { '@id': ociPurl(WASH, '2.0.0'), subcomponents: [{ '@id': DEPENDENCY }] };
   doc.statements[0].products = [earlier, ...releaseProducts('2.0.1', ARTIFACTS).map((id) => ({ '@id': id }))];
-  const [first, second, ...rest] = publishedVex(doc, '2.0.1', ARTIFACTS, images('2.0.1')).statements[0].products;
+  const [first, second, ...rest] = publishedVex(doc, '2.0.1', ARTIFACTS, images('2.0.1'), RELEASE).statements[0].products;
   assert.deepEqual(first, earlier);
   assert.equal(second['@id'], releaseProducts('2.0.1', ARTIFACTS)[0]);
   assert.deepEqual(rest.find((product) => product['@id'] === ociPurl(WASH, 'sha256:index')), { '@id': ociPurl(WASH, 'sha256:index') });
@@ -184,8 +210,8 @@ test('a digest product copies its tag product, and earlier releases gain none', 
 test('publishing refuses a release image the release does not promote', () => {
   const missing = /release product pkg:oci\/wash@2\.0\.1-all-features\?repository_url=ghcr\.io%2Fwasmcloud%2Fwash is not an image this release promotes/;
   const promoted = images('2.0.1').filter(({ tag }) => tag !== '2.0.1-all-features');
-  assert.throws(() => publishedVex(document('2.0.1'), '2.0.1', ARTIFACTS, promoted), missing);
-  assert.throws(() => publishedVex(document('2.0.1'), '2.0.1', ARTIFACTS, images('2.0.0')), /pkg:oci\/wash@2\.0\.1\?.* is not an image this release promotes/);
+  assert.throws(() => publishedVex(document('2.0.1'), '2.0.1', ARTIFACTS, promoted, RELEASE), missing);
+  assert.throws(() => publishedVex(document('2.0.1'), '2.0.1', ARTIFACTS, images('2.0.0'), RELEASE), /pkg:oci\/wash@2\.0\.1\?.* is not an image this release promotes/);
 });
 
 function repo(version, lockVersion, ignored = [ADVISORY]) {
@@ -273,6 +299,13 @@ function publish(root, out, env) {
 test('CLI publishes the release copy by digest and leaves the VEX file alone', () => {
   const root = repo('2.0.0', '0.13.3');
   try {
+    execFileSync('git', ['init', '--quiet'], { cwd: root });
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false',
+      'commit', '--quiet', '--allow-empty', '-m', 'release'], {
+      cwd: root,
+      env: { ...process.env, GIT_AUTHOR_DATE: NOW, GIT_COMMITTER_DATE: NOW },
+    });
+    const releaseEnv = { GITHUB_REPOSITORY: 'wasmCloud/wasmCloud', MERGE_SHA: 'HEAD' };
     const source = readFileSync(join(root, 'vex/wasmcloud.openvex.json'), 'utf8');
     const out = join(root, 'published.json');
     const plan = JSON.stringify([
@@ -284,18 +317,32 @@ test('CLI publishes the release copy by digest and leaves the VEX file alone', (
       'wash-all-features': { amd64: 'sha256:all-amd64', arm64: 'sha256:all-arm64' },
     };
 
-    let result = publish(root, out, { PLAN: plan, PLATFORMS: JSON.stringify(platforms) });
+    let result = publish(root, out, { ...releaseEnv, PLAN: plan, PLATFORMS: JSON.stringify(platforms) });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(readFileSync(join(root, 'vex/wasmcloud.openvex.json'), 'utf8'), source);
     const published = JSON.parse(readFileSync(out, 'utf8'));
+    assert.equal(published['@id'], 'https://github.com/wasmCloud/wasmCloud/releases/download/v2.0.0/wasmcloud.openvex.json');
+    assert.equal(published.version, 1);
+    assert.equal(published.timestamp, NOW);
+    assert.equal(published.last_updated, NOW);
+    assert.equal(published.statements[0].timestamp, JSON.parse(source).timestamp);
     checkVex(published, [ADVISORY], '2.0.0', ARTIFACTS);
     const ids = published.statements[0].products.map((product) => product['@id']);
     const tag = ids.indexOf(ociPurl(WASH, '2.0.0'));
     assert.deepEqual(ids.slice(tag + 1, tag + 4), ['sha256:index', 'sha256:amd64', 'sha256:arm64'].map((digest) => ociPurl(WASH, digest)));
     assert.ok(ids.includes(ociPurl(WASH, 'sha256:all-arm64')));
 
+    const first = readFileSync(out, 'utf8');
+    result = publish(root, out, { ...releaseEnv, PLAN: plan, PLATFORMS: JSON.stringify(platforms) });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(out, 'utf8'), first);
+
+    result = publish(root, out, { ...releaseEnv, MERGE_SHA: '', PLAN: plan, PLATFORMS: JSON.stringify(platforms) });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /GITHUB_REPOSITORY and MERGE_SHA are required to publish/);
+
     delete platforms['wash-all-features'];
-    result = publish(root, out, { PLAN: plan, PLATFORMS: JSON.stringify(platforms) });
+    result = publish(root, out, { ...releaseEnv, PLAN: plan, PLATFORMS: JSON.stringify(platforms) });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /wash-all-features: no platform digests were scanned/);
 

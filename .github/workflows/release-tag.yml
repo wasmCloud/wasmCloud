@@ -319,6 +319,7 @@ jobs:
         env:
           PLAN: ${{ steps.images.outputs.plan }}
           PLATFORMS: ${{ steps.sboms.outputs.platforms }}
+          MERGE_SHA: ${{ steps.ver.outputs.sha }}
         run: |
           set -euo pipefail
           echo "STAGE=check-vex" >> "${GITHUB_ENV}"
