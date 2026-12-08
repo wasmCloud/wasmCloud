@@ -1651,21 +1651,43 @@ impl ResolvedWorkload {
     }
 
     /// Unbind plugins and HTTP, then remove the scratch if HTTP unbound cleanly.
-    /// When an HTTP unbind fails, the scratch is left to the last handle's drop
+    /// Retry failed HTTP hooks while keeping their individual completion state,
     /// so requests still routed to this workload do not see a missing directory.
     /// Keep the workload id reserved over the call; see [`crate::host::HostApi::workload_stop`].
     pub(crate) async fn release_unjournaled(&self) {
         self.begin_teardown();
-        match self.unbind_all_plugins().await {
-            Ok(()) => self.remove_scratch().await,
-            Err(e) => {
-                warn!(
-                    workload_id = %self.id,
-                    error = ?e,
-                    "error unbinding HTTP handler during teardown; keeping scratch until last handle drops"
-                );
+        for component in self.components.read().await.values() {
+            component.instances.close();
+        }
+        self.unbind_plugins().await;
+
+        let Some(handler) = self.http_handler.handler() else {
+            self.remove_scratch().await;
+            return;
+        };
+
+        let mut pending = self.http_unbind_steps();
+        let mut backoff = std::time::Duration::from_millis(250);
+        while !pending.is_empty() {
+            let mut retry = Vec::new();
+            for step in pending {
+                if let Err(error) = Self::unbind_http_step(&handler, self.id(), step).await {
+                    warn!(
+                        workload_id = %self.id,
+                        error = ?error,
+                        retry_in = ?backoff,
+                        "HTTP handler unbind failed during rollback; retrying"
+                    );
+                    retry.push(step);
+                }
+            }
+            pending = retry;
+            if !pending.is_empty() {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
             }
         }
+        self.remove_scratch().await;
     }
 
     /// The service, for one of the few writes after resolution. Copies it
@@ -3058,6 +3080,41 @@ impl ResolvedWorkload {
         }
 
         // Newest first, the reverse of bind order, as a failed bind rolls back.
+        self.unbind_plugins().await;
+
+        let mut http_failure = None;
+        if let Some(handler) = self.http_handler.handler() {
+            for step in self.http_unbind_steps() {
+                if let Err(error) = Self::unbind_http_step(&handler, self.id(), step).await {
+                    match step {
+                        PendingHttpUnbind::Workload => warn!(
+                            workload_id = self.id.as_ref(),
+                            error = ?error,
+                            "failed to unbind HTTP handler from workload, continuing cleanup"
+                        ),
+                        PendingHttpUnbind::ServiceHttp => tracing::error!(
+                            workload.id = %self.id(), err = %error,
+                            "failed to unbind service HTTP handler, continuing"
+                        ),
+                        PendingHttpUnbind::ServiceMessaging => tracing::error!(
+                            workload.id = %self.id(), err = %error,
+                            "failed to unbind trigger service messaging handler, continuing"
+                        ),
+                    }
+                    if http_failure.is_none() {
+                        http_failure = Some(error);
+                    }
+                }
+            }
+        }
+
+        match http_failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn unbind_plugins(&self) {
         for (plugin, interfaces) in self.plugin_bindings.iter().rev() {
             trace!(
                 plugin_id = plugin.id(),
@@ -3076,48 +3133,32 @@ impl ResolvedWorkload {
                 );
             }
         }
+    }
 
-        let mut http_failure = None;
-
-        // Once per workload, whatever it exports: a workload that only sends
-        // HTTP still holds egress state (pooled connections, TLS sessions,
-        // connection permits) to release. A handler that is already gone has
-        // nothing left to unbind from, so teardown treats that as done.
-        if let Some(http_handler) = self.http_handler.handler() {
-            if let Err(e) = http_handler.on_workload_unbind(self.id()).await {
-                warn!(
-                    workload_id = self.id.as_ref(),
-                    error = ?e,
-                    "failed to unbind HTTP handler from workload, continuing cleanup"
-                );
-                http_failure = Some(e);
-            }
-
-            // A trigger service registered its HTTP/messaging handlers at start
-            // (`execute_trigger_service`); drop those registrations on stop so it no
-            // longer receives host-invoked deliveries on a torn-down instance.
-            if self.service.is_some() {
-                if let Err(e) = http_handler.on_service_http_unbind(self.id()).await {
-                    tracing::error!(workload.id = %self.id(), err = %e, "failed to unbind service HTTP handler, continuing");
-                    if http_failure.is_none() {
-                        http_failure = Some(e);
-                    }
-                }
-                if let Err(e) = http_handler
-                    .on_trigger_service_messaging_unbind(self.id())
-                    .await
-                {
-                    tracing::error!(workload.id = %self.id(), err = %e, "failed to unbind trigger service messaging handler, continuing");
-                    if http_failure.is_none() {
-                        http_failure = Some(e);
-                    }
-                }
-            }
+    fn http_unbind_steps(&self) -> Vec<PendingHttpUnbind> {
+        let mut steps = vec![PendingHttpUnbind::Workload];
+        if self.service.is_some() {
+            steps.extend([
+                PendingHttpUnbind::ServiceHttp,
+                PendingHttpUnbind::ServiceMessaging,
+            ]);
         }
+        steps
+    }
 
-        match http_failure {
-            Some(error) => Err(error),
-            None => Ok(()),
+    async fn unbind_http_step(
+        handler: &Arc<dyn crate::host::http::HostHandler>,
+        workload_id: &str,
+        step: PendingHttpUnbind,
+    ) -> anyhow::Result<()> {
+        match step {
+            PendingHttpUnbind::Workload => handler.on_workload_unbind(workload_id).await,
+            PendingHttpUnbind::ServiceHttp => handler.on_service_http_unbind(workload_id).await,
+            PendingHttpUnbind::ServiceMessaging => {
+                handler
+                    .on_trigger_service_messaging_unbind(workload_id)
+                    .await
+            }
         }
     }
 }
