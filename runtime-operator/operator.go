@@ -79,6 +79,22 @@ type EmbeddedOperatorConfig struct {
 	// is locked to the workload's own namespace and any non-matching
 	// Environment is rejected with a Warning Event.
 	AllowSharedHosts bool
+	// Scheduling chooses among the hosts an unpinned Workload may be placed
+	// on. The zero value places at random.
+	Scheduling HostScheduling
+}
+
+// HostScheduling chooses among the hosts an unpinned Workload may be placed on.
+type HostScheduling = runtime_controllers.HostScheduling
+
+const (
+	HostSchedulingRandom        = runtime_controllers.HostSchedulingRandom
+	HostSchedulingLeastSiblings = runtime_controllers.HostSchedulingLeastSiblings
+)
+
+// ParseHostScheduling reads a strategy name; "" means random.
+func ParseHostScheduling(name string) (HostScheduling, error) {
+	return runtime_controllers.ParseHostScheduling(name)
 }
 
 // CacheOptions returns the cache settings for a manager hosting the operator.
@@ -213,6 +229,7 @@ func NewEmbeddedOperator(
 		Recorder:             mgr.GetEventRecorder("workload-controller"),
 		OperatorNamespace:    cfg.Namespace,
 		AllowSharedHosts:     cfg.AllowSharedHosts,
+		Scheduling:           cfg.Scheduling,
 		EvictionLimiter:      runtime_controllers.NewEvictionLimiter(),
 		RetiredHosts:         retiredHosts,
 	}).SetupWithManager(mgr); err != nil {

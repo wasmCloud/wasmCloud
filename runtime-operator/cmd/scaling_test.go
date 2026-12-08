@@ -21,3 +21,10 @@ func TestRunRejectsInvalidScalingBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestRunRejectsUnknownSchedulingStrategy(t *testing.T) {
+	err := runWith(t.Context(), []string{"--scheduling-strategy=spread"}, offlineConfig)
+	if err == nil || !strings.Contains(err.Error(), `unknown scheduling strategy "spread"`) {
+		t.Fatalf("accepted an unknown scheduling strategy: %v", err)
+	}
+}
