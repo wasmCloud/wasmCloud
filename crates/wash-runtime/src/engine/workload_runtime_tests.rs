@@ -1735,11 +1735,14 @@ async fn a_failed_http_unbind_in_unjournaled_teardown_keeps_scratch_until_route_
 
 /// A handler that never accepts unbind must not make rollback retry forever.
 #[tokio::test]
-async fn persistent_http_unbind_failure_returns_without_waiting() -> anyhow::Result<()> {
+async fn resolve_returns_registration_error_when_http_unbind_keeps_failing() -> anyhow::Result<()> {
     let tmp = crate::engine::scratch::test_root()?;
     let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
     let dir = scratch.path().to_path_buf();
-    let recording = Arc::new(RecordingHttp::default());
+    let recording = Arc::new(RecordingHttp {
+        fail_resolved: true,
+        ..Default::default()
+    });
     recording
         .unbind_failures
         .store(usize::MAX, Ordering::SeqCst);
@@ -1747,7 +1750,7 @@ async fn persistent_http_unbind_failure_returns_without_waiting() -> anyhow::Res
     let http = r#"(component
         (instance $http)
         (export "wasi:http/incoming-handler@0.2.0" (instance $http)))"#;
-    let resolved = UnresolvedWorkload::new(
+    let workload = UnresolvedWorkload::new(
         "contracts",
         "contracts",
         "test",
@@ -1755,29 +1758,25 @@ async fn persistent_http_unbind_failure_returns_without_waiting() -> anyhow::Res
         [component("served", http)],
         vec![WitInterface::from("wasi:http/incoming-handler@0.2.0")],
     )
-    .with_scratch(Some(scratch))
-    .resolve(
-        None,
-        &Default::default(),
-        &crate::host::HostRef::from_handler(&handler),
-        &Default::default(),
-    )
-    .await?;
+    .with_scratch(Some(scratch));
+    let host = crate::host::HostRef::from_handler(&handler);
 
     let result = tokio::time::timeout(
-        std::time::Duration::from_millis(100),
-        resolved.release_unjournaled(),
+        Duration::from_secs(5),
+        workload.resolve(None, &Default::default(), &host, &Default::default()),
     )
     .await
-    .expect("persistent unbind failure must return promptly");
-    assert!(result.is_err());
+    .map_err(|_| anyhow::anyhow!("resolve did not return after HTTP unbind failed"))?;
+    let Err(error) = result else {
+        bail!("resolve succeeded despite HTTP registration failure");
+    };
+    assert_eq!(error.to_string(), "HTTP registration refused");
     assert_eq!(recording.unbinds.load(Ordering::SeqCst), 1);
     assert!(
         dir.exists(),
         "scratch must remain while the route is retained"
     );
     recording.kept.lock().unwrap().take();
-    drop(resolved);
     assert!(gone(&dir).await);
     Ok(())
 }
