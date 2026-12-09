@@ -200,7 +200,7 @@ struct ComponentHostPluginState {
     /// `workload-info` delivered to `on-workload-bind`. The supervisor
     /// snapshots it on each (re)start to replay binds into the fresh
     /// incarnation. Empty unless the plugin exports the lifecycle interface.
-    bound: Mutex<BTreeMap<Arc<str>, BindInfo>>,
+    bound: Mutex<BTreeMap<Arc<str>, Arc<BindInfo>>>,
     /// Workload IDs reserved until their bind and rollback finish.
     binding: Mutex<std::collections::BTreeSet<Arc<str>>>,
     /// Consecutive `on-workload-bind` traps attributed to each workload since it
@@ -922,7 +922,12 @@ impl HostPlugin for ComponentHostPlugin {
             }
             return Ok(());
         };
-        let info = bind_info(self.id, workload, &interfaces, lifecycle.takes_secrets)?;
+        let info = Arc::new(bind_info(
+            self.id,
+            workload,
+            &interfaces,
+            lifecycle.takes_secrets,
+        )?);
         let workload_id: Arc<str> = Arc::from(workload.id());
         let lease = BindLease::acquire(&self.state, &workload_id)?;
         // Record the workload and read the current sender (as an incarnation
@@ -939,7 +944,7 @@ impl HostPlugin for ComponentHostPlugin {
                 .bound
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            bound.insert(Arc::clone(&workload_id), info.clone());
+            bound.insert(Arc::clone(&workload_id), Arc::clone(&info));
             self.state.sender_arc()
         };
         let Some(sender_arc) = sender_arc else {
@@ -3208,7 +3213,7 @@ mod tests {
         );
     }
 
-    fn secret_bind_info(value: &str) -> BindInfo {
+    fn secret_bind_info(value: &str) -> Arc<BindInfo> {
         let workload = UnresolvedWorkload::new(
             "same-workload",
             "test",
@@ -3222,7 +3227,7 @@ mod tests {
             .config
             .insert("password", crate::plugin::SecretValue::new(value));
         let interfaces = HashSet::from([interface]);
-        bind_info("test", &workload, &WitInterfaces::new(&interfaces), true).unwrap()
+        Arc::new(bind_info("test", &workload, &WitInterfaces::new(&interfaces), true).unwrap())
     }
 
     #[test]

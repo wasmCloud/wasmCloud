@@ -169,19 +169,19 @@ impl Ingress {
                 // `&str` lookups (`Arc<str>: Borrow<str>`) — no per-call key clone.
                 let mut func_map: BTreeMap<Arc<str>, BTreeMap<Arc<str>, ComponentExportIndex>> =
                     BTreeMap::new();
-                for CapabilityFunc { interface, func } in funcs {
+                for group in funcs.chunk_by(|left, right| left.interface == right.interface) {
+                    let Some(first) = group.first() else { continue };
+                    let interface = &first.interface;
                     let iface = instance
-                        .get_export(&mut *store, None, &interface)
-                        .with_context(|| format!("plugin is missing {interface} export"))?
-                        .1;
-                    let func_idx = instance
-                        .get_export(&mut *store, Some(&iface), &func)
-                        .with_context(|| format!("{interface} is missing {func}"))?
-                        .1;
-                    func_map
-                        .entry(interface)
-                        .or_default()
-                        .insert(func, func_idx);
+                        .get_export_index(&mut *store, None, interface)
+                        .with_context(|| format!("plugin is missing {interface} export"))?;
+                    let entries = func_map.entry(Arc::clone(interface)).or_default();
+                    for CapabilityFunc { func, .. } in group {
+                        let index = instance
+                            .get_export_index(&mut *store, Some(&iface), func)
+                            .with_context(|| format!("{interface} is missing {func}"))?;
+                        entries.insert(Arc::clone(func), index);
+                    }
                 }
                 // Registration already checked the shape against the published
                 // WIT, so this only fails if that check and wasmtime disagree.
