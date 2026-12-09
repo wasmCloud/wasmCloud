@@ -110,22 +110,22 @@ fn build_template() -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
         rel.join("todos.wasm"),
     ];
 
-    if !paths.iter().all(|p| p.exists()) {
-        let wash = wash_binary();
-        eprintln!(
-            "building templates/http-sqlx-postgres with `{} build`…",
-            wash.display()
-        );
-        let status = Command::new(&wash)
-            .arg("build")
-            .current_dir(&dir)
-            .status()
-            .with_context(|| format!("failed to run `{} build`", wash.display()))?;
-        anyhow::ensure!(
-            status.success(),
-            "`wash build` failed for http-sqlx-postgres"
-        );
-    }
+    // Always build: cargo is incremental, and reusing whatever .wasm files
+    // happen to exist would test stale artifacts after a source change.
+    let wash = wash_binary();
+    eprintln!(
+        "building templates/http-sqlx-postgres with `{} build`…",
+        wash.display()
+    );
+    let status = Command::new(&wash)
+        .arg("build")
+        .current_dir(&dir)
+        .status()
+        .with_context(|| format!("failed to run `{} build`", wash.display()))?;
+    anyhow::ensure!(
+        status.success(),
+        "`wash build` failed for http-sqlx-postgres"
+    );
 
     Ok((
         std::fs::read(&paths[0]).context("read service.wasm")?,
