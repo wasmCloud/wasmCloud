@@ -4,6 +4,7 @@ members = ["service", "users", "todos"]
 package.edition = "2021"
 package.version = "0.1.0"
 package.authors = ["The wasmCloud Team"]
+package.license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1.0"

@@ -1,10 +1,13 @@
 [package]
-name = "todos"
+name = "todos-backend"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
+license.workspace = true
+publish = false
 
 [lib]
+name = "todos"
 crate-type = ["cdylib"]
 
 [dependencies]
