@@ -35,7 +35,7 @@ func workloadHostIndexes(t *testing.T) map[string]client.IndexerFunc {
 }
 
 // schedulingClient is a fake client with the Host indexes the Workload
-// reconciler registers.
+// reconciler registers, and the ReplicaSet owner index placement reads.
 func schedulingClient(t *testing.T, funcs interceptor.Funcs, objs ...client.Object) client.WithWatch {
 	t.Helper()
 	indexes := workloadHostIndexes(t)
@@ -47,7 +47,7 @@ func schedulingClient(t *testing.T, funcs interceptor.Funcs, objs ...client.Obje
 	for _, index := range []string{hostIDIndex, workloadSchedulableHostsIndex, hostEnvironmentIndex} {
 		builder = builder.WithIndex(&runtimev1alpha1.Host{}, index, indexes[index])
 	}
-	builder = builder.WithIndex(&runtimev1alpha1.Workload{}, workloadSiblingIndex, indexes[workloadSiblingIndex])
+	builder = builder.WithIndex(&runtimev1alpha1.Workload{}, workloadReplicaSetOwnerIndex, replicaSetOwnerIndexValue(replicaSetKind))
 	return builder.Build()
 }
 

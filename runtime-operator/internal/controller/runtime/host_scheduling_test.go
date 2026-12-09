@@ -15,48 +15,34 @@ import (
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
 )
 
-func TestParseHostScheduling(t *testing.T) {
-	for name, want := range map[string]HostScheduling{
-		"":              HostSchedulingRandom,
-		"random":        HostSchedulingRandom,
-		"leastSiblings": HostSchedulingLeastSiblings,
-	} {
-		got, err := ParseHostScheduling(name)
-		if err != nil || got != want {
-			t.Errorf("ParseHostScheduling(%q) = %q, %v; want %q", name, got, err, want)
-		}
-	}
-	for _, name := range []string{"leastsiblings", "spread", "LeastSiblings"} {
-		if _, err := ParseHostScheduling(name); err == nil {
-			t.Errorf("ParseHostScheduling(%q) accepted an unknown strategy", name)
-		}
-	}
-}
-
-func replica(index int, hostID string) *runtimev1alpha1.Workload {
+func replicaOf(setUID types.UID, index int, hostID string) *runtimev1alpha1.Workload {
 	workload := configuredWorkload()
 	workload.Name = fmt.Sprintf("replica-%d", index)
 	workload.UID = types.UID(workload.Name)
-	workload.Labels = map[string]string{workloadReplicaSetUIDLabel: testReplicaSetUID}
+	set := &runtimev1alpha1.WorkloadReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "set", UID: setUID}}
+	workload.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(set, replicaSetKind)}
 	workload.Status.HostID = hostID
 	return workload
 }
 
-func leastSiblingsReconciler(t *testing.T, objs ...client.Object) *WorkloadReconciler {
+func replica(index int, hostID string) *runtimev1alpha1.Workload {
+	return replicaOf(testReplicaSetUID, index, hostID)
+}
+
+func spreadReconciler(t *testing.T, objs ...client.Object) *WorkloadReconciler {
 	t.Helper()
 	return &WorkloadReconciler{
 		Client:            schedulingClient(t, interceptor.Funcs{}, objs...),
 		OperatorNamespace: testNamespace,
 		AllowSharedHosts:  true,
-		Scheduling:        HostSchedulingLeastSiblings,
 	}
 }
 
 // Replicas placed before the cache shows any of their siblings' hosts still
 // land on different hosts, since each pick is remembered.
-func TestLeastSiblingsSpreadsReplicasAcrossHosts(t *testing.T) {
+func TestSpreadPlacesReplicasOnDifferentHosts(t *testing.T) {
 	for range 20 {
-		r := leastSiblingsReconciler(t, readyHost("a", ""), readyHost("b", ""), readyHost("c", ""))
+		r := spreadReconciler(t, readyHost("a", ""), readyHost("b", ""), readyHost("c", ""))
 		seen := map[string]bool{}
 		for i := range 3 {
 			host, err := r.findFreeHost(context.Background(), replica(i, ""))
@@ -72,8 +58,8 @@ func TestLeastSiblingsSpreadsReplicasAcrossHosts(t *testing.T) {
 }
 
 // Replicas placed concurrently share hosts evenly.
-func TestLeastSiblingsBalancesConcurrentPlacements(t *testing.T) {
-	r := leastSiblingsReconciler(t, readyHost("a", ""), readyHost("b", ""), readyHost("c", ""))
+func TestSpreadBalancesConcurrentPlacements(t *testing.T) {
+	r := spreadReconciler(t, readyHost("a", ""), readyHost("b", ""), readyHost("c", ""))
 	const replicas = 12
 
 	var (
@@ -102,17 +88,16 @@ func TestLeastSiblingsBalancesConcurrentPlacements(t *testing.T) {
 	}
 }
 
-// Siblings the cache already shows placed count against their hosts, and a
-// terminating sibling does not.
-func TestLeastSiblingsCountsPlacedSiblings(t *testing.T) {
+// Siblings the cache already shows placed count against their hosts; a
+// terminating sibling and another set's replica do not.
+func TestSpreadCountsPlacedSiblings(t *testing.T) {
 	leaving := replica(1, "a-id")
 	leaving.DeletionTimestamp = &metav1.Time{Time: time.Now()}
 	leaving.Finalizers = []string{workloadFinalizerName}
-	otherSet := replica(2, "a-id")
-	otherSet.Labels[workloadReplicaSetUIDLabel] = "other-replicaset"
+	otherSet := replicaOf("other-replicaset", 2, "a-id")
 
 	for range 20 {
-		r := leastSiblingsReconciler(t,
+		r := spreadReconciler(t,
 			readyHost("a", ""), readyHost("b", ""),
 			replica(0, "b-id"), leaving, otherSet,
 		)
@@ -127,8 +112,8 @@ func TestLeastSiblingsCountsPlacedSiblings(t *testing.T) {
 }
 
 // A replica placed again does not count its own earlier pick.
-func TestLeastSiblingsIgnoresOwnEarlierPick(t *testing.T) {
-	r := leastSiblingsReconciler(t, readyHost("a", ""), readyHost("b", ""))
+func TestSpreadIgnoresOwnEarlierPick(t *testing.T) {
+	r := spreadReconciler(t, readyHost("a", ""), readyHost("b", ""))
 	workload := replica(0, "")
 
 	first, err := r.findFreeHost(context.Background(), workload)
@@ -146,6 +131,75 @@ func TestLeastSiblingsIgnoresOwnEarlierPick(t *testing.T) {
 	}
 	if second.HostID == first.HostID {
 		t.Fatalf("placed again on %q, which has its sibling", second.HostID)
+	}
+}
+
+// A sole candidate's pick is remembered, so a host that becomes schedulable
+// before the cache shows that pick is preferred by the next replica.
+func TestSpreadRemembersSoleCandidatePick(t *testing.T) {
+	r := spreadReconciler(t, readyHost("a", ""))
+	if _, err := r.findFreeHost(context.Background(), replica(0, "")); err != nil {
+		t.Fatalf("findFreeHost: %v", err)
+	}
+	if err := r.Create(context.Background(), readyHost("b", "")); err != nil {
+		t.Fatalf("create host: %v", err)
+	}
+
+	for range 20 {
+		host, err := r.findFreeHost(context.Background(), replica(1, ""))
+		if err != nil {
+			t.Fatalf("findFreeHost: %v", err)
+		}
+		if host.HostID != "b-id" {
+			t.Fatalf("placed on %q, want b-id: a holds the sole candidate's pick", host.HostID)
+		}
+		r.siblingPlacements.forget(testReplicaSetUID, "replica-1")
+	}
+}
+
+// Once a replica is deleted or unplaced its pick stops counting, without
+// waiting for the TTL.
+func TestForgetPlacementDropsPick(t *testing.T) {
+	a, b := readyHost("a", ""), readyHost("b", "")
+	r := spreadReconciler(t)
+	gone := replica(0, "")
+	r.siblingPlacements.pick(testReplicaSetUID, gone.UID, nil, []*runtimev1alpha1.Host{a}, time.Now())
+	r.forgetPlacement(gone)
+
+	if len(r.siblingPlacements.byOwner) != 0 {
+		t.Fatalf("forgotten pick still recorded: %v", r.siblingPlacements.byOwner)
+	}
+	for range 20 {
+		host := r.siblingPlacements.pick(testReplicaSetUID, "replica-1", nil, []*runtimev1alpha1.Host{a, b}, time.Now())
+		if host.HostID != a.HostID {
+			t.Fatalf("picked %q, want the first candidate once the other pick is forgotten", host.HostID)
+		}
+		r.siblingPlacements.forget(testReplicaSetUID, "replica-1")
+	}
+}
+
+// A pick is dropped once the cache shows the same host, and kept while the
+// cache shows an older host the replica was moved off.
+func TestSpreadPrunesPicksTheCacheShows(t *testing.T) {
+	a, b, c := readyHost("a", ""), readyHost("b", ""), readyHost("c", "")
+	now := time.Now()
+	var p siblingPlacements
+	p.pick(testReplicaSetUID, "replica-0", nil, []*runtimev1alpha1.Host{a}, now)
+	p.pick(testReplicaSetUID, "replica-1", nil, []*runtimev1alpha1.Host{b}, now)
+
+	// replica-0 is cached on a, as picked. replica-1 is cached on c, the
+	// host it held before it was moved and picked b.
+	siblings := []runtimev1alpha1.Workload{*replica(0, "a-id"), *replica(1, "c-id")}
+	host := p.pick(testReplicaSetUID, "replica-2", siblings, []*runtimev1alpha1.Host{a, b, c}, now)
+
+	if host.HostID != c.HostID {
+		t.Fatalf("picked %q, want c-id: a and b each hold a sibling", host.HostID)
+	}
+	if _, ok := p.byOwner[testReplicaSetUID]["replica-0"]; ok {
+		t.Error("pick the cache shows was not pruned")
+	}
+	if _, ok := p.byOwner[testReplicaSetUID]["replica-1"]; !ok {
+		t.Error("pick newer than the cached host was pruned")
 	}
 }
 
@@ -168,23 +222,22 @@ func TestSiblingPlacementsForgetExpiredPicks(t *testing.T) {
 	}
 }
 
-// The default strategy ignores siblings, and keeps no record of its picks.
-func TestRandomSchedulingIgnoresSiblings(t *testing.T) {
-	r := leastSiblingsReconciler(t, readyHost("a", ""), readyHost("b", ""), replica(0, "a-id"))
-	r.Scheduling = HostSchedulingRandom
+// A Workload outside a ReplicaSet is placed at random, and no pick is kept.
+func TestStandaloneWorkloadIgnoresSiblings(t *testing.T) {
+	r := spreadReconciler(t, readyHost("a", ""), readyHost("b", ""), replica(0, "a-id"))
 
 	seen := map[string]bool{}
 	for range 64 {
-		host, err := r.findFreeHost(context.Background(), replica(1, ""))
+		host, err := r.findFreeHost(context.Background(), configuredWorkload())
 		if err != nil {
 			t.Fatalf("findFreeHost: %v", err)
 		}
 		seen[host.HostID] = true
 	}
 	if !seen["a-id"] || !seen["b-id"] {
-		t.Fatalf("random placement used only %v", seen)
+		t.Fatalf("standalone placement used only %v", seen)
 	}
 	if len(r.siblingPlacements.byOwner) != 0 {
-		t.Error("random placement recorded picks")
+		t.Error("standalone placement recorded picks")
 	}
 }

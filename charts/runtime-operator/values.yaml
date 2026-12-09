@@ -210,15 +210,6 @@ operator:
   # with a `PinnedHostNotRegistered` Warning Event, since an unregistered
   # host's environment cannot be checked.
   allowSharedHosts: true
-  scheduling:
-    # -- How the operator picks a host for a workload that is not pinned with
-    # `hostId`, among the hosts its `hostSelector` and environment allow.
-    # `random` (default) picks any of them. `leastSiblings` picks the host
-    # running the fewest replicas of the same WorkloadReplicaSet. If there is a tie,
-    # it default back to random, so a WorkloadDeployment with several replicas spreads across
-    # hosts before doubling up on one. Workloads outside a ReplicaSet are
-    # placed at random either way, and placed workloads are not moved.
-    strategy: random
   # -- Additional environment variables for the operator container, appended
   # after the chart-managed vars. Standard Kubernetes env shape (supports
   # `valueFrom` secretKeyRef / configMapKeyRef).
