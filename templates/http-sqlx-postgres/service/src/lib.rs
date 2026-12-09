@@ -672,7 +672,7 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
                     continue;
                 }
                 match complete_prefix(&session_buf) {
-                    Some(0) => {}           // only a partial message so far
+                    Some(0) => {} // only a partial message so far
                     Some(prefix) => {
                         let ready: Vec<u8> = session_buf.drain(..prefix).collect();
                         client_tx.write_all(ready).await;
