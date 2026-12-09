@@ -6,14 +6,15 @@ installed and managed somewhere else: a self-hosted NATS Helm release, a hosted
 service, or a cluster another team runs. The chart then only installs the
 operator and the hosts.
 
-Two values files are included, one per authentication style:
+Three values files are included, one per authentication style:
 
 | Values file | External NATS | Client authentication |
 | --- | --- | --- |
-| `values.external-nats-tls.yaml` | TLS | mTLS, certificates from the external server's CA |
-| `values.external-nats-auth.yaml` | plaintext | username and password |
+| `values.external-nats-tls.yaml` | TLS (private CA) | mTLS, certificates from the external server's CA |
+| `values.external-nats-auth.yaml` | plaintext (local dev) | username and password |
+| `values.external-nats-ngs.yaml` | TLS (public CA, e.g. Synadia NGS) | `.creds` file (JWT + NKey) |
 
-Both disable the deprecated Runtime Gateway the same way
+All three disable the deprecated Runtime Gateway the same way
 `charts/runtime-operator/values.local.yaml` does, and install a single host
 group with one replica.
 
@@ -244,6 +245,64 @@ kubectl exec -n nats deploy/nats-box -- \
   nats --server nats://wasmcloud-operator:op-secret@nats:4222 --timeout 3s pub test.subject hi
 # Published 2 bytes to "test.subject"
 ```
+
+## Scenario C: Synadia NGS (or NATS with `.creds` authentication)
+
+`values.external-nats-ngs.yaml` connects to [Synadia NGS](https://www.synadia.com/cloud)
+(`tls://connect.ngs.global:4222`) using NATS `.creds` files (JWT + NKey). The
+same pattern applies to any self-hosted NATS server configured with NATS
+decentralized JWT authentication and a publicly trusted TLS certificate.
+
+Notice that `global.tls.enabled` is set to `false` here even though the
+connection uses TLS: `global.tls.enabled` controls the chart's private-CA mTLS
+wiring (`-nats-ca`, `-nats-client-cert`, and the generated Secrets). Leaving it
+off while using `tls://` URLs still requires TLS on both the operator and hosts
+and verifies the server against standard public root CAs.
+
+### 1. Create the credentials Secret
+
+Download your user `.creds` file(s) from Synadia Cloud (or generate them with
+`nsc`). You can pass a single user's `.creds` file for all three keys to get
+started, or separate least-privilege users for the operator, host scheduler,
+and host data plane:
+
+```bash
+kubectl create namespace wasmcloud
+kubectl create secret generic wasmcloud-nats-creds -n wasmcloud \
+  --from-file=operator.creds=/path/to/operator.creds \
+  --from-file=runtime.creds=/path/to/runtime.creds \
+  --from-file=data.creds=/path/to/data.creds
+```
+
+`values.external-nats-ngs.yaml` uses `items:` projections on the volume so the
+operator pod only mounts `operator.creds` and host pods only mount
+`runtime.creds` and `data.creds`. For stricter Kubernetes RBAC isolation, split
+these into separate Secrets per component.
+
+### 2. Install the chart
+
+From the repository root:
+
+```bash
+kubectl apply --server-side -f charts/runtime-operator/crds/
+helm upgrade --install wasmcloud charts/runtime-operator \
+  --namespace wasmcloud -f deploy/external-nats/values.external-nats-ngs.yaml
+```
+
+If you are connecting to a different NATS cluster that uses `.creds`
+authentication, override `global.nats.schedulerUrl` and `global.nats.dataUrl`
+(for example with `--set`).
+
+### 3. Verify
+
+```bash
+kubectl get pods -n wasmcloud
+kubectl get host -n wasmcloud
+```
+
+Both pods reach `Running`, and the `Host` reaches `READY True`. Both clients
+reread their `.creds` file on reconnect, so rotating the Kubernetes Secret
+picks up new credentials without changing pod arguments.
 
 ## Notes
 

@@ -1,0 +1,65 @@
+# Point the runtime-operator chart at Synadia NGS (or any external NATS server
+# using public-CA TLS and `.creds` JWT/NKey authentication).
+#
+# `global.tls.enabled` is kept false because the chart's TLS toggle is for
+# private-CA mTLS (it mounts client cert Secrets and passes `-nats-ca` /
+# `--scheduler-nats-tls-ca`). Using `tls://` URLs with `global.tls.enabled: false`
+# still requires TLS on both the operator and hosts and verifies the server
+# against standard public root CAs.
+#
+# Credentials are mounted from a Kubernetes Secret using `items:` projections so
+# each pod only sees its own `.creds` file, and reread automatically on reconnect
+# when the Secret is rotated. See README.md.
+nats:
+  enabled: false
+
+global:
+  nats:
+    schedulerUrl: tls://connect.ngs.global:4222
+    dataUrl: tls://connect.ngs.global:4222
+  tls:
+    enabled: false
+
+gateway:
+  enabled: false
+
+operator:
+  volumes:
+    - name: nats-creds
+      secret:
+        secretName: wasmcloud-nats-creds
+        defaultMode: 256
+        items:
+          - key: operator.creds
+            path: operator.creds
+  volumeMounts:
+    - name: nats-creds
+      mountPath: /nats-creds
+      readOnly: true
+  extraArgs:
+    - "-nats-creds=/nats-creds/operator.creds"
+
+runtime:
+  hostGroups:
+    - name: default
+      replicas: 1
+      http:
+        enabled: true
+        port: 9191
+      volumes:
+        - name: nats-creds
+          secret:
+            secretName: wasmcloud-nats-creds
+            defaultMode: 256
+            items:
+              - key: runtime.creds
+                path: runtime.creds
+              - key: data.creds
+                path: data.creds
+      volumeMounts:
+        - name: nats-creds
+          mountPath: /nats-creds
+          readOnly: true
+      extraArgs:
+        - "--scheduler-nats-creds=/nats-creds/runtime.creds"
+        - "--data-nats-creds=/nats-creds/data.creds"
