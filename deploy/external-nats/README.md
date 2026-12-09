@@ -37,7 +37,7 @@ group accepts.
 
 The external server uses its own CA, so the chart must not generate
 certificates. `values.external-nats-tls.yaml` therefore turns
-`global.certificates.generate` off, which means the four Secrets the chart
+`global.certificates.generate` off, which means the three client Secrets the chart
 would otherwise create have to exist before the install:
 
 - `wasmcloud-operator-tls` — operator client certificate
@@ -98,8 +98,8 @@ for identity in wasmcloud-operator wasmcloud-runtime wasmcloud-data; do
 done
 ```
 
-Install the server with TLS required and JetStream on, and without a bundled CA
-on the client side:
+Install the server with mTLS (`verify: true`) and JetStream enabled, using
+`nats-ca-bundle` to verify client certificates:
 
 ```bash
 cat > /tmp/external-nats/nats-values.yaml <<'EOF'
@@ -154,14 +154,15 @@ typical-icicle-1895   01a20272-09fa-705e-9d7d-ee3925e7bf97   default     wasmclo
 The connections show as TLS 1.3 in the server's monitoring endpoint:
 
 ```bash
-kubectl exec -n nats nats-0 -c nats -- wget -qO- http://127.0.0.1:8222/connz
+kubectl exec -n nats nats-0 -c nats -- wget -qO- http://127.0.0.1:8222/connz \
+  | jq -r '"conns \(.num_connections)", (.connections[] | "\(.name) | tls \(.tls_version) | subs \(.subscriptions)")'
 ```
 
 ```text
 conns 3
-host:01a20272-09fa-705e-9d7d-ee3925e7bf97 |tls 1.3 |subs 1
-host:01a20272-09fa-705e-9d7d-ee3925e7bf97:data |tls 1.3 |subs 0
-runtime-operator |tls 1.3 |subs 2
+host:01a20272-09fa-705e-9d7d-ee3925e7bf97 | tls 1.3 | subs 1
+host:01a20272-09fa-705e-9d7d-ee3925e7bf97:data | tls 1.3 | subs 0
+runtime-operator | tls 1.3 | subs 2
 ```
 
 ## Scenario B: external NATS with username and password
@@ -176,6 +177,7 @@ server is reachable outside that local test environment.
 
 ```bash
 helm repo add nats https://nats-io.github.io/k8s/helm/charts/
+helm repo update nats
 kubectl create namespace nats
 mkdir -p /tmp/external-nats
 
@@ -217,6 +219,11 @@ helm upgrade --install wasmcloud charts/runtime-operator \
   --namespace wasmcloud -f deploy/external-nats/values.external-nats-auth.yaml
 ```
 
+For brevity this local example mounts a single Secret (`wasmcloud-nats-auth`)
+into both the operator and host pods. Outside local testing, combine this with
+TLS and give each component only its own credentials (using separate Secrets or
+`items:` projections on the volume).
+
 ### 3. Verify
 
 ```bash
@@ -242,13 +249,14 @@ kubectl exec -n nats deploy/nats-box -- \
 
 - **Do not leave certificate generation on against an external TLS server.**
   With `global.tls.enabled: true` and the default `certificates.generate: true`,
-  the chart mints its own CA and signs the client certificates with it. The
-  external server does not trust that CA, so it refuses every handshake
-  (`tls: bad certificate` for the operator, `tls: unknown certificate authority`
-  for the hosts) and neither the operator nor a host ever connects. Either
-  supply certificates from the server's CA as above, or make the server
-  certificate come from the chart's CA too. Trusting only the client CA on the
-  server is not enough because the clients must also trust the server.
+  the chart mints its own CA and signs the client certificates with it. Neither
+  side trusts the other's CA: clients reject the server certificate
+  (`tls: unknown certificate authority`), and with `verify: true` the server
+  rejects the client certificates (`tls: bad certificate`), so neither the
+  operator nor a host ever connects. Either supply certificates from the
+  server's CA as above, or make the server certificate come from the chart's CA
+  too. Trusting only the client CA on the server is not enough because the
+  clients must also trust the server.
 - **JetStream is not required by the control plane.** With the credentials
   scenario above and JetStream disabled on the server, the operator connects,
   the host registers and the `Host` reports `READY True`. Workloads that use the

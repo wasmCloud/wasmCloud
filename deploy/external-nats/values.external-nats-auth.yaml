@@ -3,7 +3,7 @@
 #
 # The chart has no first-class value for NATS credentials, so each component
 # gets them the way it gets any other flag: a mounted Secret plus `extraArgs`.
-# Passwords are read from files (`-nats-password-file`, `--scheduler-nats-user`
+# Passwords are read from files (`-nats-password-file`, `--scheduler-nats-password-file`
 # and friends), which keeps them out of the pod's command line. See README.md.
 nats:
   enabled: false
