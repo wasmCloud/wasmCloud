@@ -20,14 +20,16 @@
 //! Lifecycle of one client connection:
 //!
 //!  1. The client (sqlx in `users`/`todos`) connects to `127.0.0.1:6432` and
-//!     sends a Postgres `StartupMessage`. The pool answers the handshake
-//!     itself — `AuthenticationOk` without credentials, since only components
-//!     in this workload can reach the loopback — and replays the real server's
-//!     `ParameterStatus` values so the client sees an ordinary Postgres.
+//!     sends a Postgres `StartupMessage`.
 //!  2. A pooled upstream session is checked out (or dialed and authenticated,
-//!     up to `MAX_SESSIONS`; checkouts past the cap wait for a return).
-//!  3. Bytes are spliced between client and session at message granularity.
-//!  4. When the client disconnects — cleanly with `Terminate` or abruptly when
+//!     up to `MAX_SESSIONS`; checkouts past the cap wait for a return), and
+//!     the client's startup parameters are applied to it.
+//!  3. The pool answers the handshake itself — `AuthenticationOk` without
+//!     credentials, since only components in this workload can reach the
+//!     loopback — and replays the real server's `ParameterStatus` values so
+//!     the client sees an ordinary Postgres.
+//!  4. Bytes are spliced between client and session at message granularity.
+//!  5. When the client disconnects — cleanly with `Terminate` or abruptly when
 //!     a serverless instance is torn down — the session is reset with
 //!     `Sync` + `ROLLBACK` + `DISCARD ALL` and returned to the pool for the
 //!     next client. Sessions that fail to reset are closed, freeing capacity.
@@ -78,9 +80,9 @@ const MAX_SESSIONS: usize = 16;
 /// Sessions dialed and authenticated at startup, before the first request.
 const PREWARM_SESSIONS: usize = 4;
 
-/// Upper bound on messages drained during a session reset. A session that
-/// exceeds it is protocol-wedged (e.g. dropped mid-`COPY`) and is closed
-/// rather than reused.
+/// Upper bound on messages other than `DataRow` drained during a session
+/// reset. A session that exceeds it is protocol-wedged (e.g. dropped
+/// mid-`COPY`) and is discarded rather than reused.
 const DRAIN_LIMIT: usize = 10_000;
 
 /// Upper bound on a single protocol message from either peer. Postgres allows
@@ -100,9 +102,12 @@ impl HttpGuest for Component {
         let target = request
             .get_path_with_query()
             .unwrap_or_else(|| "/".to_string());
-        let path = target.split('?').next().unwrap_or("/").to_string();
+        let (path, query) = match target.split_once('?') {
+            Some((path, query)) => (path.to_string(), query.to_string()),
+            None => (target, String::new()),
+        };
 
-        let (status, content_type, body) = route(&method, &path).await;
+        let (status, content_type, body) = route(&method, &path, &query).await;
         Ok(make_response(status, &content_type, body))
     }
 }
@@ -110,12 +115,12 @@ impl HttpGuest for Component {
 /// Dispatch by path to the matching stateless backend over a host-linked WIT
 /// call. The backends run sqlx on a current-thread Tokio runtime (the sqlx
 /// `wasm32-wasip2` pattern), so this call is synchronous.
-async fn route(method: &str, path: &str) -> (u16, String, Vec<u8>) {
+async fn route(method: &str, path: &str, query: &str) -> (u16, String, Vec<u8>) {
     if path == "/users" || path.starts_with("/users/") {
         let r = users::handle(users::Request {
             method: method.to_string(),
             path: path.to_string(),
-            query: String::new(),
+            query: query.to_string(),
             body: Vec::new(),
         })
         .await;
@@ -124,7 +129,7 @@ async fn route(method: &str, path: &str) -> (u16, String, Vec<u8>) {
         let r = todos::handle(todos::Request {
             method: method.to_string(),
             path: path.to_string(),
-            query: String::new(),
+            query: query.to_string(),
             body: Vec::new(),
         })
         .await;
@@ -153,8 +158,9 @@ fn method_str(method: &Method) -> String {
         Method::Patch => "PATCH".to_string(),
         Method::Head => "HEAD".to_string(),
         Method::Options => "OPTIONS".to_string(),
+        Method::Connect => "CONNECT".to_string(),
+        Method::Trace => "TRACE".to_string(),
         Method::Other(s) => s.clone(),
-        _ => "GET".to_string(),
     }
 }
 
@@ -201,14 +207,14 @@ impl RunGuest for Component {
         // not delay the listener), and clients that connect early simply
         // check out sessions on demand.
         let prewarm = async {
-            pool.prewarm().await;
+            let dialed = pool.prewarm().await;
             // Log the identity in use (never the password) so a mis-set
             // UPSTREAM_USER/UPSTREAM_DB is visible instead of a silent
             // fallback to the defaults.
             eprintln!(
-                "service: pool ready on 127.0.0.1:{} ({} pre-authenticated as {:?} to db {:?}, cap {})",
+                "service: pool listening on 127.0.0.1:{} ({dialed} of {} sessions prewarmed as {:?} to db {:?}, cap {})",
                 POOLER_ADDR.port,
-                pool.idle.borrow().len(),
+                PREWARM_SESSIONS,
                 pool.upstream.user,
                 pool.upstream.database,
                 MAX_SESSIONS,
@@ -285,13 +291,14 @@ impl Pool {
     /// Dial and authenticate the initial sessions so the first requests are
     /// served from warm connections (and so the server parameters are
     /// captured before the first client handshake).
-    async fn prewarm(&self) {
-        for _ in 0..PREWARM_SESSIONS {
+    /// Returns how many sessions were dialed.
+    async fn prewarm(&self) -> usize {
+        for dialed in 0..PREWARM_SESSIONS {
             // Claim a capacity slot before dialing, exactly like a checkout:
             // clients may already be connecting concurrently, and the cap is
             // a shared budget — prewarm must not push the pool past it.
             if self.live.get() >= MAX_SESSIONS {
-                return;
+                return dialed;
             }
             self.live.set(self.live.get() + 1);
             match self.dial().await {
@@ -304,10 +311,11 @@ impl Pool {
                     self.live.set(self.live.get() - 1);
                     self.grant_slot();
                     eprintln!("service: prewarm failed (will retry on demand): {e}");
-                    return;
+                    return dialed;
                 }
             }
         }
+        PREWARM_SESSIONS
     }
 
     /// Check out a session: reuse an idle one, dial a new one under the cap,
@@ -345,6 +353,13 @@ impl Pool {
                     claim(self);
                     return Poll::Ready(Checkout::Dial);
                 }
+                // Granted, but the slot is gone: `close` can drain an idle
+                // session that a `release` had already granted to this
+                // ticket, granting its slot a second time elsewhere. Drop the
+                // grant so the next freed slot can reach this ticket again;
+                // a ticket left marked granted would be skipped by
+                // `grant_slot` forever.
+                ticket.granted.set(false);
             }
             *ticket.waker.borrow_mut() = Some(cx.waker().clone());
             if !queued {
@@ -385,9 +400,7 @@ impl Pool {
     /// is recognised as dead. Dropping them together means one request
     /// discovers the outage and the next checkout dials fresh.
     fn close(&self, session: Session) {
-        drop(session);
-        self.live.set(self.live.get() - 1);
-        self.grant_slot();
+        self.discard(session);
 
         let stale: Vec<Session> = self.idle.borrow_mut().drain(..).collect();
         for session in stale {
@@ -395,6 +408,15 @@ impl Pool {
             self.live.set(self.live.get() - 1);
             self.grant_slot();
         }
+    }
+
+    /// Discard one session that cannot be reused although the upstream is
+    /// still healthy (a reset that overran or failed), freeing only its own
+    /// capacity slot. The idle sessions are left alone.
+    fn discard(&self, session: Session) {
+        drop(session);
+        self.live.set(self.live.get() - 1);
+        self.grant_slot();
     }
 
     /// Hand the slot that was just freed to the longest-waiting checkout that
@@ -451,7 +473,10 @@ impl Pool {
             ))
             .await;
 
-        let capture = self.server_params.borrow().is_empty();
+        // Collected per dial and stored only once the handshake succeeds, and
+        // only if no earlier dial got there first: concurrent dials (prewarm
+        // racing a checkout) would otherwise each append a full copy.
+        let mut params = Vec::new();
         loop {
             let msg = match session.read_msg().await {
                 Some(msg) => msg,
@@ -476,16 +501,18 @@ impl Pool {
                     None => return Err("malformed authentication message".to_string()),
                 },
                 // ParameterStatus: capture once, replayed to every client.
-                b'S' => {
-                    if capture {
-                        self.server_params.borrow_mut().push(msg.payload().to_vec());
-                    }
-                }
+                b'S' => params.push(msg.payload().to_vec()),
                 b'K' => {} // BackendKeyData: clients get fabricated ones.
                 b'E' => return Err(error_response_text(msg.payload())),
                 b'N' => {} // NoticeResponse
                 // ReadyForQuery: the session is authenticated and idle.
-                b'Z' => return Ok(session),
+                b'Z' => {
+                    let mut server_params = self.server_params.borrow_mut();
+                    if server_params.is_empty() {
+                        *server_params = params;
+                    }
+                    return Ok(session);
+                }
                 _ => {}
             }
         }
@@ -571,31 +598,72 @@ enum ClientEnd {
     Resetting,
 }
 
+/// What to do with the session once a client's splice has ended.
+#[derive(Clone, Copy, PartialEq)]
+enum SessionFate {
+    /// The reset completed: return it to the pool.
+    Release,
+    /// The reset overran, but the upstream is healthy: drop this session only.
+    Discard,
+    /// The upstream closed or misbehaved: drop it and the idle sessions.
+    Close,
+}
+
 async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
     let mut client = Session::from_socket(Rc::new(client_sock));
 
-    // -- Handshake: answer the startup ourselves; no credentials required on
-    // the loopback (only components in this workload can reach it).
-    if !client_handshake(&mut client, &pool).await {
-        return;
-    }
+    // -- Startup: read the client's `StartupMessage`. No credentials are
+    // required on the loopback (only components in this workload can reach
+    // it), but the reply waits until a session is in hand: the client must
+    // see the real server's parameters, which are only known once a session
+    // has been dialed, and its own startup parameters applied.
+    let startup = match read_client_startup(&mut client).await {
+        Some(startup) => startup,
+        None => return,
+    };
 
     // -- Check out a pooled upstream session (may wait at the cap).
-    let session = match pool.acquire().await {
+    let mut session = match pool.acquire().await {
         Ok(session) => session,
         Err(e) => {
             eprintln!("service: checkout failed: {e}");
-            // The handshake already completed, so dropping the client socket
-            // surfaces in sqlx as an unexpected close on its first query.
+            // Dropping the client socket mid-startup surfaces in sqlx as a
+            // failed connect, which its pool retries.
             return;
         }
     };
+
+    // -- Apply the client's startup parameters (`DateStyle`, `TimeZone`,
+    // `client_encoding`, ...) to the session, as the server would have done
+    // had the client connected directly. `DISCARD ALL` reverts them on reset.
+    let reported = match apply_startup_params(&mut session, &startup).await {
+        Ok(reported) => reported,
+        Err(StartupError::Rejected(error)) => {
+            // The session itself is fine (the failed statement rolled back);
+            // the client gets the server's error, as a direct connect would.
+            client.tx.write_all(error).await;
+            pool.release(session);
+            return;
+        }
+        Err(StartupError::Broken) => {
+            pool.close(session);
+            return;
+        }
+    };
+    client_handshake_reply(&mut client, &pool, &reported).await;
 
     // -- Splice until the client goes away, then reset the session. The two
     // pumps run concurrently in this task, so each connection is split into
     // its disjoint halves (reads on one side, writes on the other).
     let end = Cell::new(ClientEnd::Open);
-    let reusable = Cell::new(false);
+    let fate = Cell::new(SessionFate::Close);
+    // `ReadyForQuery` messages the upstream still owes the client: one per
+    // forwarded `Query`, `Sync`, or `FunctionCall`. The reset is complete
+    // only once every one of them, plus the three for the reset's own
+    // messages, has arrived; matching on the `DISCARD ALL` tag alone would
+    // be fooled by a client that sent `DISCARD ALL` itself just before going
+    // away, returning the session with the reset's responses still in flight.
+    let owed = Cell::new(0u64);
     let Session {
         _sock: client_sock,
         tx: client_tx,
@@ -626,21 +694,26 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
             match read_pg_msg(&mut client_rx, &mut client_buf).await {
                 Some(msg) if msg.kind == b'X' => break, // Terminate: not forwarded
                 Some(msg) => {
+                    if matches!(msg.kind, b'Q' | b'S' | b'F') {
+                        owed.set(owed.get() + 1);
+                    }
                     session_tx.write_all(msg.raw).await;
                 }
                 None => break, // client dropped without Terminate
             }
         }
         end.set(ClientEnd::Resetting);
+        owed.set(owed.get() + 3); // the reset's Sync, ROLLBACK, DISCARD ALL
         session_tx.write_all(pg_msg(b'S', &[])).await; // Sync
         session_tx.write_all(query_message("ROLLBACK")).await;
         session_tx.write_all(query_message("DISCARD ALL")).await;
     };
 
     // Session -> client: forward responses while the client is connected; once
-    // the reset starts, discard responses until `CommandComplete` for
-    // `DISCARD ALL` followed by `ReadyForQuery` — the session is then clean
-    // and reusable. `DRAIN_LIMIT` bounds a protocol-wedged session.
+    // the reset starts, discard responses until every owed `ReadyForQuery`
+    // has arrived, the last following `CommandComplete` for `DISCARD ALL`; the
+    // session is then clean and reusable. `DRAIN_LIMIT` bounds a
+    // protocol-wedged session.
     //
     // This is the row-carrying direction, so it forwards a whole read at a
     // time rather than a message at a time. Postgres sends one `DataRow` per
@@ -675,6 +748,7 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
                     Some(0) => {} // only a partial message so far
                     Some(prefix) => {
                         let ready: Vec<u8> = session_buf.drain(..prefix).collect();
+                        owed.set(owed.get().saturating_sub(count_ready(&ready)));
                         client_tx.write_all(ready).await;
                     }
                     None => break, // malformed length: not reusable
@@ -686,22 +760,29 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
                 Some(msg) => msg,
                 None => break, // upstream closed: not reusable
             };
-            match end.get() {
-                ClientEnd::Open => {
-                    client_tx.write_all(msg.raw).await;
+            // Rows of a result the client walked away from are expected and
+            // bounded by the query; only other traffic counts toward the
+            // wedge limit, so a client dropped mid-way through a large result
+            // does not cost a healthy session.
+            if msg.kind != b'D' {
+                drained += 1;
+                if drained > DRAIN_LIMIT {
+                    eprintln!("service: session reset overran; discarding session");
+                    fate.set(SessionFate::Discard);
+                    break;
                 }
-                ClientEnd::Resetting => {
-                    drained += 1;
-                    if drained > DRAIN_LIMIT {
-                        eprintln!("service: session reset overran; closing session");
-                        break;
-                    }
-                    if msg.kind == b'C' && msg.payload().starts_with(b"DISCARD ALL") {
-                        discard_done = true;
-                    } else if msg.kind == b'Z' && discard_done {
-                        reusable.set(true);
-                        break;
-                    }
+            }
+            if msg.kind == b'C' {
+                discard_done = msg.payload().starts_with(b"DISCARD ALL");
+            } else if msg.kind == b'Z' {
+                owed.set(owed.get().saturating_sub(1));
+                if owed.get() == 0 {
+                    fate.set(if discard_done {
+                        SessionFate::Release
+                    } else {
+                        SessionFate::Discard
+                    });
+                    break;
                 }
             }
         }
@@ -717,41 +798,111 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
         _recv: session_recv,
         buf: session_buf,
     };
-    if reusable.get() {
-        pool.release(session);
-    } else {
-        pool.close(session);
+    match fate.get() {
+        SessionFate::Release => pool.release(session),
+        SessionFate::Discard => pool.discard(session),
+        SessionFate::Close => pool.close(session),
     }
 }
 
-/// Run the server side of the Postgres startup handshake with a loopback
-/// client: `AuthenticationOk` (no credentials on the loopback), the captured
-/// upstream `ParameterStatus` values, a fabricated `BackendKeyData`, and
-/// `ReadyForQuery`. Returns `false` if the client vanishes or speaks
-/// something other than protocol 3.0.
-async fn client_handshake(client: &mut Session, pool: &Pool) -> bool {
+/// Read the client's `StartupMessage`, declining TLS/GSS encryption requests
+/// on the way. Returns the message body (protocol version + parameters), or
+/// `None` if the client vanishes or speaks something other than protocol 3.0.
+async fn read_client_startup(client: &mut Session) -> Option<Vec<u8>> {
     const PROTOCOL_3_0: i32 = 196608;
     const SSL_REQUEST: i32 = 80877103;
     const GSSENC_REQUEST: i32 = 80877104;
 
     loop {
-        let payload = match read_startup(&mut client.rx, &mut client.buf).await {
-            Some(payload) => payload,
-            None => return false,
-        };
+        let payload = read_startup(&mut client.rx, &mut client.buf).await?;
         match be_i32(&payload) {
             // TLS/GSS on the in-process loopback would be pure overhead;
             // decline and the client continues in the clear.
             Some(SSL_REQUEST) | Some(GSSENC_REQUEST) => {
                 client.tx.write_all(vec![b'N']).await;
             }
-            Some(PROTOCOL_3_0) => break,
-            _ => return false, // CancelRequest or unknown: unsupported
+            Some(PROTOCOL_3_0) => return Some(payload),
+            _ => return None, // CancelRequest or unknown: unsupported
         }
     }
+}
 
+/// Why a client's startup parameters could not be applied.
+enum StartupError {
+    /// The server rejected a parameter; carries its `ErrorResponse` in wire
+    /// form for the client.
+    Rejected(Vec<u8>),
+    /// The upstream closed or sent something unparseable.
+    Broken,
+}
+
+/// Apply the client's startup parameters to a checked-out session with
+/// `set_config`, returning the `ParameterStatus` payloads the server reported
+/// for them. `user` and `database` are the pool's, `options` carries
+/// command-line switches `set_config` cannot apply, and `replication` is not
+/// supported, so those are skipped.
+async fn apply_startup_params(
+    session: &mut Session,
+    startup: &[u8],
+) -> Result<Vec<Vec<u8>>, StartupError> {
+    let mut sql = String::new();
+    // Skip the protocol version; the rest is `name\0value\0` pairs ending in
+    // an empty name.
+    let mut fields = startup
+        .get(4..)
+        .unwrap_or(&[])
+        .split(|b| *b == 0)
+        .map(String::from_utf8_lossy);
+    while let (Some(name), Some(value)) = (fields.next(), fields.next()) {
+        if name.is_empty() {
+            break;
+        }
+        if matches!(&*name, "user" | "database" | "options" | "replication") {
+            continue;
+        }
+        sql.push_str(&format!(
+            "SELECT pg_catalog.set_config('{}', '{}', false);",
+            name.replace('\'', "''"),
+            value.replace('\'', "''"),
+        ));
+    }
+    if sql.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    session.tx.write_all(query_message(&sql)).await;
+    let mut reported = Vec::new();
+    let mut error = None;
+    loop {
+        let msg = session.read_msg().await.ok_or(StartupError::Broken)?;
+        match msg.kind {
+            b'S' => reported.push(msg.payload().to_vec()),
+            b'E' => error = Some(msg.raw),
+            b'Z' => break,
+            _ => {} // RowDescription, DataRow, CommandComplete, notices
+        }
+    }
+    match error {
+        Some(error) => Err(StartupError::Rejected(error)),
+        None => Ok(reported),
+    }
+}
+
+/// Finish the server side of the Postgres startup handshake with a loopback
+/// client: `AuthenticationOk` (no credentials on the loopback), the captured
+/// upstream `ParameterStatus` values overlaid with those the client's own
+/// startup parameters changed, a fabricated `BackendKeyData`, and
+/// `ReadyForQuery`.
+async fn client_handshake_reply(client: &mut Session, pool: &Pool, reported: &[Vec<u8>]) {
+    let param_name = |payload: &[u8]| payload.split(|b| *b == 0).next().map(<[u8]>::to_vec);
     let mut reply = pg_msg(b'R', &0i32.to_be_bytes()); // AuthenticationOk
     for params in pool.server_params.borrow().iter() {
+        let overridden = reported.iter().any(|r| param_name(r) == param_name(params));
+        if !overridden {
+            reply.extend_from_slice(&pg_msg(b'S', params));
+        }
+    }
+    for params in reported {
         reply.extend_from_slice(&pg_msg(b'S', params));
     }
     let id = pool.next_client_id.get();
@@ -762,7 +913,6 @@ async fn client_handshake(client: &mut Session, pool: &Pool) -> bool {
     reply.extend_from_slice(&pg_msg(b'K', &key_data)); // BackendKeyData
     reply.extend_from_slice(&pg_msg(b'Z', b"I")); // ReadyForQuery (idle)
     client.tx.write_all(reply).await;
-    true
 }
 
 // ---------------------------------------------------------------------------
@@ -825,6 +975,20 @@ fn complete_prefix(buf: &[u8]) -> Option<usize> {
         prefix += total;
     }
     Some(prefix)
+}
+
+/// Count the `ReadyForQuery` messages in `buf`, which must hold only complete
+/// messages (a prefix accepted by [`complete_prefix`]).
+fn count_ready(buf: &[u8]) -> u64 {
+    let mut count = 0;
+    let mut at = 0;
+    while let Some(len) = buf.get(at + 1..at + 5).and_then(be_i32) {
+        if buf[at] == b'Z' {
+            count += 1;
+        }
+        at += 1 + len as usize;
+    }
+    count
 }
 
 /// Read one regular message (type byte + i32 length + body) in wire form.
