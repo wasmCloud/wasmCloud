@@ -114,8 +114,7 @@ type WorkloadReconciler struct {
 	// Spec.Environment). When false, cross-tenant scheduling is rejected
 	// and a Warning Event is recorded on the Workload.
 	AllowSharedHosts bool
-	// Scheduling chooses among eligible hosts; "" is random.
-	Scheduling        HostScheduling
+	// siblingPlacements spreads a ReplicaSet's replicas across hosts.
 	siblingPlacements siblingPlacements
 	// EvictionLimiter paces stopping workloads placed outside the
 	// Environment they may run in. Nil stops them all as they are found.
@@ -390,6 +389,7 @@ func (r *WorkloadReconciler) incompatibleIdentityHost(ctx context.Context, workl
 	workload.Status.HostID = ""
 	workload.Status.Environment = ""
 	r.startWaits.Delete(workload.UID)
+	r.forgetPlacement(workload)
 	condition.RequireOptimisticLock(ctx)
 	condition.ForceStatusUpdate(ctx)
 	condition.ForceRequeue(ctx)
@@ -500,6 +500,7 @@ func (r *WorkloadReconciler) evictOutsideEnvironment(ctx context.Context, worklo
 	workload.Status.HostID = ""
 	workload.Status.WorkloadID = ""
 	workload.Status.Environment = ""
+	r.forgetPlacement(workload)
 	// The loop stops at this condition's change, so the ones after it would
 	// otherwise still say the workload is placed, synced and ready.
 	for _, ct := range []condition.ConditionType{
@@ -780,6 +781,7 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 		if workload.Spec.HostID == "" {
 			workload.Status.HostID = ""
 			workload.Status.Environment = ""
+			r.forgetPlacement(workload)
 			condition.ForceStatusUpdate(ctx)
 			condition.RequireOptimisticLock(ctx)
 		}
@@ -1340,6 +1342,7 @@ func (r *WorkloadReconciler) reconcileReady(_ context.Context, workload *runtime
 func (r *WorkloadReconciler) finalize(ctx context.Context, workload *runtimev1alpha1.Workload) error {
 	r.pinnedWaits.Delete(workload.UID)
 	r.startWaits.Delete(workload.UID)
+	r.forgetPlacement(workload)
 	// Don't gate on Placement: it is recorded only after the start returns, so a
 	// Workload deleted mid-start would skip the stop and stay running on the host.
 	// HostID is set before any start is sent.
@@ -1545,15 +1548,6 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			}
 			return []string{host.Environment}
 		},
-	); err != nil {
-		return err
-	}
-
-	if err := mgr.GetFieldIndexer().IndexField(
-		context.Background(),
-		&runtimev1alpha1.Workload{},
-		workloadSiblingIndex,
-		workloadSiblingIndexValue,
 	); err != nil {
 		return err
 	}
