@@ -2,12 +2,13 @@
 //!
 //! Schema (additive, existing consumers keep working):
 //!
-//! - Every row has `metric` (`"mean_ns"` or `"Ir"`) and `value: f64`.
+//! - Every row has `metric` and `value: f64`.
 //! - Criterion rows additionally carry the original sibling fields
 //!   (`mean_ns`, `median_ns`, `std_dev_ns`, `ci_low_ns`, `ci_high_ns`,
 //!   `throughput`) so the existing `arewefastyet` reader doesn't break
 //!   on the schema bump.
-//! - gungraun rows carry only `metric` + `value` (Ir instruction counts).
+//! - gungraun rows report the sample median and observed range. Batched hot
+//!   paths use `Ir_per_request`; other instruction rows keep `Ir`.
 //! - Density rows (from `<target>/density/<bench>.json`, a list of
 //!   [`bench_tools::density::Report`]) carry `metric`, `value`, `unit` and
 //!   `better`, as k6 rows do: group `density`, one `param` per flavour
@@ -145,6 +146,12 @@ struct GungraunRow<'a> {
     meta: &'a Meta,
     metric: &'static str,
     value: f64,
+    unit: &'static str,
+    better: &'static str,
+    requests_per_sample: u64,
+    sample_count: usize,
+    min_value: f64,
+    max_value: f64,
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -247,13 +254,20 @@ fn emit_gungraun<W: Write>(
     let gungraun_dir = callgrind::dir_from_target(target_dir);
     let rows = callgrind::walk(&gungraun_dir)?;
     for row in rows {
+        let values: Vec<f64> = row.sample_values().collect();
         let serialized = GungraunRow {
             bench,
+            metric: callgrind::metric(&row.param),
+            value: row.value(),
+            unit: callgrind::unit(&row.param),
+            better: "lower",
+            requests_per_sample: callgrind::requests_per_sample(&row.param),
+            sample_count: values.len(),
+            min_value: values.first().copied().unwrap_or_default(),
+            max_value: values.last().copied().unwrap_or_default(),
             group: row.group,
             param: row.param,
             meta,
-            metric: "Ir",
-            value: row.ir as f64,
         };
         serde_json::to_writer(&mut *out, &serialized)?;
         out.write_all(b"\n")?;

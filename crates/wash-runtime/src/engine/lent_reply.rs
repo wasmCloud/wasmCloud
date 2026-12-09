@@ -78,7 +78,7 @@ impl LentReplies {
         };
         state.lent.insert(key, Box::new(pending));
         LentReply {
-            replies: Arc::clone(self),
+            replies: Some(Arc::clone(self)),
             key,
             reply: PhantomData,
         }
@@ -98,16 +98,23 @@ impl LentReplies {
 /// One call's reply, lent from its store's [`LentReplies`]. Dropping it
 /// unanswered drops the reply, as dropping its sender would.
 pub(crate) struct LentReply<R> {
-    replies: Arc<LentReplies>,
+    replies: Option<Arc<LentReplies>>,
     key: u64,
     reply: PhantomData<fn(R)>,
 }
 
-impl<R: 'static> LentReply<R> {
+impl<R> LentReply<R> {
+    fn take(&mut self) -> Option<Box<dyn Lent>> {
+        let replies = self.replies.take()?;
+        replies.lock().lent.remove(&self.key)
+    }
+
     /// Answer the call, unless its store's fault already has.
-    pub(crate) fn send(self, value: R) {
-        let lent = self.replies.lock().lent.remove(&self.key);
-        let reply = lent.and_then(|mut lent| {
+    pub(crate) fn send(mut self, value: R)
+    where
+        R: 'static,
+    {
+        let reply = self.take().and_then(|mut lent| {
             lent.reply()
                 .downcast_mut::<Option<oneshot::Sender<R>>>()?
                 .take()
@@ -120,8 +127,7 @@ impl<R: 'static> LentReply<R> {
 
 impl<R> Drop for LentReply<R> {
     fn drop(&mut self) {
-        let lent = self.replies.lock().lent.remove(&self.key);
-        drop(lent);
+        drop(self.take());
     }
 }
 
@@ -139,6 +145,7 @@ mod tests {
         let (other_tx, mut other) = oneshot::channel();
         replies.lend(answered_tx, |_| "faulted").send("returned");
         drop(replies.lend(dropped_tx, |_| "faulted"));
+        assert!(replies.lock().lent.is_empty());
         let _held = replies.lend(held_tx, |err| format!("faulted: {err}"));
         let _other = replies.lend(other_tx, |_| 7);
         assert_eq!(
@@ -150,5 +157,18 @@ mod tests {
         assert_eq!(answered.try_recv(), Ok("returned"));
         assert_eq!(held.try_recv().as_deref(), Ok("faulted: trap"));
         assert_eq!(other.try_recv(), Ok(7));
+    }
+
+    #[test]
+    fn a_fault_answers_before_a_late_send() {
+        let replies = Arc::new(LentReplies::default());
+        let (reply, mut received) = oneshot::channel();
+        let lent = replies.lend(reply, |_| "faulted");
+
+        replies.fault(&wasmtime::format_err!("trap"));
+        lent.send("returned");
+
+        assert_eq!(received.try_recv(), Ok("faulted"));
+        assert!(replies.lock().lent.is_empty());
     }
 }

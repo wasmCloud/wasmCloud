@@ -33,6 +33,15 @@ set -euo pipefail
 # avoid maintaining the bench list in two places.
 bench="${1:?bench name required}"
 
+samples=1
+if [[ "$bench" == gungraun* ]]; then
+  samples="${WASMCLOUD_BENCH_SAMPLES:-3}"
+  if ! [[ "$samples" =~ ^[1-9][0-9]*$ ]]; then
+    echo "WASMCLOUD_BENCH_SAMPLES must be a positive integer" >&2
+    exit 1
+  fi
+fi
+
 # Benches that take arguments after the bench name: memory_pressure's runner
 # flags, and scale_density's flavour filters and presets. Any other bench
 # refuses them.
@@ -146,14 +155,16 @@ if [[ "$bench" == gungraun* ]]; then
   fi
 fi
 
-# gungraun: pin to the isolated CPU. The criterion-style benches are
+# gungraun: pin execution to the isolated CPU through Cargo's runner, so
+# compilation can use the non-isolated cores. The criterion-style benches are
 # multi-threaded (tokio + hyper) and would lose throughput under taskset,
 # so they run unpinned across the non-isolated cores.
 prefix=()
 if [[ "$bench" == gungraun* ]]; then
   if [ -x "$(command -v taskset)" ]; then
-    prefix=(taskset -c "$isolated_cpu")
-    echo "pinning $bench to CPU $isolated_cpu via taskset" | tee -a "$log"
+    runner_target=$(rustc --print host-tuple | tr '[:lower:]-' '[:upper:]_')
+    prefix=(env "CARGO_TARGET_${runner_target}_RUNNER=taskset -c $isolated_cpu")
+    echo "pinning $bench execution to CPU $isolated_cpu via Cargo's runner" | tee -a "$log"
   else
     echo "::warning::taskset not installed; running $bench unpinned" | tee -a "$log"
   fi
@@ -193,8 +204,29 @@ if [[ "$bench" == memory_pressure ]]; then
   cargo run -p bench-tools --quiet -- memory-pressure --target-dir "$CARGO_TARGET_DIR" "${@:2}" 2>&1 \
     | tee -a "$log"
 else
-  "${prefix[@]}" cargo bench -p wash-runtime "${features[@]}" --bench "$bench" -- "${@:2}" 2>&1 \
-    | tee -a "$log"
+  sample_root=""
+  if [[ "$bench" == gungraun* ]]; then
+    sample_root=$(mktemp -d "${CARGO_TARGET_DIR}/.gungraun-samples.XXXXXX")
+    # Retain completed samples for diagnosis if a later process fails.
+    trap 'if [ -n "$sample_root" ] && [ -d "$sample_root" ]; then
+      rm -rf "${CARGO_TARGET_DIR}/gungraun"
+      mv "$sample_root" "${CARGO_TARGET_DIR}/gungraun"
+    fi' EXIT
+  fi
+  for sample in $(seq 1 "$samples"); do
+    if [ -n "$sample_root" ]; then
+      echo "instruction sample ${sample}/${samples}" | tee -a "$log"
+    fi
+    "${prefix[@]}" cargo bench -p wash-runtime "${features[@]}" --bench "$bench" -- "${@:2}" 2>&1 \
+      | tee -a "$log"
+    if [ -n "$sample_root" ]; then
+      mv "${CARGO_TARGET_DIR}/gungraun" "${sample_root}/sample-${sample}"
+    fi
+  done
+  if [ -n "$sample_root" ]; then
+    mv "$sample_root" "${CARGO_TARGET_DIR}/gungraun"
+    sample_root=""
+  fi
 fi
 
 # The hashes logged above describe the measured guests only if nothing in

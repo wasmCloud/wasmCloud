@@ -140,15 +140,20 @@ fn render_gungraun_stub<W: Write>(
     let gungraun_dir = callgrind::dir_from_target(target_dir);
     let rows = callgrind::walk(&gungraun_dir)?;
     if !rows.is_empty() {
-        writeln!(out, "| group | param | Ir (instructions) |")?;
-        writeln!(out, "|---|---|---:|")?;
+        writeln!(out, "| group | param | unit | median | min–max | samples |")?;
+        writeln!(out, "|---|---|---|---:|---:|---:|")?;
         for row in rows {
+            let values: Vec<f64> = row.sample_values().collect();
             writeln!(
                 out,
-                "| {} | {} | {} |",
+                "| {} | {} | {} | {} | {}–{} | {} |",
                 row.group,
                 row.param,
-                markdown::fmt_thousands(row.ir),
+                callgrind::unit(&row.param),
+                markdown::fmt_instruction_count(row.value()),
+                markdown::fmt_instruction_count(values.first().copied().unwrap_or_default()),
+                markdown::fmt_instruction_count(values.last().copied().unwrap_or_default()),
+                values.len(),
             )?;
         }
     }
