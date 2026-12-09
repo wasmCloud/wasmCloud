@@ -262,9 +262,11 @@ and verifies the server against standard public root CAs.
 ### 1. Create the credentials Secret
 
 Download your user `.creds` file(s) from Synadia Cloud (or generate them with
-`nsc`). You can pass a single user's `.creds` file for all three keys to get
-started, or separate least-privilege users for the operator, host scheduler,
-and host data plane:
+`nsc`). All three users must belong to the same NATS account (or share the
+required subject exports/imports) so the operator and hosts can communicate.
+You can pass a single user's `.creds` file for all three keys to get started,
+or separate least-privilege users for the operator, host scheduler, and host
+data plane:
 
 ```bash
 kubectl create namespace wasmcloud
@@ -316,11 +318,10 @@ picks up new credentials without changing pod arguments.
   server's CA as above, or make the server certificate come from the chart's CA
   too. Trusting only the client CA on the server is not enough because the
   clients must also trust the server.
-- **JetStream is not required by the control plane.** With the credentials
-  scenario above and JetStream disabled on the server, the operator connects,
-  the host registers and the `Host` reports `READY True`. Workloads that use the
-  `wasmcloud:nats` plugin's JetStream or KV bindings still need a server with
-  JetStream enabled.
+- **JetStream is not required by the control plane.** In Scenario B (with
+  JetStream disabled on the server), the operator connects, the host registers
+  and the `Host` reports `READY True`. Workloads that use the `wasmcloud:nats`
+  plugin's JetStream or KV bindings still need a server with JetStream enabled.
 - **NetworkPolicy does not need a change.** The chart leaves egress
   unrestricted, so a host or the operator can reach a NATS cluster in another
   namespace or outside the cluster. There is no ingress rule for NATS because
@@ -330,5 +331,7 @@ picks up new credentials without changing pod arguments.
 
 ## Verified with
 
-`kind` v0.30.0 (Kubernetes v1.34.0), Helm v3.16.3, `runtime-operator` chart
-2.12.3 (appVersion 2.12.3), NATS Helm chart 2.15.3, on macOS arm64.
+Scenarios A and B: `kind` v0.30.0 (Kubernetes v1.34.0), Helm v3.16.3,
+`runtime-operator` chart 2.12.3 (appVersion 2.12.3), NATS Helm chart 2.15.3,
+on macOS arm64. Scenario C (`values.external-nats-ngs.yaml`) is verified with
+`helm lint` and `helm template`.
