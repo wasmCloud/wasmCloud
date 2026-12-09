@@ -112,13 +112,19 @@ fn build_template() -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     ];
     if !paths.iter().all(|p| p.exists()) {
         let wash = wash_binary();
-        eprintln!("building templates/http-sqlx-postgres with `{} build`…", wash.display());
+        eprintln!(
+            "building templates/http-sqlx-postgres with `{} build`…",
+            wash.display()
+        );
         let status = Command::new(&wash)
             .arg("build")
             .current_dir(&dir)
             .status()
             .with_context(|| format!("failed to run `{} build`", wash.display()))?;
-        anyhow::ensure!(status.success(), "`wash build` failed for http-sqlx-postgres");
+        anyhow::ensure!(
+            status.success(),
+            "`wash build` failed for http-sqlx-postgres"
+        );
     }
     Ok((
         std::fs::read(&paths[0]).context("read service.wasm")?,
@@ -173,6 +179,9 @@ fn workload(
                     local_resources: local_resources(HashMap::new()),
                     pool_size: warm,
                     max_invocations: 0,
+                    max_concurrency: 0,
+                    reclaim_window_seconds: 0,
+                    reclaim_min_instances: 0,
                 },
                 Component {
                     name: "todos".to_string(),
@@ -181,10 +190,14 @@ fn workload(
                     local_resources: local_resources(HashMap::new()),
                     pool_size: warm,
                     max_invocations: 0,
+                    max_concurrency: 0,
+                    reclaim_window_seconds: 0,
+                    reclaim_min_instances: 0,
                 },
             ],
             host_interfaces: http_only_host_interfaces(HOST),
             volumes: vec![],
+            owner: None,
         },
     }
 }
@@ -434,7 +447,15 @@ async fn bench_postgres_shared_pool() -> Result<()> {
         let mut res = postgres
             .exec(
                 ExecCommand::new([
-                    "psql", "-U", "app", "-d", "app", "-v", "ON_ERROR_STOP=1", "-c", INIT_SQL,
+                    "psql",
+                    "-U",
+                    "app",
+                    "-d",
+                    "app",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-c",
+                    INIT_SQL,
                 ])
                 .with_cmd_ready_condition(CmdWaitFor::exit()),
             )
@@ -466,8 +487,8 @@ async fn bench_postgres_shared_pool() -> Result<()> {
         &upstream,
         warm,
     ))
-        .await
-        .context("failed to start the shared-pool workload")?;
+    .await
+    .context("failed to start the shared-pool workload")?;
 
     let client = reqwest::Client::builder()
         .pool_max_idle_per_host(64)
@@ -476,7 +497,10 @@ async fn bench_postgres_shared_pool() -> Result<()> {
 
     // Prove the chain works before measuring it.
     let body = get_with_retry(&client, &addr, "/users").await?;
-    anyhow::ensure!(body.contains("Ada Lovelace"), "unexpected /users body: {body}");
+    anyhow::ensure!(
+        body.contains("Ada Lovelace"),
+        "unexpected /users body: {body}"
+    );
     println!("\n/users body: {body}");
 
     // Phase 1: router only. No backend call, no database — the floor for
@@ -669,7 +693,9 @@ async fn bench_postgres_shared_pool() -> Result<()> {
             _ => "-".to_string(),
         };
         prev = Some((rows, proxy_ms));
-        println!("{rows:>8}  {through_ms:>12.2}  {direct_ms:>12.2}  {proxy_ms:>12.2}  {per_row:>10}");
+        println!(
+            "{rows:>8}  {through_ms:>12.2}  {direct_ms:>12.2}  {proxy_ms:>12.2}  {per_row:>10}"
+        );
     }
 
     drop(host);

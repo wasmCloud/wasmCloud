@@ -181,6 +181,9 @@ fn workload(
                     // exercise the pool's reset-and-reuse path under the
                     // serverless churn it exists for.
                     max_invocations: 5,
+                    max_concurrency: 0,
+                    reclaim_window_seconds: 0,
+                    reclaim_min_instances: 0,
                 },
                 Component {
                     name: "todos".to_string(),
@@ -189,10 +192,14 @@ fn workload(
                     local_resources: local_resources(HashMap::new()),
                     pool_size: 1,
                     max_invocations: 5,
+                    max_concurrency: 0,
+                    reclaim_window_seconds: 0,
+                    reclaim_min_instances: 0,
                 },
             ],
             host_interfaces: http_only_host_interfaces(HOST),
             volumes: vec![],
+            owner: None,
         },
     }
 }
