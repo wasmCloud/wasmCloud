@@ -13,19 +13,24 @@ that by splitting the two across a workload:
   authenticated once with the one set of credentials and **reused across both
   backends and across instance churn** (session pooling, as in pgbouncer).
 
-```
-  GET /users   ┌───────────────────────── service ─────────────────────────┐
-  GET /todos   │ wasi:http/handler ── route by path                        │
- ────────────► │      │ host-linked WIT calls                              │
-               │      ▼                                                    │
-               │  users / todos (stateless, serverless, sqlx PgPool)       │
-               │      │ loopback 127.0.0.1:6432 (in-process, no creds)     │
-               │      ▼                                                    │
-               │ wasi:cli/run ── SHARED POOL of pre-authenticated sessions │
-               └──────┼────────────────────────────────────────────────────┘
-                      │ wasi:sockets + credentials (held ONLY here)
-                      ▼
-                  Postgres
+```mermaid
+flowchart TB
+    client([HTTP client]) -->|"GET /users, GET /todos"| handler
+
+    subgraph workload["Workload"]
+        subgraph svc["service (long-lived)"]
+            handler["wasi:http/handler<br/>routes by path"]
+            pool["wasi:cli/run<br/>shared pool of<br/>pre-authenticated sessions"]
+        end
+        users["users<br/>stateless, sqlx PgPool"]
+        todos["todos<br/>stateless, sqlx PgPool"]
+        handler -->|host-linked WIT call| users
+        handler -->|host-linked WIT call| todos
+        users -->|"loopback 127.0.0.1:6432<br/>in-process, no credentials"| pool
+        todos -->|"loopback 127.0.0.1:6432<br/>in-process, no credentials"| pool
+    end
+
+    pool -->|"wasi:sockets<br/>credentials held only here"| pg[(Postgres)]
 ```
 
 ## Why this shape
@@ -105,10 +110,12 @@ that by splitting the two across a workload:
 - **`service/src/lib.rs`** exports both `wasi:http/handler` (ingress: routes
   `/users` and `/todos` to the backends over host-linked WIT calls) and
   `wasi:cli/run` (the pool). The pool speaks enough Postgres wire protocol to
-  own the handshakes on both sides: it answers the loopback client's startup
-  itself (`AuthenticationOk` — the loopback is only reachable from inside the
-  workload) and replays the real server's parameters, then splices the client
-  onto a checked-out upstream session. Sessions are dialed and authenticated
+  own the handshakes on both sides. When a loopback client connects, the pool
+  first checks out an upstream session, applies the client's startup
+  parameters to it with `set_config`, and only then answers the client's
+  startup itself (`AuthenticationOk`; the loopback is only reachable from
+  inside the workload) with the parameters the server reported. From there it
+  splices the client onto that session. Sessions are dialed and authenticated
   (cleartext password, matching `POSTGRES_HOST_AUTH_METHOD=password` in
   `docker-compose.yml`) up to a cap of 16, with 4 pre-warmed at startup;
   checkouts past the cap wait for a return. When a session fails mid-use the
@@ -125,9 +132,11 @@ that by splitting the two across a workload:
   many instances warm between calls — see *Warm instances* below for why that
   is where most of the throughput comes from.
 - **Session reset**: when a client goes away, the Service sends
-  `Sync` + `ROLLBACK` + `DISCARD ALL` and drains to `ReadyForQuery` before
-  reusing the session, so no prepared statements, transactions, or session
-  GUCs leak between clients. Sessions that fail to reset are closed.
+  `Sync` + `ROLLBACK` + `DISCARD ALL` and drains until every `ReadyForQuery`
+  it still owes has arrived before reusing the session, so no prepared
+  statements, transactions, or session GUCs leak between clients. A session
+  that fails to reset is dropped on its own; only an upstream failure also
+  drops the idle sessions.
 - **`.cargo/config.toml`** sets `--cfg tokio_unstable`, which tokio requires
   to enable `tokio::net` on `wasm32-wasip2`. sqlx's `runtime-tokio` backend
   uses it to open TCP sockets over `wasi:sockets`.
@@ -136,6 +145,45 @@ that by splitting the two across a workload:
   the `users`/`todos` interfaces and a world per crate (`service`,
   `users-backend`, `todos-backend`). `wash build` fetches the WASI 0.3
   dependencies from the registry into the gitignored `wit/deps/`.
+
+One loopback connection, from connect to reuse:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as users / todos (sqlx)
+    participant P as service pool
+    participant PG as Postgres
+
+    B->>P: StartupMessage (user, DateStyle, TimeZone, ...)
+    alt idle session available
+        P->>P: take idle session
+    else below the cap of 16
+        P->>PG: dial and authenticate with the pool's credentials
+        PG-->>P: AuthenticationOk, ParameterStatus, ReadyForQuery
+    else at the cap
+        P->>P: wait for a session to be returned
+    end
+    P->>PG: set_config(...) for the client's startup parameters
+    PG-->>P: ParameterStatus for each applied value
+    P-->>B: AuthenticationOk, ParameterStatus, ReadyForQuery
+    loop while the client is connected
+        B->>P: queries
+        P->>PG: spliced through unchanged
+        PG-->>P: results
+        P-->>B: spliced back unchanged
+    end
+    B--xP: Terminate, or the instance is torn down
+    P->>PG: Sync, ROLLBACK, DISCARD ALL
+    PG-->>P: drain until every owed ReadyForQuery arrives
+    alt reset succeeded
+        P->>P: return session to the idle list
+    else reset failed or overran
+        P->>P: drop only this session
+    else upstream failed
+        P->>P: drop it and every idle session
+    end
+```
 
 ### Warm instances
 
