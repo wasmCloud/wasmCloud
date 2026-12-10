@@ -12,8 +12,9 @@
 //! the `wasi:blobstore` layer). `get-data`/`list-objects` build a
 //! [`StreamReader`] from a buffered `Vec` (the backend reads whole objects into
 //! memory); `write-data` drains the guest's `stream<u8>` into a `Vec` via
-//! [`collect_stream`](crate::plugin::stream_collect::collect_stream) before
-//! handing it to the backend.
+//! [`collect_stream`](crate::plugin::stream_collect::collect_stream), up to the
+//! same per-object ceiling as the sync surface, before handing it to the
+//! backend.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -307,10 +308,16 @@ impl<T: 'static + Send> bindings::wasmcloud::blobstore::container::HostContainer
     ) -> wasmtime::Result<Result<(), AsyncError>> {
         let (backend, container) = accessor.with(|mut a| container_ref(&mut a, &self_))?;
         // Drain the guest's stream into memory, then hand the whole object to
-        // the backend. Unbounded: an object body has no size the blobstore API
-        // declares too large, so the backend's own limits are the only ones.
-        let bytes = match crate::plugin::stream_collect::collect_stream(accessor, data, usize::MAX)
-            .await?
+        // the backend. Bounded by the same ceiling as the sync surface's
+        // `outgoing-value`: the stream is collected before any backend sees
+        // it, so a backend's own size limit cannot stop a guest that streams
+        // without end from exhausting host memory first.
+        let bytes = match crate::plugin::stream_collect::collect_stream(
+            accessor,
+            data,
+            super::multiplexed::DEFAULT_MAX_OBJECT_SIZE,
+        )
+        .await?
         {
             Ok(bytes) => bytes,
             Err(e) => return Ok(Err(AsyncError::Other(e.to_string()))),
