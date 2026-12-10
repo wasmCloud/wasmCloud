@@ -136,7 +136,8 @@ fn should_link_component_import(
 }
 
 /// How many components other than `item_id` export every interface of
-/// `imported` at a compatible version.
+/// `imported` at exactly its version: the exporters the link step's export
+/// map (see [`build_export_map`]) would find for the import's name.
 fn sibling_exporters(
     imported: &WitInterface,
     item_id: &str,
@@ -147,10 +148,12 @@ fn sibling_exporters(
         .filter(|(id, _, world)| {
             id.as_ref() != item_id
                 && imported.interfaces.iter().all(|interface| {
-                    world
-                        .exports
-                        .iter()
-                        .any(|ex| imported.same_package(ex) && ex.interfaces.contains(interface))
+                    world.exports.iter().any(|ex| {
+                        ex.namespace == imported.namespace
+                            && ex.package == imported.package
+                            && ex.version == imported.version
+                            && ex.interfaces.contains(interface)
+                    })
                 })
         })
         .count()
@@ -549,16 +552,17 @@ impl WorkloadMetadata {
     /// The import names a plugin holds once it binds `entry` here.
     ///
     /// A labelled entry is held by its label alone, whatever it names. An
-    /// unlabelled entry is held by the names this item actually imports it
-    /// under, matched the way binding matched them (same package at a
-    /// compatible version), because the entry's name carries the entry's
-    /// version (or none) while the import carries the component's own.
+    /// unlabelled entry is held by its own names and by the names this item
+    /// actually imports it under, matched the way binding matched them (same
+    /// package at a compatible version), because the entry's name carries the
+    /// entry's version (or none) while the import carries the component's
+    /// own. An import is held under its own name only if `plugin_world`
+    /// provides it at that version.
     ///
     /// An entry naming a package and no interface binds the whole package
-    /// (see [`WitWorld::uses`]), whatever part of it the plugin serves. Of its
-    /// imports, the plugin holds only the ones `plugin_world` serves, and an
-    /// import exactly one sibling exports stays with that sibling, as
-    /// [`served_within_workload`] would have kept it for a named interface.
+    /// (see [`WitWorld::uses`]), whatever part of it the plugin serves. An
+    /// import of it that exactly one sibling exports, by the exact name the
+    /// link step resolves, stays with that sibling.
     fn plugin_bound_import_names(
         &self,
         entry: &WitInterface,
@@ -588,9 +592,14 @@ impl WorkloadMetadata {
             if !entry.same_package(&imported) {
                 continue;
             }
+            // The plugin's world states what it serves in `imports` (see
+            // [`WitWorld::provides`]); an interface it only calls on a
+            // workload, or a version it does not serve, is not its to hold.
+            if !plugin_world.provides(&imported) {
+                continue;
+            }
             let held = if package_wide {
-                plugin_world.includes_bidirectional(&imported)
-                    && sibling_exporters(&imported, &self.id, component_worlds) != 1
+                sibling_exporters(&imported, &self.id, component_worlds) != 1
             } else {
                 imported
                     .interfaces
@@ -10256,8 +10265,8 @@ mod tests {
         );
         let plugin = Arc::new(MockPlugin::new(
             "marker-plugin",
-            vec![],
             vec![WitInterface::from(entry)],
+            vec![],
         ));
         let plugins = HashMap::from([(plugin.id(), plugin as Arc<dyn HostPlugin>)]);
         (workload, plugins, importer_id, exporter_ids)
@@ -10407,8 +10416,8 @@ mod tests {
         );
         let plugin = Arc::new(MockPlugin::new(
             "marker-plugin",
-            vec![],
             vec![WitInterface::from(plugin_world)],
+            vec![],
         ));
         let plugins = HashMap::from([(plugin.id(), plugin as Arc<dyn HostPlugin>)]);
         (workload, plugins, importer_id, exporter_ids)
@@ -10481,6 +10490,31 @@ mod tests {
                 "entry `{entry}`, plugin `{plugin_world}`: the import links to its one exporter"
             );
         }
+
+        // A second sibling at a compatible but different version is not a
+        // second exporter of the import's exact name, so the link is unchanged.
+        let (workload, plugins, importer_id, exporter_ids) = package_wide_workload(
+            "test:probe@0.1.0",
+            MARKER,
+            &[MARKER],
+            &[
+                ("exporter", MARKER),
+                ("compatible", "test:probe/marker@0.1.1"),
+            ],
+        );
+        let resolved = resolve_marker_workload(workload, Some(&plugins))
+            .await
+            .unwrap_or_else(|e| panic!("a compatible second exporter: {e:#}"));
+        let components = resolved.components();
+        let components = components.read().await;
+        let importer = components.get(&importer_id).expect("importer is resolved");
+        assert!(
+            importer
+                .linked_components
+                .contains(&exporter_ids["exporter"]),
+            "the import links to the sibling exporting its exact version"
+        );
+        drop(components);
 
         let (workload, plugins, _, _) = package_wide_workload(
             "test:probe@0.1.0",
@@ -10610,6 +10644,47 @@ mod tests {
         assert_eq!(
             names(WitInterface::from("test:probe/marker@0.1.1"), &serves_all),
             HashSet::from([MARKER.to_string(), "test:probe/marker@0.1.1".to_string()])
+        );
+
+        // An interface the plugin only calls on a workload is not one it serves.
+        let calls_marker = WitWorld {
+            imports: HashSet::new(),
+            exports: HashSet::from([WitInterface::from("test:probe/marker")]),
+        };
+        assert_eq!(
+            names(WitInterface::from("test:probe@0.1.0"), &calls_marker),
+            HashSet::new()
+        );
+
+        // A versionless entry holds an import only at a version the plugin
+        // serves, beside the entry's own name.
+        let serves_marker_0_1 = WitWorld {
+            imports: HashSet::from([WitInterface::from(MARKER)]),
+            exports: HashSet::new(),
+        };
+        assert_eq!(
+            names(WitInterface::from("test:probe/marker"), &serves_marker_0_1),
+            HashSet::from([MARKER.to_string(), "test:probe/marker".to_string()])
+        );
+
+        // A sibling exporting a compatible but different version is not the
+        // exporter the link step would find for the import's exact name.
+        let compatible_sibling = vec![(
+            Arc::from("sibling-id"),
+            Arc::from("sibling"),
+            WitWorld {
+                imports: HashSet::new(),
+                exports: HashSet::from([WitInterface::from("test:probe/other@0.1.0")]),
+            },
+        )];
+        assert!(
+            component
+                .plugin_bound_import_names(
+                    &WitInterface::from("test:probe@0.1.0"),
+                    &serves_all,
+                    &compatible_sibling,
+                )
+                .contains(&OTHER.to_string())
         );
     }
 
