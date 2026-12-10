@@ -212,7 +212,7 @@ pub struct TlsCatalog {
     trust: BTreeMap<String, Arc<rustls::RootCertStore>>,
     identities: BTreeMap<String, Arc<RotatingClientIdentity>>,
     configs: Mutex<BTreeMap<Selection, Arc<rustls::ClientConfig>>>,
-    refresh: Vec<tokio_util::task::AbortOnDropHandle<()>>,
+    _refresh: Vec<tokio_util::task::AbortOnDropHandle<()>>,
 }
 
 impl fmt::Debug for TlsCatalog {
@@ -221,14 +221,6 @@ impl fmt::Debug for TlsCatalog {
             .field("trust", &self.trust.keys().collect::<Vec<_>>())
             .field("identities", &self.identities.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for TlsCatalog {
-    fn drop(&mut self) {
-        for task in &self.refresh {
-            task.abort();
-        }
     }
 }
 
@@ -287,7 +279,7 @@ impl TlsCatalog {
             trust,
             identities: loaded,
             configs: Mutex::default(),
-            refresh,
+            _refresh: refresh,
         }))
     }
 
@@ -463,6 +455,12 @@ impl TlsGrant {
     pub fn with_identity(mut self, name: impl Into<String>) -> Self {
         self.identity = Some(name.into());
         self
+    }
+
+    /// Whether `self` and `other` select the same trust bundle and identity.
+    #[must_use]
+    pub(crate) fn same_material(&self, other: &Self) -> bool {
+        self.trust == other.trust && self.identity == other.identity
     }
 
     /// Set whether the plugin must carry TLS on every connection (`required`).
@@ -644,6 +642,12 @@ impl TlsTrust {
     pub fn grant(&self) -> &TlsGrant {
         &self.grant
     }
+
+    /// Process-unique key isolating pools built for this trust.
+    #[must_use]
+    pub(crate) fn pool_key(&self) -> &Arc<str> {
+        &self.pool_key
+    }
 }
 
 #[derive(Debug)]
@@ -818,7 +822,9 @@ impl PluginTlsPolicy {
         let Some(first) = winners.next() else {
             return Ok(None);
         };
-        if let Some(other) = winners.find(|entry| entry.trust.grant != first.trust.grant) {
+        if let Some(other) =
+            winners.find(|entry| !entry.trust.grant.same_material(&first.trust.grant))
+        {
             anyhow::bail!(
                 "allowedHosts entries '{}' and '{}' both grant this endpoint with different \
                  `tls` blocks; declare one",
@@ -1060,6 +1066,22 @@ impl PluginNetwork {
             !crate::sockets::internal_names::is_host_sentinel(ip),
             "TLS dialer requires a real endpoint"
         );
+        if let Some(ports) = &self.sockets.host_owned_ports {
+            let owned = |candidate: std::net::IpAddr| {
+                ports.is_published(
+                    Protocol::Tcp,
+                    std::net::SocketAddr::new(candidate, addr.port()),
+                )
+            };
+            let local = ip.is_loopback() || ip.is_unspecified();
+            ensure!(
+                !owned(ip)
+                    && !(local
+                        && (owned(std::net::Ipv4Addr::LOCALHOST.into())
+                            || owned(std::net::Ipv6Addr::LOCALHOST.into()))),
+                "TLS endpoint reaches a host-owned port"
+            );
+        }
         if ip.is_loopback() {
             ensure!(
                 self.sockets.host_loopback_enabled,
@@ -1072,15 +1094,6 @@ impl PluginNetwork {
                     Protocol::Tcp
                 ),
                 "TLS endpoint is not permitted by allowedHostLoopbackPorts"
-            );
-            ensure!(
-                !self
-                    .sockets
-                    .host_owned_ports
-                    .as_ref()
-                    .is_some_and(|ports| ports
-                        .is_published(Protocol::Tcp, std::net::SocketAddr::new(ip, addr.port()))),
-                "TLS endpoint reaches a host-owned port"
             );
         } else {
             ensure!(
@@ -1097,10 +1110,17 @@ impl PluginNetwork {
     fn permitted_addresses(
         &self,
         addresses: impl IntoIterator<Item = std::net::SocketAddr>,
+        allow_loopback: bool,
     ) -> (Vec<std::net::SocketAddr>, Option<anyhow::Error>) {
         let mut permitted = Vec::new();
         let mut refused = None;
         for addr in addresses {
+            if addr.ip().to_canonical().is_loopback() && !allow_loopback {
+                refused = Some(anyhow::anyhow!(
+                    "{addr} was refused: external TLS hostname resolved to host loopback"
+                ));
+                continue;
+            }
             match self.check_address(addr) {
                 Ok(()) => permitted.push(addr),
                 Err(err) => refused = Some(err.context(format!("{addr} was refused"))),
@@ -1119,6 +1139,7 @@ impl PluginNetwork {
         Option<crate::host::quota::ConnectionSlot>,
     )> {
         let (parsed, host, uri) = dial_target(server_name, port)?;
+        let allow_loopback = is_loopback_target(&parsed);
         ensure!(
             self.sockets
                 .allowed_hosts
@@ -1147,8 +1168,10 @@ impl PluginNetwork {
             })
             .transpose()?;
         let connect = async {
-            let (addresses, refused) =
-                self.permitted_addresses(tokio::net::lookup_host((host.as_str(), port)).await?);
+            let (addresses, refused) = self.permitted_addresses(
+                tokio::net::lookup_host((host.as_str(), port)).await?,
+                allow_loopback,
+            );
             let mut last_error = match refused {
                 Some(refused) => refused,
                 None => anyhow::anyhow!("TLS endpoint resolved to no addresses"),
@@ -1168,6 +1191,18 @@ impl PluginNetwork {
             .await
             .context("TLS connection timed out")??;
         Ok((stream, permit))
+    }
+}
+
+/// Whether `parsed` explicitly names a loopback target (literal loopback IP or
+/// `localhost`), as opposed to an external hostname that must not rebind to
+/// host loopback via DNS.
+#[cfg(all(feature = "host-component-plugins", feature = "oci"))]
+pub(crate) fn is_loopback_target(parsed: &url::Host) -> bool {
+    match parsed {
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.to_canonical().is_loopback(),
+        url::Host::Domain(name) => crate::host::http_client::http_loopback_addrs(name, 1).is_some(),
     }
 }
 

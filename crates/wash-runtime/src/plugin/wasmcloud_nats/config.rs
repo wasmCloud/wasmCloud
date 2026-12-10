@@ -947,6 +947,7 @@ impl NatsConfig {
             jetstream_domain: self.jetstream_domain.clone(),
             inbox_prefix: self.inbox_prefix.clone(),
             credential_fingerprint: hasher.finish(),
+            grant_tls_key: None,
         }
     }
 }
@@ -976,6 +977,16 @@ pub struct ConnKey {
     pub jetstream_domain: Option<String>,
     pub inbox_prefix: Option<String>,
     pub credential_fingerprint: u64,
+    pub(crate) grant_tls_key: Option<std::sync::Arc<str>>,
+}
+
+impl ConnKey {
+    /// Scope this key to the resolved plugin TLS grant, if any.
+    #[must_use]
+    pub(crate) fn with_grant_tls(mut self, grant_tls: Option<&crate::plugin::TlsTrust>) -> Self {
+        self.grant_tls_key = grant_tls.map(|trust| std::sync::Arc::clone(trust.pool_key()));
+        self
+    }
 }
 
 impl std::fmt::Debug for ConnKey {

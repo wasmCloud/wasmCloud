@@ -262,7 +262,7 @@ impl WasmcloudNats {
                 Some((first, first_trust)) => {
                     let same = match (first_trust, &trust) {
                         (None, None) => true,
-                        (Some(a), Some(b)) => a.grant() == b.grant(),
+                        (Some(a), Some(b)) => a.grant().same_material(b.grant()),
                         _ => false,
                     };
                     anyhow::ensure!(
@@ -370,15 +370,21 @@ impl WasmcloudNats {
                 None => conn::binding_inbox_prefix(workload_id, binding),
             });
 
+            // An egress policy always excludes unchecked advertised servers.
+            let ignore_discovered_servers =
+                self.ignore_discovered_servers || self.egress_policy.load().is_some();
+            let grant_tls = super::keys::guard_connection(&merged, self.grant_tls(&config))?;
+
             // One connection per binding *name*, and the entries of a name are
             // already folded into the configuration above, so what is left to
             // catch here is a workload rebinding a name it still holds a
             // connection for under a different configuration. That connection
             // is the one live calls already route to, and rebinding cannot
             // quietly move them onto a new grant.
+            let conn_key = config.connection_key().with_grant_tls(grant_tls.as_deref());
             if self
                 .connections
-                .has_conflicting(workload_id, binding, &config.connection_key())
+                .has_conflicting(workload_id, binding, &conn_key)
                 .await
             {
                 anyhow::bail!(
@@ -390,10 +396,6 @@ impl WasmcloudNats {
                 )
             }
 
-            // An egress policy always excludes unchecked advertised servers.
-            let ignore_discovered_servers =
-                self.ignore_discovered_servers || self.egress_policy.load().is_some();
-            let grant_tls = super::keys::guard_connection(&merged, self.grant_tls(&config))?;
             let acquired = self
                 .connections
                 .acquire(

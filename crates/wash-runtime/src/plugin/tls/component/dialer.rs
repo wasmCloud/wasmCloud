@@ -101,6 +101,9 @@ impl dialer::HostConnection for PluginTlsView<'_> {
     }
 }
 
+/// Maximum time `send` waits for TLS `close_notify` and TCP write shutdown.
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl<T: 'static> dialer::HostConnectionWithStore<T> for PluginTls {
     fn send(
         mut store: Access<'_, T, Self>,
@@ -130,7 +133,13 @@ impl<T: 'static> dialer::HostConnectionWithStore<T> for PluginTls {
         data.pipe(&mut store, AsyncWriteConsumer::new(io, ended_tx))?;
         store.spawn(FnTask(async move || {
             let result = match ended_rx.await? {
-                Ok(mut io) => io.shutdown().await,
+                Ok(mut io) => match tokio::time::timeout(SHUTDOWN_TIMEOUT, io.shutdown()).await {
+                    Ok(res) => res,
+                    Err(_) => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "TLS shutdown timed out",
+                    )),
+                },
                 Err(err) => Err(err),
             };
             let _ = result_tx.send(result.map_err(TlsError::from));
@@ -159,13 +168,8 @@ impl<T: 'static> dialer::HostConnectionWithStore<T> for PluginTls {
         let Some(io) = store.get().table.get_mut(&this)?.receive.take() else {
             return already_configured(store, getter, "receive already configured");
         };
-        let (ended_tx, ended_rx) = oneshot::channel();
         let (result_tx, result_rx) = oneshot::channel();
-        let stream = StreamReader::new(&mut store, AsyncReadProducer::new(io, ended_tx))?;
-        store.spawn(FnTask(async move || {
-            let _ = result_tx.send(ended_rx.await?.map_err(TlsError::from));
-            Ok(())
-        }))?;
+        let stream = StreamReader::new(&mut store, AsyncReadProducer::new(io, result_tx))?;
         Ok((
             stream,
             FutureReader::new(&mut store, ResultProducer::new(getter, result_rx))?,
