@@ -129,22 +129,31 @@ fn should_link_component_import(
     import_name: &str,
     plugin_bound_instances: &HashSet<String>,
 ) -> bool {
-    if plugin_bound_instances.contains(import_name) {
-        return false;
-    }
-    // A plugin binds a manifest entry, whose name carries the entry's version
-    // (or none), while the import carries the component's own. Match those the
-    // way binding did: same interface at a compatible version. Labels are
-    // plain names and stay an exact match above.
-    if !(import_name.contains(':') && import_name.contains('/')) {
-        return true;
-    }
-    let imported = WitInterface::from(import_name);
-    !plugin_bound_instances
+    // Binding records the names an item actually imports (see
+    // `WorkloadMetadata::plugin_bound_import_names`), so an exact match is
+    // the whole question.
+    !plugin_bound_instances.contains(import_name)
+}
+
+/// How many components other than `item_id` export every interface of
+/// `imported` at a compatible version.
+fn sibling_exporters(
+    imported: &WitInterface,
+    item_id: &str,
+    component_worlds: &[(Arc<str>, Arc<str>, WitWorld)],
+) -> usize {
+    component_worlds
         .iter()
-        .filter(|bound| bound.contains(':') && bound.contains('/'))
-        .map(|bound| WitInterface::from(bound.as_str()))
-        .any(|bound| bound.same_package(&imported) && bound.interfaces == imported.interfaces)
+        .filter(|(id, _, world)| {
+            id.as_ref() != item_id
+                && imported.interfaces.iter().all(|interface| {
+                    world
+                        .exports
+                        .iter()
+                        .any(|ex| imported.same_package(ex) && ex.interfaces.contains(interface))
+                })
+        })
+        .count()
 }
 
 /// Metadata associated with components and services within a workload.
@@ -537,19 +546,33 @@ impl WorkloadMetadata {
         crate::engine::targets_wasip3(&self.component)
     }
 
-    /// The import names a plugin holds once it binds `interface` here.
+    /// The import names a plugin holds once it binds `entry` here.
+    ///
+    /// A labelled entry is held by its label alone, whatever it names. An
+    /// unlabelled entry is held by the names this item actually imports it
+    /// under, matched the way binding matched them (same package at a
+    /// compatible version), because the entry's name carries the entry's
+    /// version (or none) while the import carries the component's own.
     ///
     /// An entry naming a package and no interface binds the whole package
-    /// (see [`WitWorld::uses`]), so its own name spells none of the imports it
-    /// covers. Those are recorded by the names this component actually imports
-    /// them under: every unlabelled import in the package at a compatible
-    /// version. A labelled entry is held by its label alone, whatever it
-    /// names.
-    fn plugin_bound_import_names(&self, interface: &WitInterface) -> Vec<String> {
-        if interface.name.is_some() || !interface.interfaces.is_empty() {
-            return plugin_bound_instance_names(interface);
+    /// (see [`WitWorld::uses`]), whatever part of it the plugin serves. Of its
+    /// imports, the plugin holds only the ones `plugin_world` serves, and an
+    /// import exactly one sibling exports stays with that sibling, as
+    /// [`served_within_workload`] would have kept it for a named interface.
+    fn plugin_bound_import_names(
+        &self,
+        entry: &WitInterface,
+        plugin_world: &WitWorld,
+        component_worlds: &[(Arc<str>, Arc<str>, WitWorld)],
+    ) -> Vec<String> {
+        let mut names = plugin_bound_instance_names(entry);
+        if entry.name.is_some() {
+            return names;
         }
-        self.component
+
+        let package_wide = entry.interfaces.is_empty();
+        let imports = self
+            .component
             .component_type()
             .imports(self.component.engine())
             .filter(|(name, item)| {
@@ -557,10 +580,28 @@ impl WorkloadMetadata {
                     && matches!(item.ty, ComponentItem::ComponentInstance(_))
                     && name.contains(':')
                     && name.contains('/')
-                    && interface.same_package(&WitInterface::from(*name))
             })
             .map(|(name, _)| name.to_string())
-            .collect()
+            .collect::<Vec<_>>();
+        for name in imports {
+            let imported = WitInterface::from(name.as_str());
+            if !entry.same_package(&imported) {
+                continue;
+            }
+            let held = if package_wide {
+                plugin_world.includes_bidirectional(&imported)
+                    && sibling_exporters(&imported, &self.id, component_worlds) != 1
+            } else {
+                imported
+                    .interfaces
+                    .iter()
+                    .all(|interface| entry.interfaces.contains(interface))
+            };
+            if held && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
     }
 
     /// Computes and returns the [`WitWorld`] of this component.
@@ -4230,10 +4271,15 @@ impl UnresolvedWorkload {
                             "successfully bound plugin to component"
                         );
                         workload_item.add_plugin(plugin_id, p.clone());
+                        let plugin_world = p.world();
                         let bound_names: Vec<String> = matching_interfaces
                             .iter()
                             .flat_map(|interface| {
-                                workload_item.plugin_bound_import_names(interface)
+                                workload_item.plugin_bound_import_names(
+                                    interface,
+                                    &plugin_world,
+                                    &component_worlds,
+                                )
                             })
                             .collect();
                         workload_item.plugin_bound_instances.extend(bound_names);
@@ -5214,36 +5260,6 @@ mod tests {
 
         let combined = WitInterface::from("wasi:cli/run,exit@0.3.2");
         assert!(!asks_for_a_run_caller(&combined));
-    }
-
-    /// A bound interface holds the same interface at a compatible version,
-    /// the way binding matched it, but not another major version or another
-    /// interface. A label is a plain name and only ever matches exactly.
-    #[test]
-    fn plugin_bound_import_matches_across_compatible_versions() {
-        let bound = HashSet::from([
-            "test:marker/api@1.0.0".to_string(),
-            "test:versionless/api".to_string(),
-            "primary".to_string(),
-        ]);
-        assert!(!should_link_component_import(
-            "test:marker/api@1.2.0",
-            &bound
-        ));
-        assert!(should_link_component_import(
-            "test:marker/api@2.0.0",
-            &bound
-        ));
-        assert!(should_link_component_import(
-            "test:marker/other@1.0.0",
-            &bound
-        ));
-        assert!(!should_link_component_import(
-            "test:versionless/api@0.3.0",
-            &bound
-        ));
-        assert!(!should_link_component_import("primary", &bound));
-        assert!(should_link_component_import("primary-2", &bound));
     }
     use crate::plugin::HostPlugin;
     use crate::wit::{WitInterface, WitWorld};
@@ -10399,43 +10415,86 @@ mod tests {
     }
 
     /// An entry naming a package and no interface binds the whole package, so
-    /// an import of any interface in it is the plugin's: two siblings
-    /// exporting it are not ambiguous, and one sibling exporting it is not
-    /// linked as well. Versioned and versionless entries alike.
+    /// an import the plugin serves of an interface two siblings export is the
+    /// plugin's, not an ambiguity. Versioned and versionless entries alike.
     #[tokio::test]
     async fn a_package_wide_entry_holds_an_import_in_its_package() {
         for entry in ["test:probe@0.1.0", "test:probe"] {
-            for exporters in [
-                &[("exporter-a", MARKER), ("exporter-b", MARKER)][..],
-                &[("exporter-a", MARKER)][..],
-            ] {
-                let (workload, plugins, importer_id, exporter_ids) =
-                    package_wide_workload(entry, MARKER, &[MARKER], exporters);
-                let resolved = resolve_marker_workload(workload, Some(&plugins))
-                    .await
-                    .unwrap_or_else(|e| {
-                        panic!(
-                            "entry `{entry}` with {} exporter(s) holds the import: {e:#}",
-                            exporters.len()
-                        )
-                    });
-                let components = resolved.components();
-                let components = components.read().await;
-                let importer = components.get(&importer_id).expect("importer is resolved");
+            let (workload, plugins, importer_id, exporter_ids) = package_wide_workload(
+                entry,
+                MARKER,
+                &[MARKER],
+                &[("exporter-a", MARKER), ("exporter-b", MARKER)],
+            );
+            let resolved = resolve_marker_workload(workload, Some(&plugins))
+                .await
+                .unwrap_or_else(|e| panic!("entry `{entry}` holds the import: {e:#}"));
+            let components = resolved.components();
+            let components = components.read().await;
+            let importer = components.get(&importer_id).expect("importer is resolved");
+            assert!(
+                importer.metadata.plugin_bound_instances.contains(MARKER),
+                "entry `{entry}`: the plugin holds the import"
+            );
+            for id in exporter_ids.values() {
                 assert!(
-                    !importer.metadata.plugin_bound_instances.is_empty(),
-                    "entry `{entry}`: the plugin holds the import"
+                    !importer.linked_components.contains(id),
+                    "entry `{entry}`: a plugin-bound import must not also link to a sibling"
                 );
-                for id in exporter_ids.values() {
-                    assert!(
-                        !importer.linked_components.contains(id),
-                        "entry `{entry}` with {} exporter(s): a plugin-bound import must not \
-                         also link to a sibling",
-                        exporters.len()
-                    );
-                }
             }
         }
+    }
+
+    /// A package-wide entry does not take an import away from the one sibling
+    /// that exports it, and does not hold an interface its plugin does not
+    /// serve: the importer links to the sibling in both cases, and two
+    /// siblings exporting an interface the plugin does not serve are still
+    /// refused as ambiguous.
+    #[tokio::test]
+    async fn a_package_wide_entry_leaves_a_sibling_its_import() {
+        const OTHER: &str = "test:probe/other@0.1.0";
+        for (entry, plugin_world) in [
+            ("test:probe@0.1.0", MARKER),
+            ("test:probe", MARKER),
+            ("test:probe@0.1.0", OTHER),
+        ] {
+            let (workload, plugins, importer_id, exporter_ids) = package_wide_workload(
+                entry,
+                plugin_world,
+                &[MARKER, OTHER],
+                &[("exporter", MARKER)],
+            );
+            let resolved = resolve_marker_workload(workload, Some(&plugins))
+                .await
+                .unwrap_or_else(|e| panic!("entry `{entry}`, plugin `{plugin_world}`: {e:#}"));
+            let components = resolved.components();
+            let components = components.read().await;
+            let importer = components.get(&importer_id).expect("importer is resolved");
+            assert!(
+                !importer.metadata.plugin_bound_instances.contains(MARKER),
+                "entry `{entry}`, plugin `{plugin_world}`: the sibling keeps the import"
+            );
+            assert!(
+                importer
+                    .linked_components
+                    .contains(&exporter_ids["exporter"]),
+                "entry `{entry}`, plugin `{plugin_world}`: the import links to its one exporter"
+            );
+        }
+
+        let (workload, plugins, _, _) = package_wide_workload(
+            "test:probe@0.1.0",
+            OTHER,
+            &[MARKER, OTHER],
+            &[("exporter-a", MARKER), ("exporter-b", MARKER)],
+        );
+        let Err(err) = resolve_marker_workload(workload, Some(&plugins)).await else {
+            panic!("two exporters of an interface the plugin does not serve");
+        };
+        assert!(
+            format!("{err:#}").contains("exported by multiple components"),
+            "unexpected error: {err:#}"
+        );
     }
 
     /// The inverse: a package-wide entry covers only its own package at a
@@ -10478,47 +10537,79 @@ mod tests {
         }
     }
 
-    /// A package-wide entry is held under the names the component imports it
-    /// by: every unlabelled import in the package at a compatible version, and
-    /// nothing in another package, at an incompatible version, or under a
-    /// label. A labelled package-wide entry is held by its label only.
+    /// A binding is held under the names the component imports the entry by.
+    /// A package-wide entry holds every unlabelled import in the package at a
+    /// compatible version that the plugin serves and no single sibling
+    /// exports, and nothing in another package, at an incompatible version,
+    /// or under a label. A labelled entry is held by its label only.
     #[test]
-    fn a_package_wide_binding_records_the_imports_it_covers() {
+    fn a_binding_records_the_imports_it_covers() {
+        const OTHER: &str = "test:probe/other@0.1.3";
+        const SIBLING: &str = "test:probe/sibling@0.1.0";
         let component = implements_component_from_wat(
             "importer",
             &format!(
                 r#"(component
                     (import "{MARKER}" (instance))
-                    (import "test:probe/other@0.1.3" (instance))
+                    (import "{OTHER}" (instance))
+                    (import "{SIBLING}" (instance))
                     (import "test:probe/marker@0.2.0" (instance))
                     (import "test:other/marker@0.1.0" (instance))
                     (import "primary" (implements "{MARKER}") (instance)))"#
             ),
         );
-        let names = |entry: WitInterface| {
+        let sibling_world = WitWorld {
+            imports: HashSet::new(),
+            exports: HashSet::from([WitInterface::from(SIBLING)]),
+        };
+        let component_worlds = vec![(Arc::from("sibling-id"), Arc::from("sibling"), sibling_world)];
+        let serves_all = WitWorld {
+            imports: HashSet::from([WitInterface::from("test:probe/marker,other,sibling")]),
+            exports: HashSet::new(),
+        };
+        let serves_marker = WitWorld {
+            imports: HashSet::from([WitInterface::from("test:probe/marker")]),
+            exports: HashSet::new(),
+        };
+        let names = |entry: WitInterface, plugin_world: &WitWorld| {
             component
-                .plugin_bound_import_names(&entry)
+                .plugin_bound_import_names(&entry, plugin_world, &component_worlds)
                 .into_iter()
+                .filter(|name| name.contains('/') || !name.contains(':'))
                 .collect::<HashSet<_>>()
         };
+
         assert_eq!(
-            names(WitInterface::from("test:probe@0.1.0")),
-            HashSet::from([MARKER.to_string(), "test:probe/other@0.1.3".to_string()])
+            names(WitInterface::from("test:probe@0.1.0"), &serves_all),
+            HashSet::from([MARKER.to_string(), OTHER.to_string()])
         );
         assert_eq!(
-            names(WitInterface::from("test:probe")),
+            names(WitInterface::from("test:probe"), &serves_all),
             HashSet::from([
                 MARKER.to_string(),
-                "test:probe/other@0.1.3".to_string(),
+                OTHER.to_string(),
                 "test:probe/marker@0.2.0".to_string(),
             ])
         );
+        assert_eq!(
+            names(WitInterface::from("test:probe@0.1.0"), &serves_marker),
+            HashSet::from([MARKER.to_string()])
+        );
+
         let mut labelled = WitInterface::from("test:probe@0.1.0");
         labelled.name = Some("primary".to_string());
-        assert_eq!(names(labelled), HashSet::from(["primary".to_string()]));
         assert_eq!(
-            names(WitInterface::from("test:probe/marker@0.1.0")),
+            names(labelled, &serves_all),
+            HashSet::from(["primary".to_string()])
+        );
+
+        assert_eq!(
+            names(WitInterface::from("test:probe/marker@0.1.0"), &serves_all),
             HashSet::from([MARKER.to_string()])
+        );
+        assert_eq!(
+            names(WitInterface::from("test:probe/marker@0.1.1"), &serves_all),
+            HashSet::from([MARKER.to_string(), "test:probe/marker@0.1.1".to_string()])
         );
     }
 
