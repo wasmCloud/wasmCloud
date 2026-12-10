@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::{Buf, Bytes};
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::stream::{FuturesUnordered, StreamExt, TryStreamExt};
 use tokio::sync::RwLock;
 
 use crate::plugin::PluginEgressPolicy;
@@ -15,6 +15,33 @@ use crate::plugin::multiplex::{
 use super::{
     CasGuard, CasOutcome, KeyResponse, KvBackend, KvId, LIST_KEYS_BATCH_SIZE, StoreError, Versioned,
 };
+
+/// The most `GET`s one `get-many` keeps in flight against JetStream. JetStream
+/// KV has no multi-key read, so each key is its own request; the guest picks
+/// how many keys there are, and this keeps a long list from opening that many
+/// requests at once.
+const GET_MANY_CONCURRENCY: usize = 32;
+
+/// Run `get` for every key, at most [`GET_MANY_CONCURRENCY`] at a time, and
+/// return the results in the order of `keys`.
+///
+/// The order is the contract: `get-many` reports an absent key as a `none` in
+/// its slot, which carries no key, so a result in completion order would leave
+/// a guest unable to tell which keys were missing.
+async fn get_in_key_order<F, Fut>(
+    keys: Vec<String>,
+    get: F,
+) -> Result<Vec<Option<(String, Vec<u8>)>>, StoreError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<(String, Vec<u8>)>, StoreError>>,
+{
+    futures::stream::iter(keys)
+        .map(get)
+        .buffered(GET_MANY_CONCURRENCY)
+        .try_collect()
+        .await
+}
 
 /// A NATS JetStream KV-backed [`KvBackend`]. Each bucket maps to a JetStream KV
 /// store (which must already exist); store handles are cached by name.
@@ -179,7 +206,7 @@ impl KvBackend for NatsBackend {
         keys: Vec<String>,
     ) -> Result<Vec<Option<(String, Vec<u8>)>>, StoreError> {
         let s = self.store(bucket).await?;
-        FuturesUnordered::from_iter(keys.into_iter().map(|key| {
+        get_in_key_order(keys, |key| {
             let s = s.clone();
             async move {
                 Ok(s.get(&key)
@@ -187,11 +214,8 @@ impl KvBackend for NatsBackend {
                     .map_err(Self::err)?
                     .map(|b| (key, b.to_vec())))
             }
-        }))
-        .collect::<Vec<_>>()
+        })
         .await
-        .into_iter()
-        .collect()
     }
 
     async fn set_many(
@@ -373,5 +397,81 @@ impl BackendProvider<KvId> for NatsProvider {
         policy: &PluginEgressPolicy,
     ) -> anyhow::Result<()> {
         check_nats_url_resolved(config, policy).await
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Earlier keys answer last, so a completion-order collect would put the
+    /// `none` for the absent key in the wrong slot.
+    #[tokio::test]
+    async fn get_many_keeps_results_in_key_order() {
+        let keys: Vec<String> = ["a", "missing", "c"].map(String::from).into();
+        let got = get_in_key_order(keys, |key| async move {
+            let delay = match key.as_str() {
+                "a" => 40,
+                "missing" => 20,
+                _ => 0,
+            };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            Ok((key != "missing").then(|| (key.clone(), key.into_bytes())))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            got,
+            vec![
+                Some(("a".to_string(), b"a".to_vec())),
+                None,
+                Some(("c".to_string(), b"c".to_vec())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_many_bounds_requests_in_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let keys: Vec<String> = (0..GET_MANY_CONCURRENCY * 4)
+            .map(|i| i.to_string())
+            .collect();
+        let got = get_in_key_order(keys.clone(), |key| {
+            let (in_flight, peak) = (Arc::clone(&in_flight), Arc::clone(&peak));
+            async move {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(Some((key, Vec::new())))
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(got.len(), keys.len());
+        assert!(peak.load(Ordering::SeqCst) <= GET_MANY_CONCURRENCY);
+    }
+
+    #[tokio::test]
+    async fn get_many_reports_the_first_error() {
+        let keys: Vec<String> = ["a", "b"].map(String::from).into();
+        let got = get_in_key_order(keys, |key| async move {
+            if key == "b" {
+                Err(StoreError::Other("boom".into()))
+            } else {
+                Ok(None)
+            }
+        })
+        .await;
+
+        assert!(matches!(got, Err(StoreError::Other(m)) if m == "boom"));
     }
 }
