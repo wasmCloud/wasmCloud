@@ -7,6 +7,62 @@ Thank you for your interest in contributing to wash! This document provides guid
 If you have feature suggestions, find bugs, or have questions, please submit an issue [here][0].
 Pull requests are welcome! The [good first issue][1] label is a great way to find a starting point for new contributors.
 
+Start an unsolicited pull request from an issue that is ready for work:
+open, triaged by a maintainer (no `triage` label), and unassigned.
+Comment on the issue to say you are taking it.
+Small, clearly scoped fixes can skip the issue.
+For anything larger,
+open an issue first and agree on the approach there.
+If you use AI tools, read [AI-assisted contributions](#ai-assisted-contributions).
+
+## AI-assisted contributions
+
+AI tools are welcome.
+This policy applies to every contribution, issue, review, and comment made with their help.
+The [Linux Foundation generative AI policy][4] also applies.
+
+- **You are the author.**
+  Read and understand every line before you ask for review,
+  and answer review questions yourself.
+  Your DCO sign-off is your certification; a tool cannot sign off.
+- **Say which tool you used.**
+  This is optional and welcome, because it lets us pick a different model to review.
+  Add an `Assisted-by: <agent>:<model>` trailer to the commit or a line to the PR description,
+  for example `Assisted-by: Claude Code:claude-opus-5-5`.
+  Don't list a tool as a co-author.
+- **Get an adversarial review first.**
+  Before you mark a PR ready for review,
+  have at least one review that tries to find what is wrong with the change:
+  a different model, a fresh agent session, or a person.
+  Fix what it finds.
+- **Keep text short.**
+  Write PR descriptions, issues, and replies in your own words.
+  Don't paste long tool output where one sentence answers the question
+  ([no slop grenades][5]).
+  [ASD-STE100 Simplified Technical English][6] is a good way to cut filler.
+  For a PR that is hard to review from the diff alone,
+  an HTML page that explains the change is welcome as a link or attachment in the description.
+- **Review as yourself.**
+  Don't post a tool's review of someone else's PR as your own.
+
+Maintainers may close contributions that don't follow this policy.
+
+### Agent instructions
+
+[AGENTS.md](AGENTS.md) holds the instructions for coding agents.
+It stays small: it lists core rules
+and links to task-specific skills in [`.agents/skills/`](.agents/skills/),
+which agents read only when a task needs them.
+Directories can add their own `AGENTS.md`,
+which takes precedence over the skills for that directory.
+
+- Add repository guidance as a skill in `.agents/skills/<name>/SKILL.md`,
+  and add a row for it to the table in AGENTS.md.
+  Put guidance that applies to every task in AGENTS.md itself.
+- Don't commit copies of AGENTS.md for a specific tool, such as `CLAUDE.md`.
+  If your tool doesn't read `AGENTS.md`, point it at the file locally.
+- Pull requests that change agent instructions describe the behavior they are meant to change.
+
 ## Reporting Bugs
 
 Report bugs as [GitHub issues][2] using the **Bug report** template. Search the [open issues][3] first, and add to an existing report if one matches.
@@ -350,6 +406,10 @@ pub async fn build_component(&self, ctx: &CliContext) -> anyhow::Result<CommandO
 5. **Update documentation** if you're changing behavior or adding features
 6. **Write clear commit messages** that explain what and why, not just what
 
+Open the pull request as a draft until it is ready for review.
+Drafts are welcome, including early ones for feedback.
+Expect a draft to be closed after two months without activity.
+
 ### Commit Message Format
 
 ```
@@ -462,3 +522,6 @@ To run the tests locally, see [Running Tests](#running-tests).
 [1]: https://github.com/wasmcloud/wasmCloud/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22
 [2]: https://github.com/wasmCloud/wasmCloud/issues/new?template=bug_report.yml
 [3]: https://github.com/wasmCloud/wasmCloud/issues?q=is%3Aissue+is%3Aopen
+[4]: https://www.linuxfoundation.org/legal/generative-ai
+[5]: https://noslopgrenade.com/
+[6]: https://www.asd-ste100.org/

@@ -18,8 +18,13 @@ These conventions describe how to prepare a contribution; they do not authorize 
   as [CONTRIBUTING.md](../../../CONTRIBUTING.md#commit-message-format) asks for messages that explain what and why.
   Keep it to a few lines on why, and wrap it at 70 characters.
 - Sign off every commit with `git commit -s`.
-  The DCO `Signed-off-by:` trailer and any required `BREAKING CHANGE:` footer
-  do not count as a body.
+  The DCO `Signed-off-by:` trailer, the `Assisted-by:` trailer,
+  and any required `BREAKING CHANGE:` footer do not count as a body.
+- Naming the agent or model is optional.
+  To name it, use an `Assisted-by: <agent>:<model>` trailer,
+  for example `Assisted-by: Claude Code:claude-opus-5-5`.
+  Never credit an agent or model with `Co-authored-by:`,
+  even if your harness adds one by default.
 - Never merge `main` into a branch.
   Rebase the branch onto `main` instead, including to resolve conflicts.
 
@@ -35,6 +40,12 @@ Mark every commit that introduces a breaking change in both places:
 - After local tests and applicable lint and format checks pass, open a pull request as a draft,
   and iterate on it until CI is green.
   Re-run the relevant local checks after each fix before pushing it.
+- Before marking a draft ready, get at least one adversarial review of the full diff
+  from a fresh agent or a different model, prompted to find defects, not to summarize.
+  If neither is available, ask the user to arrange one.
+  Fix what it finds, or tell the user why a finding does not apply.
+- For a PR that is hard to review from the diff alone,
+  offer the user an HTML page that explains the change, linked from the description.
 - If a personal fork is configured as a remote, open the draft against the fork first.
   Open the pull request against upstream once it is ready.
 - Keep the body succinct and human readable.
