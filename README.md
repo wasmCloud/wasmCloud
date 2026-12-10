@@ -317,6 +317,9 @@ For Go components (operator, gateway), see their respective `README.md` files an
 
 See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for code conventions, error handling expectations, and the PR process.
 
+AI-assisted contributions are welcome under the [AI-assisted contributions policy](./CONTRIBUTING.md#ai-assisted-contributions).
+Coding agents follow [`AGENTS.md`](./AGENTS.md).
+
 ## Releases
 
 Releases ship every two weeks: each Tuesday at 16:00 UTC on the train's cycle, the next `vX.Y.Z` is cut from `main` automatically. Anything merged before the train leaves ships in that release. See [`RELEASE_RUNBOOK.md`](./RELEASE_RUNBOOK.md) for the full cadence and procedure.
@@ -326,6 +329,7 @@ Releases ship every two weeks: each Tuesday at 16:00 UTC on the train's cycle, t
 - [`ARCHITECTURE.md`](./ARCHITECTURE.md) — the parts of wasmCloud, its actors, and what happens when a workload runs
 - [`API.md`](./API.md) — the external interfaces and where each is defined
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) — how to contribute, code style, and PR conventions
+- [`AGENTS.md`](./AGENTS.md) — instructions for coding agents
 - [`CONTRIBUTION_LADDER.md`](./CONTRIBUTION_LADDER.md) — contributor → maintainer progression
 - [`GOVERNANCE.md`](./GOVERNANCE.md) — project governance and decision-making
 - [`MAINTAINERS.md`](./MAINTAINERS.md) — current maintainers by area

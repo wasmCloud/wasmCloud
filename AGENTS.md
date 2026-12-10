@@ -2,8 +2,14 @@
 
 ## Core rules
 
-- Follow [CONTRIBUTING.md](CONTRIBUTING.md); read the sections relevant to the task.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md), including its
+  [AI-assisted contributions](CONTRIBUTING.md#ai-assisted-contributions) policy;
+  read the sections relevant to the task.
   Check for more specific `AGENTS.md` files in the directories you change.
+- Before working on a GitHub issue, check that it is ready for work:
+  open, without the `triage` label, and unassigned or assigned to the user.
+  Use `gh` if available; otherwise ask the user.
+  If it is not ready, stop and tell the user.
 - Do development work on a feature branch, never directly on `main`.
 - Search for existing implementations, helpers, test utilities, dependencies, and tooling before adding code.
   Reuse or extend them where their behavior and ownership fit,
@@ -12,6 +18,10 @@
   Comments explain the code and its rationale.
 - Run relevant local tests and applicable lint and format checks before opening a PR.
   Re-run relevant checks after fixes, and report checks that could not run.
+- Before marking a PR ready, get an adversarial review of the diff
+  from a fresh agent or a different model, or ask the user to arrange one.
+- Keep PR descriptions, issue comments, and review replies short:
+  a few sentences, not a pasted report.
 - A more specific `AGENTS.md` takes precedence over the skills below for the directory it covers.
   Repository instructions and checked-in lint and format configuration take precedence over external skills.
 
