@@ -91,7 +91,7 @@ impl Network {
         }
     }
 
-    fn get_tcp_net_mut(&mut self, ip: IpAddr) -> &mut HashMap<NonZeroU16, TcpEndpoint> {
+    pub(crate) fn get_tcp_net_mut(&mut self, ip: IpAddr) -> &mut HashMap<NonZeroU16, TcpEndpoint> {
         self.tcp_net_mut(Family::of(ip))
     }
 

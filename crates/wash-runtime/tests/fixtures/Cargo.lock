@@ -513,6 +513,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-internal-fetch"
+version = "0.1.0"
+dependencies = [
+ "wstd",
+]
+
+[[package]]
 name = "http-ip-name-lookup"
 version = "0.1.0"
 dependencies = [
