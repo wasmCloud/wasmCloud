@@ -1257,19 +1257,25 @@ fn a_request_is_refused_at_dispatch_while_its_identity_has_expired() {
     .unwrap()
     .unwrap();
     let uri: http::Uri = "https://cluster.internal/v1".parse().unwrap();
+    let upper_uri: http::Uri = "HTTPS://cluster.internal/v1".parse().unwrap();
     let decide = || policy.select(&TlsRequest::new("plugin", &uri));
+    let decide_upper = || policy.select(&TlsRequest::new("plugin", &upper_uri));
     let identity = Arc::clone(&catalog.identities["client"]);
 
     assert!(matches!(decide(), TlsSelection::Selected { .. }));
+    assert!(matches!(decide_upper(), TlsSelection::Selected { .. }));
     identity.set_lapsed(true);
-    match decide() {
-        TlsSelection::Refused(reason) => {
-            assert!(reason.contains("identity 'client' has expired"), "{reason}");
+    for selection in [decide(), decide_upper()] {
+        match selection {
+            TlsSelection::Refused(reason) => {
+                assert!(reason.contains("identity 'client' has expired"), "{reason}");
+            }
+            _ => panic!("a request whose identity has expired must be refused"),
         }
-        _ => panic!("a request whose identity has expired must be refused"),
     }
     identity.set_lapsed(false);
     assert!(matches!(decide(), TlsSelection::Selected { .. }));
+    assert!(matches!(decide_upper(), TlsSelection::Selected { .. }));
 }
 
 #[test]
