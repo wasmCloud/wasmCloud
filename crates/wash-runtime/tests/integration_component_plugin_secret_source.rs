@@ -603,7 +603,7 @@ async fn a_workload_without_secrets_import_cannot_take_plugin_secrets() -> Resul
     request.workload.plugin_secrets = vec![naming("billing-pw", &[])];
     let msg = start_error(h.workload_start(request).await)
         .expect("a workload without wasmcloud:secrets imports must fail");
-    assert!(msg.contains("imports `wasmcloud:secrets`"), "{msg}");
+    assert!(msg.contains("import `wasmcloud:secrets/store`"), "{msg}");
     Ok(())
 }
 

@@ -3851,38 +3851,43 @@ impl UnresolvedWorkload {
                     owner: self.owner.clone(),
                 };
                 // The secrets a workload names become workload-origin config on
-                // its `wasmcloud-secrets` bindings, so the policy below judges
-                // them as it would a value the manifest wrote.
+                // its `wasmcloud-secrets` component/service bindings (not
+                // spec-only entries), so the policy below judges them as it
+                // would a value the manifest wrote.
                 let binds_workload_secrets = !self.plugin_secrets.is_empty()
                     && p.serves_workload_secret_handles()
-                    && requested_interfaces
-                        .iter()
-                        .any(crate::plugin::is_wasmcloud_secrets);
-                let requested_interfaces = match crate::plugin::resolve_workload_secrets(
-                    plugins,
-                    plugin_bindings,
-                    plugin_id,
-                    &requesting,
-                    &self.plugin_secrets,
-                    requested_interfaces,
-                    &schema,
-                )
-                .await
-                {
-                    Ok(resolved) => resolved,
-                    Err(e) => {
-                        unbind_all(
-                            self.id(),
-                            &bound_plugins_with_interfaces,
-                            "plugin secret",
-                            cleanup,
-                        )
-                        .await;
-                        bail!(e.context(format!(
-                            "workload {} cannot bind plugin '{plugin_id}'",
-                            self.id()
-                        )))
+                    && plugin_component_bindings.iter().any(|(_, interfaces)| {
+                        interfaces.iter().any(crate::plugin::is_wasmcloud_secrets)
+                    });
+                let requested_interfaces = if binds_workload_secrets {
+                    match crate::plugin::resolve_workload_secrets(
+                        plugins,
+                        plugin_bindings,
+                        plugin_id,
+                        &requesting,
+                        &self.plugin_secrets,
+                        requested_interfaces,
+                        &schema,
+                    )
+                    .await
+                    {
+                        Ok(resolved) => resolved,
+                        Err(e) => {
+                            unbind_all(
+                                self.id(),
+                                &bound_plugins_with_interfaces,
+                                "plugin secret",
+                                cleanup,
+                            )
+                            .await;
+                            bail!(e.context(format!(
+                                "workload {} cannot bind plugin '{plugin_id}'",
+                                self.id()
+                            )))
+                        }
                     }
+                } else {
+                    requested_interfaces
                 };
                 // Plugin-backed secrets become operator config before the
                 // policy runs, so it judges them like any other host key. The
@@ -4205,7 +4210,7 @@ impl UnresolvedWorkload {
             }
         }
 
-        // A workload naming plugin secrets with no `wasmcloud:secrets` binding
+        // A workload naming plugin secrets with no `wasmcloud-secrets` binding
         // would receive none of them.
         if !self.plugin_secrets.is_empty() && !workload_secrets_bound {
             unbind_all(
@@ -4215,9 +4220,30 @@ impl UnresolvedWorkload {
                 cleanup,
             )
             .await;
+            let imports_secrets = service_world
+                .iter()
+                .chain(component_worlds.iter().map(|(_, _, world)| world))
+                .any(|world| {
+                    world.imports.iter().any(|import| {
+                        crate::plugin::is_wasmcloud_secrets(import)
+                            && match import.name {
+                                None => import.interfaces.contains("store"),
+                                Some(_) => import.interfaces.contains("secret"),
+                            }
+                    })
+                });
+            if imports_secrets {
+                bail!(
+                    "workload {} names plugin secrets, but the built-in `wasmcloud-secrets` \
+                     plugin did not bind its `wasmcloud:secrets` imports, so nothing would \
+                     receive them",
+                    self.id()
+                )
+            }
             bail!(
-                "workload {} names plugin secrets, but no component imports `wasmcloud:secrets` \
-                 and no plugin binds it for it, so nothing would receive them",
+                "workload {} names plugin secrets, but none of its components import \
+                 `wasmcloud:secrets/store` or a labeled `wasmcloud:secrets/secret`, so nothing \
+                 would receive them",
                 self.id()
             )
         }
