@@ -1,0 +1,15 @@
+package wasmcloud:crypto@0.1.0;
+
+/// Failures a caller may receive when using a bound key.
+@since(version = 0.1.0)
+interface types {
+  @since(version = 0.1.0)
+  variant error-code {
+    /// The binding does not authorize this operation or message.
+    operation-not-allowed,
+    /// The binding's message size, rate or concurrency limit was reached.
+    budget-exceeded,
+    /// Another failure, with optional diagnostic detail.
+    other(option<string>),
+  }
+}
