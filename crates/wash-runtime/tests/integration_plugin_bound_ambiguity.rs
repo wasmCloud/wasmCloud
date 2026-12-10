@@ -97,7 +97,7 @@ impl HostPlugin for MiddlewarePlugin {
                 .unwrap()
                 .insert(item.id().to_string());
             bindings::wasmcloud::example::middleware::add_to_linker::<_, SharedCtx>(
-                item.linker(),
+                item.linker()?,
                 extract_active_ctx,
             )?;
         }
@@ -149,6 +149,8 @@ fn workload(host: &str, serve_middleware: bool) -> WorkloadStartRequest {
     WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
+            owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: host.to_string(),
             annotations: HashMap::new(),
@@ -256,7 +258,13 @@ async fn an_unrequested_plugin_does_not_lift_the_ambiguity() -> Result<()> {
 /// caller while two copies of the same callee sit in the workload as siblings
 /// exporting it. Warm siblings would also count, so they keep no instances:
 /// a sibling call always answers `1`, while the plugin's one store climbs.
-#[cfg(feature = "host-component-plugins")]
+#[cfg(all(
+    feature = "host-component-plugins",
+    feature = "wasi-blobstore",
+    feature = "wasi-config",
+    feature = "wasi-keyvalue",
+    feature = "wasi-logging"
+))]
 mod component_plugin {
     use super::*;
 
@@ -279,6 +287,8 @@ mod component_plugin {
         WorkloadStartRequest {
             workload_id: uuid::Uuid::new_v4().to_string(),
             workload: Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "test".to_string(),
                 name: host.to_string(),
                 annotations: HashMap::new(),
