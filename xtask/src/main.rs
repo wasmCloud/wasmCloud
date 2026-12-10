@@ -25,6 +25,7 @@ mod fuzz;
 mod fuzz_adapter;
 mod protos;
 mod scale_density;
+mod wit_deps;
 
 use fixtures::{P2_FIXTURES, P3_FIXTURES};
 
@@ -59,6 +60,12 @@ enum Task {
         /// Fixture root; defaults to crates/wash-runtime/tests/fixtures.
         fixtures: Option<PathBuf>,
     },
+    /// Verify vendored WIT deps under `crates/wash-runtime/wit/deps/` match
+    /// the canonical packages in `wit/` and contain no symlinks.
+    CheckWitDeps,
+    /// Copy canonical `wit/<pkg>/wit/*.wit` files into matching
+    /// `crates/wash-runtime/wit/deps/` directories as regular files.
+    SyncWitDeps,
     /// Regenerate the committed protobuf bindings in
     /// `crates/wash-runtime/src/washlet/generated/` from
     /// `/proto/wasmcloud/runtime/v2`. CI fails if they drift.
@@ -94,6 +101,8 @@ fn main() -> Result<()> {
         Task::CheckFixtureWit { fixtures } => fixture_wit::run(
             &fixtures.unwrap_or_else(|| workspace.join("crates/wash-runtime/tests/fixtures")),
         ),
+        Task::CheckWitDeps => wit_deps::check(&workspace),
+        Task::SyncWitDeps => wit_deps::sync(&workspace),
         Task::E2eImages => e2e_images::run(&workspace),
         Task::GenerateProtos => protos::run(&workspace),
         Task::BenchScale { args } => bench_scale(&workspace, &args),

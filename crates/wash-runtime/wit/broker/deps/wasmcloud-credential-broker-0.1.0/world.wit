@@ -1,0 +1,5 @@
+package wasmcloud:credential-broker@0.1.0;
+
+world imports {
+  import http-client;
+}

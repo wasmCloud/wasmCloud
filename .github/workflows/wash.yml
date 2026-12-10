@@ -128,6 +128,9 @@ jobs:
       - name: Validate fixture WIT without registry access
         if: matrix.os == 'ubuntu-latest'
         run: cargo xtask check-fixture-wit
+      - name: Check vendored runtime WIT deps
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo xtask check-wit-deps
       # Compile the wash-runtime wasm test fixtures. The test/bench targets
       # `include_bytes!` these, so they must exist before the `cargo test`
       # steps below. Targets wasm32-wasip2/wasip1 come from setup-rust.
