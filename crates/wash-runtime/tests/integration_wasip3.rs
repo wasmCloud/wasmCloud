@@ -123,6 +123,7 @@ async fn test_p2_http_component_works_with_p3_enabled() -> Result<()> {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p2-with-p3-enabled".to_string(),
             annotations: HashMap::new(),
@@ -191,6 +192,7 @@ async fn test_p2_concurrent_requests_with_p3_enabled() -> Result<()> {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p2-concurrent-p3".to_string(),
             annotations: HashMap::new(),
@@ -259,6 +261,7 @@ async fn test_p3_linker_accepts_p2_component() -> Result<()> {
 
     let workload = Workload {
         owner: None,
+        plugin_secrets: Vec::new(),
         namespace: "test".to_string(),
         name: "p2-on-p3-linker".to_string(),
         annotations: HashMap::new(),

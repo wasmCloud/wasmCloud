@@ -72,6 +72,7 @@ fn resolve_workload(
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: host_header.to_string(),
             annotations: HashMap::new(),

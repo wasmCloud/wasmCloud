@@ -71,6 +71,7 @@ fn async_echo_request(workload_id: &str, host_header: &str, subject: &str) -> Wo
         workload_id: workload_id.to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: host_header.to_string(),
             annotations: HashMap::new(),
@@ -97,6 +98,7 @@ fn sync_echo_request(workload_id: &str, host_header: &str, subject: &str) -> Wor
         workload_id: workload_id.to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: host_header.to_string(),
             annotations: HashMap::new(),

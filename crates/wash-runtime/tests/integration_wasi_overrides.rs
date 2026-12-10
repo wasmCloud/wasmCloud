@@ -74,6 +74,7 @@ async fn service_using_only_wasi_receives_its_opted_in_override() -> Result<()> 
                 "service-clock",
                 Workload {
                     owner: None,
+                    plugin_secrets: Vec::new(),
                     name: "service-clock".into(),
                     namespace: "test".into(),
                     annotations: HashMap::new(),

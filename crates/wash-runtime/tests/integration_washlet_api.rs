@@ -415,6 +415,7 @@ fn empty_start_request(workload_id: &str) -> v2::WorkloadStartRequest {
         workload_id: workload_id.to_string(),
         workload: Some(v2::Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "default".to_string(),
             name: "washlet-api-e2e".to_string(),
             annotations: Default::default(),
@@ -499,6 +500,7 @@ async fn check_attached_control(
         workload_id: "local-1".into(),
         workload: wash_runtime::types::Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "default".into(),
             name: "local".into(),
             annotations: Default::default(),
@@ -759,6 +761,7 @@ async fn attached_control_reports_an_aborted_native_start_and_preserves_local_wo
         workload_id: "local".into(),
         workload: wash_runtime::types::Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "default".into(),
             name: "local".into(),
             annotations: Default::default(),

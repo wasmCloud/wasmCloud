@@ -39,6 +39,69 @@ Only an operator can grant this permission, and the request must match both the 
 `TRACE`, `CONNECT`, `TRACK` and `DEBUG` are always refused, regardless of case.
 Requests without a placeholder are unaffected by these method restrictions.
 
+## Workload references to plugin secrets
+
+A workload can reference a host catalog entry through `spec.pluginSecretFrom`,
+optionally selecting and renaming keys. The operator passes names only; the
+host checks the entry's `workloads` grant before asking its secret-source
+plugin, and delivers the resolved values only through the built-in
+`wasmcloud-secrets` plugin.
+
+```yaml
+# Host configuration (pluginSecrets in the Helm chart).
+secrets:
+  billing-api:
+    plugin: vault-secrets
+    keys:
+      token: apps/billing/token
+    workloads:
+      - namespace: billing
+```
+
+```yaml
+# Workload or workload template.
+pluginSecretFrom:
+  - name: billing-api
+    keys:
+      - key: token
+        as: api-token
+```
+
+No `wasmcloud:secrets` entry under `hostInterfaces` is needed: each component's
+own WIT imports determine whether it receives opaque `secret` handles
+(`wasmcloud:secrets/store` or a labeled `wasmcloud:secrets/secret`) and whether
+it can read them (`wasmcloud:secrets/reveal`). Entries named by any other host
+plugin (such as a `wasmcloud-postgres` binding) stay reserved for host plugins
+and are refused if a workload references them. An unknown entry, an ungranted
+entry, and a host-plugin-reserved entry share the same public error, and none
+calls the source.
+
+Resolved text values remain `ConfigValue::Secret` through binding policy and
+delivery; non-UTF-8 values are refused, matching host-declared binding config.
+Component plugins read them through `binding-secrets`, never
+`interface-binding.config`. They remain workload-origin config for ownership
+checks: `workloadConfig: deny` still refuses host-owned keys.
+
+### Relationship to identity and credential brokering
+
+A granted workload that imports `wasmcloud:secrets/reveal` can read the value,
+matching the reveal exception in the
+[credential and secret brokering RFC](https://github.com/wasmCloud/wasmCloud/issues/6007);
+this is not the RFC's complete typed-source or presenter policy. Keep
+credentials meant only for a host/plugin presenter bound to their host plugin
+(never exposed to workload references); presenter-only credentials belong
+behind `wasmcloud:credential-broker`, which presents a credential and has no
+reveal.
+
+The [workload identity RFC](https://github.com/wasmCloud/wasmCloud/issues/5653)
+keeps SVIDs, private keys and tokens in host custody. Those are not entries for
+this catalog. `pluginSecretFrom` neither selects an identity nor changes
+issuance, scheduling leases, attestation, renewal or egress credential resolution.
+The existing namespace/name workload grant is a config-access selector, not a
+SPIFFE identity or cryptographically attested principal. A revealed value can
+only be withdrawn from a guest by rotating it; stopping a binding cannot erase
+copies the guest has already made.
+
 ## Usage
 
 ### HTTP ingress TLS

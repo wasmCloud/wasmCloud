@@ -1196,6 +1196,7 @@ impl Engine {
             host_interfaces,
             annotations,
             owner,
+            plugin_secrets,
         } = workload;
         let annotations_arc = Arc::new(annotations);
 
@@ -1277,6 +1278,7 @@ impl Engine {
         .with_scratch(workload_scratch)
         .with_annotations(&annotations_arc)
         .with_owner(owner)
+        .with_plugin_secrets(plugin_secrets)
         .with_stream_payloads(Arc::clone(&self.stream_payloads));
 
         #[cfg(feature = "wasi-tls")]
@@ -3345,6 +3347,7 @@ mod tests {
     fn volume_only_workload(volumes: Vec<crate::types::Volume>) -> Workload {
         Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "ns".into(),
             name: "volumes".into(),
             annotations: Default::default(),

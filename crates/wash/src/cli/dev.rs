@@ -877,6 +877,7 @@ fn build_workload(
 
     Workload {
         owner: None,
+        plugin_secrets: Vec::new(),
         namespace: "default".to_string(),
         name: "dev".to_string(),
         annotations: HashMap::default(),

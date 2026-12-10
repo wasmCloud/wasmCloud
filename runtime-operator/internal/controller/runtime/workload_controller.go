@@ -327,14 +327,24 @@ func (r *WorkloadReconciler) findFreeHost(ctx context.Context, workload *runtime
 	rand.Shuffle(len(hostList.Items), func(i, j int) {
 		hostList.Items[i], hostList.Items[j] = hostList.Items[j], hostList.Items[i]
 	})
+	features := requiredHostFeatures(&workload.Spec)
+	lacking := 0
 	candidates := make([]*runtimev1alpha1.Host, 0, len(hostList.Items))
 	for i := range hostList.Items {
 		host := &hostList.Items[i]
-		if isSchedulable(host) && supportsIdentity(host, &workload.Spec, r.IdentityLeases != nil) {
-			candidates = append(candidates, host)
+		if !isSchedulable(host) || !supportsIdentity(host, &workload.Spec, r.IdentityLeases != nil) {
+			continue
 		}
+		if missing := missingHostFeatures(host, features); len(missing) > 0 {
+			lacking++
+			continue
+		}
+		candidates = append(candidates, host)
 	}
 	if len(candidates) == 0 {
+		if lacking > 0 {
+			return nil, fmt.Errorf("no suitable host found: %d matching host(s) do not advertise %s", lacking, strings.Join(features, ", "))
+		}
 		return nil, fmt.Errorf("no suitable host found")
 	}
 
@@ -348,7 +358,10 @@ func (r *WorkloadReconciler) startSpec(ctx context.Context, workload *runtimev1a
 		return nil, err
 	}
 	if !supportsIdentity(host, &workload.Spec, r.IdentityLeases != nil) {
-		return nil, r.incompatibleIdentityHost(ctx, workload)
+		return nil, r.incompatibleHost(ctx, workload, "workload identity capabilities")
+	}
+	if err := r.checkHostFeatures(ctx, workload, host); err != nil {
+		return nil, err
 	}
 	var names ownerAnnotations
 	spec.Owner, names, err = r.placementOwnerForHost(ctx, workload, host)
@@ -369,13 +382,14 @@ func (r *WorkloadReconciler) startSpec(ctx context.Context, workload *runtimev1a
 }
 
 // An automatic assignment may already have dispatched a start whose reply was lost.
-func (r *WorkloadReconciler) incompatibleIdentityHost(ctx context.Context, workload *runtimev1alpha1.Workload) error {
+// capability names what the host lacks, for the status message.
+func (r *WorkloadReconciler) incompatibleHost(ctx context.Context, workload *runtimev1alpha1.Workload, capability string) error {
 	hostID := workload.Status.HostID
 	if workload.Spec.HostID != "" {
-		return condition.ErrStatusUnknown(fmt.Errorf("pinned host %s does not report the required workload identity capabilities", hostID))
+		return condition.ErrStatusUnknown(fmt.Errorf("pinned host %s does not report the required %s", hostID, capability))
 	}
 	if workload.UID == "" {
-		return errors.New("cannot clear an identity placement without its workload UID")
+		return fmt.Errorf("cannot clear a placement lacking %s without its workload UID", capability)
 	}
 	stopCtx, cancel := context.WithTimeout(ctx, workloadEvictionStopTimeout)
 	defer cancel()
@@ -384,7 +398,7 @@ func (r *WorkloadReconciler) incompatibleIdentityHost(ctx context.Context, workl
 		return err
 	}
 	if resp.GetWorkloadStatus().GetWorkloadState() != runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND {
-		return condition.ErrStatusUnknown(fmt.Errorf("waiting for workload to finish stopping on incompatible host %s", hostID))
+		return condition.ErrStatusUnknown(fmt.Errorf("waiting for workload to finish stopping on host %s, which lacks %s", hostID, capability))
 	}
 	workload.Status.HostID = ""
 	workload.Status.Environment = ""
@@ -393,7 +407,7 @@ func (r *WorkloadReconciler) incompatibleIdentityHost(ctx context.Context, workl
 	condition.RequireOptimisticLock(ctx)
 	condition.ForceStatusUpdate(ctx)
 	condition.ForceRequeue(ctx)
-	return condition.ErrStatusUnknown(fmt.Errorf("selecting a host with workload identity capabilities after clearing host %s", hostID))
+	return condition.ErrStatusUnknown(fmt.Errorf("selecting a host with %s after clearing host %s", capability, hostID))
 }
 
 // supportsIdentity is whether host enforces spec's identityRef, if it has one.
@@ -556,6 +570,50 @@ func hostEnvironmentFilter(allowSharedHosts bool, namespace string, spec *runtim
 	return "", nil
 }
 
+// requiredHostFeatures lists the host features a start request for spec
+// uses, which a host that does not advertise them would ignore.
+func requiredHostFeatures(spec *runtimev1alpha1.WorkloadSpec) []string {
+	if len(spec.PluginSecretFrom) > 0 {
+		return []string{runtimev1alpha1.HostFeaturePluginSecretRefs}
+	}
+	return nil
+}
+
+// missingHostFeatures returns the features host does not advertise.
+func missingHostFeatures(host *runtimev1alpha1.Host, features []string) []string {
+	var missing []string
+	for _, feature := range features {
+		if !host.HasFeature(feature) {
+			missing = append(missing, feature)
+		}
+	}
+	return missing
+}
+
+// pluginSecretRefs carries a Workload's PluginSecretFrom onto the wire as
+// names only: the host authorizes and resolves them.
+func pluginSecretRefs(secretFrom []runtimev1alpha1.PluginSecretReference) ([]*runtimev2.PluginSecretRef, error) {
+	if len(secretFrom) == 0 {
+		return nil, nil
+	}
+	refs := make([]*runtimev2.PluginSecretRef, 0, len(secretFrom))
+	for _, from := range secretFrom {
+		ref := &runtimev2.PluginSecretRef{Name: from.Name}
+		if len(from.Keys) > 0 {
+			ref.Keys = make(map[string]string, len(from.Keys))
+		}
+		for _, key := range from.Keys {
+			configKey := key.ConfigKey()
+			if _, dup := ref.Keys[configKey]; dup {
+				return nil, fmt.Errorf("pluginSecretFrom %q delivers secret key %q twice", from.Name, configKey)
+			}
+			ref.Keys[configKey] = key.Key
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
 // isSchedulable reports whether new workloads may be placed on host. A Host
 // being deleted stays Ready until it is gone, but its finalizer may already
 // have listed the workloads it cleans up, so one placed now would be missed.
@@ -620,6 +678,13 @@ func (r *WorkloadReconciler) workloadsForHost(ctx context.Context, obj client.Ob
 		}
 		// Placement would refuse this host for an identity workload.
 		if !supportsIdentity(host, &workload.Spec, r.IdentityLeases != nil) {
+			continue
+		}
+		// Host selection would also skip a host lacking a feature the Workload
+		// uses. A Workload already assigned to this host is still woken, so
+		// placement can give the host up.
+		if workload.Status.HostID == "" &&
+			len(missingHostFeatures(host, requiredHostFeatures(&workload.Spec))) > 0 {
 			continue
 		}
 		requests = append(requests, reconcile.Request{
@@ -747,6 +812,41 @@ func injectServiceDNSAliases(hostInterfaces []*runtimev2.WitInterface, svcName, 
 	}
 }
 
+// releaseChosenHost sends a Workload back to host selection, unless it is
+// pinned. The optimistic lock keeps a stale read from undoing a later choice.
+func (r *WorkloadReconciler) releaseChosenHost(ctx context.Context, workload *runtimev1alpha1.Workload) {
+	if workload.Spec.HostID != "" {
+		return
+	}
+	workload.Status.HostID = ""
+	workload.Status.Environment = ""
+	r.forgetPlacement(workload)
+	condition.ForceStatusUpdate(ctx)
+	condition.RequireOptimisticLock(ctx)
+}
+
+// checkHostFeatures refuses a host that does not act on a feature the
+// Workload's start request uses, since it would start the Workload without
+// it. A pinned host not registered yet is waited for; a chosen host is
+// stopped and given up so another can be selected.
+func (r *WorkloadReconciler) checkHostFeatures(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) error {
+	features := requiredHostFeatures(&workload.Spec)
+	if len(features) == 0 {
+		return nil
+	}
+	if host == nil {
+		return condition.ErrStatusUnknown(fmt.Errorf("waiting for pinned host %s to report its features", workload.Status.HostID))
+	}
+	missing := missingHostFeatures(host, features)
+	if len(missing) == 0 {
+		return nil
+	}
+	if workload.Spec.HostID == "" {
+		return r.incompatibleHost(ctx, workload, "host features "+strings.Join(missing, ", "))
+	}
+	return fmt.Errorf("host %s does not advertise %s, which this Workload uses", host.HostID, strings.Join(missing, ", "))
+}
+
 func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *runtimev1alpha1.Workload) error {
 	if workload.Status.HostID == "" {
 		return condition.ErrStatusUnknown(fmt.Errorf("waiting for Host Selection"))
@@ -778,13 +878,7 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	goingAway := host != nil && !host.DeletionTimestamp.IsZero()
 	if goingAway || (host == nil && workload.Spec.HostID == "") {
 		hostID := workload.Status.HostID
-		if workload.Spec.HostID == "" {
-			workload.Status.HostID = ""
-			workload.Status.Environment = ""
-			r.forgetPlacement(workload)
-			condition.ForceStatusUpdate(ctx)
-			condition.RequireOptimisticLock(ctx)
-		}
+		r.releaseChosenHost(ctx, workload)
 		return condition.ErrStatusUnknown(fmt.Errorf("host %s is gone or being deleted", hostID))
 	}
 	if wait, ok := r.startWaits.Load(workload.UID); ok && wait.(startWait).holds(workload) {
@@ -1104,13 +1198,19 @@ func (r *WorkloadReconciler) materializeWorkload(ctx context.Context, workload *
 		identity = &runtimev2.WorkloadIdentity{IdentityRef: ref.Name}
 	}
 
+	secretRefs, err := pluginSecretRefs(workload.Spec.PluginSecretFrom)
+	if err != nil {
+		return nil, err
+	}
+
 	return &runtimev2.Workload{
-		Namespace: workload.Namespace,
-		Name:      workload.Name,
-		WitWorld:  witWorld,
-		Volumes:   volumes,
-		Service:   service,
-		Identity:  identity,
+		Namespace:     workload.Namespace,
+		Name:          workload.Name,
+		WitWorld:      witWorld,
+		Volumes:       volumes,
+		Service:       service,
+		Identity:      identity,
+		PluginSecrets: secretRefs,
 	}, nil
 }
 

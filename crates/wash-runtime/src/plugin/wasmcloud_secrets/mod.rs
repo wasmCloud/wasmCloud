@@ -286,6 +286,10 @@ impl HostPlugin for WasmcloudSecrets {
         true
     }
 
+    fn serves_workload_secret_handles(&self) -> bool {
+        true
+    }
+
     async fn on_workload_item_bind<'a>(
         &self,
         item: &mut WorkloadItem<'a>,

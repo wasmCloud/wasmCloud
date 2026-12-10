@@ -312,6 +312,7 @@ async fn linked_components_reserve_the_complete_store_and_leave_headroom() -> an
             "linked",
             crate::types::Workload {
                 owner: None,
+                plugin_secrets: Vec::new(),
                 name: "linked".into(),
                 namespace: "test".into(),
                 annotations: Default::default(),
@@ -411,6 +412,7 @@ async fn gc_stores_reserve_heap_backing_memory_and_independent_heap_slots() -> a
                 "gc",
                 crate::types::Workload {
                     owner: None,
+                    plugin_secrets: Vec::new(),
                     name: "gc".into(),
                     namespace: "test".into(),
                     annotations: Default::default(),

@@ -51,6 +51,7 @@ async fn compiling_a_workload_leaves_the_runtime_free() -> Result<()> {
             workload_id: "compile-off-runtime".to_string(),
             workload: Workload {
                 owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "wasmcloud".to_string(),
                 name: "compile-off-runtime".to_string(),
                 annotations: Default::default(),

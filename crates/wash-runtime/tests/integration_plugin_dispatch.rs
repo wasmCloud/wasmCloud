@@ -242,6 +242,7 @@ fn component_workload_with(
         workload_id: workload_id.to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: workload_id.to_string(),
             annotations: HashMap::new(),
@@ -279,6 +280,7 @@ fn service_workload_with(
         workload_id: workload_id.to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: workload_id.to_string(),
             annotations: HashMap::new(),

@@ -3162,6 +3162,9 @@ pub struct UnresolvedWorkload {
     plugin_bindings: Vec<PendingBinding>,
     /// The controller it belongs to, which owner-qualified grants match.
     owner: Option<crate::types::WorkloadOwner>,
+    /// Plugin-backed `secrets:` entries whose values this workload receives
+    /// through its `wasmcloud:secrets` imports.
+    plugin_secrets: Vec<crate::plugin::PluginSecretFrom>,
 }
 
 type PendingBinding = (Arc<dyn HostPlugin>, HashSet<WitInterface>);
@@ -3390,6 +3393,7 @@ impl UnresolvedWorkload {
             replica_group: None,
             plugin_bindings: Vec::new(),
             owner: None,
+            plugin_secrets: Vec::new(),
         }
     }
 
@@ -3424,6 +3428,15 @@ impl UnresolvedWorkload {
     /// Record the controller the workload belongs to.
     pub(crate) fn with_owner(mut self, owner: Option<crate::types::WorkloadOwner>) -> Self {
         self.owner = owner;
+        self
+    }
+
+    /// Record the plugin-backed `secrets:` entries this workload references.
+    pub(crate) fn with_plugin_secrets(
+        mut self,
+        plugin_secrets: Vec<crate::plugin::PluginSecretFrom>,
+    ) -> Self {
+        self.plugin_secrets = plugin_secrets;
         self
     }
 
@@ -3522,11 +3535,14 @@ impl UnresolvedWorkload {
         // Track bound plugins with their matched interfaces for cleanup on failure
         let mut bound_plugins_with_interfaces: Vec<BoundPluginWithInterfaces> = Vec::new();
         let mut bound_plugins: Vec<(Arc<dyn HostPlugin + 'static>, Vec<String>)> = Vec::new();
+        // Whether any plugin bound a `wasmcloud:secrets` interface for this
+        // workload, receiving its `plugin_secrets`.
+        let mut workload_secrets_bound = false;
 
         // Collect all component's required (unmatched) host interfaces
         // This tracks which interfaces each component still needs to be bound
         let mut unmatched_interfaces: HashMap<IdFlavor, HashSet<WitInterface>> = HashMap::new();
-        let host_interfaces = {
+        let mut host_interfaces = {
             // filter out Plugins fulfilled by host. `handler` is the unified
             // WASI P3 http interface (covers both incoming and outgoing);
             // `incoming-handler`/`outgoing-handler` are its P2 equivalents.
@@ -3552,6 +3568,14 @@ impl UnresolvedWorkload {
             .collect();
 
         let service_world = self.service.as_ref().map(|service| service.world());
+
+        if !self.plugin_secrets.is_empty() {
+            synthesize_workload_secrets_interfaces(
+                &mut host_interfaces,
+                service_world.as_ref(),
+                &component_worlds,
+            );
+        }
 
         // A component named after a declared `hostInterfaces` label shadows it.
         // The host wins (see `served_within_workload`), but the manifest reads
@@ -3820,6 +3844,46 @@ impl UnresolvedWorkload {
                     .flat_map(|(_, interfaces)| interfaces.clone())
                     .chain(declared_matches.iter().cloned())
                     .collect();
+                let requesting = crate::plugin::RequestingWorkload {
+                    id: self.id().to_string(),
+                    name: self.grant_name().to_string(),
+                    namespace: self.namespace().to_string(),
+                    owner: self.owner.clone(),
+                };
+                // The secrets a workload names become workload-origin config on
+                // its `wasmcloud-secrets` bindings, so the policy below judges
+                // them as it would a value the manifest wrote.
+                let binds_workload_secrets = !self.plugin_secrets.is_empty()
+                    && p.serves_workload_secret_handles()
+                    && requested_interfaces
+                        .iter()
+                        .any(crate::plugin::is_wasmcloud_secrets);
+                let requested_interfaces = match crate::plugin::resolve_workload_secrets(
+                    plugins,
+                    plugin_bindings,
+                    plugin_id,
+                    &requesting,
+                    &self.plugin_secrets,
+                    requested_interfaces,
+                    &schema,
+                )
+                .await
+                {
+                    Ok(resolved) => resolved,
+                    Err(e) => {
+                        unbind_all(
+                            self.id(),
+                            &bound_plugins_with_interfaces,
+                            "plugin secret",
+                            cleanup,
+                        )
+                        .await;
+                        bail!(e.context(format!(
+                            "workload {} cannot bind plugin '{plugin_id}'",
+                            self.id()
+                        )))
+                    }
+                };
                 // Plugin-backed secrets become operator config before the
                 // policy runs, so it judges them like any other host key. The
                 // plugin checked those layers at host start without the values,
@@ -3828,12 +3892,6 @@ impl UnresolvedWorkload {
                 // plugin's own bind, as it is without secrets. From here on an
                 // error may quote a value or follow from a secret withheld from
                 // this workload, so each goes through `explain`.
-                let requesting = crate::plugin::RequestingWorkload {
-                    id: self.id().to_string(),
-                    name: self.grant_name().to_string(),
-                    namespace: self.namespace().to_string(),
-                    owner: self.owner.clone(),
-                };
                 let filled = crate::plugin::resolve_plugin_secrets(
                     plugins,
                     &requesting,
@@ -4134,6 +4192,9 @@ impl UnresolvedWorkload {
                     declared_only.remove(interface);
                 }
 
+                if binds_workload_secrets {
+                    workload_secrets_bound = true;
+                }
                 // Add this plugin with all its bound component IDs
                 bound_plugins.push((p.clone(), plugin_component_ids.clone()));
                 bound_plugins_with_interfaces.push((
@@ -4142,6 +4203,23 @@ impl UnresolvedWorkload {
                     plugin_component_ids,
                 ));
             }
+        }
+
+        // A workload naming plugin secrets with no `wasmcloud:secrets` binding
+        // would receive none of them.
+        if !self.plugin_secrets.is_empty() && !workload_secrets_bound {
+            unbind_all(
+                self.id(),
+                &bound_plugins_with_interfaces,
+                "unbound plugin secret",
+                cleanup,
+            )
+            .await;
+            bail!(
+                "workload {} names plugin secrets, but no component imports `wasmcloud:secrets` \
+                 and no plugin binds it for it, so nothing would receive them",
+                self.id()
+            )
         }
 
         // Check if all required interfaces were matched
@@ -4683,6 +4761,65 @@ fn served_within_workload(
         }
     }
     imports_any
+}
+
+/// Synthesize `wasmcloud:secrets` host interfaces for any `wasmcloud:secrets`
+/// imports declared by the workload's components or service that are not
+/// already present in `host_interfaces`, so a workload using `plugin_secrets`
+/// does not have to repeat its components' `wasmcloud:secrets` imports under
+/// `hostInterfaces`.
+fn synthesize_workload_secrets_interfaces(
+    host_interfaces: &mut Vec<WitInterface>,
+    service_world: Option<&WitWorld>,
+    component_worlds: &[(Arc<str>, Arc<str>, WitWorld)],
+) {
+    let mut synthesized: Vec<WitInterface> = Vec::new();
+    for world in service_world
+        .into_iter()
+        .chain(component_worlds.iter().map(|(_, _, world)| world))
+    {
+        for import in &world.imports {
+            if !crate::plugin::is_wasmcloud_secrets(import) {
+                continue;
+            }
+            let receives_secrets = match import.name {
+                None => import.interfaces.contains("store"),
+                Some(_) => import.interfaces.contains("secret"),
+            };
+            if !receives_secrets {
+                continue;
+            }
+            let already_declared = host_interfaces.iter().any(|existing| {
+                existing.same_package(import)
+                    && existing.name == import.name
+                    && (existing.interfaces.is_empty()
+                        || import
+                            .interfaces
+                            .iter()
+                            .all(|iface| existing.interfaces.contains(iface)))
+            });
+            if already_declared {
+                continue;
+            }
+            let candidate = WitInterface {
+                namespace: import.namespace.clone(),
+                package: import.package.clone(),
+                interfaces: import.interfaces.clone(),
+                version: import.version.clone(),
+                config: Default::default(),
+                name: import.name.clone(),
+            };
+            if let Some(existing) = synthesized
+                .iter_mut()
+                .find(|entry| entry.name == candidate.name && entry.version == candidate.version)
+            {
+                existing.interfaces.extend(candidate.interfaces);
+            } else {
+                synthesized.push(candidate);
+            }
+        }
+    }
+    host_interfaces.extend(synthesized);
 }
 
 /// Whether the host links everything `world` uses of an unnamed WASI base
@@ -5723,6 +5860,7 @@ mod tests {
             ))?);
             let input = crate::types::Workload {
                 owner: None,
+                plugin_secrets: Vec::new(),
                 name: "shared-linker".into(),
                 namespace: "test".into(),
                 annotations: Default::default(),
@@ -6090,6 +6228,7 @@ mod tests {
                 "hostcall-fuel",
                 crate::types::Workload {
                     owner: None,
+                    plugin_secrets: Vec::new(),
                     namespace: "ns".into(),
                     name: "hostcall-fuel".into(),
                     annotations: Default::default(),

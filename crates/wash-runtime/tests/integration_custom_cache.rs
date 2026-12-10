@@ -57,6 +57,7 @@ fn engine(cache: Arc<dyn Cache>) -> Engine {
 fn workload() -> Workload {
     Workload {
         owner: None,
+        plugin_secrets: Vec::new(),
         name: "cached".into(),
         namespace: "test".into(),
         annotations: Default::default(),

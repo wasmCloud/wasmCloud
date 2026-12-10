@@ -37,6 +37,10 @@ pub struct Workload {
     /// The controller the workload belongs to. `None` matches no grant that
     /// names an owner; a secret grant by name alone still matches `name`.
     pub owner: Option<WorkloadOwner>,
+    /// Plugin-backed `secrets:` entries whose values this workload receives
+    /// through its `wasmcloud:secrets` imports. Names only: the host authorizes
+    /// and resolves them when it binds the workload.
+    pub plugin_secrets: Vec<crate::plugin::PluginSecretFrom>,
 }
 
 /// The controller a workload belongs to in its namespace, as its control
@@ -292,7 +296,17 @@ pub struct HostHeartbeat {
     /// `wash host --environment`. Empty when no environment was
     /// configured.
     pub environment: String,
+    /// Start-request features this host acts on, which an older host would
+    /// ignore; see [`HOST_FEATURES`].
+    pub features: Vec<String>,
 }
+
+/// A start request whose workload names plugin-backed secrets
+/// ([`crate::plugin::PluginSecretFrom`]).
+pub const FEATURE_PLUGIN_SECRET_REFS: &str = "plugin-secret-refs";
+
+/// The features every host of this build advertises in its heartbeat labels.
+pub const HOST_FEATURES: &[&str] = &[FEATURE_PLUGIN_SECRET_REFS];
 
 /// Status information about a workload including its ID, state, and any messages.
 #[derive(Debug, Clone, PartialEq)]

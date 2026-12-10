@@ -254,6 +254,7 @@ async fn exercise(registration: Registration) -> Result<()> {
                 "structured",
                 Workload {
                     owner: None,
+                    plugin_secrets: Vec::new(),
                     name: "structured".into(),
                     namespace: "test".into(),
                     annotations: HashMap::new(),

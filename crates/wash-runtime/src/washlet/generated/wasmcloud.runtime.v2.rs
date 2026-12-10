@@ -431,6 +431,27 @@ pub struct Workload {
     /// a request with a field it does not know.
     #[prost(message, optional, tag = "8")]
     pub owner: ::core::option::Option<WorkloadOwner>,
+    /// Entries of the host's plugin-backed `secrets:` catalog whose values this
+    /// workload receives through its `wasmcloud:secrets` imports. The host
+    /// authorizes and resolves them when it binds the workload; a request never
+    /// carries the values.
+    #[prost(message, repeated, tag = "9")]
+    pub plugin_secrets: ::prost::alloc::vec::Vec<PluginSecretRef>,
+}
+/// A workload's reference to an entry of the host's plugin-backed `secrets:`
+/// catalog.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PluginSecretRef {
+    /// The catalog entry.
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// Secret key -> the entry's key it takes. Empty takes every key of the
+    /// entry under its own name.
+    #[prost(map = "string, string", tag = "2")]
+    pub keys: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
 }
 /// The controller a workload belongs to, in the workload's namespace: for
 /// example kind WorkloadDeployment, its name, and its UID. A workload with no
