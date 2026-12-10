@@ -341,6 +341,26 @@ impl std::error::Error for IssuerError {}
 /// Calls that take longer than 30 seconds are abandoned and retried.
 #[async_trait]
 pub trait IdentityIssuer: Send + Sync + 'static {
+    /// The SPIFFE ID the host puts in its X.509 request, for an issuer whose
+    /// signing service reads the identity from the request.
+    ///
+    /// A key the host holds signs the request, so only the host can add the ID
+    /// to it. An issuer that signs with a CA of its own sets the identity
+    /// itself and keeps the default, `None`: the request then carries no name.
+    /// An issuer that forwards the request to a service that takes the ID from
+    /// its URI SAN, such as SPIRE's `MintX509SVID`, returns the ID here.
+    ///
+    /// Decide it from `request` the way [`Self::issue_x509`] does. The host
+    /// puts it in the request as the only URI SAN, and discards an SVID that
+    /// names any other ID. It is a claim for [`Self::issue_x509`] to check
+    /// against the lease: this call authorizes nothing.
+    async fn x509_spiffe_id(
+        &self,
+        _request: &IssueRequest<'_>,
+    ) -> Result<Option<String>, IssuerError> {
+        Ok(None)
+    }
+
     /// Sign `csr_der`, a PKCS#10 request for a key the host holds.
     async fn issue_x509(
         &self,
