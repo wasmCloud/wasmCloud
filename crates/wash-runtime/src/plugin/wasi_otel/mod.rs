@@ -14,7 +14,7 @@ use convert::{
 };
 use ids::{GuestIdGenerator, with_guest_ids};
 
-use anyhow::bail;
+use anyhow::{Context as _, anyhow, bail};
 use opentelemetry::logs::{Logger, LoggerProvider};
 use opentelemetry::trace::Span as _;
 
@@ -26,13 +26,18 @@ use opentelemetry_sdk::trace::SdkTracerProvider;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
 use crate::plugin::{HostPlugin, WitInterfaces, WorkloadItem, WorkloadTracker};
 use crate::wit::{WitInterface, WitWorld};
 
 pub(crate) const WASI_OTEL_ID: &str = "wasi-otel";
+
+/// How long a guest's metrics export waits for the host to flush it.
+const METRICS_FLUSH_BUDGET: Duration = Duration::from_secs(5);
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -175,6 +180,14 @@ impl CumulativeTotals {
     }
 }
 
+/// The outcome of the latest metrics flush.
+#[derive(Default)]
+struct LastFlush {
+    /// The newest request whose values the flush included.
+    covers: u64,
+    error: Option<String>,
+}
+
 /// WASI OpenTelemetry Plugin
 pub struct WasiOtel {
     config: WasiOtelConfig,
@@ -183,6 +196,11 @@ pub struct WasiOtel {
     meter_provider: Arc<RwLock<Option<SdkMeterProvider>>>,
     tracer_provider: Arc<RwLock<Option<SdkTracerProvider>>>,
     logger_provider: Arc<RwLock<Option<SdkLoggerProvider>>>,
+    /// Numbers the requests to flush metrics.
+    flush_requests: AtomicU64,
+    /// Locked for as long as a metrics flush is running.
+    last_flush: Arc<Mutex<LastFlush>>,
+    flush_budget: Duration,
 }
 
 impl Default for WasiOtel {
@@ -193,6 +211,82 @@ impl Default for WasiOtel {
             meter_provider: Arc::new(RwLock::new(None)),
             tracer_provider: Arc::new(RwLock::new(None)),
             logger_provider: Arc::new(RwLock::new(None)),
+            flush_requests: AtomicU64::new(0),
+            last_flush: Arc::default(),
+            flush_budget: METRICS_FLUSH_BUDGET,
+        }
+    }
+}
+
+impl WasiOtel {
+    /// Flushes `provider` on a blocking thread, because the flush waits for an
+    /// export that needs this runtime to make progress.
+    ///
+    /// One flush runs at a time, and the callers that queue behind it share the
+    /// next one, so a caller waits for at most two. A flush that outlasts the
+    /// budget cannot be cancelled: it keeps its thread and the lock until it
+    /// returns, so later calls time out instead of blocking more threads.
+    async fn flush_metrics(&self, provider: SdkMeterProvider) -> anyhow::Result<()> {
+        let request = self.flush_requests.fetch_add(1, Ordering::SeqCst) + 1;
+        let flush = async {
+            let mut last = self.last_flush.clone().lock_owned().await;
+            if last.covers < request {
+                // Read before flushing: every request up to this one has
+                // already recorded its values.
+                let covers = self.flush_requests.load(Ordering::SeqCst);
+                last = tokio::task::spawn_blocking(move || {
+                    last.error = provider.force_flush().err().map(|e| e.to_string());
+                    last.covers = covers;
+                    last
+                })
+                .await?;
+            }
+            match &last.error {
+                Some(error) => Err(anyhow!("{error}")),
+                None => Ok(()),
+            }
+        };
+        tokio::time::timeout(self.flush_budget, flush)
+            .await
+            .with_context(|| format!("timed out after {:?}", self.flush_budget))?
+    }
+
+    /// Flushes and shuts down the providers, waiting at most `budget`.
+    async fn shut_down_providers(&self, budget: Duration) {
+        let tracer_provider = self.tracer_provider.write().await.take();
+        let logger_provider = self.logger_provider.write().await.take();
+        let meter_provider = self.meter_provider.write().await.take();
+
+        // Flushing and shutting down block until the exporters, which need this
+        // runtime, are done. Each signal gets its own blocking thread, so one
+        // stuck exporter does not keep the others from draining.
+        let shutdowns = [
+            tracer_provider.map(|provider| {
+                tokio::task::spawn_blocking(move || {
+                    let _ = provider.force_flush();
+                    let _ = provider.shutdown();
+                })
+            }),
+            logger_provider.map(|provider| {
+                tokio::task::spawn_blocking(move || {
+                    let _ = provider.shutdown();
+                })
+            }),
+            meter_provider.map(|provider| {
+                tokio::task::spawn_blocking(move || {
+                    let _ = provider.shutdown();
+                })
+            }),
+        ];
+        let drained = async {
+            for shutdown in shutdowns.into_iter().flatten() {
+                if let Err(error) = shutdown.await {
+                    tracing::warn!(%error, "failed to shut down an OTel provider");
+                }
+            }
+        };
+        if tokio::time::timeout(budget, drained).await.is_err() {
+            tracing::warn!(?budget, "timed out shutting down the OTel providers");
         }
     }
 }
@@ -353,17 +447,8 @@ impl HostPlugin for WasiOtel {
     async fn stop(&self) -> anyhow::Result<()> {
         tracing::info!("Stopping WASI OTel plugin");
 
-        // Flush and shutdown all providers
-        if let Some(provider) = self.tracer_provider.write().await.take() {
-            let _ = provider.force_flush();
-            let _ = provider.shutdown();
-        }
-        if let Some(provider) = self.logger_provider.write().await.take() {
-            let _ = provider.shutdown();
-        }
-        if let Some(provider) = self.meter_provider.write().await.take() {
-            let _ = provider.shutdown();
-        }
+        self.shut_down_providers(crate::timeouts::plugin_stop())
+            .await;
 
         tracing::info!("WASI OTel plugin stopped");
         Ok(())
@@ -418,9 +503,9 @@ impl<'a> bindings::wasi::otel::metrics::Host for ActiveCtx<'a> {
                 );
             }
 
-            // Get the meter provider to record values
-            let provider_guard = plugin.meter_provider.read().await;
-            if let Some(ref provider) = *provider_guard {
+            // Cloned so that the lock is not held while the flush is awaited.
+            let provider = plugin.meter_provider.read().await.clone();
+            if let Some(provider) = provider {
                 use opentelemetry::metrics::MeterProvider;
                 let meter = provider.meter("wasi-otel");
 
@@ -454,7 +539,7 @@ impl<'a> bindings::wasi::otel::metrics::Host for ActiveCtx<'a> {
                 }
 
                 // Force flush to export recorded metrics
-                if let Err(e) = provider.force_flush() {
+                if let Err(e) = plugin.flush_metrics(provider).await {
                     tracing::warn!(error = %e, "Failed to flush metrics");
                     return Ok(Err(format!("Failed to flush metrics: {e}")));
                 }
