@@ -1702,13 +1702,10 @@ impl DefaultOutgoingHandler {
         uri: &http::Uri,
     ) -> crate::host::http_client::TlsSelection {
         let callers = self.callers.load();
-        let policy = if callers.is_empty() {
-            None
-        } else {
-            callers.get(workload_id).cloned()
+        let Some(policy) = callers.get(workload_id) else {
+            return crate::host::http_client::TlsSelection::Default;
         };
-        self.clients()
-            .selection(workload_id, uri, policy.as_deref())
+        policy.select(&crate::host::http_client::TlsRequest::new(workload_id, uri))
     }
 
     /// `workload_id`'s pooled client under a decision already made.
@@ -2971,6 +2968,14 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
         // handler serves it from its own per-workload HTTP/2 pool, under
         // the same quota; otherwise the runtime opens a connection per
         // request.
+        let non_default_tls = matches!(
+            tls,
+            Some(
+                crate::host::http_client::TlsSelection::Selected { .. }
+                    | crate::host::http_client::TlsSelection::WithoutIdentity
+                    | crate::host::http_client::TlsSelection::Refused(_)
+            )
+        );
         let transport = if request.extensions().get::<CarriesSecret>().is_some() {
             secret_grpc
         } else {
@@ -2993,11 +2998,11 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
             Some(client) => {
                 Box::new(async move { client.send_grpc_request(request, options).await })
             }
-            None if identity => {
+            None if identity || non_default_tls => {
                 warn!(
                     workload_id,
                     authority = audit_authority(request.uri()),
-                    "outgoing gRPC request denied: no transport can present the workload's X.509-SVID"
+                    "outgoing gRPC request denied: no transport can apply the required TLS or workload identity"
                 );
                 deny_request(request)
             }
@@ -3971,10 +3976,13 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
             "delegated egress cannot resolve secret placeholders"
         );
         let uri = request.uri();
-        anyhow::ensure!(
-            matches!(uri.scheme_str(), Some("https" | "tls")),
-            "delegated egress requires TLS"
-        );
+        let is_https = uri
+            .scheme_str()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"));
+        let is_tls = uri
+            .scheme_str()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("tls"));
+        anyhow::ensure!(is_https || is_tls, "delegated egress requires TLS");
         anyhow::ensure!(
             uri.authority()
                 .is_some_and(|authority| !authority.as_str().contains('@')),
@@ -3984,6 +3992,14 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
             .allow_outgoing_request(caller.workload_id(), request, None, allowed_hosts)?;
         let host = uri.host().context("delegated endpoint has no host")?;
         let port = uri.port_u16().unwrap_or(443);
+        if is_https && crate::host::http_client::http_loopback_addrs(host, port).is_some() {
+            anyhow::ensure!(
+                allowed_hosts
+                    .iter()
+                    .any(|entry| entry.grants_http_loopback(uri)),
+                "the caller does not grant HTTP loopback"
+            );
+        }
         let credentials = self
             .identity
             .get()

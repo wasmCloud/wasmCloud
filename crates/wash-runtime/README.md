@@ -751,7 +751,7 @@ An identity on a plugin's grant is the plugin's own service identity. The
 plugin authenticates as it for every workload it serves, and the host does not
 check which workload asked, so grant one only to a plugin trusted to authorize
 its callers' operations itself. Presenting a calling workload's own identity is
-a separate, delegated form that is not built yet.
+a separate, delegated form; see [Egress as the calling workload](#egress-as-the-calling-workload).
 
 A plugin that cannot apply a `tls` block fails to load rather than connecting
 without it. A native plugin applies it to its own client (`wasmcloud-nats`
@@ -907,9 +907,7 @@ Raw TLS authorization presents the router with `CONNECT` and a `tls://host:port`
 so a policy restricting HTTP methods can refuse an opaque TLS tunnel.
 A custom transport that requires a proxy must retain this default unless it can enforce the equivalent policy.
 
-Rust embedders constructing `WorkloadCaller` directly must set the new `network` field to `None`;
-only the host captures delegated network authority.
-The captured hooks also remove `UnwindSafe` and `RefUnwindSafe` from `WorkloadCaller` and `CallerIdentity`.
+The host's internal `CallerNetwork` hooks also remove `UnwindSafe` and `RefUnwindSafe` from `WorkloadCaller` and `CallerIdentity`.
 Embedders constructing `ComponentPluginSpec` directly must initialize `caller_identity_bindings`
 (use an empty slice for ordinary bindings),
 or construct the spec with `from_plugin_source` and set the grants explicitly.

@@ -1152,22 +1152,90 @@ fn dialer_tls_checks_resolved_addresses_and_host_owned_ports() {
     let addrs = |list: &[&str]| -> Vec<std::net::SocketAddr> {
         list.iter().map(|a| a.parse().unwrap()).collect()
     };
-    let (permitted, refused) = network.permitted_addresses(addrs(&[
-        "[::1]:444",
-        "127.0.0.1:8443",
-        "169.254.169.254:8443",
-        "93.184.216.34:8443",
-    ]));
+    let (permitted, refused) = network.permitted_addresses(
+        addrs(&[
+            "[::1]:444",
+            "127.0.0.1:8443",
+            "169.254.169.254:8443",
+            "93.184.216.34:8443",
+        ]),
+        true,
+    );
     assert_eq!(permitted, addrs(&["127.0.0.1:8443", "93.184.216.34:8443"]));
     assert!(refused.is_some());
+    // External hostnames must never rebind to host loopback even when loopback
+    // ports are granted.
+    let (permitted, refused) =
+        network.permitted_addresses(addrs(&["127.0.0.1:8443", "93.184.216.34:8443"]), false);
+    assert_eq!(permitted, addrs(&["93.184.216.34:8443"]));
+    assert!(
+        format!("{:#}", refused.unwrap()).contains("host loopback"),
+        "expected loopback rebinding denial"
+    );
     // With nothing permitted, the dial reports why the last one was refused.
     let (permitted, refused) =
-        network.permitted_addresses(addrs(&["127.0.0.1:444", "169.254.169.254:443"]));
+        network.permitted_addresses(addrs(&["127.0.0.1:444", "169.254.169.254:443"]), true);
     assert!(permitted.is_empty());
     let refused = format!("{:#}", refused.unwrap());
     assert!(
         refused.contains("169.254.169.254:443") && refused.contains("denied address range"),
         "{refused}"
+    );
+}
+
+#[test]
+fn plugin_network_blocks_host_owned_ports_on_aliases_and_non_loopback() {
+    use crate::host::allowed_loopback::AllowedLoopbackPort;
+    use crate::host::declared_port::Protocol;
+    use crate::host::egress_policy::EgressAddressPolicy;
+    use crate::host::ports::{PortOwner, PortTable};
+    use crate::sockets::policy::{GuestKind, SocketPolicy};
+
+    let ports = PortTable::new();
+    let _loopback_port = ports
+        .reserve(
+            Protocol::Tcp,
+            "127.0.0.1:8443".parse().unwrap(),
+            PortOwner::Host(Arc::from("host-loopback")),
+        )
+        .unwrap();
+    let _lan_port = ports
+        .reserve(
+            Protocol::Tcp,
+            "10.0.0.5:9443".parse().unwrap(),
+            PortOwner::Host(Arc::from("host-lan")),
+        )
+        .unwrap();
+
+    let mut sockets = SocketPolicy::for_kind(GuestKind::Component);
+    sockets.host_loopback_enabled = true;
+    sockets.host_loopback = Arc::from([AllowedLoopbackPort::tcp(8443)]);
+    sockets.host_owned_ports = Some(ports);
+    sockets.egress_addrs = EgressAddressPolicy {
+        deny_special: false,
+        allow_private: true,
+    };
+    let network = PluginNetwork {
+        sockets: Arc::new(sockets),
+        names: Arc::from([]),
+    };
+
+    for addr in [
+        "127.0.0.1:8443",
+        "127.0.0.2:8443",
+        "[::1]:8443",
+        "10.0.0.5:9443",
+    ] {
+        let err = network.check_address(addr.parse().unwrap()).unwrap_err();
+        assert!(
+            err.to_string().contains("host-owned port"),
+            "{addr}: {err:#}"
+        );
+    }
+    assert!(
+        network
+            .check_address("10.0.0.5:9444".parse().unwrap())
+            .is_ok()
     );
 }
 

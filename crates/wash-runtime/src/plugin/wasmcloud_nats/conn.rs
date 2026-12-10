@@ -461,7 +461,7 @@ impl ConnectionRegistry {
         ignore_discovered_servers: bool,
         grant_tls: Option<&crate::plugin::TlsTrust>,
     ) -> anyhow::Result<Arc<ConnHandle>> {
-        let key = config.connection_key();
+        let key = config.connection_key().with_grant_tls(grant_tls);
 
         if let Some(existing) = self
             .workloads

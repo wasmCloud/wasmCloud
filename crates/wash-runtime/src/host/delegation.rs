@@ -15,7 +15,7 @@ use crate::sockets::{Plane, SocketAddrCheck, SocketAddrUse};
 
 /// Host-captured permissions for caller-delegated egress. Guests cannot construct these.
 #[derive(Clone)]
-pub struct CallerNetwork {
+pub(crate) struct CallerNetwork {
     pub(crate) hosts: Arc<[AllowedHost]>,
     pub(crate) namespace: Arc<str>,
     pub(crate) owner: Option<crate::types::WorkloadOwner>,
@@ -77,6 +77,10 @@ impl CallerNetwork {
                     "the component does not grant HTTP loopback"
                 );
             }
+        } else if let Some(addr) = uri.host().and_then(|host| {
+            super::http_client::host_loopback_addr(host, uri.port_u16().unwrap_or(443))
+        }) {
+            self.check_raw_address(addr)?;
         }
         Ok(())
     }
@@ -160,6 +164,17 @@ mod tests {
         explicit.authorize(&uri, false)?;
         explicit.released.store(true, Ordering::SeqCst);
         assert!(explicit.authorize(&uri, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn host_internal_loopback_requires_the_callers_port_grant() -> anyhow::Result<()> {
+        let uri = "https://host.wasmcloud.internal:8443".parse()?;
+        let without_port = network("*", &[]);
+        assert!(without_port.authorize(&uri, false).is_err());
+
+        let with_port = network("*", &[8443]);
+        with_port.authorize(&uri, false)?;
         Ok(())
     }
 }

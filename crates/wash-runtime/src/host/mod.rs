@@ -65,7 +65,7 @@ mod cleanup;
 pub mod declared_port;
 mod delegation;
 pub mod egress_policy;
-pub use delegation::CallerNetwork;
+pub(crate) use delegation::CallerNetwork;
 pub mod ports;
 pub mod probes;
 pub mod quota;

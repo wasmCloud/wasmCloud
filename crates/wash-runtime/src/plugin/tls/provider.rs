@@ -35,7 +35,7 @@ impl TlsProvider for PluginTlsProvider {
                 })?;
             let name = rustls::pki_types::ServerName::try_from(server_name)
                 .map_err(|err| Error::msg(format!("invalid TLS server name: {err}")))?;
-            let connector = tokio_rustls::TlsConnector::from(Arc::new(trust.connection_config()));
+            let connector = tokio_rustls::TlsConnector::from(trust.client_config());
             let stream = connector
                 .connect(name, transport)
                 .await

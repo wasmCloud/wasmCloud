@@ -236,7 +236,7 @@ impl BindGeneration {
 #[derive(Clone, Debug)]
 pub struct WorkloadCaller {
     /// Host-captured network authority of the calling component, absent for lifecycle or unattested calls.
-    pub network: Option<Arc<crate::host::CallerNetwork>>,
+    pub(crate) network: Option<Arc<crate::host::CallerNetwork>>,
     /// Present only for an on-workload-bind call or its replay.
     pub bind_generation: Option<BindGeneration>,
     pub workload_id: Arc<str>,

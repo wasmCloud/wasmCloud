@@ -220,8 +220,9 @@ spec:
         - name: host-plugin-tls-{{ . | sha256sum | trunc 16 }}
           secret:
             secretName: {{ . }}
-            # A client key is among them; fsGroup grants the host read access.
-            defaultMode: 0400
+            # 0400, written in decimal so YAML 1.1 and 1.2 parsers agree;
+            # fsGroup grants the host read access.
+            defaultMode: 256
         {{- end }}
         {{- end }}
       serviceAccountName: {{ include "runtime.serviceAccountName" $top }}

@@ -1230,11 +1230,21 @@ fn without_identity(config: &rustls::ClientConfig) -> Arc<rustls::ClientConfig> 
     Arc::new(config)
 }
 
-/// Between a workload id and a selection key in the client cache. A control
-/// character: the host refuses a workload id containing one, and selection
-/// keys never do, so a selected pool can never be mistaken for another
-/// workload's.
-const SELECTION_SEPARATOR: char = '\u{1f}';
+/// Maximum number of per-selection TLS pools retained in [`WorkloadClients`].
+const MAX_SELECTED_CLIENTS: u64 = 1024;
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum SelectedPoolKey {
+    WithoutIdentity,
+    Selected(Arc<str>),
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct SelectedCacheKey {
+    caller: Arc<str>,
+    generation: u64,
+    selection: SelectedPoolKey,
+}
 
 /// Per-workload pooled clients sharing one host-wide ceiling.
 ///
@@ -1267,9 +1277,11 @@ pub struct WorkloadClients {
     /// before any request builds a client, and is dropped when it unbinds.
     call_concurrency: Arc<std::sync::RwLock<BTreeMap<String, usize>>>,
     clients: moka::sync::Cache<String, Arc<WorkloadClient>>,
-    /// Caller ids with plugin-selected pools.
-    selected: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
-    selected_clients: moka::sync::Cache<String, PooledClient>,
+    /// Per-caller generation and active-selection state for `selected_clients`.
+    /// Bumped on `invalidate` so a concurrent `selected_pool` insertion from an
+    /// older policy cannot be hit after invalidation.
+    selected_generations: Arc<std::sync::Mutex<BTreeMap<String, (u64, bool)>>>,
+    selected_clients: moka::sync::Cache<SelectedCacheKey, PooledClient>,
     /// The address check every client's new connections pass; see
     /// [`Self::install_egress_gate`].
     egress: Arc<OnceLock<EgressAddressGate>>,
@@ -1356,6 +1368,7 @@ impl WorkloadClient {
 /// invalidations, so their clients do not wait for another cache access.
 struct ReleaseOwner {
     clients: moka::sync::Cache<String, Arc<WorkloadClient>>,
+    selected_clients: moka::sync::Cache<SelectedCacheKey, PooledClient>,
     pending: Arc<std::sync::atomic::AtomicUsize>,
     armed: bool,
 }
@@ -1366,6 +1379,7 @@ impl ReleaseOwner {
         while self.armed {
             let seen = self.pending.load(Ordering::Acquire);
             self.clients.run_pending_tasks();
+            self.selected_clients.run_pending_tasks();
             // An unbind during this pass left its invalidation to us. Keep
             // ownership until a complete pass has caught up with every one.
             if self
@@ -1434,14 +1448,14 @@ impl WorkloadClients {
             quotas,
             call_concurrency: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             release_pending: Arc::default(),
-            selected: Arc::default(),
+            selected_generations: Arc::default(),
             selected_clients: moka::sync::Cache::builder()
+                .max_capacity(MAX_SELECTED_CLIENTS)
                 .time_to_idle(WORKLOAD_CLIENT_IDLE)
                 .support_invalidation_closures()
                 .build(),
             clients: moka::sync::Cache::builder()
                 .time_to_idle(WORKLOAD_CLIENT_IDLE)
-                .support_invalidation_closures()
                 .build(),
             egress: Arc::default(),
             identity: Arc::default(),
@@ -1618,18 +1632,14 @@ impl WorkloadClients {
     ) -> Result<PooledClient, Arc<str>> {
         match selection {
             TlsSelection::Default => Ok(self.client(workload_id)),
-            // Two separators: no selection key produces that, since keys hold
-            // no control characters.
             TlsSelection::WithoutIdentity => Ok(self.selected_pool(
                 workload_id,
-                format!("{workload_id}{SELECTION_SEPARATOR}{SELECTION_SEPARATOR}"),
+                SelectedPoolKey::WithoutIdentity,
                 || without_identity(&self.tls.config_for(workload_id)),
             )),
-            TlsSelection::Selected { key, config } => Ok(self.selected_pool(
-                workload_id,
-                format!("{workload_id}{SELECTION_SEPARATOR}{key}"),
-                || config,
-            )),
+            TlsSelection::Selected { key, config } => {
+                Ok(self.selected_pool(workload_id, SelectedPoolKey::Selected(key), || config))
+            }
             TlsSelection::Refused(reason) => Err(reason),
         }
     }
@@ -1637,13 +1647,25 @@ impl WorkloadClients {
     fn selected_pool(
         &self,
         workload_id: &str,
-        cache_key: String,
+        selection: SelectedPoolKey,
         config: impl FnOnce() -> Arc<rustls::ClientConfig>,
     ) -> PooledClient {
-        self.selected
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(workload_id.to_string());
+        let generation = {
+            let mut generations = self
+                .selected_generations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = generations
+                .entry(workload_id.to_string())
+                .or_insert((0, false));
+            entry.1 = true;
+            entry.0
+        };
+        let cache_key = SelectedCacheKey {
+            caller: Arc::from(workload_id),
+            generation,
+            selection,
+        };
         let quota = self.quotas.for_guest(workload_id);
         self.selected_clients.get_with(cache_key, || {
             PooledClient::bounded(
@@ -1676,20 +1698,28 @@ impl WorkloadClients {
         self.clients.invalidate(workload_id);
         // A scan of the whole cache, so only for a caller that has selected
         // pools; most workloads never do.
-        let had_selected = self
-            .selected
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(workload_id);
-        if had_selected {
-            let selected = format!("{workload_id}{SELECTION_SEPARATOR}");
+        let invalidated_gen = {
+            let mut generations = self
+                .selected_generations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((generation, has_selected)) = generations.get_mut(workload_id) {
+                let prev = *generation;
+                *generation = generation.wrapping_add(1);
+                let had_selected = std::mem::replace(has_selected, false);
+                had_selected.then_some(prev)
+            } else {
+                None
+            }
+        };
+        if let Some(prev_gen) = invalidated_gen {
+            let caller: Arc<str> = Arc::from(workload_id);
             // Only fails when the cache was built without closure support,
             // which this one never is.
-            let _ = self
-                .selected_clients
-                .invalidate_entries_if(move |key, _| key.starts_with(&selected));
+            let _ = self.selected_clients.invalidate_entries_if(move |key, _| {
+                key.caller == caller && key.generation <= prev_gen
+            });
         }
-        self.selected_clients.run_pending_tasks();
         self.call_concurrency
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -1714,6 +1744,7 @@ impl WorkloadClients {
         }
         let mut owner = ReleaseOwner {
             clients: self.clients.clone(),
+            selected_clients: self.selected_clients.clone(),
             pending: Arc::clone(&self.release_pending),
             armed: true,
         };
