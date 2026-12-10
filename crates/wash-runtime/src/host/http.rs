@@ -5222,113 +5222,120 @@ fn split_host_port(host: &str) -> (&str, Option<u16>) {
 }
 
 /// Invoke the component handler for the given workload
-async fn invoke_component_handler(
+fn invoke_component_handler(
     // Resolved once when the route was registered: this runs per request.
     handle: &ComponentHandle,
     req: hyper::Request<WasiBody>,
     guest_meter: GuestMeter,
-) -> anyhow::Result<hyper::Response<WasiBody>> {
-    let completion = ResponseBodyCompletion::for_request(&req);
-    let ComponentHandle {
-        workload: workload_handle,
-        instance_pre,
-        component_id,
-        identity,
-        targets_p3,
-        pool,
-    } = handle;
-    let component_id = component_id.as_str();
-    if *targets_p3 {
-        // A component that keeps instances warm serves this on one of them,
-        // alongside whatever else that instance already has in flight. Only
-        // when every warm instance is full and the pool is at `pool_size` does
-        // the request fall through to a store of its own.
-        let mut reclaimed = None;
-        let req = if let Some(pool) = pool.as_ref() {
-            use crate::engine::instance_driver::InstanceJob;
-            use crate::engine::instance_pool::Declined;
-            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
-            let call = DispatchedCall::new("HTTP (pooled)", crate::timeouts::http_response());
-            let job = InstanceJob::Http(Box::new(ServiceHttpJob {
-                req,
-                resp_tx,
-                abandoned: call.flag(),
-            }));
-            let outcome =
-                crate::engine::instance_pool::offer_or_install(pool, instance_pre, job, || {
-                    workload_handle.new_store_as(component_id, Some(identity))
-                })
-                .await?;
-            match outcome {
-                Ok(()) => {
-                    let (resp, watch) = call
-                        .await_head(resp_rx)
-                        .await
-                        .ok_or_else(|| anyhow::anyhow!("pooled instance produced no response"))?;
-                    let resp =
-                        resp.map_err(|_| anyhow::anyhow!("pooled instance dropped the request"))??;
-                    return Ok(watch_body(resp, watch, completion));
-                }
-                // Every warm instance was busy; serve it cold below.
-                Err(Declined {
-                    job: InstanceJob::Http(job),
-                    instance,
-                }) => {
-                    reclaimed = instance;
-                    job.req
-                }
-                // A job comes back as the variant it went in as, so this is
-                // unreachable — but not worth a panic on a request path.
-                Err(Declined { job: other, .. }) => {
-                    debug_assert!(false, "an HTTP job cannot come back as another kind");
-                    anyhow::bail!(
-                        "instance pool returned a {} job for an HTTP request",
-                        match other {
-                            InstanceJob::Linked(_) => "linked",
-                            InstanceJob::Messaging(_) => "messaging",
-                            InstanceJob::Guest(_) => "dispatched",
-                            InstanceJob::Http(_) => "http",
-                        }
-                    );
-                }
-            }
-        } else {
-            req
-        };
-
-        let cold = match reclaimed {
-            Some(built) => built,
-            None => {
-                let mut store = workload_handle
-                    .new_store_as(component_id, Some(identity))
+) -> futures::future::BoxFuture<'_, anyhow::Result<hyper::Response<WasiBody>>> {
+    // Keep request dispatch's concrete future inside the runtime crate.
+    Box::pin(async move {
+        let completion = ResponseBodyCompletion::for_request(&req);
+        let ComponentHandle {
+            workload: workload_handle,
+            instance_pre,
+            component_id,
+            identity,
+            targets_p3,
+            pool,
+        } = handle;
+        let component_id = component_id.as_str();
+        if *targets_p3 {
+            // A component that keeps instances warm serves this on one of them,
+            // alongside whatever else that instance already has in flight. Only
+            // when every warm instance is full and the pool is at `pool_size` does
+            // the request fall through to a store of its own.
+            let mut reclaimed = None;
+            let req = if let Some(pool) = pool.as_ref() {
+                use crate::engine::instance_driver::InstanceJob;
+                use crate::engine::instance_pool::Declined;
+                let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+                let call = DispatchedCall::new("HTTP (pooled)", crate::timeouts::http_response());
+                let job = InstanceJob::Http(Box::new(ServiceHttpJob {
+                    req,
+                    resp_tx,
+                    abandoned: call.flag(),
+                }));
+                let outcome =
+                    crate::engine::instance_pool::offer_or_install(pool, instance_pre, job, || {
+                        workload_handle.new_store_as(component_id, Some(identity))
+                    })
                     .await?;
-                let instance = instance_pre
-                    .instantiate_async(&mut store)
-                    .await
-                    .map_err(|e| {
-                        crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
-                    })?;
-                crate::engine::instance_pool::ComponentInstance { store, instance }
-            }
-        };
-        let call = DispatchedCall::new("HTTP (cold store)", crate::timeouts::http_response());
-        let flag = call.flag();
-        let (resp, watch) = call
-            .await_head(crate::host::http_p3::handle_component_request_p3(
-                cold, req, flag,
-            ))
-            .await
-            .ok_or_else(|| anyhow::anyhow!("cold instance produced no response"))?;
-        return Ok(watch_body(resp?, watch, completion));
-    }
+                match outcome {
+                    Ok(()) => {
+                        let (resp, watch) = call.await_head(resp_rx).await.ok_or_else(|| {
+                            anyhow::anyhow!("pooled instance produced no response")
+                        })?;
+                        let resp = resp.map_err(|_| {
+                            anyhow::anyhow!("pooled instance dropped the request")
+                        })??;
+                        return Ok(watch_body(resp, watch, completion));
+                    }
+                    // Every warm instance was busy; serve it cold below.
+                    Err(Declined {
+                        job: InstanceJob::Http(job),
+                        instance,
+                    }) => {
+                        reclaimed = instance;
+                        job.req
+                    }
+                    // A job comes back as the variant it went in as, so this is
+                    // unreachable — but not worth a panic on a request path.
+                    Err(Declined { job: other, .. }) => {
+                        debug_assert!(false, "an HTTP job cannot come back as another kind");
+                        anyhow::bail!(
+                            "instance pool returned a {} job for an HTTP request",
+                            match other {
+                                InstanceJob::Linked(_) => "linked",
+                                InstanceJob::Messaging(_) => "messaging",
+                                InstanceJob::Guest(_) => "dispatched",
+                                InstanceJob::Http(_) => "http",
+                            }
+                        );
+                    }
+                }
+            } else {
+                req
+            };
 
-    // The p2 path still builds and instantiates per request: its store is
-    // owned by a detached task that outlives the response head, so recovering
-    // it for reuse needs a restructure the p3 path did not.
-    let store = workload_handle
-        .new_store_as(component_id, Some(identity))
-        .await?;
-    handle_component_request(store, instance_pre.clone(), req, guest_meter, identity).await
+            let cold = match reclaimed {
+                Some(built) => built,
+                None => {
+                    let mut store = workload_handle
+                        .new_store_as(component_id, Some(identity))
+                        .await?;
+                    let instance =
+                        instance_pre
+                            .instantiate_async(&mut store)
+                            .await
+                            .map_err(|e| {
+                                crate::engine::pool_usage::explain_instantiate_failure(
+                                    store.data(),
+                                    e,
+                                )
+                            })?;
+                    crate::engine::instance_pool::ComponentInstance { store, instance }
+                }
+            };
+            let call = DispatchedCall::new("HTTP (cold store)", crate::timeouts::http_response());
+            let flag = call.flag();
+            let (resp, watch) = call
+                .await_head(crate::host::http_p3::handle_component_request_p3(
+                    cold, req, flag,
+                ))
+                .await
+                .ok_or_else(|| anyhow::anyhow!("cold instance produced no response"))?;
+            return Ok(watch_body(resp?, watch, completion));
+        }
+
+        // The p2 path still builds and instantiates per request: its store is
+        // owned by a detached task that outlives the response head, so recovering
+        // it for reuse needs a restructure the p3 path did not.
+        let store = workload_handle
+            .new_store_as(component_id, Some(identity))
+            .await?;
+        handle_component_request(store, instance_pre.clone(), req, guest_meter, identity).await
+    })
 }
 
 /// Handle a component request using WASI HTTP (copied from wash/crates/src/cli/dev.rs)
