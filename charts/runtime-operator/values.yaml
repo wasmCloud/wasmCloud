@@ -849,9 +849,9 @@ runtime:
       #                       with the two above, one whole redial must fit
       #                       in 600000ms or the binding is refused
       #                     backend-response-timeout-ms     cap on one
-      #                       command's reply (default none: a large SCAN or
-      #                       MGET can be slow, and a timed-out command still
-      #                       runs on the server; 1 to 600000)
+      #                       command's reply (default 30000, 1 to 600000;
+      #                       a timed-out command still runs on the server,
+      #                       so raise it for very large SCAN or MGET calls)
       #                   A binding with different settings gets its own
       #                   connection rather than sharing a pooled one.
       #                   Upgrading: these keys are the operator's, so under

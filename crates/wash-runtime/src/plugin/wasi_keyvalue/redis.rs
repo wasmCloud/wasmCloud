@@ -167,6 +167,9 @@ pub(crate) const CONNECTION_SETTING_KEYS: &[&str] = &[
 const MAX_RECONNECT_NUM_RETRIES: u64 = 1_000;
 /// Upper bound on each millisecond setting (ten minutes).
 const MAX_SETTING_MS: u64 = 600_000;
+/// How long a command waits for its reply unless [`RESPONSE_TIMEOUT_MS_KEY`]
+/// says otherwise. See [`ConnectionSettings`].
+const DEFAULT_RESPONSE_TIMEOUT_MS: u64 = 30_000;
 
 /// How a redis keyvalue backend dials, redials, and waits on its server.
 ///
@@ -176,17 +179,21 @@ const MAX_SETTING_MS: u64 = 600_000;
 /// connection attempt. The keys keep v1's names (any case, `_` or `-`), so
 /// `BACKEND_CONNECTION_TIMEOUT_MS` from a v1 link reads the same here.
 ///
-/// There is no response timeout by default. A `SCAN` page or an `MGET` of many
-/// large values can legitimately take a while, and a timed-out command is not
-/// cancelled on the server, so a default that is too tight turns slow successes
-/// into errors that still had their effect. An operator who wants one sets
+/// Each command's reply is awaited for [`DEFAULT_RESPONSE_TIMEOUT_MS`] (30
+/// seconds) by default. Without one, a server that stops answering on a
+/// half-open connection (a partition with no RST) holds every call until the
+/// kernel gives up on the socket, which on Linux takes about fifteen minutes.
+/// The default is generous on purpose: a `SCAN` page or an `MGET` of many large
+/// values can legitimately take a while, and a timed-out command is not
+/// cancelled on the server, so a tight default would turn slow successes into
+/// errors that still had their effect. Operators change it with
 /// [`RESPONSE_TIMEOUT_MS_KEY`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ConnectionSettings {
     reconnect_num_retries: usize,
     reconnect_max_delay_ms: u64,
     connection_timeout_ms: u64,
-    response_timeout_ms: Option<u64>,
+    response_timeout_ms: u64,
 }
 
 impl Default for ConnectionSettings {
@@ -195,7 +202,7 @@ impl Default for ConnectionSettings {
             reconnect_num_retries: 3,
             reconnect_max_delay_ms: 300,
             connection_timeout_ms: 3_000,
-            response_timeout_ms: None,
+            response_timeout_ms: DEFAULT_RESPONSE_TIMEOUT_MS,
         }
     }
 }
@@ -226,12 +233,8 @@ impl ConnectionSettings {
                 parse_bounded(CONNECTION_TIMEOUT_MS_KEY, v, 1, MAX_SETTING_MS)?;
         }
         if let Some(v) = setting(config, RESPONSE_TIMEOUT_MS_KEY)? {
-            settings.response_timeout_ms = Some(parse_bounded(
-                RESPONSE_TIMEOUT_MS_KEY,
-                v,
-                1,
-                MAX_SETTING_MS,
-            )?);
+            settings.response_timeout_ms =
+                parse_bounded(RESPONSE_TIMEOUT_MS_KEY, v, 1, MAX_SETTING_MS)?;
         }
         // Each key is bounded on its own, but together they could still keep
         // every caller waiting on one redial for days.
@@ -247,12 +250,9 @@ impl ConnectionSettings {
     }
 
     fn connection_config(&self) -> redis::AsyncConnectionConfig {
-        let mut config = redis::AsyncConnectionConfig::new()
-            .set_connection_timeout(Duration::from_millis(self.connection_timeout_ms));
-        if let Some(ms) = self.response_timeout_ms {
-            config = config.set_response_timeout(Duration::from_millis(ms));
-        }
-        config
+        redis::AsyncConnectionConfig::new()
+            .set_connection_timeout(Duration::from_millis(self.connection_timeout_ms))
+            .set_response_timeout(Duration::from_millis(self.response_timeout_ms))
     }
 
     /// The pause before redial `attempt` (counting from zero): between half
@@ -1298,7 +1298,7 @@ mod tests {
         assert_eq!(settings.reconnect_num_retries, 3);
         assert_eq!(settings.reconnect_max_delay_ms, 300);
         assert_eq!(settings.connection_timeout_ms, 3_000);
-        assert_eq!(settings.response_timeout_ms, None);
+        assert_eq!(settings.response_timeout_ms, DEFAULT_RESPONSE_TIMEOUT_MS);
     }
 
     #[test]
@@ -1316,7 +1316,7 @@ mod tests {
                 reconnect_num_retries: 5,
                 reconnect_max_delay_ms: 1_000,
                 connection_timeout_ms: 250,
-                response_timeout_ms: Some(2_000),
+                response_timeout_ms: 2_000,
             }
         );
     }
@@ -1414,6 +1414,47 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, ConnectionSettings::default());
+    }
+
+    /// A server that accepts the connection and then never answers turns into
+    /// an error once the response timeout passes, instead of holding the call
+    /// until the kernel gives up on the socket.
+    #[tokio::test]
+    async fn a_server_that_never_replies_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accept and hold each socket without ever writing a reply.
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let client = redis::Client::open(format!("redis://127.0.0.1:{port}")).unwrap();
+        let settings =
+            ConnectionSettings::from_config(&config(&[(RESPONSE_TIMEOUT_MS_KEY, "200")])).unwrap();
+        let started = std::time::Instant::now();
+        // The client sends its own setup commands while connecting, so the
+        // timeout can fire there or on the `GET`; either way the call ends.
+        let result: redis::RedisResult<Option<String>> = async {
+            let mut conn = client
+                .get_multiplexed_async_connection_with_config(&settings.connection_config())
+                .await?;
+            redis::cmd("GET").arg("k").query_async(&mut conn).await
+        }
+        .await;
+        let err = result.expect_err("the server never replies");
+        assert!(err.is_timeout(), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_response_timeout_defaults_to_thirty_seconds() {
+        assert_eq!(ConnectionSettings::default().response_timeout_ms, 30_000);
     }
 
     /// The first connect is not put through the reconnect backoff: a refused
@@ -1639,7 +1680,7 @@ mod tests {
         .unwrap();
         let (rest, settings) = split_connection_settings(&url).unwrap();
         assert_eq!(rest.as_str(), "redis://h:6379/2?protocol=resp3");
-        assert_eq!(settings.response_timeout_ms, Some(500));
+        assert_eq!(settings.response_timeout_ms, 500);
         assert_eq!(settings.reconnect_num_retries, 1);
 
         let only = url::Url::parse("redis://h:6379?backend-connection-timeout-ms=250").unwrap();
