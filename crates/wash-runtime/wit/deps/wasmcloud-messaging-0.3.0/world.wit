@@ -1,0 +1,19 @@
+package wasmcloud:messaging@0.3.0;
+
+/// The `wasmcloud:messaging/imports` world is for components that only produce
+/// messages — publishing to subjects and issuing request/reply calls.
+world imports {
+  import types;
+  import consumer;
+}
+
+/// The `wasmcloud:messaging/handler-service` world is implemented by components
+/// that consume a subscription. The host delivers each received message to the
+/// exported `handler`, and the component may also produce messages itself (for
+/// example, to reply on a message's `reply-to` subject).
+world handler-service {
+  import types;
+  import consumer;
+
+  export handler;
+}
