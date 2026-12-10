@@ -151,11 +151,11 @@ impl<D> StreamProducer<D> for Closed {
 /// kept alive past that would hide a dead transport from its other side.
 pub(super) struct AsyncReadProducer<IO> {
     io: Option<IO>,
-    ended: Option<oneshot::Sender<std::io::Result<()>>>,
+    ended: Option<oneshot::Sender<Result<(), super::TlsError>>>,
 }
 
 impl<IO> AsyncReadProducer<IO> {
-    pub(super) fn new(io: IO, ended: oneshot::Sender<std::io::Result<()>>) -> Self {
+    pub(super) fn new(io: IO, ended: oneshot::Sender<Result<(), super::TlsError>>) -> Self {
         Self {
             io: Some(io),
             ended: Some(ended),
@@ -165,7 +165,7 @@ impl<IO> AsyncReadProducer<IO> {
     fn end(&mut self, result: std::io::Result<()>) {
         self.io = None;
         if let Some(ended) = self.ended.take() {
-            let _ = ended.send(result);
+            let _ = ended.send(result.map_err(super::TlsError::from));
         }
     }
 }
@@ -236,8 +236,10 @@ pub(super) struct AsyncWriteConsumer<IO> {
 #[derive(Clone, Copy)]
 enum WritePhase {
     Writing,
-    /// Bytes were accepted and are not yet flushed.
-    Flushing,
+    /// Bytes accepted from the current write operation are not yet flushed.
+    FlushingCurrent,
+    /// Bytes accepted from a cancelled write operation are not yet flushed.
+    FlushingCancelled,
 }
 
 impl<IO> AsyncWriteConsumer<IO> {
@@ -281,7 +283,10 @@ impl<IO: AsyncWrite + Unpin> AsyncWriteConsumer<IO> {
             }
             // Cancellation leaves accepted bytes buffered. A later write or
             // shutdown must flush them without waiting for the cancelled call.
-            Poll::Pending if finish => Poll::Ready(Ok(StreamResult::Cancelled)),
+            Poll::Pending if finish => {
+                self.phase = WritePhase::FlushingCancelled;
+                Poll::Ready(Ok(StreamResult::Cancelled))
+            }
             Poll::Pending => Poll::Pending,
         }
     }
@@ -293,17 +298,17 @@ impl<IO: AsyncWrite + Unpin> AsyncWriteConsumer<IO> {
         bytes: &[u8],
         finish: bool,
     ) -> (usize, Poll<wasmtime::Result<StreamResult>>) {
-        if matches!(self.phase, WritePhase::Flushing) {
-            match self.flush(cx, finish) {
+        match self.phase {
+            WritePhase::Writing => {}
+            WritePhase::FlushingCurrent => return (0, self.flush(cx, finish)),
+            WritePhase::FlushingCancelled => match self.flush(cx, finish) {
                 Poll::Ready(Ok(StreamResult::Completed)) => {
                     if bytes.is_empty() {
                         return (0, Poll::Ready(Ok(StreamResult::Completed)));
                     }
-                    // The pending flush may belong to a cancelled write. The
-                    // current source still needs progress before completion.
                 }
                 result => return (0, result),
-            }
+            },
         }
         let Some((io, _)) = self.io.as_mut() else {
             return (0, Poll::Ready(Ok(StreamResult::Dropped)));
@@ -332,7 +337,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWriteConsumer<IO> {
             Poll::Pending if finish => return (0, Poll::Ready(Ok(StreamResult::Cancelled))),
             Poll::Pending => return (0, Poll::Pending),
         };
-        self.phase = WritePhase::Flushing;
+        self.phase = WritePhase::FlushingCurrent;
         (count, self.flush(cx, finish))
     }
 }
@@ -526,6 +531,26 @@ mod tests {
         assert_eq!(count, 0);
         assert!(matches!(result, Poll::Ready(Ok(StreamResult::Completed))));
         assert_eq!(lock(&state).delivered, b"data");
+    }
+
+    #[test]
+    fn a_partial_write_completes_once_its_own_flush_finishes() {
+        let state = Arc::new(Mutex::new(FlushState::default()));
+        let (ended, _) = oneshot::channel();
+        let mut consumer = AsyncWriteConsumer::new(ControlledFlush(state.clone()), ended);
+        let mut cx = Context::from_waker(Waker::noop());
+        let (count, result) = consumer.poll_bytes(&mut cx, b"part1", false);
+        assert_eq!(count, 5);
+        assert!(result.is_pending());
+
+        lock(&state).ready = true;
+        let (count, result) = consumer.poll_bytes(&mut cx, b"part2", false);
+        assert_eq!(
+            count, 0,
+            "completing the current write's flush must not consume additional bytes"
+        );
+        assert!(matches!(result, Poll::Ready(Ok(StreamResult::Completed))));
+        assert_eq!(lock(&state).delivered, b"part1");
     }
 
     /// A dead reader must reach the writer as a broken pipe, not a full one.

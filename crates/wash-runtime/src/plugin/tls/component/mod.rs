@@ -48,7 +48,7 @@ impl ClientImports {
         for wit in imports.into_iter().filter(|wit| wit.name.is_none()) {
             let version = wit.version.as_ref();
             if serves(&wit.namespace, &wit.package, version) {
-                clients.dialer |= wit.namespace == "wasmcloud" && wit.interfaces.contains("dialer");
+                clients.dialer |= wit.interfaces.contains("dialer");
             }
             clients.tls_client |=
                 wit.is_host_builtin() && wit.package == "tls" && wit.interfaces.contains("client");

@@ -6,7 +6,6 @@ use std::task::{Context, Poll};
 
 use anyhow::{Context as _, ensure};
 use futures::FutureExt as _;
-use http_body_util::BodyExt as _;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -132,25 +131,27 @@ impl Session {
                 .any(|host| host.matches(uri)),
             "the plugin does not grant this destination"
         );
-        if !raw
-            && uri
+        if !raw {
+            let port = uri.port_u16().unwrap_or(443);
+            if uri
                 .host()
-                .and_then(|host| {
-                    crate::host::http_client::http_loopback_addrs(
-                        host,
-                        uri.port_u16().unwrap_or(443),
-                    )
-                })
+                .and_then(|host| crate::host::http_client::http_loopback_addrs(host, port))
                 .is_some()
-        {
-            ensure!(
-                self.plugin
-                    .sockets
-                    .allowed_hosts
-                    .iter()
-                    .any(|host| host.grants_http_loopback(uri)),
-                "the plugin does not grant HTTP loopback"
-            );
+            {
+                ensure!(
+                    self.plugin
+                        .sockets
+                        .allowed_hosts
+                        .iter()
+                        .any(|host| host.grants_http_loopback(uri)),
+                    "the plugin does not grant HTTP loopback"
+                );
+            } else if let Some(addr) = uri
+                .host()
+                .and_then(|host| crate::host::http_client::host_loopback_addr(host, port))
+            {
+                self.plugin.check_address(addr)?;
+            }
         }
         let caller = crate::host::egress_credential::EgressCaller::new(
             &self.caller.workload_id,
@@ -180,6 +181,7 @@ impl Session {
 
     async fn dial(&self, server_name: &str, port: u16) -> anyhow::Result<Connection> {
         let (parsed, host, uri) = crate::plugin::tls::dial_target(server_name, port)?;
+        let allow_loopback = crate::plugin::tls::is_loopback_target(&parsed);
         let request = http::Request::builder()
             .method(http::Method::CONNECT)
             .uri(uri.clone())
@@ -203,6 +205,12 @@ impl Session {
             let mut last = anyhow::anyhow!("the endpoint resolved to no permitted addresses");
             let quota = self.quota();
             for addr in addresses {
+                if addr.ip().to_canonical().is_loopback() && !allow_loopback {
+                    last = anyhow::anyhow!(
+                        "{addr} was refused: external TLS hostname resolved to host loopback"
+                    );
+                    continue;
+                }
                 let permitted = self
                     .plugin
                     .check_address(addr)
@@ -340,13 +348,27 @@ impl caller::HostSessionWithStore<SharedCtx> for CallerEgress {
                 .get(&this)
                 .map_err(HttpError::trap)?
                 .clone();
-            session
-                .scope
-                .validate(&mut store)
-                .map_err(|_| ErrorCode::HttpRequestDenied)?;
-            let (tls, host_gate) = session
-                .authorize(request.uri(), &request, false)
-                .map_err(|_| ErrorCode::HttpRequestDenied)?;
+            session.scope.validate(&mut store).map_err(|err| {
+                tracing::debug!(
+                    workload_id = %session.caller.workload_id,
+                    uri = %request.uri(),
+                    error = %err,
+                    "delegated HTTP request denied by invocation scope"
+                );
+                ErrorCode::HttpRequestDenied
+            })?;
+            let (tls, host_gate) =
+                session
+                    .authorize(request.uri(), &request, false)
+                    .map_err(|err| {
+                        tracing::debug!(
+                            workload_id = %session.caller.workload_id,
+                            uri = %request.uri(),
+                            error = %err,
+                            "delegated HTTP request denied by policy"
+                        );
+                        ErrorCode::HttpRequestDenied
+                    })?;
             let client = PooledClient::delegated(
                 tls,
                 session.gate(host_gate),
@@ -372,19 +394,21 @@ impl caller::HostSessionWithStore<SharedCtx> for CallerEgress {
             biased;
             () = session.scope.ended.cancelled() => Err(wasmtime_wasi_http::Error::HttpRequestDenied),
             response = send => response,
-        }.map_err(|err| match err { wasmtime_wasi_http::Error::HttpRequestDenied => ErrorCode::HttpRequestDenied, other => ErrorCode::InternalError(Some(other.to_string())) })?;
-        let task = tokio::spawn(async move {
-            let _ = upload_tx.send(Box::into_pin(io).await);
-        });
-        let held = tokio_util::task::AbortOnDropHandle::new(task);
-        let response = response.map(|body| {
-            HeldBody {
-                inner: body,
-                _io: held,
-            }
-            .boxed_unsync()
+        }
+        .map_err(http_error_code)?;
+        let ended = session.scope.ended.clone();
+        tokio::spawn(async move {
+            let outcome = tokio::select! {
+                biased;
+                () = ended.cancelled() => Err(wasmtime_wasi_http::Error::HttpRequestDenied),
+                result = Box::into_pin(io) => result,
+            };
+            let _ = upload_tx.send(outcome);
         });
         accessor.with(|mut store| {
+            if session.scope.ended.is_cancelled() || !session.network.active() {
+                return Err(ErrorCode::HttpRequestDenied.into());
+            }
             let (response, _outcome) = Response::from_http(store.get().hooks, response);
             store.get().table.push(response).map_err(HttpError::trap)
         })
@@ -491,24 +515,28 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for RevocableIo<IO> {
     }
 }
 
-struct HeldBody {
-    inner: WasiBody,
-    _io: tokio_util::task::AbortOnDropHandle<()>,
-}
-impl hyper::body::Body for HeldBody {
-    type Data = bytes::Bytes;
-    type Error = wasmtime_wasi_http::Error;
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
-    }
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-    fn size_hint(&self) -> hyper::body::SizeHint {
-        self.inner.size_hint()
+fn http_error_code(err: wasmtime_wasi_http::Error) -> ErrorCode {
+    use wasmtime_wasi_http::Error;
+    match err {
+        Error::DnsTimeout => ErrorCode::DnsTimeout,
+        Error::DestinationNotFound => ErrorCode::DestinationNotFound,
+        Error::DestinationUnavailable => ErrorCode::DestinationUnavailable,
+        Error::DestinationIpProhibited => ErrorCode::DestinationIpProhibited,
+        Error::DestinationIpUnroutable => ErrorCode::DestinationIpUnroutable,
+        Error::ConnectionRefused => ErrorCode::ConnectionRefused,
+        Error::ConnectionTerminated => ErrorCode::ConnectionTerminated,
+        Error::ConnectionTimeout => ErrorCode::ConnectionTimeout,
+        Error::ConnectionReadTimeout => ErrorCode::ConnectionReadTimeout,
+        Error::ConnectionWriteTimeout => ErrorCode::ConnectionWriteTimeout,
+        Error::ConnectionLimitReached => ErrorCode::ConnectionLimitReached,
+        Error::TlsProtocolError => ErrorCode::TlsProtocolError,
+        Error::TlsCertificateError => ErrorCode::TlsCertificateError,
+        Error::HttpRequestDenied => ErrorCode::HttpRequestDenied,
+        Error::HttpRequestMethodInvalid => ErrorCode::HttpRequestMethodInvalid,
+        Error::HttpRequestUriInvalid => ErrorCode::HttpRequestUriInvalid,
+        Error::HttpProtocolError => ErrorCode::HttpProtocolError,
+        Error::InternalError(msg) => ErrorCode::InternalError(msg),
+        other => ErrorCode::InternalError(Some(other.to_string())),
     }
 }
 
