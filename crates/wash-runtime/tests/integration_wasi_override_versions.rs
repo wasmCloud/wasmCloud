@@ -100,6 +100,7 @@ async fn compatible_partial_overrides_preserve_other_host_functions() -> Result<
                 "clock-version",
                 Workload {
                     owner: None,
+                    plugin_secrets: Vec::new(),
                     name: "clock-version".into(),
                     namespace: "test".into(),
                     annotations: HashMap::new(),

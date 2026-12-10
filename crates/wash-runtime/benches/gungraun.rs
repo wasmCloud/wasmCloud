@@ -80,6 +80,7 @@ fn setup_warm(flavor: Flavor) -> Warm {
             workload_id: uuid::Uuid::new_v4().to_string(),
             workload: Workload {
                 owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "bench".to_string(),
                 name: format!("bench-{}", flavor.name()),
                 annotations: HashMap::new(),

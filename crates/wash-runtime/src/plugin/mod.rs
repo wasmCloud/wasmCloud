@@ -200,10 +200,14 @@ pub use bindings::{
 /// Plugin-backed `secrets:` entries, resolved through another plugin at bind.
 mod secret_source;
 pub use secret_source::{
-    BindingName, CatalogName, HostSecretSource, PluginId, RequestingWorkload, SecretConsumer,
-    SecretKey, SecretRequest, SecretSourceError, SecretValue, WorkloadGrant, WorkloadSelector,
+    BindingName, CatalogName, HostSecretSource, PluginId, PluginSecretFrom, RequestingWorkload,
+    SecretConsumer, SecretKey, SecretRequest, SecretSourceError, SecretValue, WorkloadGrant,
+    WorkloadSelector,
 };
-pub(crate) use secret_source::{resolve_plugin_secrets, validate_plugin_config_sources};
+pub(crate) use secret_source::{
+    is_wasmcloud_secrets, resolve_plugin_secrets, resolve_workload_secrets,
+    validate_plugin_config_sources,
+};
 
 /// Shared `(implements ..)` multiplexing core
 #[cfg(feature = "wasm_component_model_implements")]
@@ -604,6 +608,13 @@ pub trait HostPlugin: std::any::Any + Send + Sync + 'static {
     /// Whether this plugin can consume resolved plugin secrets.
     fn takes_plugin_secrets(&self) -> bool {
         true
+    }
+
+    /// Whether this plugin serves workload `pluginSecretFrom` references as
+    /// opaque `wasmcloud:secrets` handles (only the built-in `wasmcloud-secrets`
+    /// plugin).
+    fn serves_workload_secret_handles(&self) -> bool {
+        false
     }
 
     fn secret_source(&self) -> Option<Arc<dyn HostSecretSource>> {

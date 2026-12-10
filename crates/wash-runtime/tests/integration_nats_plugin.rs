@@ -271,6 +271,7 @@ fn workload_request_with_limits(
         workload_id: workload_id.to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: format!("nats-{workload_id}"),
             annotations: HashMap::new(),
@@ -1160,6 +1161,7 @@ fn bridge_workload_request(
         workload_id: workload_id.to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: format!("nats-{workload_id}"),
             annotations: HashMap::new(),

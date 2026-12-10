@@ -239,6 +239,38 @@ type WorkloadService struct {
 	LocalResources *LocalResources `json:"localResources,omitempty"`
 }
 
+// PluginSecretReference names an entry of the host's `pluginSecrets`.
+type PluginSecretReference struct {
+	// Name of the `pluginSecrets` entry.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// Keys selects the entry's keys this Workload takes. Unset takes every
+	// key of the entry under its own name.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MinItems=1
+	Keys []PluginSecretKey `json:"keys,omitempty"`
+}
+
+// PluginSecretKey selects one key of a `pluginSecrets` entry.
+type PluginSecretKey struct {
+	// Key is the entry's key.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	Key string `json:"key"`
+	// As is the config key the value is delivered under. Defaults to Key.
+	// +kubebuilder:validation:Optional
+	As string `json:"as,omitempty"`
+}
+
+// ConfigKey is the config key the value is delivered under.
+func (k PluginSecretKey) ConfigKey() string {
+	if k.As != "" {
+		return k.As
+	}
+	return k.Key
+}
+
 type HostInterface struct {
 	// Provides the config / configmap / secret references for this host interface
 	ConfigLayer `json:",inline"`
@@ -364,6 +396,30 @@ type WorkloadSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	Volumes []Volume `json:"volumes,omitempty"`
+
+	// PluginSecretFrom names entries of the host's `pluginSecrets` (its
+	// plugin-backed `secrets:` catalog) that this Workload receives through
+	// its components' `wasmcloud:secrets` imports (served by the built-in
+	// `wasmcloud-secrets` plugin). No `wasmcloud:secrets` `hostInterfaces`
+	// entry is required: each component's own WIT imports determine whether it
+	// receives opaque handles (`store` / `secret`) and whether it can read
+	// them (`reveal`).
+	//
+	// Entries bound by any other host plugin stay reserved for host plugins
+	// and cannot be referenced here. This cannot select workload identities or
+	// host-only broker credentials.
+	//
+	// Each time it binds the Workload, the host checks the entry's `workloads`
+	// grant, then asks the entry's plugin for the values through
+	// `wasmcloud:host/secret-source`. The values never pass through the
+	// operator or a Kubernetes Secret. Only a host that advertises support is
+	// chosen for a Workload that sets this; when host groups declare different
+	// `pluginSecrets` catalogs, use `hostSelector` to target a group that
+	// serves the referenced entries.
+	// +kubebuilder:validation:Optional
+	// +listType=map
+	// +listMapKey=name
+	PluginSecretFrom []PluginSecretReference `json:"pluginSecretFrom,omitempty"`
 
 	// IdentityRef names the WorkloadIdentity the workload runs as, in the
 	// workload's namespace. The operator passes only the name: the host also

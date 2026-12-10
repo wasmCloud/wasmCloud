@@ -69,6 +69,7 @@ async fn start_pair_with_caller_pool(
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: host_header.to_string(),
             annotations: HashMap::new(),
@@ -160,6 +161,7 @@ async fn start_http_component_with(
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: host_header.to_string(),
             annotations: HashMap::new(),

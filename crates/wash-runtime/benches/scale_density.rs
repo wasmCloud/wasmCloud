@@ -762,6 +762,7 @@ async fn start_batch(
             workload_id: uuid::Uuid::new_v4().to_string(),
             workload: Workload {
                 owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "scale".to_string(),
                 name: host_header.clone(),
                 annotations: HashMap::new(),

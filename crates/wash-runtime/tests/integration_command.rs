@@ -119,6 +119,7 @@ async fn resolve_components(
             "command-test",
             Workload {
                 owner: None,
+                plugin_secrets: Vec::new(),
                 name: "command-test".into(),
                 namespace: "test".into(),
                 annotations: HashMap::new(),

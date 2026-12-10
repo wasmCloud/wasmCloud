@@ -268,6 +268,14 @@
                 </li>
               
                 <li>
+                  <a href="#wasmcloud.runtime.v2.PluginSecretRef"><span class="badge">M</span>PluginSecretRef</a>
+                </li>
+              
+                <li>
+                  <a href="#wasmcloud.runtime.v2.PluginSecretRef.KeysEntry"><span class="badge">M</span>PluginSecretRef.KeysEntry</a>
+                </li>
+              
+                <li>
                   <a href="#wasmcloud.runtime.v2.Service"><span class="badge">M</span>Service</a>
                 </li>
               
@@ -1135,6 +1143,69 @@ an ID with a path admits that ID alone. The host name is not checked. </p></td>
 
         
       
+        <h3 id="wasmcloud.runtime.v2.PluginSecretRef">PluginSecretRef</h3>
+        <p>A workload's reference to an entry of the host's plugin-backed `secrets:`</p><p>catalog.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>name</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>The catalog entry. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>keys</td>
+                  <td><a href="#wasmcloud.runtime.v2.PluginSecretRef.KeysEntry">PluginSecretRef.KeysEntry</a></td>
+                  <td>repeated</td>
+                  <td><p>Secret key -&gt; the entry&#39;s key it takes. Empty takes every key of the
+entry under its own name. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="wasmcloud.runtime.v2.PluginSecretRef.KeysEntry">PluginSecretRef.KeysEntry</h3>
+        <p></p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>key</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>value</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
         <h3 id="wasmcloud.runtime.v2.Service">Service</h3>
         <p></p>
 
@@ -1366,6 +1437,16 @@ matches the workload&#39;s grouping name. Hosts that read this field label
 their heartbeats runtime.wasmcloud.dev/accepts-workload-owner=true, and
 the control plane sends it to no other host, since an older host refuses
 a request with a field it does not know. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>plugin_secrets</td>
+                  <td><a href="#wasmcloud.runtime.v2.PluginSecretRef">PluginSecretRef</a></td>
+                  <td>repeated</td>
+                  <td><p>Entries of the host&#39;s plugin-backed `secrets:` catalog whose values this
+workload receives through its `wasmcloud:secrets` imports. The host
+authorizes and resolves them when it binds the workload; a request never
+carries the values. </p></td>
                 </tr>
               
             </tbody>

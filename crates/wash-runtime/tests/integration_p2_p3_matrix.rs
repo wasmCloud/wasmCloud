@@ -62,6 +62,7 @@ async fn test_p3_http_handler_serves_request() -> Result<()> {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p3-http-handler".to_string(),
             annotations: HashMap::new(),
@@ -117,6 +118,7 @@ async fn test_p3_http_blobstore() -> Result<()> {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p3-http-blobstore".to_string(),
             annotations: HashMap::new(),
@@ -175,6 +177,7 @@ async fn test_p3_http_concurrent_requests() -> Result<()> {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p3-http-concurrent".to_string(),
             annotations: HashMap::new(),
@@ -244,6 +247,7 @@ async fn test_p3_service_runs() -> Result<()> {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p3-service".to_string(),
             annotations: HashMap::new(),
@@ -308,6 +312,7 @@ async fn test_p3_caller_p2_middleware_p2_callee() -> Result<()> {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p3-p2-p2-link".to_string(),
             annotations: HashMap::new(),
@@ -389,6 +394,7 @@ async fn test_p2_caller_p2_middleware_p3_callee() -> Result<()> {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p2-p2-p3-link".to_string(),
             annotations: HashMap::new(),
@@ -466,6 +472,7 @@ async fn test_p3_caller_p2_middleware_p3_callee() -> Result<()> {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p3-p2-p3-link".to_string(),
             annotations: HashMap::new(),
@@ -545,6 +552,7 @@ async fn test_all_p3_workload() -> Result<()> {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "all-p3".to_string(),
             annotations: HashMap::new(),
@@ -605,6 +613,7 @@ async fn test_p2_regression_with_p3_enabled() -> Result<()> {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p2-regression".to_string(),
             annotations: HashMap::new(),

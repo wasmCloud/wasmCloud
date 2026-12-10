@@ -118,6 +118,7 @@ pub async fn start_postgres_workload(
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "postgres-stream-p3".to_string(),
             annotations: HashMap::new(),

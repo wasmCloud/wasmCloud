@@ -132,6 +132,7 @@ async fn start_msg_sleeper(
         workload_id: workload_id.clone(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: host_header.to_string(),
             annotations: HashMap::new(),

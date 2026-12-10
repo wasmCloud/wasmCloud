@@ -4,18 +4,21 @@
 //! (`kv-plugin`) as its binding config, read back through a caller workload;
 //! and the same source serving a workload its own secrets through the native
 //! `wasmcloud-secrets` plugin, limited to the workloads the entry grants and
-//! told each workload's verified owner.
+//! told each workload's verified owner, whether the operator's binding names
+//! the entry or the workload's own interface does.
 
 #![cfg(feature = "host-component-plugins")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 
+use wash_runtime::config_source::PluginSecretSource;
 use wash_runtime::host::HostApi;
 use wash_runtime::plugin::{
-    PluginBindingSet, PluginBindings, PluginSecretRef, WorkloadGrant, WorkloadSelector,
+    PluginBindingSet, PluginBindings, PluginSecretFrom, PluginSecretRef, WorkloadGrant,
+    WorkloadSelector,
 };
 use wash_runtime::types::{LocalResources, WorkloadOwner, WorkloadState};
 
@@ -392,5 +395,322 @@ async fn a_secret_source_is_told_a_workload_has_no_owner() -> Result<()> {
     let client = reqwest::Client::new();
     let (_, body) = req(&client, &addr, "billing-api", "/get?key=owned-by").await?;
     assert_eq!(body, "-");
+    Ok(())
+}
+
+/// A host serving the `billing-pw` catalog entry from `acme-secrets` to the
+/// workloads `grant` admits, with `wasmcloud-secrets` declared as `declared`.
+async fn start_with_catalog(
+    grant: WorkloadGrant,
+    declared: PluginBindingSet,
+) -> Result<(std::net::SocketAddr, impl HostApi)> {
+    let entry = PluginSecretSource::new(
+        SECRETS_ID,
+        [
+            ("db-password".to_string(), "db-password".into()),
+            ("requested-by".to_string(), "workload".into()),
+            ("consumer".to_string(), "who".into()),
+        ],
+        grant,
+    );
+    start(
+        PluginBindings::new()
+            .with_plugin(declared)
+            .with_secret_catalog([("billing-pw".into(), entry)]),
+    )
+    .await
+}
+
+/// A `secrets-caller` workload called `name` naming `secrets` on the workload
+/// itself, with no `wasmcloud:secrets` entry in `host_interfaces`: its
+/// component's own `wasmcloud:secrets` WIT imports bind automatically.
+fn secrets_caller_naming(
+    name: &str,
+    secrets: Vec<PluginSecretFrom>,
+) -> wash_runtime::types::WorkloadStartRequest {
+    let mut request = secrets_caller(name);
+    request
+        .workload
+        .host_interfaces
+        .retain(|interface| interface.package != "secrets");
+    request.workload.plugin_secrets = secrets;
+    request
+}
+
+fn naming(entry: &str, keys: &[(&str, &str)]) -> PluginSecretFrom {
+    PluginSecretFrom {
+        name: entry.into(),
+        keys: keys
+            .iter()
+            .map(|(config_key, key)| (config_key.to_string(), key.to_string()))
+            .collect::<BTreeMap<_, _>>(),
+    }
+}
+
+/// The start's error, whether the host refused the request or the workload.
+fn start_error(resp: Result<wash_runtime::types::WorkloadStartResponse>) -> Option<String> {
+    match resp {
+        Ok(resp) if resp.workload_status.workload_state == WorkloadState::Running => None,
+        Ok(resp) => Some(resp.workload_status.message),
+        Err(e) => Some(format!("{e:#}")),
+    }
+}
+
+/// A catalog entry bound by a non-secrets host plugin (here `acme-kv`) is
+/// reserved for host plugins; a workload naming it is refused with the same
+/// error as an unknown entry, even when the entry's `workloads` grant admits
+/// the workload.
+#[tokio::test]
+async fn a_plugin_only_secret_is_refused_to_workloads() -> Result<()> {
+    let entry = PluginSecretSource::new(
+        SECRETS_ID,
+        [("db-password".into(), "db-password".into())],
+        test_namespace(),
+    );
+    let (_, h) = start(
+        PluginBindings::new()
+            .with_plugin(
+                PluginBindingSet::new(KV_ID).with_base_secrets(HashMap::from([(
+                    "db-password".to_string(),
+                    PluginSecretRef {
+                        source: "plugin-only".into(),
+                        plugin: SECRETS_ID.into(),
+                        key: "db-password".into(),
+                        grant: test_namespace(),
+                    },
+                )])),
+            )
+            .with_secret_catalog([("plugin-only".into(), entry)]),
+    )
+    .await?;
+    let plugin_only = start_error(
+        h.workload_start(secrets_caller_naming(
+            "billing-api",
+            vec![naming("plugin-only", &[])],
+        ))
+        .await,
+    )
+    .expect("plugin-only entry must be refused");
+    let unknown = start_error(
+        h.workload_start(secrets_caller_naming(
+            "billing-api",
+            vec![naming("nope", &[])],
+        ))
+        .await,
+    )
+    .expect("unknown entry must be refused");
+    assert_eq!(unknown.replace("`nope`", "`plugin-only`"), plugin_only);
+    assert!(!plugin_only.contains("hunter2"), "{plugin_only}");
+    Ok(())
+}
+
+/// A workload naming a granted, revealable entry reads every key of it, or the
+/// keys it selects under the names it gives them, without declaring a
+/// `wasmcloud:secrets` host interface. The source is told which workload asked
+/// and which plugin the values were for.
+#[tokio::test]
+async fn a_workload_reads_a_secret_it_names() -> Result<()> {
+    let consumer = format!("{WORKLOAD_SECRETS_ID}/-");
+    for (reference, expect) in [
+        (
+            naming("billing-pw", &[]),
+            vec![
+                ("db-password", Some("hunter2")),
+                ("requested-by", Some("test/billing-api")),
+                ("consumer", Some(consumer.as_str())),
+            ],
+        ),
+        (
+            naming("billing-pw", &[("password", "db-password")]),
+            vec![("password", Some("hunter2")), ("requested-by", None)],
+        ),
+    ] {
+        let grant = WorkloadGrant::Only(vec![WorkloadSelector::workload("test", "billing-api")]);
+        let (addr, h) =
+            start_with_catalog(grant, PluginBindingSet::new(WORKLOAD_SECRETS_ID)).await?;
+        let resp = h
+            .workload_start(secrets_caller_naming(
+                "billing-api",
+                vec![reference.clone()],
+            ))
+            .await?;
+        assert_eq!(
+            resp.workload_status.workload_state,
+            WorkloadState::Running,
+            "{}: {}",
+            reference.name,
+            resp.workload_status.message
+        );
+        let client = reqwest::Client::new();
+        for (key, want) in expect {
+            let (status, body) =
+                req(&client, &addr, "billing-api", &format!("/get?key={key}")).await?;
+            match want {
+                Some(value) => assert_eq!((status.as_u16(), body.as_str()), (200, value), "{key}"),
+                None => assert_eq!(status.as_u16(), 404, "{key} was not selected: {body}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A workload outside the entry's grant is refused, named without the grant,
+/// and a reference to an entry the host does not serve, or to a key the entry
+/// lacks, fails the start naming the reference.
+#[tokio::test]
+async fn a_workload_reference_outside_its_grant_or_unknown_fails() -> Result<()> {
+    let grant = WorkloadGrant::Only(vec![WorkloadSelector::workload("test", "billing-api")]);
+    let (_, h) = start_with_catalog(grant, PluginBindingSet::new(WORKLOAD_SECRETS_ID)).await?;
+    for (name, secret, expect) in [
+        (
+            "intruder",
+            naming("billing-pw", &[]),
+            "names secret `billing-pw`, which this host does not serve to it",
+        ),
+        (
+            "billing-api",
+            naming("vault-prod", &[]),
+            "names secret `vault-prod`, which this host does not serve to it",
+        ),
+        (
+            "billing-api",
+            naming("billing-pw", &[("password", "nope")]),
+            "takes `nope` from secret `billing-pw`, which has no such key",
+        ),
+    ] {
+        let msg = start_error(
+            h.workload_start(secrets_caller_naming(name, vec![secret]))
+                .await,
+        )
+        .unwrap_or_else(|| panic!("{name}: the start must fail"));
+        assert!(msg.contains(expect), "{name}: {msg}");
+        assert!(msg.contains(&format!("test/{name}")), "{name}: {msg}");
+        assert!(!msg.contains("hunter2"), "{name}: {msg}");
+        if name == "intruder" {
+            assert!(!msg.contains("billing-api"), "the grant leaked: {msg}");
+        }
+    }
+    Ok(())
+}
+
+/// A workload that names plugin secrets but imports no `wasmcloud:secrets`
+/// interface fails to start, since nothing would receive them.
+#[tokio::test]
+async fn a_workload_without_secrets_import_cannot_take_plugin_secrets() -> Result<()> {
+    let (_, h) =
+        start_with_catalog(test_namespace(), PluginBindingSet::new(WORKLOAD_SECRETS_ID)).await?;
+    let mut request = caller("no-secrets-import");
+    request.workload.plugin_secrets = vec![naming("billing-pw", &[])];
+    let msg = start_error(h.workload_start(request).await)
+        .expect("a workload without wasmcloud:secrets imports must fail");
+    assert!(msg.contains("imports `wasmcloud:secrets`"), "{msg}");
+    Ok(())
+}
+
+/// The values are the workload's own config, so a plugin denying workloads a
+/// key the host owns refuses one a reference delivers, without the value.
+#[tokio::test]
+async fn a_workload_reference_is_judged_as_workload_config() -> Result<()> {
+    let (_, h) = start_with_catalog(
+        test_namespace(),
+        PluginBindingSet::new(WORKLOAD_SECRETS_ID).with_host_owned_keys(["db-password"]),
+    )
+    .await?;
+    let msg = start_error(
+        h.workload_start(secrets_caller_naming(
+            "billing-api",
+            vec![naming("billing-pw", &[])],
+        ))
+        .await,
+    )
+    .expect("the policy must refuse a host-owned key");
+    assert!(msg.contains("`db-password`"), "{msg}");
+    assert!(msg.contains("belong to the operator"), "{msg}");
+    assert!(!msg.contains("hunter2"), "{msg}");
+    Ok(())
+}
+
+/// A reference works beside an entry-level secret on a host that passes the
+/// host-start check. A workload the entry's grant leaves out still reads what
+/// it names and never the withheld value, even under the withheld key's name.
+#[tokio::test]
+async fn a_workload_reference_works_beside_an_entry_level_secret() -> Result<()> {
+    let declared = PluginBindingSet::new(WORKLOAD_SECRETS_ID).with_base_secrets(HashMap::from([(
+        "entry-tier".to_string(),
+        PluginSecretRef {
+            source: "shared".into(),
+            plugin: SECRETS_ID.into(),
+            key: "tier".into(),
+            grant: WorkloadGrant::Only(vec![WorkloadSelector::workload("test", "granted")]),
+        },
+    )]));
+    let (addr, h) = start_with_catalog(test_namespace(), declared).await?;
+    let client = reqwest::Client::new();
+    for (name, secret, tier) in [
+        (
+            "granted",
+            naming("billing-pw", &[("password", "db-password")]),
+            Some("platinum"),
+        ),
+        (
+            "outside",
+            naming("billing-pw", &[("password", "db-password")]),
+            None,
+        ),
+        (
+            "same-key",
+            naming(
+                "billing-pw",
+                &[("password", "db-password"), ("entry-tier", "db-password")],
+            ),
+            Some("hunter2"),
+        ),
+    ] {
+        assert_eq!(
+            start_error(
+                h.workload_start(secrets_caller_naming(name, vec![secret]))
+                    .await
+            ),
+            None,
+            "{name}"
+        );
+        let (status, body) = req(&client, &addr, name, "/get?key=password").await?;
+        assert_eq!((status.as_u16(), body.as_str()), (200, "hunter2"), "{name}");
+        let (status, body) = req(&client, &addr, name, "/get?key=entry-tier").await?;
+        match tier {
+            Some(value) => assert_eq!((status.as_u16(), body.as_str()), (200, value), "{name}"),
+            None => assert_eq!(status.as_u16(), 404, "{name} read a withheld key: {body}"),
+        }
+    }
+    Ok(())
+}
+
+/// A catalog entry naming a plugin that serves no secret-source fails only the
+/// workload that names it, not the host or a workload that does not.
+#[tokio::test]
+async fn a_catalog_entry_that_cannot_resolve_fails_only_what_names_it() -> Result<()> {
+    let entry = PluginSecretSource::new(
+        "nope",
+        [("db-password".to_string(), "db-password".into())],
+        test_namespace(),
+    );
+    let (_, h) =
+        start(PluginBindings::new().with_secret_catalog([("billing-pw".into(), entry)])).await?;
+    let msg = start_error(
+        h.workload_start(secrets_caller_naming(
+            "names-it",
+            vec![naming("billing-pw", &[])],
+        ))
+        .await,
+    )
+    .expect("the start must fail");
+    assert!(
+        msg.contains("plugin `nope` serves no secret-source"),
+        "{msg}"
+    );
+    assert_eq!(
+        start_error(h.workload_start(secrets_caller("names-nothing")).await),
+        None
+    );
     Ok(())
 }

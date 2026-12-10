@@ -1376,6 +1376,10 @@ impl HostApi for Host {
             workload_count,
             imports,
             exports,
+            features: crate::types::HOST_FEATURES
+                .iter()
+                .map(|f| f.to_string())
+                .collect(),
         })
     }
 
@@ -2435,6 +2439,22 @@ impl HostBuilder {
                 .validate_bindings(&declared)
                 .with_context(|| format!("invalid `host.plugins` declaration for '{id}'"))?;
         }
+        // Warned, not refused: nothing may name the entry, and a bind that does
+        // fails on its own. A secret a plugin's binding reads was checked above.
+        for (name, entry) in self.plugin_bindings.secret_catalog() {
+            if self
+                .plugins
+                .get(entry.plugin.as_str())
+                .is_none_or(|p| p.secret_source().is_none())
+            {
+                warn!(
+                    secret = %name,
+                    plugin_id = %entry.plugin,
+                    "a `secrets:` entry names a plugin that is not registered or does not export \
+                     wasmcloud:host/secret-source; a workload naming it will fail to start"
+                );
+            }
+        }
 
         if let Some(credentials) = &self.workload_credentials {
             credentials.attach_to_host(&self.lifetime)?;
@@ -2859,6 +2879,7 @@ mod tests {
             workload_id: workload_id.to_string(),
             workload: Workload {
                 owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "wasmcloud".to_string(),
                 name: "empty".to_string(),
                 annotations: Default::default(),
@@ -3009,6 +3030,7 @@ mod tests {
                 workload_id: "test".to_string(),
                 workload: Workload {
                     owner: None,
+                    plugin_secrets: Vec::new(),
                     namespace: "wasmcloud".to_string(),
                     name: "test".to_string(),
                     annotations: Default::default(),
@@ -3049,6 +3071,7 @@ mod tests {
                 workload_id: "test-bad-service".to_string(),
                 workload: Workload {
                     owner: None,
+                    plugin_secrets: Vec::new(),
                     namespace: "wasmcloud".to_string(),
                     name: "bad-service-test".to_string(),
                     annotations: Default::default(),
@@ -3188,6 +3211,7 @@ mod tests {
             workload_id: workload_id.to_string(),
             workload: Workload {
                 owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "wasmcloud".to_string(),
                 name: "binds-then-fails".to_string(),
                 annotations: Default::default(),
@@ -3211,6 +3235,7 @@ mod tests {
             workload_id: workload_id.to_string(),
             workload: Workload {
                 owner: None,
+                plugin_secrets: Vec::new(),
                 namespace: "wasmcloud".to_string(),
                 name: workload_id.to_string(),
                 annotations: Default::default(),

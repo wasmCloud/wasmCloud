@@ -368,6 +368,7 @@ fn start_request(
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: Some(deployment_owner()),
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "broker-client-7d9f".to_string(),
             annotations: HashMap::new(),

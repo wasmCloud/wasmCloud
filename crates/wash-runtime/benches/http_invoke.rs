@@ -75,6 +75,7 @@ async fn start_warm_host_with_pool(flavor: Flavor, pool_size: i32) -> anyhow::Re
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "bench".to_string(),
             name: format!("bench-{}", flavor.name()),
             annotations: HashMap::new(),
@@ -337,6 +338,7 @@ async fn start_sleeper_host(
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "bench".to_string(),
             name: host_header.to_string(),
             annotations: HashMap::new(),

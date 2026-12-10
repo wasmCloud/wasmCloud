@@ -79,6 +79,7 @@ async fn p3_guest_plain_keyvalue_uses_default_backend() -> Result<()> {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "keyvalue-default-p3".to_string(),
             annotations: HashMap::new(),

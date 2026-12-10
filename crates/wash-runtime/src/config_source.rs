@@ -176,8 +176,10 @@ impl From<PluginSecretSource> for SecretEntry {
 }
 
 /// A `secrets:` entry a host plugin serves through
-/// `wasmcloud:host/secret-source`. It is resolved each time a workload binds,
-/// and only a `host.plugins` entry or binding can name it.
+/// `wasmcloud:host/secret-source`. It is resolved each time a workload binds:
+/// entries named by a `host.plugins` entry or binding belong to that plugin,
+/// while other entries may be referenced by a workload's `pluginSecretFrom`
+/// and delivered through `wasmcloud-secrets`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]

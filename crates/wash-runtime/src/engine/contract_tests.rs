@@ -16,6 +16,7 @@ fn engine() -> Engine {
 fn workload() -> Workload {
     Workload {
         owner: None,
+        plugin_secrets: Vec::new(),
         name: "contract".into(),
         namespace: "tests".into(),
         annotations: Default::default(),

@@ -83,6 +83,7 @@ async fn test_p3_tcp_and_udp_loopback() -> Result<()> {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "p3-socket-tcp".to_string(),
             annotations: HashMap::new(),
@@ -123,6 +124,7 @@ async fn test_p3_socket_component_initialization() -> Result<()> {
 
     let workload = Workload {
         owner: None,
+        plugin_secrets: Vec::new(),
         namespace: "test".to_string(),
         name: "p3-socket-init".to_string(),
         annotations: HashMap::new(),

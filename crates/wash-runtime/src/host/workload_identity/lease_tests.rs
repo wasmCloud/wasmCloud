@@ -389,6 +389,7 @@ async fn native_signed_start_checks_namespace_and_admits_approved_bytes() -> any
         workload: Workload {
             namespace: namespace.into(),
             owner: Some(owner.clone()),
+            plugin_secrets: Vec::new(),
             name: "payments".into(),
             annotations: HashMap::new(),
             service: None,

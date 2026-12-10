@@ -66,6 +66,7 @@ fn service_request(
         workload_id: workload_id.to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: name.to_string(),
             annotations: HashMap::new(),
@@ -318,6 +319,7 @@ fn msg_counter_e2e_request(
         workload_id: workload_id.to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: host.to_string(),
             annotations: HashMap::new(),

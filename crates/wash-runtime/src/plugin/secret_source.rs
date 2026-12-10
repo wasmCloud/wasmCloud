@@ -4,8 +4,10 @@
 //! The key names are part of the [`PluginBindingSet`] from host start, so every
 //! key-level check sees them ([`validate_plugin_config_sources`]). The values are
 //! resolved each time a workload binds, before the binding policy runs
-//! ([`resolve_plugin_secrets`]), after which a secret key is an ordinary
-//! operator config key.
+//! ([`resolve_plugin_secrets`]), and remain typed secrets in operator config.
+//! A workload's own references are delivered to its `wasmcloud-secrets`
+//! bindings as workload-origin config ([`resolve_workload_secrets`]). Entries
+//! referenced by any other host plugin stay reserved for host plugins.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -83,6 +85,22 @@ name_type!(
     /// `keys`.
     SecretKey
 );
+
+/// A workload's reference to a plugin-backed `secrets:` entry: which of the
+/// entry's keys its `wasmcloud:secrets` bindings take. Resolved by
+/// [`resolve_workload_secrets`] when the workload binds.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginSecretFrom {
+    /// The `secrets:` entry.
+    pub name: CatalogName,
+    /// Secret key -> the entry's key it takes. Empty takes every key of the
+    /// entry under its own name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<String, String>,
+}
 
 /// What the host asks a [`HostSecretSource`] for, and on whose behalf.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -488,35 +506,19 @@ pub(crate) async fn resolve_plugin_secrets(
         .map(|((binding, source), (plugin, keys))| {
             let plugin_id = plugin_id.as_str();
             async move {
-                let place = binding_place(plugin_id, binding);
-                let resolver = plugins
-                    .get(plugin.as_str())
-                    .and_then(|p| p.secret_source())
-                    .with_context(|| {
-                        format!(
-                            "secret `{source}` for {place}: plugin `{plugin}` serves no \
-                             secret-source"
-                        )
-                    })?;
-                let resolved = resolver
-                    .resolve(SecretRequest {
-                        consumer: SecretConsumer {
-                            plugin: plugin_id.into(),
-                            binding: binding.map(BindingName::from),
-                        },
-                        workload: workload.clone(),
-                        keys: keys.iter().map(|k| (*k).clone()).collect(),
-                    })
-                    .await
-                    .and_then(|answer| {
-                        check_answer(&keys, &answer)?;
-                        Ok(answer)
-                    })
-                    .map_err(|e| {
-                        anyhow::Error::new(e).context(format!(
-                            "secret `{source}` for {place}: plugin `{plugin}` did not resolve it"
-                        ))
-                    })?;
+                let resolved = ask_source(
+                    plugins,
+                    source,
+                    plugin,
+                    &binding_place(plugin_id, binding),
+                    SecretConsumer {
+                        plugin: plugin_id.into(),
+                        binding: binding.map(BindingName::from),
+                    },
+                    workload,
+                    &keys,
+                )
+                .await?;
                 anyhow::Ok(((binding.map(str::to_string), source.to_string()), resolved))
             }
         });
@@ -548,6 +550,306 @@ pub(crate) async fn resolve_plugin_secrets(
         refilled,
         errors: BindErrors { withheld },
     })
+}
+
+/// One call to `plugin` for the `keys` of `source`, held to the contract.
+/// `place` says in errors whom the values are for.
+async fn ask_source(
+    plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
+    source: &str,
+    plugin: &PluginId,
+    place: &str,
+    consumer: SecretConsumer,
+    workload: &RequestingWorkload,
+    keys: &BTreeSet<&SecretKey>,
+) -> anyhow::Result<BTreeMap<SecretKey, SecretValue>> {
+    let resolver = plugins
+        .get(plugin.as_str())
+        .and_then(|p| p.secret_source())
+        .with_context(|| {
+            format!("secret `{source}` for {place}: plugin `{plugin}` serves no secret-source")
+        })?;
+    resolver
+        .resolve(SecretRequest {
+            consumer,
+            workload: workload.clone(),
+            keys: keys.iter().map(|k| (*k).clone()).collect(),
+        })
+        .await
+        .and_then(|answer| {
+            check_answer(keys, &answer)?;
+            Ok(answer)
+        })
+        .map_err(|e| {
+            anyhow::Error::new(e).context(format!(
+                "secret `{source}` for {place}: plugin `{plugin}` did not resolve it"
+            ))
+        })
+}
+
+/// Whether `interface` is a `wasmcloud:secrets` interface.
+pub(crate) fn is_wasmcloud_secrets(interface: &WitInterface) -> bool {
+    interface.namespace == "wasmcloud" && interface.package == "secrets"
+}
+
+/// One secret key a workload's reference fills: from which entry, and which
+/// of its keys.
+#[derive(Clone, Copy)]
+struct WorkloadSecretKey<'a> {
+    config_key: &'a str,
+    entry: &'a CatalogName,
+    entry_key: &'a str,
+    key: &'a SecretKey,
+}
+
+/// `interfaces` with each workload [`PluginSecretFrom`] filled into the
+/// `wasmcloud:secrets` bindings' `config` as workload-origin keys, retaining
+/// each value as a typed secret. `plugin_id` is the plugin binding them, the
+/// consumer a source is told of. Each entry is resolved with one call per
+/// binding, keys deduplicated; the calls run concurrently.
+///
+/// Non-`wasmcloud:secrets` interfaces are left untouched. Unnamed
+/// `wasmcloud:secrets` interfaces receive every referenced key; labeled
+/// `wasmcloud:secrets/secret` interfaces receive the referenced key matching
+/// their label, if present.
+///
+/// # Errors
+///
+/// A reference to an entry that is not a plugin-backed entry of
+/// `plugin_bindings`, is reserved by a non-secrets host plugin, or whose grant
+/// leaves `workload` out, refused alike (the host log tells them apart); a key
+/// the entry lacks; a config key, by `schema`'s identity for it, that the
+/// interface also sets itself or that two references fill; or a source that is
+/// unavailable, refuses, or leaves a key out. Errors name the workload,
+/// interface, entry and key, never a value.
+pub(crate) async fn resolve_workload_secrets(
+    plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
+    plugin_bindings: &super::PluginBindings,
+    plugin_id: &str,
+    workload: &RequestingWorkload,
+    plugin_secrets: &[PluginSecretFrom],
+    interfaces: HashSet<WitInterface>,
+    schema: &BindingSchema,
+) -> anyhow::Result<HashSet<WitInterface>> {
+    if plugin_secrets.is_empty()
+        || !interfaces.iter().any(is_wasmcloud_secrets)
+        || !plugins
+            .get(plugin_id)
+            .is_some_and(|p| p.serves_workload_secret_handles())
+    {
+        return Ok(interfaces);
+    }
+    let catalog = plugin_bindings.secret_catalog();
+    let named = format!("{}/{}", workload.namespace, workload.name);
+    let place = format!("workload `{named}`");
+
+    let mut all_keys: Vec<WorkloadSecretKey<'_>> = Vec::new();
+    for reference in plugin_secrets {
+        let name = &reference.name;
+        // One refusal for all three, so a deployer cannot learn which entries
+        // exist for other workloads or host-only plugins. The host log tells
+        // them apart.
+        let refusal = || {
+            anyhow::anyhow!("{place} names secret `{name}`, which this host does not serve to it")
+        };
+        if plugin_bindings.is_plugin_reserved_secret(name) {
+            tracing::warn!(
+                plugin_id,
+                secret = %name,
+                workload = %named,
+                "refused a workload's reference to a secret reserved for a host plugin"
+            );
+            return Err(refusal());
+        }
+        let entry = match catalog.get(name) {
+            Some(entry) if entry.workloads.admits(workload) => entry,
+            Some(entry) => {
+                tracing::warn!(
+                    plugin_id,
+                    secret = %name,
+                    grant = %entry.workloads,
+                    workload = %named,
+                    "refused a workload's reference outside the entry's grant"
+                );
+                return Err(refusal());
+            }
+            None => {
+                tracing::warn!(
+                    plugin_id,
+                    secret = %name,
+                    workload = %named,
+                    "refused a workload's reference to a name that is not a plugin-backed \
+                     `secrets:` entry"
+                );
+                return Err(refusal());
+            }
+        };
+        let selected: Vec<(&str, &str)> = if reference.keys.is_empty() {
+            entry
+                .keys
+                .keys()
+                .map(|k| (k.as_str(), k.as_str()))
+                .collect()
+        } else {
+            reference
+                .keys
+                .iter()
+                .map(|(config_key, entry_key)| (config_key.as_str(), entry_key.as_str()))
+                .collect()
+        };
+        for (config_key, entry_key) in selected {
+            let Some(key) = entry.keys.get(entry_key) else {
+                anyhow::bail!(
+                    "{place} takes `{entry_key}` from secret `{name}`, which has no such key"
+                );
+            };
+            if let Some(other) = all_keys
+                .iter()
+                .find(|k| schema.same_key(k.config_key, config_key))
+            {
+                if other.entry == name {
+                    anyhow::bail!(
+                        "{place} takes `{config_key}` from secret `{name}` more than once"
+                    );
+                }
+                anyhow::bail!(
+                    "{place} takes `{config_key}` from secrets `{}` and `{name}`",
+                    other.entry
+                );
+            }
+            all_keys.push(WorkloadSecretKey {
+                config_key,
+                entry: name,
+                entry_key,
+                key,
+            });
+        }
+    }
+
+    anyhow::ensure!(
+        plugins
+            .get(plugin_id)
+            .is_none_or(|plugin| plugin.takes_plugin_secrets()),
+        "plugin '{plugin_id}' cannot consume plugin secrets; component plugins must export \
+         workload-lifecycle and import binding-secrets"
+    );
+
+    // In a total order, since entries can share an instance, so a workload
+    // that cannot bind is refused with the same interface named every time.
+    let mut ordered: Vec<WitInterface> = interfaces.into_iter().collect();
+    ordered.sort_by_cached_key(|interface| {
+        let mut names: Vec<String> = interface.interfaces.iter().cloned().collect();
+        names.sort_unstable();
+        let mut config: Vec<String> = interface.config.keys().cloned().collect();
+        config.sort_unstable();
+        (interface.instance(), names, config)
+    });
+
+    let mut wanted: Vec<Vec<WorkloadSecretKey<'_>>> = Vec::with_capacity(ordered.len());
+    for interface in &ordered {
+        if !is_wasmcloud_secrets(interface) {
+            wanted.push(Vec::new());
+            continue;
+        }
+        let iface_place = format!("interface `{}` of {place}", interface.instance());
+        let keys: Vec<WorkloadSecretKey<'_>> = match interface.name.as_deref() {
+            None => all_keys.clone(),
+            Some(label) => all_keys
+                .iter()
+                .copied()
+                .filter(|k| schema.same_key(k.config_key, label))
+                .collect(),
+        };
+        for key in &keys {
+            anyhow::ensure!(
+                !interface
+                    .config
+                    .keys()
+                    .any(|set| schema.same_key(set, key.config_key)),
+                "{iface_place} sets `{}` and workload `{named}` also takes it from secret `{}`",
+                key.config_key,
+                key.entry
+            );
+        }
+        wanted.push(keys);
+    }
+
+    // Every referenced key must reach at least one `wasmcloud:secrets`
+    // binding; otherwise a labeled-only workload naming an unused key would
+    // silently drop it.
+    if let Some(unused) = all_keys.iter().find(|key| {
+        !wanted
+            .iter()
+            .flatten()
+            .any(|delivered| schema.same_key(delivered.config_key, key.config_key))
+    }) {
+        anyhow::bail!(
+            "{place} takes `{}` from secret `{}`, which no `wasmcloud:secrets` import receives",
+            unused.config_key,
+            unused.entry
+        );
+    }
+
+    let mut requests: BTreeMap<(Option<&str>, &CatalogName), BTreeSet<&SecretKey>> =
+        BTreeMap::new();
+    for (interface, keys) in ordered.iter().zip(&wanted) {
+        let binding = super::binding_of(plugin_id, interface.name.as_deref());
+        for key in keys {
+            requests
+                .entry((binding, key.entry))
+                .or_default()
+                .insert(key.key);
+        }
+    }
+    let calls = requests.into_iter().map(|((binding, name), keys)| {
+        let named = &named;
+        async move {
+            let resolved = ask_source(
+                plugins,
+                name.as_str(),
+                &catalog[name].plugin,
+                &format!("workload `{named}`"),
+                SecretConsumer {
+                    plugin: plugin_id.into(),
+                    binding: binding.map(BindingName::from),
+                },
+                workload,
+                &keys,
+            )
+            .await?;
+            anyhow::Ok(((binding, name), resolved))
+        }
+    });
+    let values: BTreeMap<(Option<&str>, &CatalogName), BTreeMap<SecretKey, SecretValue>> =
+        futures::future::try_join_all(calls)
+            .await?
+            .into_iter()
+            .collect();
+
+    let mut bound = HashSet::with_capacity(ordered.len());
+    for (mut interface, keys) in ordered.iter().cloned().zip(&wanted) {
+        let binding = super::binding_of(plugin_id, interface.name.as_deref());
+        for key in keys {
+            // Requested above for this binding and entry, and `check_answer`
+            // refused any answer leaving a requested key out.
+            let value = values
+                .get(&(binding, key.entry))
+                .and_then(|resolved| resolved.get(key.key))
+                .cloned()
+                .context("a requested plugin secret has no answer")?;
+            // Binding config is text, as on the host-declared secret path,
+            // but validating UTF-8 must not erase the value's secret type.
+            anyhow::ensure!(
+                value.expose().is_some(),
+                "secret `{}` key `{}` for workload `{named}` is not UTF-8 text, which config takes",
+                key.entry,
+                key.entry_key,
+            );
+            interface.config.insert(key.config_key, value);
+        }
+        bound.insert(interface);
+    }
+    Ok(bound)
 }
 
 /// Holds a source's answer to the contract: every requested key, and no
@@ -608,7 +910,7 @@ mod tests {
             let missing: Vec<SecretKey> = request
                 .keys
                 .iter()
-                .filter(|k| !self.0.contains_key(k.as_str()))
+                .filter(|k| k.as_str() != "binary" && !self.0.contains_key(k.as_str()))
                 .cloned()
                 .collect();
             if !missing.is_empty() {
@@ -617,7 +919,16 @@ mod tests {
             let mut found: BTreeMap<SecretKey, SecretValue> = request
                 .keys
                 .iter()
-                .map(|k| (k.clone(), SecretValue::new(self.0[k.as_str()])))
+                .map(|k| {
+                    (
+                        k.clone(),
+                        if k.as_str() == "binary" {
+                            SecretValue::from_bytes([0xff, 0xfe])
+                        } else {
+                            SecretValue::new(self.0[k.as_str()])
+                        },
+                    )
+                })
                 .collect();
             if found.remove(&SecretKey::from("silent")).is_some() {
                 found.insert("chatty".into(), SecretValue::new("extra"));
@@ -641,6 +952,9 @@ mod tests {
         fn takes_plugin_secrets(&self) -> bool {
             self.0 != "unsupported"
         }
+        fn serves_workload_secret_handles(&self) -> bool {
+            self.0 == crate::plugin::wasmcloud_secrets::WASMCLOUD_SECRETS_ID
+        }
         fn secret_source(&self) -> Option<Arc<dyn HostSecretSource>> {
             self.1.clone().map(|r| r as Arc<dyn HostSecretSource>)
         }
@@ -656,6 +970,14 @@ mod tests {
                 "wasmcloud-postgres",
                 Arc::new(Stub("wasmcloud-postgres", None, WitWorld::default()))
                     as Arc<dyn HostPlugin>,
+            ),
+            (
+                crate::plugin::wasmcloud_secrets::WASMCLOUD_SECRETS_ID,
+                Arc::new(Stub(
+                    crate::plugin::wasmcloud_secrets::WASMCLOUD_SECRETS_ID,
+                    None,
+                    WitWorld::default(),
+                )) as Arc<dyn HostPlugin>,
             ),
         ])
     }
@@ -816,6 +1138,337 @@ mod tests {
                 assert!(!msg.contains("`app`") && !msg.contains(&grant), "{msg}");
             }
         }
+    }
+
+    /// `app` reads `pg-url-app` under the secret key `url`, granted to the
+    /// `billing` namespace. `plugin-only` has the same grant, and is reserved
+    /// by `wasmcloud-postgres`.
+    fn workload_bindings() -> super::super::PluginBindings {
+        super::super::PluginBindings::new()
+            .with_plugin(
+                PluginBindingSet::new("wasmcloud-postgres").with_binding_secrets(
+                    "reports-db",
+                    HashMap::from([(
+                        "url".to_string(),
+                        PluginSecretRef {
+                            source: "plugin-only".into(),
+                            plugin: "vault".into(),
+                            key: "pg-url-app".into(),
+                            grant: WorkloadGrant::Only(vec![WorkloadSelector::namespace(
+                                "billing",
+                            )]),
+                        },
+                    )]),
+                ),
+            )
+            .with_secret_catalog([
+                (
+                    CatalogName::from("app"),
+                    crate::config_source::PluginSecretSource::new(
+                        "vault",
+                        [("url".to_string(), SecretKey::from("pg-url-app"))],
+                        WorkloadGrant::Only(vec![WorkloadSelector::namespace("billing")]),
+                    ),
+                ),
+                (
+                    CatalogName::from("plugin-only"),
+                    crate::config_source::PluginSecretSource::new(
+                        "vault",
+                        [("url".to_string(), SecretKey::from("pg-url-app"))],
+                        WorkloadGrant::Only(vec![WorkloadSelector::namespace("billing")]),
+                    ),
+                ),
+            ])
+    }
+
+    fn secrets_store() -> WitInterface {
+        WitInterface::from("wasmcloud:secrets/store,reveal@2.1.0")
+    }
+
+    fn reference(name: &str, keys: &[(&str, &str)]) -> PluginSecretFrom {
+        PluginSecretFrom {
+            name: name.into(),
+            keys: keys
+                .iter()
+                .map(|(config_key, key)| (config_key.to_string(), key.to_string()))
+                .collect(),
+        }
+    }
+
+    async fn resolve_references(
+        workload: &RequestingWorkload,
+        plugin_secrets: &[PluginSecretFrom],
+        interfaces: HashSet<WitInterface>,
+        schema: &BindingSchema,
+    ) -> anyhow::Result<HashSet<WitInterface>> {
+        resolve_workload_secrets(
+            &plugins(fixed()),
+            &workload_bindings(),
+            "wasmcloud-secrets",
+            workload,
+            plugin_secrets,
+            interfaces,
+            schema,
+        )
+        .await
+    }
+
+    /// Non-`wasmcloud-secrets` plugins and non-`wasmcloud:secrets` interfaces
+    /// are left untouched, without asking any secret source.
+    #[tokio::test]
+    async fn non_secrets_interfaces_are_left_untouched() {
+        let source = fixed();
+        let plugins = plugins(source.clone());
+        let pg = postgres("app-db");
+        let bound = resolve_workload_secrets(
+            &plugins,
+            &workload_bindings(),
+            "wasmcloud-postgres",
+            &requesting(),
+            &[reference("app", &[])],
+            HashSet::from([pg.clone()]),
+            &BindingSchema::empty(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bound, HashSet::from([pg]));
+        assert!(source.1.lock().unwrap().is_empty());
+    }
+
+    /// A catalog entry bound by a non-secrets host plugin (e.g.
+    /// `wasmcloud-postgres`) is reserved for host plugins and refused to
+    /// workload references with the same error as an unknown entry, without
+    /// calling its source.
+    #[tokio::test]
+    async fn a_plugin_only_secret_cannot_be_referenced_by_a_workload() {
+        let source = fixed();
+        let plugins = plugins(source.clone());
+        let bindings = workload_bindings();
+        let err = resolve_workload_secrets(
+            &plugins,
+            &bindings,
+            "wasmcloud-secrets",
+            &requesting(),
+            &[reference("plugin-only", &[])],
+            HashSet::from([secrets_store()]),
+            &BindingSchema::empty(),
+        )
+        .await
+        .unwrap_err();
+        let unknown = resolve_workload_secrets(
+            &plugins,
+            &bindings,
+            "wasmcloud-secrets",
+            &requesting(),
+            &[reference("nope", &[])],
+            HashSet::from([secrets_store()]),
+            &BindingSchema::empty(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            format!("{unknown:#}").replace("`nope`", "`plugin-only`"),
+            format!("{err:#}")
+        );
+        assert!(source.1.lock().unwrap().is_empty());
+    }
+
+    /// Values stay typed through binding policy; formatting and serialization
+    /// cannot turn a resolved secret back into plain config.
+    #[tokio::test]
+    async fn workload_references_preserve_secret_values() {
+        let bindings = workload_bindings();
+        let bound = resolve_workload_secrets(
+            &plugins(fixed()),
+            &bindings,
+            "wasmcloud-secrets",
+            &requesting(),
+            &[reference("app", &[])],
+            HashSet::from([secrets_store()]),
+            &BindingSchema::empty(),
+        )
+        .await
+        .unwrap();
+        let declared = PluginBindingSet::new("wasmcloud-secrets");
+        let resolved = declared
+            .resolve_by_name(&bound, &BindingSchema::empty(), &|_, _, _| false)
+            .unwrap();
+        let config = &resolved[""];
+        assert!(matches!(
+            config.get_value("url"),
+            Some(crate::wit::ConfigValue::Secret(_))
+        ));
+        assert_eq!(config.get("url"), None);
+        assert_eq!(config.expose("url"), Some("postgres://app:pw@db/app"));
+        let wire = serde_json::to_string(config).unwrap();
+        assert!(!wire.contains("postgres://app:pw"));
+        assert!(!format!("{bound:?}").contains("postgres://app:pw"));
+        assert!(wire.contains("<redacted>"));
+        let denied = declared
+            .with_host_owned_keys(["url"])
+            .resolve_by_name(&bound, &BindingSchema::empty(), &|_, _, _| false)
+            .unwrap_err();
+        assert!(format!("{denied:#}").contains("belong to the operator"));
+        assert!(!format!("{denied:#}").contains("postgres://app:pw"));
+    }
+
+    /// A labeled `wasmcloud:secrets/secret` interface receives only the
+    /// referenced key matching its label, and any referenced key that matches
+    /// no binding is refused rather than silently dropped.
+    #[tokio::test]
+    async fn labeled_secret_interface_takes_its_matching_key() {
+        let mut labeled = WitInterface::from("wasmcloud:secrets/secret@2.1.0");
+        labeled.name = Some("db-url".to_string());
+        let bound = resolve_references(
+            &requesting(),
+            &[reference("app", &[("db-url", "url")])],
+            HashSet::from([labeled.clone()]),
+            &BindingSchema::empty(),
+        )
+        .await
+        .unwrap();
+        let config = &bound.iter().next().expect("one interface").config;
+        assert_eq!(config.expose("db-url"), Some("postgres://app:pw@db/app"));
+
+        let err = resolve_references(
+            &requesting(),
+            &[reference("app", &[("api-token", "url")])],
+            HashSet::from([labeled]),
+            &BindingSchema::empty(),
+        )
+        .await
+        .expect_err("a key matching no labeled import must be refused");
+        assert!(
+            format!("{err:#}").contains("which no `wasmcloud:secrets` import receives"),
+            "{err:#}"
+        );
+    }
+
+    /// A binary value is refused without exposing its bytes, matching the
+    /// existing host-declared binding-config contract.
+    #[tokio::test]
+    async fn a_workload_reference_refuses_non_utf8_config() {
+        let entry = crate::config_source::PluginSecretSource::new(
+            "vault",
+            [("binary".to_string(), SecretKey::from("binary"))],
+            WorkloadGrant::Only(vec![WorkloadSelector::namespace("billing")]),
+        );
+        let bindings = super::super::PluginBindings::new()
+            .with_secret_catalog([(CatalogName::from("app"), entry)]);
+        let err = resolve_workload_secrets(
+            &plugins(fixed()),
+            &bindings,
+            "wasmcloud-secrets",
+            &requesting(),
+            &[reference("app", &[("value", "binary")])],
+            HashSet::from([secrets_store()]),
+            &BindingSchema::empty(),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("not UTF-8 text"));
+        assert!(!format!("{err:#}").contains("255"));
+    }
+
+    /// Only the built-in `wasmcloud-secrets` plugin resolves workload
+    /// references; any other plugin leaves interfaces untouched and never
+    /// reads the source.
+    #[tokio::test]
+    async fn a_reference_to_a_non_secrets_plugin_never_reads_the_source() {
+        let source = fixed();
+        let mut plugins = plugins(source.clone());
+        plugins.insert(
+            "unsupported",
+            Arc::new(Stub("unsupported", None, WitWorld::default())),
+        );
+        let store = secrets_store();
+        let bound = resolve_workload_secrets(
+            &plugins,
+            &workload_bindings(),
+            "unsupported",
+            &requesting(),
+            &[reference("app", &[])],
+            HashSet::from([store.clone()]),
+            &BindingSchema::empty(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bound, HashSet::from([store]));
+        assert!(source.1.lock().unwrap().is_empty());
+    }
+
+    /// An entry that does not exist and one granted elsewhere are refused in
+    /// the same words, so a refusal does not say which entries exist.
+    #[tokio::test]
+    async fn an_unknown_and_an_ungranted_entry_are_refused_alike() {
+        let refused = |name: &str, workload: RequestingWorkload| {
+            let secret = reference(name, &[]);
+            async move {
+                let err = resolve_references(
+                    &workload,
+                    &[secret],
+                    HashSet::from([secrets_store()]),
+                    &BindingSchema::empty(),
+                )
+                .await
+                .expect_err("the reference must be refused");
+                format!("{err:#}")
+            }
+        };
+        let outsider = RequestingWorkload {
+            namespace: "other".to_string(),
+            ..requesting()
+        };
+        let unknown = refused("nope", outsider.clone()).await;
+        let ungranted = refused("app", outsider).await;
+        assert_eq!(unknown.replace("`nope`", "`app`"), ungranted);
+    }
+
+    /// A key the schema reads under two spellings is one key to the clash
+    /// checks, and two keys where the schema says nothing about it.
+    #[tokio::test]
+    async fn a_clash_is_judged_by_the_schema_identity_of_a_key() {
+        let identified = BindingSchema::with_host_owned_keys(["subject-allow"]);
+        let mut beside_literal = secrets_store();
+        beside_literal
+            .config
+            .insert("subject_allow".to_string(), "a".to_string());
+        let refs = [reference("app", &[("subject-allow", "url")])];
+
+        let err = resolve_references(
+            &requesting(),
+            &refs,
+            HashSet::from([beside_literal.clone()]),
+            &identified,
+        )
+        .await
+        .expect_err("a literal beside a secret for one key must be refused");
+        assert!(format!("{err:#}").contains("also takes it"), "{err:#}");
+
+        let bound = resolve_references(
+            &requesting(),
+            &refs,
+            HashSet::from([beside_literal]),
+            &BindingSchema::empty(),
+        )
+        .await
+        .expect("two spellings are two keys to a schema that does not know them");
+        let config = &bound.iter().next().expect("one interface").config;
+        assert_eq!(config.len(), 2);
+
+        let dup_same = [
+            reference("app", &[("subject-allow", "url")]),
+            reference("app", &[("subject_allow", "url")]),
+        ];
+        let err = resolve_references(
+            &requesting(),
+            &dup_same,
+            HashSet::from([secrets_store()]),
+            &identified,
+        )
+        .await
+        .expect_err("two references filling one key must be refused");
+        assert!(format!("{err:#}").contains("more than once"), "{err:#}");
     }
 
     /// A key the source does not have fails the bind, naming the source and
@@ -1188,6 +1841,92 @@ mod tests {
             &plugins(serving(&secrets)),
         )
         .unwrap();
+    }
+
+    /// Only the built-in `wasmcloud-secrets` plugin resolves workload
+    /// references; a second plugin serving the same interface does not.
+    #[tokio::test]
+    async fn only_wasmcloud_secrets_resolves_workload_references() {
+        let spec = "wasmcloud:secrets/store,reveal@2.1.0";
+        let serving = WitWorld {
+            imports: HashSet::from([WitInterface::from(spec)]),
+            exports: HashSet::new(),
+        };
+        let source = fixed();
+        let plugins: HashMap<&'static str, Arc<dyn HostPlugin>> = HashMap::from([
+            (
+                "vault",
+                Arc::new(Stub("vault", Some(source.clone()), serving.clone()))
+                    as Arc<dyn HostPlugin>,
+            ),
+            (
+                "wasmcloud-secrets",
+                Arc::new(Stub("wasmcloud-secrets", None, serving)) as Arc<dyn HostPlugin>,
+            ),
+        ]);
+        let schema = BindingSchema::empty().and_independent_keys();
+        let bindings = workload_bindings();
+        let interface = WitInterface::from(spec);
+        let refs = [reference("app", &[])];
+        let outsider = RequestingWorkload {
+            namespace: "other".to_string(),
+            ..requesting()
+        };
+
+        // Non-secrets plugin leaves the interface untouched and never calls the source.
+        let untouched = resolve_workload_secrets(
+            &plugins,
+            &bindings,
+            "vault",
+            &requesting(),
+            &refs,
+            HashSet::from([interface.clone()]),
+            &schema,
+        )
+        .await
+        .unwrap();
+        assert_eq!(untouched, HashSet::from([interface.clone()]));
+        assert!(source.1.lock().unwrap().is_empty());
+
+        // Built-in `wasmcloud-secrets` enforces the grant and resolves.
+        let bound = resolve_workload_secrets(
+            &plugins,
+            &bindings,
+            "wasmcloud-secrets",
+            &requesting(),
+            &refs,
+            HashSet::from([interface.clone()]),
+            &schema,
+        )
+        .await
+        .expect("a granted workload");
+        let config = &bound.iter().next().expect("one interface").config;
+        assert_eq!(config["url"], "postgres://app:pw@db/app");
+
+        let err = resolve_workload_secrets(
+            &plugins,
+            &bindings,
+            "wasmcloud-secrets",
+            &outsider,
+            &refs,
+            HashSet::from([interface]),
+            &schema,
+        )
+        .await
+        .expect_err("the grant must hold");
+        assert!(
+            format!("{err:#}").contains("does not serve to it"),
+            "{err:#}"
+        );
+
+        let consumers: Vec<String> = source
+            .1
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.consumer.plugin.to_string())
+            .collect();
+        assert_eq!(consumers, ["wasmcloud-secrets"]);
     }
 
     /// A source's refusal reaches the bind failure as its typed case.

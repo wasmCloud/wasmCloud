@@ -53,6 +53,7 @@ fn workload_with_scratch(name: &str) -> WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: name.to_string(),
             annotations: HashMap::new(),

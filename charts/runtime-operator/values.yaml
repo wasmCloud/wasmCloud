@@ -924,18 +924,46 @@ runtime:
       # A workload outside the grant fails to deploy. On `wasmcloud-secrets`,
       # whose keys each stand alone, an entry its own `secretFrom` names is
       # instead left out of that workload's config.
-      # Only `plugins` entries and bindings can name one, and while an entry's
-      # own `secretFrom` names one, no other plugin may serve the same
-      # interface, or a workload's plain import would bypass the grant.
+      # A `plugins` entry or binding can name one, and a Workload can also
+      # reference an entry directly through `spec.pluginSecretFrom`, delivered
+      # only through the built-in `wasmcloud-secrets` plugin. No
+      # `wasmcloud:secrets` `hostInterfaces` entry is required on the Workload:
+      # each component's own WIT imports determine whether it receives opaque
+      # handles (`store` / `secret`) and whether it can read them (`reveal`).
+      # Entries named by any other host plugin (such as `reports-db` on
+      # `wasmcloud-postgres` below) stay host-plugin-only and cannot be
+      # referenced by Workloads. Values are workload-origin config: the plugin
+      # judges them under its `workloadConfig`, so `deny` refuses a key the host
+      # owns. While an entry's own `secretFrom` names one, no other plugin may
+      # serve the same interface, or a workload's plain import would bypass the
+      # grant. Every entry is rendered whether a plugin names it or not, and
+      # changing one restarts the host group's hosts. An entry whose plugin is
+      # not registered is logged at host start, and fails only the Workloads
+      # that name it.
+      #
+      #   # On a Workload (or workload template) spec:
+      #   pluginSecretFrom:
+      #     - name: workload-secrets           # every key, under its own name
+      #     - name: billing-api
+      #       keys:
+      #         - key: token                   # just this key,
+      #           as: api-token                # delivered as `api-token`
       #
       #   pluginSecrets:
-      #     # Each workload's own secrets, under the key names it imports.
+      #     # Each workload's own secrets.
       #     workload-secrets:
       #       plugin: vault-secrets
       #       keys:
       #         db-password: db-password
       #       workloads: all
-      #     # One postgres role every replica of `billing/reports` shares.
+      #     billing-api:
+      #       plugin: vault-secrets
+      #       keys:
+      #         token: apps/billing/token
+      #       workloads:
+      #         - namespace: billing
+      #     # One postgres role every replica of `billing/reports` shares
+      #     # (plugin-only: bound by `wasmcloud-postgres`, so Workloads cannot reference it).
       #     reports-db:
       #       plugin: vault-secrets
       #       keys:

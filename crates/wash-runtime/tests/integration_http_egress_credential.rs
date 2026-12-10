@@ -182,6 +182,7 @@ fn workload() -> WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: Some(deployment_owner()),
+            plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: "http-egress-credential-7d9f-x2k".to_string(),
             annotations: HashMap::new(),
