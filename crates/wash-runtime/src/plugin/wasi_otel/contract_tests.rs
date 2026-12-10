@@ -1,6 +1,8 @@
 use super::*;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use bindings::wasi::{
@@ -9,11 +11,13 @@ use bindings::wasi::{
 };
 use opentelemetry::logs::{AnyValue, Severity};
 use opentelemetry::trace::{SpanId, SpanKind, Status};
-use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::logs::InMemoryLogExporter;
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
+use opentelemetry_sdk::logs::{InMemoryLogExporter, LogBatch, LogExporter};
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
-use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader};
+use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
+use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, Temporality};
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SpanData, SpanExporter};
+use tokio::sync::Semaphore;
 use tracing_subscriber::layer::SubscriberExt as _;
 
 const LINK_SPAN_ID: &str = "1111111111111111";
@@ -453,6 +457,236 @@ async fn export_reports_a_flush_failure() {
         .unwrap()
         .unwrap_err();
     assert!(error.starts_with("Failed to flush metrics"), "{error}");
+}
+
+/// An exporter whose transport, like OTLP's, only progresses while the runtime
+/// it was built on does. Each export adds a permit to `started`, then waits for
+/// one from `release`, and fails if `failing` is set by then.
+#[derive(Clone, Debug)]
+struct RuntimeBoundExporter {
+    runtime: tokio::runtime::Handle,
+    started: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+    failing: Arc<AtomicBool>,
+}
+
+impl RuntimeBoundExporter {
+    async fn send(&self) -> OTelSdkResult {
+        let (started, release) = (self.started.clone(), self.release.clone());
+        let sent = self.runtime.spawn(async move {
+            started.add_permits(1);
+            release.acquire().await.unwrap().forget();
+        });
+        sent.await
+            .map_err(|error| OTelSdkError::InternalFailure(error.to_string()))?;
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(OTelSdkError::InternalFailure("rejected".into()));
+        }
+        Ok(())
+    }
+}
+
+impl SpanExporter for RuntimeBoundExporter {
+    async fn export(&self, _batch: Vec<SpanData>) -> OTelSdkResult {
+        self.send().await
+    }
+}
+
+impl LogExporter for RuntimeBoundExporter {
+    async fn export(&self, _batch: LogBatch<'_>) -> OTelSdkResult {
+        self.send().await
+    }
+}
+
+impl PushMetricExporter for RuntimeBoundExporter {
+    async fn export(&self, _metrics: &ResourceMetrics) -> OTelSdkResult {
+        self.send().await
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn temporality(&self) -> Temporality {
+        Temporality::Cumulative
+    }
+}
+
+/// A plugin exporting metrics through the current runtime.
+async fn runtime_bound_plugin() -> (Arc<WasiOtel>, RuntimeBoundExporter) {
+    let exporter = RuntimeBoundExporter {
+        runtime: tokio::runtime::Handle::current(),
+        started: Arc::new(Semaphore::new(0)),
+        release: Arc::new(Semaphore::new(0)),
+        failing: Arc::default(),
+    };
+    let plugin = Arc::new(WasiOtel::default());
+    *plugin.meter_provider.write().await = Some(
+        SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build(),
+    );
+    (plugin, exporter)
+}
+
+/// Runs `test` on a runtime with a single worker. The watchdog is outside that
+/// runtime, because a blocked worker can keep Tokio's timers from firing.
+fn on_one_worker(test: impl Future<Output = ()> + Send + 'static) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let test = runtime.spawn(async move {
+        test.await;
+        done.send(()).unwrap();
+    });
+
+    let outcome = finished.recv_timeout(Duration::from_secs(20));
+    if outcome == Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
+        std::panic::resume_unwind(runtime.block_on(test).unwrap_err().into_panic());
+    }
+    // Dropping the runtime would wait forever for a blocked worker.
+    runtime.shutdown_background();
+    outcome.expect("the runtime deadlocked");
+}
+
+#[test]
+fn a_metrics_flush_leaves_the_runtime_running() {
+    on_one_worker(async {
+        let (plugin, exporter) = runtime_bound_plugin().await;
+        let export = tokio::spawn(export_metrics(plugin.clone()));
+
+        exporter.started.acquire().await.unwrap().forget();
+        tokio::spawn(async {}).await.unwrap();
+        assert!(!export.is_finished());
+        assert!(plugin.meter_provider.try_write().is_ok());
+
+        exporter.release.add_permits(1);
+        export.await.unwrap().unwrap();
+    });
+}
+
+async fn export_metrics(plugin: Arc<WasiOtel>) -> Result<(), String> {
+    let mut shared = context(Some(plugin));
+    let mut ctx = extract_active_ctx(&mut shared);
+    m::Host::export(&mut ctx, metrics()).await.unwrap()
+}
+
+#[test]
+fn queued_exports_share_one_flush_and_its_outcome() {
+    on_one_worker(async {
+        for failing in [false, true] {
+            let (plugin, exporter) = runtime_bound_plugin().await;
+            let first = tokio::spawn(export_metrics(plugin.clone()));
+            exporter.started.acquire().await.unwrap().forget();
+
+            let queued = [(); 3].map(|()| tokio::spawn(export_metrics(plugin.clone())));
+            while plugin.flush_requests.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+
+            exporter.release.add_permits(1);
+            first.await.unwrap().unwrap();
+
+            // The queued exports need only this one further flush.
+            exporter.started.acquire().await.unwrap().forget();
+            exporter.failing.store(failing, Ordering::SeqCst);
+            exporter.release.add_permits(1);
+            for export in queued {
+                assert_eq!(export.await.unwrap().is_err(), failing);
+            }
+            assert_eq!(exporter.started.available_permits(), 0);
+        }
+    });
+}
+
+#[test]
+fn stuck_flushes_time_out_without_stacking_up() {
+    on_one_worker(async {
+        let (plugin, exporter) = runtime_bound_plugin().await;
+        let mut plugin = Arc::into_inner(plugin).unwrap();
+        plugin.flush_budget = Duration::from_millis(500);
+        let plugin = Arc::new(plugin);
+
+        let stuck = [(); 3].map(|()| tokio::spawn(export_metrics(plugin.clone())));
+        for export in stuck {
+            let error = export.await.unwrap().unwrap_err();
+            assert!(error.starts_with("Failed to flush metrics"), "{error}");
+        }
+
+        // Only the first of those reached the exporter, so once it is released
+        // the next export is the second one the exporter sees.
+        exporter.release.add_permits(10);
+        export_metrics(plugin).await.unwrap();
+        assert_eq!(exporter.started.available_permits(), 2);
+    });
+}
+
+/// A plugin with one signal, holding something its shutdown has to export
+/// through the current runtime.
+async fn pending_signal(signal: &str) -> (Arc<WasiOtel>, RuntimeBoundExporter) {
+    let (plugin, exporter) = runtime_bound_plugin().await;
+    if signal == "metrics" {
+        use opentelemetry::metrics::MeterProvider as _;
+        let provider = plugin.meter_provider.read().await;
+        let meter = provider.as_ref().unwrap().meter("test");
+        meter.u64_counter("requests").build().add(1, &[]);
+        drop(provider);
+        return (plugin, exporter);
+    }
+
+    *plugin.meter_provider.write().await = None;
+    let mut shared = context(Some(plugin.clone()));
+    let mut ctx = extract_active_ctx(&mut shared);
+    if signal == "traces" {
+        *plugin.tracer_provider.write().await = Some(
+            SdkTracerProvider::builder()
+                .with_id_generator(GuestIdGenerator::default())
+                .with_batch_exporter(exporter.clone())
+                .build(),
+        );
+        t::Host::on_end(&mut ctx, span()).await.unwrap();
+    } else {
+        *plugin.logger_provider.write().await = Some(
+            SdkLoggerProvider::builder()
+                .with_batch_exporter(exporter.clone())
+                .build(),
+        );
+        l::Host::on_emit(&mut ctx, record(Some(9))).await.unwrap();
+    }
+    (plugin, exporter)
+}
+
+#[test]
+fn stopping_leaves_the_runtime_running() {
+    on_one_worker(async {
+        for signal in ["traces", "logs", "metrics"] {
+            let (plugin, exporter) = pending_signal(signal).await;
+            let stop = tokio::spawn(async move { plugin.stop().await.unwrap() });
+            exporter.started.acquire().await.unwrap().forget();
+            assert!(!stop.is_finished(), "{signal}");
+
+            exporter.release.add_permits(1);
+            stop.await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn shutdown_gives_up_on_a_stuck_exporter() {
+    on_one_worker(async {
+        let (plugin, _exporter) = pending_signal("traces").await;
+        let started = std::time::Instant::now();
+        plugin.shut_down_providers(Duration::from_millis(100)).await;
+        // Well short of the SDK's own timeouts.
+        assert!(started.elapsed() < Duration::from_secs(4));
+    });
 }
 
 #[tokio::test]
