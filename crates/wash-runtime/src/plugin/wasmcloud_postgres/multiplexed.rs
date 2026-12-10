@@ -26,9 +26,9 @@ use crate::plugin::multiplex::{BackendProvider, Multiplexer};
 use crate::wit::WitInterface;
 
 use super::{
-    DEFAULT_POOL_SIZE, PLUGIN_POSTGRES_ID, PgValue, PreparedEntry, PreparedStatementExecError,
-    QueryError, ResultRow, StatementPrepareError, WasmcloudPostgres, bindings, build_pool,
-    execute_query, parse_pg_url, pg_error_string, wrong_type_message,
+    DEFAULT_MAX_RESULT_BYTES, DEFAULT_POOL_SIZE, PLUGIN_POSTGRES_ID, PgValue, PreparedEntry,
+    PreparedStatementExecError, QueryError, ResultRow, StatementPrepareError, WasmcloudPostgres,
+    bindings, build_pool, execute_query, parse_pg_url, pg_error_string, wrong_type_message,
 };
 
 /// The single `wasmcloud:postgres` backend type. Unlike `wasi:keyvalue` (which
@@ -48,6 +48,9 @@ const POSTGRES_BACKEND: &str = "postgres";
 #[derive(Clone)]
 pub struct PgId {
     pool: Pool,
+    /// Most bytes one sync `query` result may hold, from the URL's
+    /// `max_result_bytes` (default 64 MiB).
+    max_result_bytes: usize,
 }
 
 fn check_url_egress(url: &str, policy: &PluginEgressPolicy) -> anyhow::Result<()> {
@@ -63,10 +66,13 @@ async fn check_resolved_url_egress(url: &str, policy: &PluginEgressPolicy) -> an
 /// Build a deadpool connection pool from a full postgres URL (credentials +
 /// database). Unlike the legacy bouncer config, the URL here is complete: the
 /// named interface owns its role and target database.
-fn build_pool_from_url(url: &str) -> anyhow::Result<Pool> {
+fn pg_id_from_url(url: &str) -> anyhow::Result<PgId> {
     let _ = Url::parse(url).context("failed to parse postgres URL")?;
     let parsed = parse_pg_url(url)?;
-    build_pool(parsed.config, parsed.pool_size, parsed.tls)
+    Ok(PgId {
+        pool: build_pool(parsed.config, parsed.pool_size, parsed.tls)?,
+        max_result_bytes: parsed.max_result_bytes,
+    })
 }
 
 impl PgId {
@@ -87,7 +93,7 @@ impl PgId {
     /// Run a parameterized query on this named import's connection.
     pub async fn query(&self, sql: &str, params: &[PgValue]) -> Result<Vec<ResultRow>, QueryError> {
         let client = self.client().await.map_err(QueryError::Unexpected)?;
-        execute_query(&client, sql, params).await
+        execute_query(&client, sql, params, self.max_result_bytes).await
     }
 
     /// Execute a statement on this named import's connection, returning the
@@ -202,9 +208,7 @@ impl BackendProvider<PgId> for PostgresProvider {
         let url = config.value("url").ok_or_else(|| {
             anyhow::anyhow!("named wasmcloud:postgres interface requires a 'url' config")
         })?;
-        Ok(PgId {
-            pool: url.guard("url", build_pool_from_url(url.expose()))?,
-        })
+        url.guard("url", pg_id_from_url(url.expose()))
     }
 
     fn check_egress(
@@ -238,7 +242,12 @@ impl WasmcloudPostgres {
     /// an empty base config such a bind would fail to connect; pure-multiplex
     /// workloads never take that path.
     pub fn multiplex_only() -> Self {
-        Self::with_base(tokio_postgres::Config::new(), DEFAULT_POOL_SIZE, false)
+        Self::with_base(
+            tokio_postgres::Config::new(),
+            DEFAULT_POOL_SIZE,
+            DEFAULT_MAX_RESULT_BYTES,
+            false,
+        )
     }
 
     /// Build a fresh [`Multiplexer`] for `wasmcloud:postgres` named imports,
@@ -325,7 +334,7 @@ mod url_option_tests {
             "postgres://u:p@db.internal/app?sslmode=verify%2Dfull&pool%5Fsize=3#primary",
         ] {
             assert_eq!(
-                build_pool_from_url(url).unwrap().status().max_size,
+                pg_id_from_url(url).unwrap().pool.status().max_size,
                 3,
                 "{url}"
             );
@@ -340,7 +349,7 @@ mod url_option_tests {
             "postgres://u:p@db.internal/app?pool_size=18446744073709551615",
             "postgres://u:p@db.internal/app?pool_size",
         ] {
-            let err = build_pool_from_url(url).err().unwrap();
+            let err = pg_id_from_url(url).err().unwrap();
             assert!(
                 format!("{err:#}").contains("must be a positive integer"),
                 "{url}: {err:#}"
@@ -351,7 +360,7 @@ mod url_option_tests {
             "postgres://u:p@db.internal/app?pool_size=5&pool_size=10",
             "postgres://u:p@db.internal/app?sslmode=verify-full&sslmode=prefer",
         ] {
-            assert!(build_pool_from_url(url).is_err(), "{url}");
+            assert!(pg_id_from_url(url).is_err(), "{url}");
         }
     }
 }
