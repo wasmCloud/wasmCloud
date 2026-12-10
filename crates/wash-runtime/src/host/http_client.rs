@@ -1277,10 +1277,12 @@ pub struct WorkloadClients {
     /// before any request builds a client, and is dropped when it unbinds.
     call_concurrency: Arc<std::sync::RwLock<BTreeMap<String, usize>>>,
     clients: moka::sync::Cache<String, Arc<WorkloadClient>>,
-    /// Per-caller generation and active-selection state for `selected_clients`.
-    /// Bumped on `invalidate` so a concurrent `selected_pool` insertion from an
-    /// older policy cannot be hit after invalidation.
-    selected_generations: Arc<std::sync::Mutex<BTreeMap<String, (u64, bool)>>>,
+    /// Per-caller active generation for `selected_clients`. Removed on
+    /// `invalidate` and allocated monotonically from `next_selected_generation`,
+    /// keeping the map bounded to live callers while preventing stale concurrent
+    /// insertions from being hit after invalidation.
+    selected_generations: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
+    next_selected_generation: Arc<std::sync::atomic::AtomicU64>,
     selected_clients: moka::sync::Cache<SelectedCacheKey, PooledClient>,
     /// The address check every client's new connections pass; see
     /// [`Self::install_egress_gate`].
@@ -1449,6 +1451,7 @@ impl WorkloadClients {
             call_concurrency: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             release_pending: Arc::default(),
             selected_generations: Arc::default(),
+            next_selected_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             selected_clients: moka::sync::Cache::builder()
                 .max_capacity(MAX_SELECTED_CLIENTS)
                 .time_to_idle(WORKLOAD_CLIENT_IDLE)
@@ -1655,11 +1658,12 @@ impl WorkloadClients {
                 .selected_generations
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let entry = generations
+            *generations
                 .entry(workload_id.to_string())
-                .or_insert((0, false));
-            entry.1 = true;
-            entry.0
+                .or_insert_with(|| {
+                    self.next_selected_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                })
         };
         let cache_key = SelectedCacheKey {
             caller: Arc::from(workload_id),
@@ -1698,20 +1702,11 @@ impl WorkloadClients {
         self.clients.invalidate(workload_id);
         // A scan of the whole cache, so only for a caller that has selected
         // pools; most workloads never do.
-        let invalidated_gen = {
-            let mut generations = self
-                .selected_generations
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some((generation, has_selected)) = generations.get_mut(workload_id) {
-                let prev = *generation;
-                *generation = generation.wrapping_add(1);
-                let had_selected = std::mem::replace(has_selected, false);
-                had_selected.then_some(prev)
-            } else {
-                None
-            }
-        };
+        let invalidated_gen = self
+            .selected_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(workload_id);
         if let Some(prev_gen) = invalidated_gen {
             let caller: Arc<str> = Arc::from(workload_id);
             // Only fails when the cache was built without closure support,

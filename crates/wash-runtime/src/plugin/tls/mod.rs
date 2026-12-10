@@ -865,7 +865,7 @@ impl crate::host::http_client::CallerTlsPolicy for PluginTlsPolicy {
     ) -> crate::host::http_client::TlsSelection {
         use crate::host::http_client::TlsSelection;
         let uri = request.uri;
-        let https = uri.scheme_str() == Some("https");
+        let https = uri.scheme() == Some(&http::uri::Scheme::HTTPS);
         let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
         let host = uri.host().unwrap_or_default();
         if !https {
@@ -1149,7 +1149,11 @@ impl PluginNetwork {
         );
         if let url::Host::Domain(_) = parsed {
             ensure!(
-                crate::host::allowed_ip_name::check_allowed_ip_name(&self.names, &parsed),
+                crate::host::allowed_ip_name::check_allowed_lookup(
+                    &self.names,
+                    &self.sockets.allowed_hosts,
+                    &parsed,
+                ),
                 "TLS endpoint is not permitted by allowedIpNameLookups"
             );
         }

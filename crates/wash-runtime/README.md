@@ -907,7 +907,8 @@ Raw TLS authorization presents the router with `CONNECT` and a `tls://host:port`
 so a policy restricting HTTP methods can refuse an opaque TLS tunnel.
 A custom transport that requires a proxy must retain this default unless it can enforce the equivalent policy.
 
-The host's internal `CallerNetwork` hooks also remove `UnwindSafe` and `RefUnwindSafe` from `WorkloadCaller` and `CallerIdentity`.
+`WorkloadCaller` is now host-constructed only (its internal `network` field is crate-private),
+and the captured hooks remove `UnwindSafe` and `RefUnwindSafe` from `WorkloadCaller` and `CallerIdentity`.
 Embedders constructing `ComponentPluginSpec` directly must initialize `caller_identity_bindings`
 (use an empty slice for ordinary bindings),
 or construct the spec with `from_plugin_source` and set the grants explicitly.

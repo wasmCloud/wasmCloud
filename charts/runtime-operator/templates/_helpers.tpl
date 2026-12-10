@@ -296,15 +296,23 @@ in place.
 {{- range $name, $bundle := (default dict .trustBundles) }}
 {{- $out := omit $bundle "secretName" "caKey" }}
 {{- if $bundle.secretName }}
+{{- if or (gt (len $bundle.secretName) 253) (contains ".." $bundle.secretName) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $bundle.secretName)) }}
+{{- fail (printf "trustBundles.%s: `secretName` %q must be a valid Kubernetes Secret name" $name $bundle.secretName) }}
+{{- end }}
 {{- if $bundle.ca }}
 {{- fail (printf "trustBundles.%s: `secretName` cannot be combined with `ca`; name the Secret's key with `caKey`" $name) }}
 {{- end }}
 {{- if not $bundle.caKey }}
 {{- fail (printf "trustBundles.%s: `secretName` needs `caKey`, the key in that Secret holding the CA bundle" $name) }}
 {{- end }}
+{{- if or (eq $bundle.caKey ".") (eq $bundle.caKey "..") (not (regexMatch "^[-._a-zA-Z0-9]+$" $bundle.caKey)) }}
+{{- fail (printf "trustBundles.%s: `caKey` %q must be a valid Kubernetes Secret key" $name $bundle.caKey) }}
+{{- end }}
 {{- $_ := set $out "ca" (printf "/etc/wasmcloud/host-plugin-tls/%s/%s" $bundle.secretName $bundle.caKey) }}
 {{- $tlsSecretNames = append $tlsSecretNames $bundle.secretName }}
 {{- $trustSecretNames = append $trustSecretNames $bundle.secretName }}
+{{- else if $bundle.caKey }}
+{{- fail (printf "trustBundles.%s: `caKey` requires `secretName`" $name) }}
 {{- end }}
 {{- $_ := set $trustBundles $name $out }}
 {{- end }}
@@ -312,11 +320,20 @@ in place.
 {{- range $name, $identity := (default dict .identities) }}
 {{- $out := omit $identity "secretName" "certKey" "keyKey" }}
 {{- if $identity.secretName }}
+{{- if or (gt (len $identity.secretName) 253) (contains ".." $identity.secretName) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $identity.secretName)) }}
+{{- fail (printf "identities.%s: `secretName` %q must be a valid Kubernetes Secret name" $name $identity.secretName) }}
+{{- end }}
 {{- if or $identity.cert $identity.key }}
 {{- fail (printf "identities.%s: `secretName` cannot be combined with `cert` or `key`; name the Secret's keys with `certKey` and `keyKey`" $name) }}
 {{- end }}
 {{- if not (and $identity.certKey $identity.keyKey) }}
 {{- fail (printf "identities.%s: `secretName` needs `certKey` and `keyKey`, the keys in that Secret holding the certificate chain and its key" $name) }}
+{{- end }}
+{{- if or (eq $identity.certKey ".") (eq $identity.certKey "..") (not (regexMatch "^[-._a-zA-Z0-9]+$" $identity.certKey)) }}
+{{- fail (printf "identities.%s: `certKey` %q must be a valid Kubernetes Secret key" $name $identity.certKey) }}
+{{- end }}
+{{- if or (eq $identity.keyKey ".") (eq $identity.keyKey "..") (not (regexMatch "^[-._a-zA-Z0-9]+$" $identity.keyKey)) }}
+{{- fail (printf "identities.%s: `keyKey` %q must be a valid Kubernetes Secret key" $name $identity.keyKey) }}
 {{- end }}
 {{- $_ := set $out "cert" (printf "/etc/wasmcloud/host-plugin-tls/%s/%s" $identity.secretName $identity.certKey) }}
 {{- $_ := set $out "key" (printf "/etc/wasmcloud/host-plugin-tls/%s/%s" $identity.secretName $identity.keyKey) }}
@@ -324,6 +341,8 @@ in place.
 {{- $_ := set $out "refresh" "30s" }}
 {{- end }}
 {{- $tlsSecretNames = append $tlsSecretNames $identity.secretName }}
+{{- else if or $identity.certKey $identity.keyKey }}
+{{- fail (printf "identities.%s: `certKey` and `keyKey` require `secretName`" $name) }}
 {{- end }}
 {{- $_ := set $identities $name $out }}
 {{- end }}

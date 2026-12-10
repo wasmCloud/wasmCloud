@@ -116,6 +116,7 @@ impl CliCommand for DevCommand {
         let mut engine_builder = Engine::builder()
             // What the cache holds is loaded as code: no workload may mount it.
             .with_reserved_host_paths([ctx.cache_dir().join(OCI_CACHE_DIR)])
+            .with_reserved_host_paths(config.reserved_host_paths(project_dir))
             .with_reserved_host_paths(dev_config.secrets.iter().filter_map(|entry| {
                 entry
                     .from_file

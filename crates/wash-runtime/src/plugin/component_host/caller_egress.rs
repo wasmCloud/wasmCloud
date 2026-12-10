@@ -189,11 +189,15 @@ impl Session {
         let (tls, host_gate) = self.authorize(&uri, &request, true)?;
         if matches!(parsed, url::Host::Domain(_)) {
             ensure!(
-                crate::host::allowed_ip_name::check_allowed_ip_name(&self.plugin.names, &parsed)
-                    && crate::host::allowed_ip_name::check_allowed_ip_name(
-                        &self.network.names,
-                        &parsed
-                    ),
+                crate::host::allowed_ip_name::check_allowed_lookup(
+                    &self.plugin.names,
+                    &self.plugin.sockets.allowed_hosts,
+                    &parsed,
+                ) && crate::host::allowed_ip_name::check_allowed_lookup(
+                    &self.network.names,
+                    &self.network.hosts,
+                    &parsed,
+                ),
                 "DNS lookup is not granted to both caller and plugin"
             );
         }
@@ -396,6 +400,13 @@ impl caller::HostSessionWithStore<SharedCtx> for CallerEgress {
             response = send => response,
         }
         .map_err(http_error_code)?;
+        let response = accessor.with(|mut store| -> HttpResult<Resource<Response>> {
+            if session.scope.ended.is_cancelled() || !session.network.active() {
+                return Err(ErrorCode::HttpRequestDenied.into());
+            }
+            let (response, _outcome) = Response::from_http(store.get().hooks, response);
+            store.get().table.push(response).map_err(HttpError::trap)
+        })?;
         let ended = session.scope.ended.clone();
         tokio::spawn(async move {
             let outcome = tokio::select! {
@@ -405,13 +416,7 @@ impl caller::HostSessionWithStore<SharedCtx> for CallerEgress {
             };
             let _ = upload_tx.send(outcome);
         });
-        accessor.with(|mut store| {
-            if session.scope.ended.is_cancelled() || !session.network.active() {
-                return Err(ErrorCode::HttpRequestDenied.into());
-            }
-            let (response, _outcome) = Response::from_http(store.get().hooks, response);
-            store.get().table.push(response).map_err(HttpError::trap)
-        })
+        Ok(response)
     }
 
     async fn connect(
@@ -517,8 +522,12 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for RevocableIo<IO> {
 
 fn http_error_code(err: wasmtime_wasi_http::Error) -> ErrorCode {
     use wasmtime_wasi_http::Error;
+    use wasmtime_wasi_http::p3::bindings::http::types::{DnsErrorPayload, TlsAlertReceivedPayload};
     match err {
         Error::DnsTimeout => ErrorCode::DnsTimeout,
+        Error::DnsError { rcode, info_code } => {
+            ErrorCode::DnsError(DnsErrorPayload { rcode, info_code })
+        }
         Error::DestinationNotFound => ErrorCode::DestinationNotFound,
         Error::DestinationUnavailable => ErrorCode::DestinationUnavailable,
         Error::DestinationIpProhibited => ErrorCode::DestinationIpProhibited,
@@ -531,6 +540,13 @@ fn http_error_code(err: wasmtime_wasi_http::Error) -> ErrorCode {
         Error::ConnectionLimitReached => ErrorCode::ConnectionLimitReached,
         Error::TlsProtocolError => ErrorCode::TlsProtocolError,
         Error::TlsCertificateError => ErrorCode::TlsCertificateError,
+        Error::TlsAlertReceived {
+            alert_id,
+            alert_message,
+        } => ErrorCode::TlsAlertReceived(TlsAlertReceivedPayload {
+            alert_id,
+            alert_message,
+        }),
         Error::HttpRequestDenied => ErrorCode::HttpRequestDenied,
         Error::HttpRequestMethodInvalid => ErrorCode::HttpRequestMethodInvalid,
         Error::HttpRequestUriInvalid => ErrorCode::HttpRequestUriInvalid,
