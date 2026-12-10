@@ -4313,10 +4313,10 @@ impl UnresolvedWorkload {
                 error = ?e,
                 "failed to link components, unbinding all plugins"
             );
-            if cleanup.is_none() {
-                if let Err(error) = resolved_workload.release_unjournaled().await {
-                    warn!(error = ?error, "failed to finish unjournaled workload rollback");
-                }
+            if cleanup.is_none()
+                && let Err(error) = resolved_workload.release_unjournaled().await
+            {
+                warn!(error = ?error, "failed to finish unjournaled workload rollback");
             }
             bail!(e);
         }
@@ -4342,10 +4342,10 @@ impl UnresolvedWorkload {
                 error = ?e,
                 "failed to resolve component volume mounts, unbinding all plugins"
             );
-            if cleanup.is_none() {
-                if let Err(error) = resolved_workload.release_unjournaled().await {
-                    warn!(error = ?error, "failed to finish unjournaled workload rollback");
-                }
+            if cleanup.is_none()
+                && let Err(error) = resolved_workload.release_unjournaled().await
+            {
+                warn!(error = ?error, "failed to finish unjournaled workload rollback");
             }
             bail!(e);
         }
@@ -4383,10 +4383,10 @@ impl UnresolvedWorkload {
                         error = ?e,
                         "failed to notify plugin of resolved workload, unbinding all plugins"
                     );
-                    if cleanup.is_none() {
-                        if let Err(error) = resolved_workload.release_unjournaled().await {
-                            warn!(error = ?error, "failed to finish unjournaled workload rollback");
-                        }
+                    if cleanup.is_none()
+                        && let Err(error) = resolved_workload.release_unjournaled().await
+                    {
+                        warn!(error = ?error, "failed to finish unjournaled workload rollback");
                     }
                     bail!(e);
                 }
@@ -4404,10 +4404,10 @@ impl UnresolvedWorkload {
                 error = ?e,
                 "failed to notify HTTP handler of resolved workload, unbinding all plugins"
             );
-            if cleanup.is_none() {
-                if let Err(error) = resolved_workload.release_unjournaled().await {
-                    warn!(error = ?error, "failed to finish unjournaled workload rollback");
-                }
+            if cleanup.is_none()
+                && let Err(error) = resolved_workload.release_unjournaled().await
+            {
+                warn!(error = ?error, "failed to finish unjournaled workload rollback");
             }
             bail!(e);
         }
