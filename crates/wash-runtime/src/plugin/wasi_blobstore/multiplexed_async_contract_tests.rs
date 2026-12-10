@@ -597,6 +597,41 @@ async fn async_list_objects_streams_the_backend_listing() {
     with_host(ctx, async |host| exercise_listing(host).await).await;
 }
 
+async fn exercise_oversized_write(host: &HostAccessor, backend: &BlobId) {
+    use super::super::multiplexed::DEFAULT_MAX_OBJECT_SIZE;
+
+    let container = Route::Plain.create_container(host, "big").await.unwrap();
+    let at_limit = vec![0u8; DEFAULT_MAX_OBJECT_SIZE];
+    write_object(host, &container, "fits", &at_limit)
+        .await
+        .expect("a body at the ceiling is accepted");
+    drop(at_limit);
+
+    let over = vec![0u8; DEFAULT_MAX_OBJECT_SIZE + 1];
+    match write_object(host, &container, "too-big", &over).await {
+        Err(AsyncError::Other(msg)) => assert!(
+            msg.contains(&DEFAULT_MAX_OBJECT_SIZE.to_string()),
+            "error names the limit: {msg}"
+        ),
+        other => panic!("an over-limit body is refused, got {other:?}"),
+    }
+    assert!(
+        !backend.has_object("big", "too-big").await.unwrap(),
+        "nothing reaches the backend for a refused body"
+    );
+    drop_container(host, container);
+}
+
+#[tokio::test]
+async fn async_write_data_refuses_a_body_over_the_object_ceiling() {
+    let backend: BlobId = Arc::new(InMemoryBackend::new());
+    let ctx = ctx_with_default(&backend);
+    with_host(ctx, async |host| {
+        exercise_oversized_write(host, &backend).await
+    })
+    .await;
+}
+
 async fn exercise_missing_default(host: &HostAccessor) {
     let route = Route::Plain;
     assert!(is_no_default(&route.create_container(host, "data").await));
