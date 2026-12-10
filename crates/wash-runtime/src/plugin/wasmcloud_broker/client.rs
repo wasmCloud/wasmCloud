@@ -502,10 +502,14 @@ impl Issuer {
     }
 
     /// The router's say, asked before the credential is written in.
-    fn allow(&self, request: &http::Request<WasiBody>) -> Result<(), DeniedReason> {
+    fn allow(
+        &self,
+        call: crate::host::http::BrokeredCall<'_>,
+        request: &http::Request<WasiBody>,
+    ) -> Result<(), DeniedReason> {
         self.handler
             .egress()
-            .allow_brokered_request(self.caller(), request)
+            .allow_brokered_request(self.caller(), call, request)
             .map_err(|e| {
                 tracing::warn!(workload_id = %self.workload_id, err = %e, "brokered request refused by the router");
                 DeniedReason::NotEntitled
@@ -590,6 +594,7 @@ pub(super) async fn send(
 ) -> wasmtime::Result<Result<Resource<Response>, SendError>> {
     let audit_id = crate::ids::now_v7().to_string();
     let binding = &bound.inner;
+    let call = crate::host::http::BrokeredCall::new(&bound.label, &audit_id);
     let (transmit_tx, transmit_rx) = oneshot::channel::<Transmit>();
     let (upload_tx, upload_rx) = oneshot::channel::<()>();
     let unread = http::Method::from_bytes(b"-").unwrap_or_default();
@@ -646,7 +651,7 @@ pub(super) async fn send(
         let mut scrub = Substituted::default();
         let checked = binding
             .authorize(&mut request)
-            .and_then(|()| issuer.allow(&request))
+            .and_then(|()| issuer.allow(call, &request))
             .and_then(|()| binding.present(&mut request, &mut scrub));
         if let Err(reason) = checked {
             return Ok(Err(Unsent::Denied(reason)));
@@ -710,7 +715,7 @@ pub(super) async fn send(
         request.headers_mut().remove(header::AUTHORIZATION);
         request.headers_mut().remove(DPOP);
         if issuer
-            .allow(&request)
+            .allow(call, &request)
             .and_then(|()| binding.present(&mut request, &mut scrub))
             .is_ok()
         {
