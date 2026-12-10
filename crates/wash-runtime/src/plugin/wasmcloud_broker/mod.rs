@@ -96,6 +96,11 @@ pub trait BrokerPolicy: Send + Sync + 'static {
     /// credential, a message or a body. A send is recorded once its request
     /// body has been sent, which may be after the guest has the response.
     fn on_use(&self, _event: &BrokerUse<'_>) {}
+
+    /// The workload is gone, or its start failed after some of its labels
+    /// were bound. Forget whatever [`Self::client`], [`Self::signer`] or
+    /// [`Self::verifier`] kept for it.
+    fn on_unbind(&self, _workload_id: &str) {}
 }
 
 /// One broker operation, for audit.
@@ -395,6 +400,28 @@ impl HostPlugin for WasmcloudBroker {
             linker,
             extract_active_ctx,
         )?;
+        self.bind_labels(&caller, &component, linker, &interfaces, unbound)
+    }
+
+    async fn on_workload_unbind(
+        &self,
+        workload_id: &str,
+        _interfaces: WitInterfaces<'_>,
+    ) -> anyhow::Result<()> {
+        self.policy.on_unbind(workload_id);
+        Ok(())
+    }
+}
+
+impl WasmcloudBroker {
+    fn bind_labels(
+        &self,
+        caller: &Arc<BrokerCaller>,
+        component: &wasmtime::component::Component,
+        linker: &mut wasmtime::component::Linker<SharedCtx>,
+        interfaces: &WitInterfaces<'_>,
+        unbound: impl Fn(&str) -> wasmtime::Error,
+    ) -> anyhow::Result<()> {
         use bindings::named_imports::wasmcloud::{
             credential_broker::http_client,
             crypto::{signer, verifier},
@@ -414,11 +441,11 @@ impl HostPlugin for WasmcloudBroker {
             {
                 let inner = self
                     .policy
-                    .client(&caller, label)
+                    .client(caller, label)
                     .ok_or_else(|| unbound(label))?;
                 http_client::add_to_linker_instance::<_, SharedCtx>(
                     &mut linker.instance(label)?,
-                    self.bound(&caller, label, inner, keys::Limits::default()),
+                    self.bound(caller, label, inner, keys::Limits::default()),
                     extract_active_ctx,
                 )?;
             } else if import.is_implements("wasmcloud:crypto/signer@0.1.0")
@@ -426,12 +453,12 @@ impl HostPlugin for WasmcloudBroker {
             {
                 let inner = self
                     .policy
-                    .signer(&caller, label)
+                    .signer(caller, label)
                     .ok_or_else(|| unbound(label))?;
                 let limits = inner.limits();
                 signer::add_to_linker_instance::<_, SharedCtx>(
                     &mut linker.instance(label)?,
-                    self.bound(&caller, label, inner, limits),
+                    self.bound(caller, label, inner, limits),
                     extract_active_ctx,
                 )?;
             } else if import.is_implements("wasmcloud:crypto/verifier@0.1.0")
@@ -439,12 +466,12 @@ impl HostPlugin for WasmcloudBroker {
             {
                 let inner = self
                     .policy
-                    .verifier(&caller, label)
+                    .verifier(caller, label)
                     .ok_or_else(|| unbound(label))?;
                 let limits = inner.limits();
                 verifier::add_to_linker_instance::<_, SharedCtx>(
                     &mut linker.instance(label)?,
-                    self.bound(&caller, label, inner, limits),
+                    self.bound(caller, label, inner, limits),
                     extract_active_ctx,
                 )?;
             }

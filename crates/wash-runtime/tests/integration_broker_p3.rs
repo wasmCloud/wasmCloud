@@ -23,8 +23,8 @@ use wash_runtime::{
         dpop::DpopKey,
         egress_credential::{EgressCaller, EgressCredentialSource, LeasedSource, SecretRoute},
         http::{
-            DevRouter, HostHandler, Ingress, IngressRoute, OutgoingHandler, RequestIoFuture,
-            RouteError, Router, SendFuture,
+            BrokeredCall, DevRouter, HostHandler, Ingress, IngressRoute, OutgoingHandler,
+            RequestIoFuture, RouteError, Router, SendFuture,
         },
         token_exchange::{Grant, TokenExchange, TokenRefresh, spawn_token_refresh},
     },
@@ -49,6 +49,8 @@ const SIGNING_CONTEXT: &[u8] = b"test:release";
 
 /// A request URI and one header of it.
 type Sent = (String, Option<String>);
+/// A brokered request the router was asked about: URI, component, label, audit ID.
+type Brokered = (String, Option<String>, String, String);
 
 /// Answers every request with its own body, recording what was sent and
 /// echoing the credential back in response headers. Each pending challenge
@@ -153,7 +155,7 @@ impl OutgoingHandler for Naive {
 struct Gate {
     inner: DevRouter,
     veto: bool,
-    brokered: Arc<Mutex<Vec<Sent>>>,
+    brokered: Arc<Mutex<Vec<Brokered>>>,
     saw_credential: Arc<AtomicUsize>,
 }
 
@@ -197,6 +199,7 @@ impl Router for Gate {
     fn allow_brokered_request(
         &self,
         caller: EgressCaller<'_>,
+        call: BrokeredCall<'_>,
         request: &hyper::Request<WasiBody>,
     ) -> anyhow::Result<()> {
         if request.headers().contains_key(hyper::header::AUTHORIZATION) {
@@ -205,6 +208,8 @@ impl Router for Gate {
         self.brokered.lock().unwrap().push((
             request.uri().to_string(),
             caller.component_id().map(str::to_string),
+            call.label().to_string(),
+            call.audit_id().to_string(),
         ));
         anyhow::ensure!(!self.veto, "brokered egress is switched off");
         Ok(())
@@ -224,7 +229,9 @@ struct Policy {
     signer: Arc<SignerKey>,
     token: Option<Arc<TokenExchange>>,
     uses: Mutex<Vec<String>>,
+    use_audit_ids: Mutex<Vec<String>>,
     callers: Mutex<Vec<BrokerCaller>>,
+    unbound: Mutex<Vec<String>>,
 }
 
 impl Policy {
@@ -239,7 +246,9 @@ impl Policy {
             ),
             token: None,
             uses: Mutex::default(),
+            use_audit_ids: Mutex::default(),
             callers: Mutex::default(),
+            unbound: Mutex::default(),
         }
     }
 
@@ -290,6 +299,14 @@ impl BrokerPolicy for Policy {
             .lock()
             .unwrap()
             .push(format!("{} {outcome}", event.label));
+        self.use_audit_ids
+            .lock()
+            .unwrap()
+            .push(event.audit_id.to_string());
+    }
+
+    fn on_unbind(&self, workload_id: &str) {
+        self.unbound.lock().unwrap().push(workload_id.to_string());
     }
 }
 
@@ -382,12 +399,13 @@ fn start_request(
 struct Running {
     addr: std::net::SocketAddr,
     echo: Echo,
-    brokered: Arc<Mutex<Vec<Sent>>>,
+    brokered: Arc<Mutex<Vec<Brokered>>>,
     saw_credential: Arc<AtomicUsize>,
     policy: Arc<Policy>,
     state: WorkloadState,
     message: String,
-    _host: Arc<wash_runtime::host::Host>,
+    workload_id: String,
+    host: Arc<wash_runtime::host::Host>,
 }
 
 /// Where brokered requests go.
@@ -456,7 +474,8 @@ async fn start_with(
         policy,
         state: response.workload_status.workload_state,
         message: response.workload_status.message,
-        _host: host,
+        workload_id: response.workload_status.workload_id,
+        host,
     })
 }
 
@@ -543,9 +562,34 @@ async fn a_guest_sends_with_a_credential_it_never_holds() -> Result<()> {
         "the router sees the calling component"
     );
     assert_eq!(
+        brokered[0].2, "github",
+        "the router sees the binding's label"
+    );
+    assert_eq!(
+        brokered[0].3, audit,
+        "the router sees the same audit ID as the response"
+    );
+    assert_eq!(
+        running.policy.use_audit_ids.lock().unwrap().clone(),
+        [audit],
+        "the router's audit ID matches the broker's outcome"
+    );
+    assert_eq!(
         running.saw_credential.load(Ordering::SeqCst),
         0,
         "the router is asked before the credential is written in"
+    );
+
+    running
+        .host
+        .workload_stop(wash_runtime::types::WorkloadStopRequest {
+            workload_id: running.workload_id.clone(),
+        })
+        .await?;
+    assert_eq!(
+        running.policy.unbound.lock().unwrap().clone(),
+        [running.workload_id],
+        "stopping the workload notifies the policy once"
     );
     Ok(())
 }
@@ -767,7 +811,19 @@ async fn a_resource_server_nonce_challenge_is_answered_once() -> Result<()> {
         running.policy.uses.lock().unwrap().clone(),
         ["github completed", "github completed"]
     );
-    assert_eq!(running.brokered.lock().unwrap().len(), 3);
+    let use_audit_ids = running.policy.use_audit_ids.lock().unwrap().clone();
+    assert_eq!(use_audit_ids.len(), 2);
+    let brokered = running.brokered.lock().unwrap().clone();
+    assert_eq!(brokered.len(), 3);
+    assert_eq!(brokered[0].2, "github");
+    assert_eq!(brokered[1].2, "github");
+    assert_eq!(
+        brokered[0].3, brokered[1].3,
+        "a DPoP retry asks the router under the same audit ID"
+    );
+    assert_eq!(brokered[0].3, use_audit_ids[0]);
+    assert_eq!(brokered[2].3, use_audit_ids[1]);
+    assert_ne!(brokered[0].3, brokered[2].3);
     Ok(())
 }
 
@@ -931,6 +987,17 @@ async fn an_unbound_label_fails_the_workload() -> Result<()> {
         running.message.contains("github"),
         "the refusal names the label: {}",
         running.message
+    );
+    let callers = running.policy.callers.lock().unwrap().clone();
+    let unbound = running.policy.unbound.lock().unwrap().clone();
+    assert!(
+        !callers.is_empty(),
+        "policy was asked to bind before failing"
+    );
+    assert_eq!(
+        unbound,
+        [callers[0].workload_id.to_string()],
+        "a failed bind lets the policy forget what it kept once: {unbound:?}"
     );
     Ok(())
 }

@@ -1325,11 +1325,13 @@ mod tests {
         fn allow_brokered_request(
             &self,
             caller: crate::host::egress_credential::EgressCaller<'_>,
+            call: crate::host::http::BrokeredCall<'_>,
             request: &hyper::Request<wasmtime_wasi_http::WasiBody>,
         ) -> anyhow::Result<()> {
             crate::host::http::HostEgress::allow_brokered_request(
                 &crate::host::http::NullServer {},
                 caller,
+                call,
                 request,
             )
         }

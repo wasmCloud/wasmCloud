@@ -470,10 +470,12 @@ pub trait Router: Send + Sync + 'static {
     /// [`Self::allow_outgoing_request`]. The broker has checked the request
     /// against its binding and canonicalized its destination, and asks before
     /// it writes the credential in, so the router never sees the credential.
-    /// An error refuses it. Default: allow.
+    /// A request the broker sends again, with a fresh DPoP nonce, is asked
+    /// about again under the same `call`. An error refuses it. Default: allow.
     fn allow_brokered_request(
         &self,
         _caller: EgressCaller<'_>,
+        _call: BrokeredCall<'_>,
         _request: &hyper::Request<WasiBody>,
     ) -> anyhow::Result<()> {
         Ok(())
@@ -1280,6 +1282,31 @@ impl BrokeredRequest {
     }
 }
 
+/// Which broker binding a brokered request came through, as the router is
+/// asked about it.
+#[derive(Clone, Copy, Debug)]
+pub struct BrokeredCall<'a> {
+    label: &'a str,
+    audit_id: &'a str,
+}
+
+impl<'a> BrokeredCall<'a> {
+    pub fn new(label: &'a str, audit_id: &'a str) -> Self {
+        Self { label, audit_id }
+    }
+
+    /// The broker import's label, which names the one binding it uses.
+    pub fn label(&self) -> &'a str {
+        self.label
+    }
+
+    /// The broker's ID for the operation: the same one its `BrokerUse` outcome
+    /// carries.
+    pub fn audit_id(&self) -> &'a str {
+        self.audit_id
+    }
+}
+
 /// Future returned by [`OutgoingHandler::send_request`].
 pub type SendFuture = Box<dyn std::future::Future<Output = SendResult> + Send>;
 
@@ -1917,6 +1944,7 @@ pub trait HostEgress: Send + Sync + 'static {
     fn allow_brokered_request(
         &self,
         caller: EgressCaller<'_>,
+        call: BrokeredCall<'_>,
         request: &hyper::Request<WasiBody>,
     ) -> anyhow::Result<()>;
 
@@ -2008,6 +2036,7 @@ impl HostEgress for NullServer {
     fn allow_brokered_request(
         &self,
         _: EgressCaller<'_>,
+        _: BrokeredCall<'_>,
         _: &hyper::Request<WasiBody>,
     ) -> anyhow::Result<()> {
         anyhow::bail!("this handler does not decide brokered requests")
@@ -3623,9 +3652,10 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
     fn allow_brokered_request(
         &self,
         caller: EgressCaller<'_>,
+        call: BrokeredCall<'_>,
         request: &hyper::Request<WasiBody>,
     ) -> anyhow::Result<()> {
-        self.router.allow_brokered_request(caller, request)
+        self.router.allow_brokered_request(caller, call, request)
     }
 
     fn outgoing_request(
