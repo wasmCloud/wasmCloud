@@ -22,6 +22,14 @@ struct FakeIssuer {
     gate: Option<Arc<tokio::sync::Semaphore>>,
     /// The `aud` claim minted, when not the audience asked for.
     aud: Option<serde_json::Value>,
+    /// The ID [`IdentityIssuer::x509_spiffe_id`] asks the host to request.
+    asks_for: Option<String>,
+    /// How many times the host asked [`IdentityIssuer::x509_spiffe_id`].
+    spiffe_id_calls: AtomicUsize,
+    /// The ID certified, whatever the request names.
+    issues_as: String,
+    /// The URI SANs of each X.509 request received.
+    requested_uris: Mutex<Vec<Vec<String>>>,
 }
 
 impl FakeIssuer {
@@ -40,7 +48,21 @@ impl FakeIssuer {
             seen: Mutex::default(),
             gate: None,
             aud: None,
+            asks_for: None,
+            spiffe_id_calls: AtomicUsize::new(0),
+            issues_as: SPIFFE_ID.to_string(),
+            requested_uris: Mutex::default(),
         }
+    }
+
+    /// An issuer that asks the host to request `asks_for` and certifies
+    /// `issues_as`.
+    fn asking_for(asks_for: &str, issues_as: &str) -> Arc<Self> {
+        Arc::new(Self {
+            asks_for: Some(asks_for.to_string()),
+            issues_as: issues_as.to_string(),
+            ..Self::build(Duration::from_secs(60))
+        })
     }
 
     fn new(lifetime: Duration) -> Arc<Self> {
@@ -96,6 +118,14 @@ impl FakeIssuer {
 
 #[async_trait]
 impl IdentityIssuer for FakeIssuer {
+    async fn x509_spiffe_id(
+        &self,
+        _request: &IssueRequest<'_>,
+    ) -> Result<Option<String>, IssuerError> {
+        self.spiffe_id_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.asks_for.clone())
+    }
+
     async fn issue_x509(
         &self,
         request: &IssueRequest<'_>,
@@ -107,10 +137,21 @@ impl IdentityIssuer for FakeIssuer {
         *self.seen.lock().unwrap() = seen;
         self.wait().await;
         let mut csr = CertificateSigningRequestParams::from_der(&csr_der.to_vec().into()).unwrap();
+        self.requested_uris.lock().unwrap().push(
+            csr.params
+                .subject_alt_names
+                .iter()
+                .filter_map(|san| match san {
+                    SanType::URI(uri) => Some(uri.as_str().to_string()),
+                    _ => None,
+                })
+                .collect(),
+        );
         let now = time::OffsetDateTime::now_utc();
         csr.params.not_before = now - time::Duration::seconds(1);
         csr.params.not_after = now + time::Duration::milliseconds(self.lifetime.as_millis() as i64);
-        csr.params.subject_alt_names = vec![SanType::URI(SPIFFE_ID.try_into().unwrap())];
+        csr.params.subject_alt_names =
+            vec![SanType::URI(self.issues_as.as_str().try_into().unwrap())];
         csr.params.is_ca = IsCa::ExplicitNoCa;
         csr.params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         let cert = csr.signed_by(&self.ca).unwrap();
@@ -2129,3 +2170,67 @@ fn an_svid_refuses_to_sign_once_the_lease_lapses() {
 
 #[path = "lease_tests.rs"]
 mod lease_tests;
+
+fn bind_and_admit(credentials: &WorkloadCredentials) {
+    credentials
+        .bind(
+            "w1",
+            grant(vec![MtlsDestination::new("127.0.0.1", 8443).unwrap()], &[]),
+        )
+        .unwrap();
+    credentials.admit("w1", &app()).unwrap();
+}
+
+#[tokio::test]
+async fn an_issuer_that_names_no_id_gets_a_request_with_no_name() {
+    let issuer = FakeIssuer::new(Duration::from_secs(60));
+    let credentials = store(issuer.clone());
+    bind_and_admit(&credentials);
+    eventually(|| credentials.spiffe_id("w1").is_some()).await;
+    assert_eq!(
+        *issuer.requested_uris.lock().unwrap(),
+        [Vec::<String>::new()]
+    );
+    credentials.release_all();
+}
+
+#[tokio::test]
+async fn the_id_an_issuer_names_is_the_only_uri_san_of_the_request() {
+    let issuer = FakeIssuer::asking_for(SPIFFE_ID, SPIFFE_ID);
+    let credentials = store(issuer.clone());
+    bind_and_admit(&credentials);
+    eventually(|| credentials.spiffe_id("w1").is_some()).await;
+    assert_eq!(
+        *issuer.requested_uris.lock().unwrap(),
+        [vec![SPIFFE_ID.to_string()]]
+    );
+    assert_eq!(credentials.spiffe_id("w1").as_deref(), Some(SPIFFE_ID));
+    credentials.release_all();
+}
+
+#[tokio::test]
+async fn an_svid_naming_another_id_than_the_one_asked_for_is_discarded() {
+    let issuer = FakeIssuer::asking_for(SPIFFE_ID, "spiffe://acme.test/tenant/t1/identity/another");
+    let credentials = store(issuer.clone());
+    bind_and_admit(&credentials);
+    eventually(|| issuer.x509_calls.load(Ordering::SeqCst) >= 2).await;
+    assert_eq!(credentials.spiffe_id("w1"), None);
+    credentials.release_all();
+}
+
+#[tokio::test]
+async fn an_id_outside_the_trust_domain_or_not_an_id_is_never_requested() {
+    for asked in [
+        "spiffe://elsewhere.test/tenant/t1",
+        "spiffe://acme.test",
+        "not a spiffe id",
+    ] {
+        let issuer = FakeIssuer::asking_for(asked, SPIFFE_ID);
+        let credentials = store(issuer.clone());
+        bind_and_admit(&credentials);
+        eventually(|| issuer.spiffe_id_calls.load(Ordering::SeqCst) >= 2).await;
+        assert_eq!(issuer.x509_calls.load(Ordering::SeqCst), 0, "{asked}");
+        assert_eq!(credentials.spiffe_id("w1"), None, "{asked}");
+        credentials.release_all();
+    }
+}

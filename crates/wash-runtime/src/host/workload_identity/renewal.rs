@@ -1,4 +1,7 @@
+use anyhow::Context as _;
+
 use super::*;
+use crate::host::trust_bundle::SpiffeId;
 
 pub(super) enum Credential {
     X509,
@@ -110,15 +113,41 @@ async fn issue_x509(
         .x509_trust
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("no X.509-SVID trust domain and bundle configured"))?;
+    let requested = match inner.issuer.x509_spiffe_id(request).await? {
+        Some(id) => {
+            let id = SpiffeId::parse(&id).context("the issuer asked for an invalid SPIFFE ID")?;
+            anyhow::ensure!(
+                !id.path().is_empty(),
+                "the issuer asked for an X.509-SVID with no path"
+            );
+            anyhow::ensure!(
+                id.trust_domain() == trust.domain,
+                "the issuer asked for an X.509-SVID in another trust domain"
+            );
+            Some(id)
+        }
+        None => None,
+    };
     let (csr, der) = {
         let mut key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-        let csr = rcgen::CertificateParams::default().serialize_request(&key);
+        let mut params = rcgen::CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        if let Some(id) = &requested {
+            params.subject_alt_names = vec![rcgen::SanType::URI(id.as_str().try_into()?)];
+        }
+        let csr = params.serialize_request(&key);
         let der = Zeroizing::new(key.serialize_der());
         key.zeroize();
         (csr?, der)
     };
     let svid = inner.issuer.issue_x509(request, csr.der()).await?;
     let spiffe_id = trust.verify(&svid.chain)?;
+    if let Some(requested) = &requested {
+        anyhow::ensure!(
+            spiffe_id == requested.as_str(),
+            "the issued X.509-SVID names {spiffe_id}, not the {requested} the host asked for"
+        );
+    }
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.as_slice()));
     entry.store(|| {
         let (certified, expires) = RotatingClientIdentity::issued_key(svid.chain, &key)?;
