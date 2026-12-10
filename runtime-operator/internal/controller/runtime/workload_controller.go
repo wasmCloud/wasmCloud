@@ -329,6 +329,7 @@ func (r *WorkloadReconciler) findFreeHost(ctx context.Context, workload *runtime
 	})
 	features := requiredHostFeatures(&workload.Spec)
 	lacking := 0
+	var missingFeatures []string
 	candidates := make([]*runtimev1alpha1.Host, 0, len(hostList.Items))
 	for i := range hostList.Items {
 		host := &hostList.Items[i]
@@ -337,13 +338,18 @@ func (r *WorkloadReconciler) findFreeHost(ctx context.Context, workload *runtime
 		}
 		if missing := missingHostFeatures(host, features); len(missing) > 0 {
 			lacking++
+			for _, feature := range missing {
+				if !slices.Contains(missingFeatures, feature) {
+					missingFeatures = append(missingFeatures, feature)
+				}
+			}
 			continue
 		}
 		candidates = append(candidates, host)
 	}
 	if len(candidates) == 0 {
 		if lacking > 0 {
-			return nil, fmt.Errorf("no suitable host found: %d matching host(s) do not advertise %s", lacking, strings.Join(features, ", "))
+			return nil, fmt.Errorf("no suitable host found: %d matching host(s) do not advertise %s", lacking, strings.Join(missingFeatures, ", "))
 		}
 		return nil, fmt.Errorf("no suitable host found")
 	}

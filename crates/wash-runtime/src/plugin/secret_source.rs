@@ -726,14 +726,6 @@ pub(crate) async fn resolve_workload_secrets(
         }
     }
 
-    anyhow::ensure!(
-        plugins
-            .get(plugin_id)
-            .is_none_or(|plugin| plugin.takes_plugin_secrets()),
-        "plugin '{plugin_id}' cannot consume plugin secrets; component plugins must export \
-         workload-lifecycle and import binding-secrets"
-    );
-
     // In a total order, since entries can share an instance, so a workload
     // that cannot bind is refused with the same interface named every time.
     let mut ordered: Vec<WitInterface> = interfaces.into_iter().collect();

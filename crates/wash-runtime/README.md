@@ -78,9 +78,8 @@ calls the source.
 
 Resolved text values remain `ConfigValue::Secret` through binding policy and
 delivery; non-UTF-8 values are refused, matching host-declared binding config.
-Component plugins read them through `binding-secrets`, never
-`interface-binding.config`. They remain workload-origin config for ownership
-checks: `workloadConfig: deny` still refuses host-owned keys.
+They remain workload-origin config for ownership checks: `workloadConfig: deny`
+still refuses host-owned keys.
 
 ### Relationship to identity and credential brokering
 

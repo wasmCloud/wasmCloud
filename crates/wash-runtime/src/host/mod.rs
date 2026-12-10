@@ -1376,10 +1376,22 @@ impl HostApi for Host {
             workload_count,
             imports,
             exports,
-            features: crate::types::HOST_FEATURES
-                .iter()
-                .map(|f| f.to_string())
-                .collect(),
+            features: {
+                let mut features = Vec::new();
+                if self
+                    .plugins
+                    .values()
+                    .any(|p| p.serves_workload_secret_handles())
+                    && self
+                        .plugin_bindings
+                        .secret_catalog()
+                        .keys()
+                        .any(|name| !self.plugin_bindings.is_plugin_reserved_secret(name))
+                {
+                    features.push(crate::types::FEATURE_PLUGIN_SECRET_REFS.to_string());
+                }
+                features
+            },
         })
     }
 

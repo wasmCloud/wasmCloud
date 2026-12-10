@@ -2609,8 +2609,30 @@ mod tests {
             "{HOST_FEATURE_LABEL_PREFIX}{}",
             crate::types::FEATURE_PLUGIN_SECRET_REFS
         );
-        assert_eq!(wire["labels"][feature_label.as_str()], "true");
+        // Without `wasmcloud-secrets` and a workload-accessible catalog entry,
+        // the host does not advertise `plugin-secret-refs`.
+        assert!(wire["labels"].get(feature_label.as_str()).is_none());
         assert!(wire.get("features").is_none());
+
+        let catalog_host = crate::host::HostBuilder::new()
+            .with_engine(crate::engine::Engine::builder().build()?)
+            .with_plugin(std::sync::Arc::new(
+                crate::plugin::wasmcloud_secrets::WasmcloudSecrets::new(),
+            ))?
+            .with_plugin_bindings(crate::plugin::PluginBindings::new().with_secret_catalog([(
+                "billing-api".into(),
+                crate::config_source::PluginSecretSource::new(
+                    "vault",
+                    [("token".to_string(), "token".into())],
+                    crate::plugin::WorkloadGrant::All,
+                ),
+            )]))
+            .build()?;
+        let catalog_wire = serde_json::to_value(types::v2::HostHeartbeat::from(
+            catalog_host.heartbeat().await?,
+        ))?;
+        assert_eq!(catalog_wire["labels"][feature_label.as_str()], "true");
+        assert!(catalog_wire.get("features").is_none());
         Ok(())
     }
 
