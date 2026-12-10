@@ -1366,6 +1366,108 @@ mod federation {
         );
     }
 
+    /// The client for requests carrying a secret reaches a destination the
+    /// grant names for mTLS over that grant's TLS: it presents the workload's
+    /// X.509-SVID and checks the server's SPIFFE ID against its federated
+    /// bundle. Both when it shares the workload's pool and when it has its own.
+    #[tokio::test]
+    async fn a_secret_to_a_granted_destination_uses_the_workloads_mtls() {
+        struct Split {
+            workload: Arc<rustls::ClientConfig>,
+            host: Arc<rustls::ClientConfig>,
+        }
+        impl ClientTlsConfigResolver for Split {
+            fn config_for(&self, _workload_id: &str) -> Arc<rustls::ClientConfig> {
+                Arc::clone(&self.workload)
+            }
+            fn host_config(&self) -> Arc<rustls::ClientConfig> {
+                Arc::clone(&self.host)
+            }
+        }
+
+        let issuer = FakeIssuer::new(Duration::from_secs(3600));
+        let credentials = store(Arc::clone(&issuer));
+        let (peer_ca, peer_ca_der) = ca();
+        credentials
+            .trust_bundles()
+            .replace([bundle("peer.test", &peer_ca_der, None)], later())
+            .unwrap();
+        let peer = |id: &str| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(issuer.ca_der.clone()).unwrap();
+            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .unwrap();
+            let (chain, key) = svid(&peer_ca, id);
+            rustls::ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(chain, key)
+                .unwrap()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut observed = serve(listener, peer(PEER_SERVER));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let impostor = listener.local_addr().unwrap().port();
+        let _impostor = serve(listener, peer("spiffe://peer.test/wi/impostor"));
+
+        let to = |port| {
+            MtlsDestination::new("127.0.0.1", port)
+                .unwrap()
+                .with_server(SpiffePeer::parse(PEER_SERVER).unwrap())
+        };
+        credentials
+            .bind("w1", grant(vec![to(port), to(impostor)], &[]))
+            .unwrap();
+        credentials.admit("w1", &app()).unwrap();
+        eventually(|| credentials.spiffe_id("w1").is_some()).await;
+        let identity = Arc::new(std::sync::OnceLock::from(credentials.clone()));
+
+        let quotas = || crate::host::quota::QuotaRegistry::new(Default::default(), None);
+        let shared =
+            crate::host::http_client::WorkloadClients::with_quotas(issuer.host_tls(), quotas())
+                .with_identity_cell(Arc::clone(&identity));
+        let split = crate::host::http_client::WorkloadClients::with_tls_config_resolver(
+            Arc::new(Split {
+                workload: issuer.host_tls(),
+                host: issuer.host_tls(),
+            }),
+            quotas(),
+        )
+        .with_identity_cell(Arc::clone(&identity));
+        assert!(!Arc::ptr_eq(
+            &split.client("w1").tls_config(),
+            &split.client_carrying_secret("w1").tls_config(),
+        ));
+
+        for (shape, clients) in [("shared", shared), ("split", split)] {
+            let send = |port: u16| {
+                let request = hyper::Request::builder()
+                    .uri(format!("https://127.0.0.1:{port}/"))
+                    .body(wasmtime_wasi_http::WasiBody::default())
+                    .unwrap();
+                let client = clients.client_carrying_secret("w1");
+                async move {
+                    tokio::time::timeout(Duration::from_secs(5), client.send_request(request, None))
+                        .await
+                        .unwrap()
+                }
+            };
+
+            let (response, _io) = send(port).await.unwrap();
+            assert_eq!(response.status(), 200, "{shape}");
+            assert_eq!(observed.recv().await.unwrap(), SPIFFE_ID, "{shape}");
+            let err = send(impostor)
+                .await
+                .err()
+                .expect("the server is not the ID the destination names");
+            assert!(
+                matches!(err, wasmtime_wasi_http::Error::TlsProtocolError),
+                "{shape}: {err:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn removing_a_federation_closes_its_connections() {
         let issuer = FakeIssuer::new(Duration::from_secs(3600));

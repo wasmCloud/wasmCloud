@@ -1327,7 +1327,8 @@ pub trait OutgoingHandler: Send + Sync + 'static {
     }
 
     /// [`Self::grpc_transport`] for a request carrying a secret, which must
-    /// use the host's own TLS configuration and the workload's connection quota.
+    /// use TLS that [`Self::accepts_secrets`] allows and the workload's
+    /// connection quota.
     /// When ordinary gRPC uses a pool, returning `None` refuses secret-bearing
     /// RPCs. Handlers using the direct transport for both use [`Self::client_tls_config`].
     fn grpc_transport_carrying_secret(
@@ -1342,10 +1343,16 @@ pub trait OutgoingHandler: Send + Sync + 'static {
     ///
     /// Return `true` only if every such request (marked
     /// [`CarriesSecret`](crate::host::egress_credential::CarriesSecret)) is
-    /// sent over TLS verified against the host's own trust roots, never a
-    /// configuration or client identity specific to the workload; never follows
-    /// a redirect, which would carry the secret to wherever the upstream points;
-    /// and never logs a header value or the request URL.
+    /// sent over TLS verified against the host's own trust roots, or, to a
+    /// destination the workload's identity grant names for mTLS, over the TLS
+    /// that grant configures; never over trust roots or a client identity the
+    /// workload chose; never follows a redirect, which would carry the secret
+    /// to wherever the upstream points; and never logs a header value or the
+    /// request URL.
+    ///
+    /// An identity grant comes from the host's control plane, never the guest.
+    /// When it names the server's SPIFFE ID, the server is checked against that
+    /// ID and its trust bundle, not by host name.
     fn accepts_secrets(&self) -> bool {
         false
     }
@@ -1581,7 +1588,8 @@ impl OutgoingHandler for DefaultOutgoingHandler {
     }
 
     /// Its pooled clients never follow redirects, and send a secret only over
-    /// the host's own TLS configuration.
+    /// the host's own TLS configuration or the TLS a workload's identity grant
+    /// configures for the destination.
     fn accepts_secrets(&self) -> bool {
         true
     }

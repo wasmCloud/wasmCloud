@@ -868,8 +868,9 @@ fn is_under(path: &str, prefix: &str) -> bool {
 /// Set on a request once the host has written a secret into it.
 ///
 /// An [`crate::host::http::OutgoingHandler`] must send such a request only
-/// over TLS verified against the host's own trust roots, ignoring any
-/// per-workload TLS configuration.
+/// over TLS verified against the host's own trust roots, or over the TLS the
+/// workload's identity grant configures for that destination, ignoring any
+/// other per-workload TLS configuration.
 #[derive(Clone, Copy, Debug)]
 pub struct CarriesSecret;
 
