@@ -64,6 +64,7 @@ pub mod allowed_loopback;
 mod cleanup;
 pub mod declared_port;
 pub mod egress_policy;
+pub mod loopback_http;
 pub mod ports;
 pub mod probes;
 pub mod quota;
