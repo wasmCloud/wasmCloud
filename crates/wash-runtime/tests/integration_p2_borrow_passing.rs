@@ -17,6 +17,7 @@
 //! one resource throughout: every greeting reads `hello world` and the producer
 //! counted exactly five `greet` calls.
 
+#![cfg_attr(coverage_nightly, recursion_limit = "256")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use anyhow::{Context, Result};

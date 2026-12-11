@@ -123,6 +123,27 @@ fn prepare_rust(harness: &Path, source: &Path) -> Result<()> {
         .and_then(toml::Value::as_table_mut)
         .context("fuzz Cargo.toml has no workspace")?
         .insert("dependencies".to_string(), parser_dependencies.into());
+    if let Some(patches) = release.get("patch") {
+        for overrides in patches
+            .as_table()
+            .context("release patches must be tables")?
+            .values()
+        {
+            for dependency in overrides
+                .as_table()
+                .context("release patch source must be a table")?
+                .values()
+            {
+                if dependency.get("path").is_some() {
+                    bail!("cannot stage a release path patch in a standalone fuzz workspace");
+                }
+            }
+        }
+        manifest
+            .as_table_mut()
+            .context("fuzz manifest must be a table")?
+            .insert("patch".to_string(), patches.clone());
+    }
     let destination = source.join("fuzz");
     fs::create_dir_all(&destination)?;
     for directory in ["src", "fuzz_targets", "seeds", "support"] {
@@ -269,6 +290,41 @@ serde_json = "1"
         assert!(routes.starts_with("// Release parser implementation.\n"));
         assert_eq!(routes.matches(ROUTE_INCLUDE).count(), 1);
         assert_eq!(fs::read_to_string(source.path().join("Cargo.lock"))?, LOCK);
+        Ok(())
+    }
+
+    #[test]
+    fn stages_release_git_patches_and_rejects_path_overrides() -> Result<()> {
+        let source = source()?;
+        let patches = r#"
+[patch.crates-io]
+wasmtime = { git = "https://github.com/ricochet/wasmtime", rev = "release-fix" }
+"#;
+        fs::write(
+            source.path().join("Cargo.toml"),
+            format!("{RELEASE_MANIFEST}{patches}"),
+        )?;
+        prepare(&harness()?, source.path(), Language::Rust)?;
+        let generated = source.path().join("fuzz/Cargo.toml");
+        let manifest: toml::Value = read_toml(&generated)?;
+        let release: toml::Value = read_toml(&source.path().join("Cargo.toml"))?;
+        assert_eq!(manifest["patch"], release["patch"]);
+        fs::write(source.path().join("Cargo.toml"), RELEASE_MANIFEST)?;
+        prepare(&harness()?, source.path(), Language::Rust)?;
+        let manifest: toml::Value = read_toml(&generated)?;
+        assert!(manifest.get("patch").is_none());
+        fs::write(
+            source.path().join("Cargo.toml"),
+            format!(
+                r#"{RELEASE_MANIFEST}
+[patch.crates-io]
+wasmtime = {{ path = "../wasmtime" }}
+"#
+            ),
+        )?;
+        let error = prepare(&harness()?, source.path(), Language::Rust)
+            .expect_err("relative patch paths cannot be copied into a nested workspace");
+        assert!(error.to_string().contains("release path patch"));
         Ok(())
     }
 

@@ -26,7 +26,7 @@
 
 use std::sync::Arc;
 
-use wasmtime::component::{Accessor, AccessorTask, Instance, StreamReader};
+use wasmtime::component::{Accessor, Instance, StreamReader};
 
 use crate::engine::abandon::AbandonFlag;
 use crate::engine::ctx::SharedCtx;
@@ -156,8 +156,8 @@ pub(crate) struct MessagingTask {
     pub(crate) pool_slot: Option<crate::engine::instance_driver::PoolSlot>,
 }
 
-impl AccessorTask<SharedCtx> for MessagingTask {
-    async fn run(self, accessor: &Accessor<SharedCtx>) -> wasmtime::Result<()> {
+impl MessagingTask {
+    pub(crate) async fn run(self, accessor: &Accessor<SharedCtx>) -> wasmtime::Result<()> {
         let MessagingTask {
             handler,
             msg,

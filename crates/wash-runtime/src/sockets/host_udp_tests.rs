@@ -118,7 +118,9 @@ impl Harness {
     }
 
     async fn drop_streams(&mut self, rx: u32, tx: u32) {
-        Incoming::drop(&mut self.view(), Resource::new_own(rx)).unwrap();
+        Incoming::drop(&mut self.view(), Resource::new_own(rx))
+            .await
+            .unwrap();
         Outgoing::drop(&mut self.view(), Resource::new_own(tx))
             .await
             .unwrap();
@@ -209,7 +211,9 @@ async fn stream_children_must_be_dropped_before_restreaming_or_dropping_socket()
             .is_none()
     );
     assert!(Socket::drop(&mut h.view(), Resource::new_own(socket)).is_err());
-    Incoming::drop(&mut h.view(), Resource::new_own(rx)).unwrap();
+    Incoming::drop(&mut h.view(), Resource::new_own(rx))
+        .await
+        .unwrap();
     assert!(
         Socket::stream(&mut h.view(), Resource::new_borrow(socket), None)
             .await
@@ -550,7 +554,11 @@ async fn socket_properties_and_pollables_follow_resource_lifetimes() {
         let (rx, tx) = h.streams(socket, None).await;
         let rx_poll = Incoming::subscribe(&mut h.view(), Resource::new_borrow(rx)).unwrap();
         let tx_poll = Outgoing::subscribe(&mut h.view(), Resource::new_borrow(tx)).unwrap();
-        assert!(Incoming::drop(&mut h.view(), Resource::new_own(rx)).is_err());
+        assert!(
+            Incoming::drop(&mut h.view(), Resource::new_own(rx))
+                .await
+                .is_err()
+        );
         assert!(
             Outgoing::drop(&mut h.view(), Resource::new_own(tx))
                 .await

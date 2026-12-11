@@ -23,18 +23,10 @@
 //!   in payload size.
 //! * `lifecycle_bind` / `lifecycle_unbind` — the
 //!   `wasmcloud:host/workload-lifecycle` hooks, driven directly against a
-//!   started plugin. They are public `HostPlugin` methods, so no host, HTTP
-//!   server, or `workload_start` is in the window; these are absolute numbers,
-//!   not a pair, with nothing to subtract off.
-//! * `plugin_start` — bringing one incarnation up: build the store, instantiate
-//!   from the pre-compiled component, spawn the supervisor. Compilation sits in
-//!   setup deliberately, because a supervised restart reuses the `InstancePre`
-//!   and pays only what is measured here.
-//!
-//! `plugin_start` and `lifecycle_bind` together are the restart story: a
-//! restart costs one `plugin_start` plus one `lifecycle_bind` per bound
-//! workload, replayed serially, during which no capability call is served
-//! (`host/trigger_service/mod.rs`).
+//!   started plugin. The first bind includes supervisor initialization.
+//!   The second binds a different workload after the first hook has returned.
+//! * `plugin_start` — starting the supervisor for a precompiled plugin. The
+//!   supervisor can continue instantiating the component after `start` returns.
 //!
 //! Requires `valgrind` and the `gungraun-runner` binary, version-locked to the
 //! `gungraun` dependency. Valgrind does not support Apple Silicon, so this runs
@@ -429,12 +421,16 @@ pub struct Lifecycle {
     interfaces: HashSet<WitInterface>,
 }
 
-/// Start a plugin and build one workload's bind arguments. When `bind_first`,
-/// the bind is also delivered here — untimed — so an unbind measurement has
-/// something to reclaim rather than hitting the not-bound early return.
+/// A prior bind completes on the same plugin before counting starts. Unbind
+/// primes the measured workload, while the second bind primes a different one.
 #[cfg(feature = "host-component-plugins")]
-fn setup_lifecycle(bind_first: bool) -> Lifecycle {
-    let rt = Runtime::new().expect("tokio runtime");
+fn setup_lifecycle(prior_workload: Option<&str>) -> Lifecycle {
+    // start() spawns the supervisor. Keep it on this thread so initialization
+    // cannot race the start of the first bind's measurement window.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
     let engine = Engine::builder().build().expect("engine");
     let plugin = rt
         .block_on(
@@ -446,21 +442,23 @@ fn setup_lifecycle(bind_first: bool) -> Lifecycle {
                 .build(),
         )
         .expect("failed to build host component plugin");
-    let workload = UnresolvedWorkload::new(
-        LIFECYCLE_WORKLOAD_ID,
-        "bench",
-        "bench",
-        None,
-        std::iter::empty::<WorkloadComponent>(),
-        Vec::new(),
-    );
+    let workload = |id: &str| {
+        UnresolvedWorkload::new(
+            id,
+            "bench",
+            "bench",
+            None,
+            std::iter::empty::<WorkloadComponent>(),
+            Vec::new(),
+        )
+    };
     let interfaces: HashSet<WitInterface> = [acme_kv_interface()].into_iter().collect();
 
     rt.block_on(async {
         plugin.start().await.expect("failed to start plugin");
-        if bind_first {
+        if let Some(id) = prior_workload {
             plugin
-                .on_workload_bind(&workload, WitInterfaces::new(&interfaces))
+                .on_workload_bind(&workload(id), WitInterfaces::new(&interfaces))
                 .await
                 .expect("setup bind failed");
         }
@@ -469,7 +467,7 @@ fn setup_lifecycle(bind_first: bool) -> Lifecycle {
     Lifecycle {
         rt,
         plugin,
-        workload,
+        workload: workload(LIFECYCLE_WORKLOAD_ID),
         interfaces,
     }
 }
@@ -481,20 +479,10 @@ fn drop_lifecycle(lc: Lifecycle) {
     });
 }
 
-// One `on-workload-bind` delivered to the plugin: build the `workload-info`
-// record, cross the store boundary, run the guest hook, decode the reply.
-// Nothing else is in the window — no component instantiation, no HTTP, no
-// `workload_start` — so this is the bind cost itself rather than an upper
-// bound on it.
-//
-// This is also the per-workload cost of lifecycle REPLAY, which is what makes
-// it worth tracking: replay re-invokes exactly this hook for every bound
-// workload, serially, and gates all capability calls until the last one
-// finishes (`host/trigger_service/mod.rs`). N x this number, plus one
-// `plugin_start`, is the restart stall.
 #[cfg(feature = "host-component-plugins")]
 #[library_benchmark]
-#[bench::bind(args = (false), setup = setup_lifecycle, teardown = drop_lifecycle)]
+#[bench::bind(args = (None), setup = setup_lifecycle, teardown = drop_lifecycle)]
+#[bench::second(args = (Some("bench-lifecycle-previous")), setup = setup_lifecycle, teardown = drop_lifecycle)]
 fn lifecycle_bind(lc: Lifecycle) -> Lifecycle {
     {
         let Lifecycle {
@@ -520,7 +508,7 @@ fn lifecycle_bind(lc: Lifecycle) -> Lifecycle {
 // The unbind half of the same contract, against a workload bound during setup.
 #[cfg(feature = "host-component-plugins")]
 #[library_benchmark]
-#[bench::unbind(args = (true), setup = setup_lifecycle, teardown = drop_lifecycle)]
+#[bench::unbind(args = (Some(LIFECYCLE_WORKLOAD_ID)), setup = setup_lifecycle, teardown = drop_lifecycle)]
 fn lifecycle_unbind(lc: Lifecycle) -> Lifecycle {
     {
         let Lifecycle {
@@ -578,11 +566,7 @@ fn drop_stopped(stopped: Stopped) {
     });
 }
 
-// Bringing one plugin incarnation up: build the store, instantiate the
-// component from the pre-compiled `InstancePre`, publish the capability
-// channel, spawn the supervisor and its trigger-service driver. This is the
-// fixed half of a supervised restart; `lifecycle_bind` is the per-workload
-// half.
+// Count the work completed before plugin.start() returns.
 #[cfg(feature = "host-component-plugins")]
 #[library_benchmark]
 #[bench::start(args = (false), setup = setup_stopped_plugin, teardown = drop_stopped)]

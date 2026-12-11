@@ -1,6 +1,7 @@
 package wasmcloud:borrow-test-p3@0.1.0;
 
 interface factory {
+    echo-token: async func(input: future<option<token>>) -> stream<token>;
     resource token {
         constructor(name: string);
         greet: func() -> string;

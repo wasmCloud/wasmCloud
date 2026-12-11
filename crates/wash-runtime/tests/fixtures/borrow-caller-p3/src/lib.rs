@@ -11,6 +11,7 @@ mod bindings {
             "import:wasmcloud:borrow-test-p3/middleware@0.1.0#accept",
             "import:wasmcloud:borrow-test-p3/middleware@0.1.0#accept-nested",
             "import:wasmcloud:borrow-test-p3/middleware@0.1.0#adopt",
+            "import:wasmcloud:borrow-test-p3/factory@0.1.0#echo-token",
             "export:wasi:http/handler@0.3.2#handle",
         ],
     });
@@ -28,6 +29,14 @@ impl Handler for Component {
         // `token` is a resource living in the producer; the caller holds the
         // owned handle.
         let token = Token::new("world");
+        let (writer, reader) = bindings::wit_future::new(|| None);
+        wit_bindgen::spawn_local(async move {
+            let _ = writer.write(Some(token)).await;
+        });
+        let mut returned = bindings::wasmcloud::borrow_test_p3::factory::echo_token(reader).await;
+        let (_, mut values) = returned.read(Vec::with_capacity(1)).await;
+        let token = values.pop().unwrap();
+        drop(returned);
         // Lend it: caller -> middleware -> consumer, where `greet` runs on it.
         let via_middleware = middleware::accept(&token).await;
         // Lend it again from inside a record, a tuple and an option.
@@ -35,7 +44,8 @@ impl Handler for Component {
             label: "nested".to_string(),
             token: &token,
         };
-        let nested = middleware::accept_nested(lend, ("pair".to_string(), &token), Some(&token)).await;
+        let nested =
+            middleware::accept_nested(lend, ("pair".to_string(), &token), Some(&token)).await;
         // Hand a second token over by value, inside a tuple.
         let adopted = middleware::adopt(("adopted".to_string(), Token::new("owned"))).await;
         // The caller still owns the token and can keep using it.

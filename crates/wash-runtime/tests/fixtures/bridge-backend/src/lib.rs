@@ -7,7 +7,7 @@ mod bindings;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bindings::exports::wasmcloud::bridge::ops::{Chunked, Guest};
+use bindings::exports::wasmcloud::bridge::ops::{Chunked, Entry, Guest};
 use wit_bindgen::{FutureReader, StreamReader, StreamResult};
 
 static BUMPS: AtomicU64 = AtomicU64::new(0);
@@ -15,6 +15,53 @@ static BUMPS: AtomicU64 = AtomicU64::new(0);
 struct Component;
 
 impl Guest for Component {
+    async fn sum_handles(items: FutureReader<Option<StreamReader<FutureReader<u32>>>>) -> u32 {
+        let Some(mut stream) = items.await else {
+            return 0;
+        };
+        let mut total = 0;
+        loop {
+            let (state, values) = stream.read(Vec::with_capacity(8)).await;
+            for value in values {
+                total += value.await;
+            }
+            if matches!(state, StreamResult::Dropped) {
+                return total;
+            }
+        }
+    }
+
+    async fn inner(resolve: bool) -> StreamReader<FutureReader<u32>> {
+        let (mut stream, reader) = bindings::wit_stream::new();
+        let (future, item) = bindings::wit_future::new(|| 0);
+        wit_bindgen::spawn_local(async move {
+            stream.write_all(vec![item]).await;
+            drop(stream);
+            if !resolve {
+                // Keep the writer alive so only dropping its reader can release this callee.
+                std::future::pending::<()>().await;
+            }
+            let _ = future.write(42).await;
+        });
+        reader
+    }
+
+    async fn roundtrip(mut items: StreamReader<Entry>) -> FutureReader<StreamReader<Entry>> {
+        let (mut writer, reader) = bindings::wit_stream::new();
+        let (future, result) = bindings::wit_future::new(|| bindings::wit_stream::new().1);
+        wit_bindgen::spawn_local(async move {
+            let _ = future.write(reader).await;
+            loop {
+                let (state, chunk) = items.read(Vec::with_capacity(1)).await;
+                writer.write_all(chunk).await;
+                if matches!(state, StreamResult::Dropped) {
+                    break;
+                }
+            }
+        });
+        result
+    }
+
     async fn add(a: u64, b: u64) -> u64 {
         a + b
     }

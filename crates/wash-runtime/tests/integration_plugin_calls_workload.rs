@@ -560,3 +560,72 @@ async fn test_a_stream_crosses_into_a_running_service() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn callback_resources_return_to_their_owner_and_release_idle_components() -> Result<()> {
+    use wash_runtime::engine::Engine;
+    use wash_runtime::host::http::DynamicRouter;
+    let engine = Engine::builder().with_pooling_allocator(true).build()?;
+    let (addr, host) = common::start_host_with_component_plugin_router(
+        engine.clone(),
+        "127.0.0.1:0",
+        DynamicRouter::default(),
+        PLUGIN_ID,
+        EVENTS_PLUGIN_WASM,
+        None,
+        Default::default(),
+    )
+    .await?;
+    for id in ["caller", "callee"] {
+        let mut request = events_workload(id, id, id);
+        request.workload.components[0].pool_size = 0;
+        host.workload_start(request).await?;
+    }
+    host.workload_start(events_service_workload("service", "service"))
+        .await?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
+    let mut service_drops = 0;
+    for target in ["callee", "service", "callee", "service"] {
+        let (status, body) =
+            req(&client, &addr, "caller", &format!("/resource?id={target}")).await?;
+        assert_eq!((status.as_u16(), body.as_str()), (200, "42"), "{target}");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while engine.pool_usage().unwrap().component_instances.in_use != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "expected just the plugin and service after {target}: {:?}",
+                engine.pool_usage()
+            )
+        })?;
+        if target == "service" {
+            service_drops += 2;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let (status, body) = req(
+                        &client,
+                        &addr,
+                        "caller",
+                        "/dispatch?id=service&msg=session-drops",
+                    )
+                    .await?;
+                    anyhow::ensure!(
+                        status.is_success(),
+                        "could not read service destructor count: {body}"
+                    );
+                    if body == service_drops.to_string() {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await??;
+        }
+    }
+    Ok(())
+}

@@ -21,6 +21,7 @@
 //!   local route, since the network handler always refuses)
 //! - 403 — denied by `allowed_hosts` policy
 //! - 502 — egressed to the network (and was refused)
+#![cfg_attr(coverage_nightly, recursion_limit = "256")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use anyhow::{Context, Result};

@@ -20,9 +20,7 @@ use wasmtime_wasi::p2::bindings::CommandPre;
 #[cfg(feature = "wasi-tls")]
 use crate::engine::ctx::SharedTlsProvider;
 #[cfg(feature = "host-component-plugins")]
-use crate::engine::linked_call::{
-    ServiceExportCall, types_are_bridge_safe, types_are_ephemeral_safe,
-};
+use crate::engine::linked_call::{ServiceExportCall, types_are_ephemeral_safe};
 use crate::{
     engine::{
         ctx::SharedCtx,
@@ -135,6 +133,7 @@ fn should_link_component_import(
 /// Metadata associated with components and services within a workload.
 #[derive(Clone)]
 pub struct WorkloadMetadata {
+    pub(crate) shared_store_components: HashSet<Arc<str>>,
     /// The unique identifier for this component
     pub(crate) id: Arc<str>,
     /// The unique identifier for the workload this component belongs to
@@ -145,6 +144,7 @@ pub struct WorkloadMetadata {
     workload_namespace: Arc<str>,
     /// The actual wasmtime [`Component`] that can be instantiated
     component: Component,
+    pub(super) error_context: Option<super::store::error_context::Adapter>,
     /// Whether a store of this component may need a GC heap, as the engine
     /// read off its source; `true`, the safe answer, until the engine says.
     pub(crate) may_use_gc: bool,
@@ -179,6 +179,7 @@ pub struct WorkloadMetadata {
     /// What every store built for this component is configured with, from
     /// the engine. [`Default`] here is wasmtime's own defaults.
     pub(crate) store_settings: crate::engine::store_settings::StoreSettings,
+    pub(crate) initial_fibers: u32,
     /// The remediation hints this workload deploy has already logged. One set
     /// is shared by every component of a deploy, so a redeploy starts fresh.
     pub(crate) trap_hints: Arc<crate::engine::trap_remediation::TrapHints>,
@@ -197,6 +198,9 @@ pub struct WorkloadMetadata {
     /// Keeps the engine reusing this compile for any workload that loads the
     /// same digest while this one runs (see [`super::LiveCompile`]).
     pub(crate) compiled: Option<Arc<super::LiveCompile>>,
+    scheduled: Option<Arc<super::scheduled::ScheduledExports>>,
+    schedule_source: Option<bytes::Bytes>,
+    linked_compile: Option<Arc<super::scheduled::LinkedCompile>>,
 }
 
 /// The component's linker, cached link, and write access in one state.
@@ -457,6 +461,106 @@ impl WorkloadMetadata {
         &self.component
     }
 
+    /// Resolve an exported function for calls through a concurrently driven store.
+    /// A host plugin can keep the returned index when binding a workload and use
+    /// it with `Instance::get_func` or `Instance::get_typed_func` in each call.
+    pub fn dispatch_export(
+        &self,
+        interface: Option<&str>,
+        name: &str,
+    ) -> Option<wasmtime::component::ComponentExportIndex> {
+        let interface = match interface {
+            Some(interface) => Some(self.component.get_export_index(None, interface)?),
+            None => None,
+        };
+        let (ComponentItem::ComponentFunc(_), index) =
+            self.component.get_export(interface.as_ref(), name)?
+        else {
+            return None;
+        };
+        Some(self.dispatch_index(index))
+    }
+
+    fn dispatch_index(
+        &self,
+        index: wasmtime::component::ComponentExportIndex,
+    ) -> wasmtime::component::ComponentExportIndex {
+        self.scheduled
+            .as_ref()
+            .map_or(index, |entries| entries.entry(index))
+    }
+
+    pub(super) fn attach_compile(
+        &mut self,
+        compiled: Arc<super::LiveCompile>,
+        source: bytes::Bytes,
+    ) {
+        self.scheduled = compiled.compiled.scheduled.clone();
+        if compiled.compiled.waiting_imports {
+            self.schedule_source = Some(source);
+        }
+        self.compiled = Some(compiled);
+    }
+
+    async fn schedule_links(
+        &mut self,
+        exports: &ExportMaps,
+        host_bindings: Option<&HashSet<WitInterface>>,
+    ) -> anyhow::Result<()> {
+        let Some(bytes) = self.schedule_source.take() else {
+            return Ok(());
+        };
+        let assigned = host_bindings
+            .into_iter()
+            .flatten()
+            .flat_map(plugin_bound_instance_names)
+            .collect::<HashSet<_>>();
+        let mut routes = super::scheduled_imports::Routes::new();
+        let engine = self.component.engine();
+        for (name, item) in self.component.component_type().imports(engine) {
+            let ComponentItem::ComponentInstance(instance) = item.ty else {
+                continue;
+            };
+            if assigned.contains(name) || self.plugin_bound_instances.contains(name) {
+                continue;
+            }
+            let (interface, label) = resolve_import(name, item.implements);
+            let target = match label {
+                Some(label) => {
+                    labelled_exporter(&exports.exporters, interface, label)?.map(|(id, _)| id)
+                }
+                None => exports.unambiguous.get(interface),
+            };
+            if !target.is_some_and(|target| target != &self.id) {
+                continue;
+            }
+            for (field, ty) in instance.exports(engine) {
+                if super::scheduled::may_wait(&ty.ty) {
+                    routes
+                        .entry(name.to_owned())
+                        .or_default()
+                        .insert(field.to_owned());
+                }
+            }
+        }
+        if !routes.is_empty() {
+            let compiled = self.compiled.as_ref().context("missing workload compile")?;
+            let linked = compiled
+                .linked_compiles
+                .get_or_init(Default::default)
+                .load(self.component.clone(), bytes, routes)
+                .await?;
+            let (component, scheduled) = linked.get().context("missing linked compile")?;
+            self.component = component.clone();
+            self.scheduled = scheduled.clone();
+            self.linked_compile = Some(linked);
+            if let LinkState::Open { pre, .. } = &mut self.link {
+                pre.take();
+            }
+        }
+        Ok(())
+    }
+
     /// Returns a reference to component local resources.
     pub fn local_resources(&self) -> &LocalResources {
         &self.local_resources
@@ -494,6 +598,7 @@ impl WorkloadMetadata {
             .component
             .component_type()
             .exports(self.component.engine())
+            .filter(|(name, _)| !super::store::payload_codegen::is_codec_export(name))
             .map(|(name, item)| (name, item.ty))
             .filter_map(|(name, item)| {
                 if matches!(item, ComponentItem::ComponentInstance(_)) {
@@ -568,6 +673,7 @@ impl WorkloadMetadata {
             .component
             .component_type()
             .exports(self.component.engine())
+            .filter(|(name, _)| !super::store::payload_codegen::is_codec_export(name))
         {
             if let ComponentItem::ComponentInstance(_) = export_item.ty {
                 let interface = WitInterface::from(export_name);
@@ -625,10 +731,12 @@ impl WorkloadService {
     ) -> Self {
         Self {
             metadata: WorkloadMetadata {
+                shared_store_components: HashSet::new(),
                 id: crate::ids::now_v7().to_string().into(),
                 workload_id: workload_id.into(),
                 workload_name: workload_name.into(),
                 workload_namespace: workload_namespace.into(),
+                error_context: super::store::error_context::Adapter::for_component(&component),
                 component,
                 may_use_gc: true,
                 link: LinkState::Open {
@@ -645,6 +753,7 @@ impl WorkloadService {
                 socket_policy: Arc::default(),
                 guest_memory: Arc::default(),
                 store_settings: Default::default(),
+                initial_fibers: crate::host::trigger_service::SERVICE_FIBERS,
                 trap_hints: Arc::default(),
                 run_released: Arc::default(),
                 linked_components: Default::default(),
@@ -652,6 +761,9 @@ impl WorkloadService {
                 owner: None,
                 plugin_bound_instances: Default::default(),
                 compiled: None,
+                schedule_source: None,
+                linked_compile: None,
+                scheduled: None,
             },
             handle: None,
             max_restarts,
@@ -761,10 +873,12 @@ impl WorkloadComponent {
     ) -> Self {
         Self {
             metadata: WorkloadMetadata {
+                shared_store_components: HashSet::new(),
                 id: crate::ids::now_v7().to_string().into(),
                 workload_id: workload_id.into(),
                 workload_name: workload_name.into(),
                 workload_namespace: workload_namespace.into(),
+                error_context: super::store::error_context::Adapter::for_component(&component),
                 component,
                 may_use_gc: true,
                 link: LinkState::Open {
@@ -781,6 +895,14 @@ impl WorkloadComponent {
                 socket_policy: Arc::default(),
                 guest_memory: Arc::default(),
                 store_settings: Default::default(),
+                initial_fibers: match &instances {
+                    InstancePolicy::Ephemeral => super::store_settings::DEFAULT_MAX_FIBERS,
+                    InstancePolicy::Warm {
+                        max_concurrency, ..
+                    } => {
+                        u32::try_from(max_concurrency.get().saturating_add(16)).unwrap_or(u32::MAX)
+                    }
+                },
                 trap_hints: Arc::default(),
                 run_released: Arc::default(),
                 linked_components: Default::default(),
@@ -788,6 +910,9 @@ impl WorkloadComponent {
                 owner: None,
                 plugin_bound_instances: Default::default(),
                 compiled: None,
+                schedule_source: None,
+                linked_compile: None,
+                scheduled: None,
             },
             name: component_name.into(),
             instances: Arc::new(InstancePool::new(instances)),
@@ -982,6 +1107,8 @@ pub struct ResolvedWorkload {
     /// claimed it as a [`DispatchTarget`]. Present whether or not the workload
     /// has a service — an unclaimed one costs a lock and an empty option.
     service_calls: Arc<ServiceCalls>,
+    #[cfg(feature = "host-component-plugins")]
+    callback_group: Arc<std::sync::Mutex<Option<Arc<super::companion::CompanionGroup>>>>,
     /// Set when the workload is being torn down. A [`DispatchTarget`] outlives
     /// the workload it names — a plugin holds one until it is unbound, and is
     /// unbound only after teardown has begun — so a dispatch already on its way
@@ -1264,10 +1391,13 @@ impl ResolvedWorkload {
         };
         let recipe = self.service_store_recipe(&service.metadata).await?;
         let mut store = recipe.build().await?;
-        let mut instance = pre
-            .instantiate_async(&mut store)
-            .await
-            .map_err(|e| crate::engine::pool_usage::explain_instantiate_failure(store.data(), e))?;
+        let mut instance = crate::engine::store::dynamic_payload::instantiate_bindings!(
+            pre,
+            &mut store,
+            wasmtime_wasi::p2::bindings::Command
+        )
+        .await
+        .map_err(|e| crate::engine::pool_usage::explain_instantiate_failure(store.data(), e))?;
         let handle = tokio::spawn(async move {
             loop {
                 match instance.wasi_cli_run().call_run(&mut store).await {
@@ -1293,7 +1423,13 @@ impl ResolvedWorkload {
                         break;
                     }
                 };
-                instance = match pre.instantiate_async(&mut store).await.map_err(|e| {
+                instance = match crate::engine::store::dynamic_payload::instantiate_bindings!(
+                    pre,
+                    &mut store,
+                    wasmtime_wasi::p2::bindings::Command
+                )
+                .await
+                .map_err(|e| {
                     crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
                 }) {
                     Ok(instance) => instance,
@@ -1342,13 +1478,14 @@ impl ResolvedWorkload {
                 self.service_store_recipe(&service.metadata).await?
             };
             let mut store = recipe.build().await?;
-            let mut instance = pre
-                .instantiate_async(&mut store)
-                .await
-                .map_err(|e| {
-                    crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
-                })
-                .context("failed to instantiate P3 service")?;
+            let mut instance = crate::engine::store::dynamic_payload::instantiate_bindings!(
+                pre,
+                &mut store,
+                wasmtime_wasi::p3::bindings::Command
+            )
+            .await
+            .map_err(|e| crate::engine::pool_usage::explain_instantiate_failure(store.data(), e))
+            .context("failed to instantiate P3 service")?;
             let handle = tokio::spawn(async move {
                 loop {
                     let result = store
@@ -1387,7 +1524,13 @@ impl ResolvedWorkload {
                             break;
                         }
                     }
-                    instance = match pre.instantiate_async(&mut store).await.map_err(|e| {
+                    instance = match crate::engine::store::dynamic_payload::instantiate_bindings!(
+                        pre,
+                        &mut store,
+                        wasmtime_wasi::p3::bindings::Command
+                    )
+                    .await
+                    .map_err(|e| {
                         crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
                     }) {
                         Ok(instance) => instance,
@@ -1646,6 +1789,11 @@ impl ResolvedWorkload {
         // Close the dispatch ingress too, so a plugin mid-delivery to the
         // service is told now rather than waiting on a reply from a driver that
         // is about to be aborted.
+        #[cfg(feature = "host-component-plugins")]
+        self.callback_group
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         self.service_calls.shutdown();
         self.stop_service();
     }
@@ -1873,6 +2021,7 @@ impl ResolvedWorkload {
             "processing components in topological order"
         );
 
+        let companion_components = self.find_companion_components(exports).await?;
         let mut resolved_links: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
 
         for component_id in sorted_component_ids {
@@ -1895,6 +2044,7 @@ impl ResolvedWorkload {
                     exports,
                     &plugin_bound_instances,
                     Some(component_id.as_ref()),
+                    &companion_components,
                 )
                 .await
             {
@@ -1929,6 +2079,7 @@ impl ResolvedWorkload {
                     exports,
                     &plugin_bound_instances,
                     None,
+                    &companion_components,
                 )
                 .await
             {
@@ -1949,6 +2100,83 @@ impl ResolvedWorkload {
         Ok(())
     }
 
+    /// Identifies callee components that must run in a companion store because
+    /// at least one component or service imports a non-ephemeral sync function
+    /// (e.g. a guest resource constructor/method or handle-bearing sync call)
+    /// from them.
+    async fn find_companion_components(
+        &self,
+        exports: &ExportMaps,
+    ) -> anyhow::Result<HashSet<Arc<str>>> {
+        let mut companions = HashSet::new();
+        let components = self.components.read().await;
+
+        let mut scan = |component: &wasmtime::component::Component,
+                        plugin_bound_instances: &HashSet<String>,
+                        importer_id: Option<&str>|
+         -> anyhow::Result<()> {
+            let engine = component.engine();
+            for (import_name, import_item) in component.component_type().imports(engine) {
+                let ComponentItem::ComponentInstance(import_instance_ty) = import_item.ty else {
+                    continue;
+                };
+                if !should_link_component_import(import_name, plugin_bound_instances) {
+                    continue;
+                }
+                let (interface, label) = resolve_import(import_name, import_item.implements);
+                let resolved = match label {
+                    Some(l) => labelled_exporter(&exports.exporters, interface, l)?
+                        .map(|(id, _)| id.clone()),
+                    None => exports.unambiguous.get(interface).cloned(),
+                };
+                let Some(exporter_id) = resolved else {
+                    continue;
+                };
+                if importer_id.is_some_and(|self_id| self_id == exporter_id.as_ref()) {
+                    continue;
+                }
+                for (_, export_ty) in import_instance_ty.exports(engine) {
+                    if let ComponentItem::ComponentFunc(func_ty) = export_ty.ty
+                        && ((!func_ty.async_() && !func_is_ephemeral_safe(&func_ty))
+                            || func_ty
+                                .params()
+                                .any(|(_, ty)| super::value::carries_resource(&ty))
+                            || func_ty
+                                .results()
+                                .any(|ty| super::value::carries_resource(&ty)))
+                    {
+                        companions.insert(exporter_id.clone());
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        for (id, wc) in components.iter() {
+            scan(
+                wc.metadata
+                    .compiled
+                    .as_ref()
+                    .map_or(&wc.metadata.component, |c| c.compiled.component()),
+                &wc.metadata.plugin_bound_instances,
+                Some(id.as_ref()),
+            )?;
+        }
+        if let Some(service) = self.service.as_ref() {
+            scan(
+                service
+                    .metadata
+                    .compiled
+                    .as_ref()
+                    .map_or(&service.metadata.component, |c| c.compiled.component()),
+                &service.metadata.plugin_bound_instances,
+                None,
+            )?;
+        }
+        Ok(companions)
+    }
+
     async fn resolve_component_imports(
         &self,
         component: &wasmtime::component::Component,
@@ -1964,19 +2192,15 @@ impl ResolvedWorkload {
         // path too, where it turns that hard deploy failure into a silent skip
         // to host - which is what the unlabelled case meant all along.
         importer_id: Option<&str>,
+        companion_components: &HashSet<Arc<str>>,
     ) -> anyhow::Result<HashSet<Arc<str>>> {
         let mut linked_components = HashSet::new();
+        let mut shared_store_components = HashSet::new();
         let ty = component.component_type();
         let imports: Vec<_> = ty.imports(component.engine()).collect();
-        // The cross-store stream bridge engages only for a p3-service workload:
-        // there a long-lived service store must never be pinned/frozen by a
-        // stream-carrying backend call, so such calls run ephemerally (relocated)
-        // instead of on the shared store. In service-less / per-request workloads
-        // stream-carrying calls stay on the shared store.
-        let is_service_workload = self
-            .service
-            .as_ref()
-            .is_some_and(|s| s.metadata.targets_p3());
+        // While linking its own imports the service is temporarily taken out of
+        // self.service. Both its direct and transitive async calls need the bridge.
+        let is_service_workload = importer_id.is_none() || self.service.is_some();
 
         for (import_name, import_item) in imports.into_iter() {
             match import_item.ty {
@@ -2129,28 +2353,27 @@ impl ResolvedWorkload {
                                     fn_name = export_name,
                                     "linking function import"
                                 );
+                                let func_idx = plugin_component.metadata.dispatch_index(func_idx);
                                 let export_is_async = func_ty.async_();
-                                // Plain-value async calls always run ephemerally
-                                // (params copied). In a p3-service workload, a call
-                                // carrying only relocatable `stream<T>` handles also
-                                // runs ephemerally — its args/results are relocated
+                                // Without a companion, plain-value calls (sync and
+                                // async alike) run ephemerally, so stateless
+                                // components scale to zero even when called from
+                                // a long-lived service. In a service workload,
+                                // an async call carrying only relocatable
+                                // `stream<T>`/`future<T>` handles also runs
+                                // ephemerally — its args/results are relocated
                                 // (see `relocate`) rather than copied — so a
                                 // stream-carrying backend call can't pin or freeze
                                 // the service store.
+                                let is_companion =
+                                    companion_components.contains(&plugin_component_id);
                                 let plain_safe = func_is_ephemeral_safe(&func_ty);
                                 let relocate = !plain_safe
+                                    && export_is_async
                                     && is_service_workload
-                                    && func_is_bridge_safe(&func_ty, &self.stream_payloads);
-                                let target = if export_is_async && (plain_safe || relocate) {
-                                    let mode = if relocate {
-                                        EphemeralCallMode::Relocated {
-                                            param_tys: func_ty.params().map(|(_, ty)| ty).collect(),
-                                            result_tys: func_ty.results().collect(),
-                                        }
-                                    } else {
-                                        EphemeralCallMode::PlainValue
-                                    };
-                                    LinkedTarget::Ephemeral(Arc::new(EphemeralLinkedCall {
+                                    && func_is_bridge_safe(&func_ty);
+                                let make_ephemeral_call = |mode| {
+                                    Arc::new(EphemeralLinkedCall {
                                         pre: pre.clone(),
                                         invocation: self.invocation.clone(),
                                         engine: plugin_engine.clone(),
@@ -2162,7 +2385,29 @@ impl ResolvedWorkload {
                                         #[cfg(feature = "wasi-tls")]
                                         tls_provider: self.tls_provider.clone(),
                                         mode,
-                                    }))
+                                    })
+                                };
+                                let target = if is_companion {
+                                    LinkedTarget::Companion(Arc::new(
+                                        crate::engine::companion::CompanionTarget {
+                                            callback_group: None,
+                                            call: make_ephemeral_call(
+                                                EphemeralCallMode::PlainValue,
+                                            ),
+                                            param_tys: func_ty.params().map(|(_, ty)| ty).collect(),
+                                            result_tys: func_ty.results().collect(),
+                                        },
+                                    ))
+                                } else if plain_safe || relocate {
+                                    let mode = if relocate {
+                                        EphemeralCallMode::Relocated {
+                                            param_tys: func_ty.params().map(|(_, ty)| ty).collect(),
+                                            result_tys: func_ty.results().collect(),
+                                        }
+                                    } else {
+                                        EphemeralCallMode::PlainValue
+                                    };
+                                    LinkedTarget::Ephemeral(make_ephemeral_call(mode))
                                 } else {
                                     LinkedTarget::SharedStore
                                 };
@@ -2176,6 +2421,9 @@ impl ResolvedWorkload {
                                     target,
                                 };
 
+                                if matches!(&inv.target, LinkedTarget::SharedStore) {
+                                    shared_store_components.insert(inv.plugin_component_id.clone());
+                                }
                                 linked_components.insert(inv.plugin_component_id.clone());
 
                                 let export_name = inv.export_name.clone();
@@ -2183,8 +2431,8 @@ impl ResolvedWorkload {
                                     linker_instance
                                         .func_new_concurrent(
                                             export_name.as_ref(),
-                                            move |accessor, _func_ty, params, results| {
-                                                let inv = inv.clone();
+                                            move |accessor, func_ty, params, results| {
+                                                let inv = inv.for_caller(&func_ty);
                                                 Box::pin(async move {
                                                     invoke_linked_async_export(
                                                         accessor, params, results, &inv,
@@ -2200,8 +2448,8 @@ impl ResolvedWorkload {
                                     linker_instance
                                         .func_new_async(
                                             export_name.as_ref(),
-                                            move |store, _func_ty, params, results| {
-                                                let inv = inv.clone();
+                                            move |store, func_ty, params, results| {
+                                                let inv = inv.for_caller(&func_ty);
                                                 Box::new(async move {
                                                     invoke_linked_sync_export(
                                                         store, params, results, &inv,
@@ -2258,16 +2506,32 @@ impl ResolvedWorkload {
 
                                 trace!(name = import_name, resource = export_name, ty = ?resource_ty, "linking resource import");
 
-                                linker_instance
-                                        .resource(export_name, ResourceType::host::<ResourceAny>(), |_, _| Ok(()))
-                                        .map_err(|e| {
-                                            e.context(format!(
-                                                "failed to define resource import: {import_name}.{export_name}"
-                                            ))
-                                        })
-                                        .unwrap_or_else(|e| {
-                                            trace!(name = import_name, resource = export_name, error = %e, "error defining resource import, skipping");
-                                        });
+                                let is_companion_resource = companion_components
+                                    .contains(&plugin_component_id)
+                                    || nested_linked_component_ids
+                                        .iter()
+                                        .any(|id| companion_components.contains(id));
+                                let resource_res = if is_companion_resource {
+                                    super::companion::link_resource(
+                                        &mut linker_instance,
+                                        export_name,
+                                    )
+                                } else {
+                                    linker_instance.resource(
+                                        export_name,
+                                        ResourceType::host::<ResourceAny>(),
+                                        |_, _| Ok(()),
+                                    )
+                                };
+                                resource_res
+                                    .map_err(|e| {
+                                        e.context(format!(
+                                            "failed to define resource import: {import_name}.{export_name}"
+                                        ))
+                                    })
+                                    .unwrap_or_else(|e| {
+                                        trace!(name = import_name, resource = export_name, error = %e, "error defining resource import, skipping");
+                                    });
                             }
                             _ => {
                                 trace!(
@@ -2291,6 +2555,7 @@ impl ResolvedWorkload {
             }
         }
 
+        metadata.shared_store_components = shared_store_components;
         Ok(linked_components)
     }
 
@@ -2346,9 +2611,10 @@ impl ResolvedWorkload {
         self.component_count
     }
 
-    /// Cost exactly the components `new_store` instantiates, plus the active
-    /// component its caller instantiates afterwards. Resolve this once when a
-    /// trigger binds, under the same metadata lock used to build stores.
+    /// Reserve room for the active component and its linked call graph.
+    /// Callees that run ephemerally still need headroom while the caller is
+    /// active, even though `new_store` does not instantiate them eagerly.
+    /// Resolve this once when a trigger binds, under the store metadata lock.
     pub(crate) async fn admit_store(
         &self,
         component_id: &str,
@@ -2404,7 +2670,7 @@ impl ResolvedWorkload {
         component_id: &str,
         identity: Option<&crate::observability::WorkloadIdentity>,
     ) -> anyhow::Result<wasmtime::Store<SharedCtx>> {
-        let (engine, active_template, linked_templates, linked_instances) = {
+        let (engine, active_template, linked_templates, mut linked_instances) = {
             let components = self.components.read().await;
             let component = components
                 .get(component_id)
@@ -2427,6 +2693,8 @@ impl ResolvedWorkload {
                 linked_instances,
             )
         };
+        let shared = super::linked_call::shared_store_links(&active_template, &linked_templates);
+        linked_instances.retain(|(id, _)| shared.contains(id));
         let store = new_store_from_templates(
             &engine,
             &self.stream_payloads,
@@ -2724,6 +2992,8 @@ impl ResolvedWorkload {
             ));
         }
 
+        let shared = super::linked_call::shared_store_links(&active_template, &linked_templates);
+        linked_instances.retain(|(id, _)| shared.contains(id));
         Ok(ServiceStoreRecipe {
             engine: metadata.engine().clone(),
             stream_payloads: self.stream_payloads.clone(),
@@ -2844,15 +3114,9 @@ impl ResolvedWorkload {
     /// or one built for the call — and the workload's service on the instance
     /// it already runs as.
     ///
-    /// A function the callee does not export, or whose signature carries a
-    /// `resource` or `error-context` handle that cannot cross, fails the
-    /// workload's deploy. The alternative — installing a partial route and
-    /// letting the omitted function error when called — moves the failure onto
-    /// the plugin's call path, where an error has nowhere to go: a
-    /// workload-exported import has no error result, so the host returning one
-    /// traps the plugin guest and restarts the store every tenant shares. One
-    /// workload failing to deploy over a WIT its plugin disagrees with is the
-    /// contained outcome.
+    /// Binding validates each requested export. Resource-bearing callbacks share
+    /// the workload's companion directory so a plugin can return a handle to
+    /// its owning instance across calls.
     #[cfg(feature = "host-component-plugins")]
     pub(crate) async fn external_export_invocations(
         &self,
@@ -2860,13 +3124,14 @@ impl ResolvedWorkload {
         interface: &str,
         funcs: &[ExternalCallFunc<'_>],
     ) -> anyhow::Result<BTreeMap<Arc<str>, LinkedExportInvocation>> {
-        let (component, engine, linked_component_ids) = {
+        let (component, scheduled, engine, linked_component_ids) = {
             let components = self.components.read().await;
             let component = components
                 .get(component_id)
                 .context("component ID not found in workload")?;
             (
                 component.metadata.component.clone(),
+                component.metadata.scheduled.clone(),
                 component.metadata.engine().clone(),
                 component
                     .metadata
@@ -2885,6 +3150,18 @@ impl ResolvedWorkload {
         let pre = self.instantiate_pre(component_id).await?;
         let component_id: Arc<str> = Arc::from(component_id);
 
+        let has_resource_exports =
+            component
+                .component_type()
+                .exports(component.engine())
+                .any(|(_, export)| {
+                    let ComponentItem::ComponentInstance(interface) = export.ty else {
+                        return false;
+                    };
+                    interface.exports(component.engine()).any(|(_, item)| {
+                matches!(item.ty, ComponentItem::ComponentFunc(func) if !func_is_bridge_safe(&func))
+            })
+                });
         let mut invocations = BTreeMap::new();
         for func in funcs {
             let Some((ComponentItem::ComponentFunc(_), func_idx)) =
@@ -2901,21 +3178,44 @@ impl ResolvedWorkload {
                 && types_are_ephemeral_safe(func.result_tys)
             {
                 EphemeralCallMode::PlainValue
-            } else if types_are_bridge_safe(func.param_tys, &self.stream_payloads)
-                && types_are_bridge_safe(func.result_tys, &self.stream_payloads)
-            {
+            } else {
                 EphemeralCallMode::Relocated {
                     param_tys: func.param_tys.into(),
                     result_tys: func.result_tys.into(),
                 }
+            };
+            let call = Arc::new(EphemeralLinkedCall {
+                pre: pre.clone(),
+                invocation: self.invocation.clone(),
+                engine: engine.clone(),
+                stream_payloads: self.stream_payloads.clone(),
+                http_handler: self.http_handler.clone(),
+                components: Arc::downgrade(&self.components),
+                active_component_id: Arc::clone(&component_id),
+                linked_component_ids: linked_component_ids.clone(),
+                #[cfg(feature = "wasi-tls")]
+                tls_provider: self.tls_provider.clone(),
+                mode,
+            });
+            let target = if !has_resource_exports
+                && super::linked_call::types_are_bridge_safe(func.param_tys)
+                && super::linked_call::types_are_bridge_safe(func.result_tys)
+            {
+                LinkedTarget::Ephemeral(call)
             } else {
-                bail!(
-                    "{interface}#{} carries a handle that cannot cross the boundary between a \
-                     plugin's store and a workload's; only plain values, `stream<T>`, and \
-                     `future<T>` can; a `stream<T>`/`future<T>` of an \
-                     application-defined payload needs `Engine::stream_payloads().register`",
-                    func.name
-                );
+                let groups = self
+                    .callback_group
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let group = groups
+                    .as_ref()
+                    .context("workload stopped during callback binding")?;
+                LinkedTarget::Companion(Arc::new(super::companion::CompanionTarget {
+                    call,
+                    callback_group: Some(Arc::downgrade(group)),
+                    param_tys: func.param_tys.into(),
+                    result_tys: func.result_tys.into(),
+                }))
             };
             invocations.insert(
                 Arc::from(func.name),
@@ -2923,21 +3223,9 @@ impl ResolvedWorkload {
                     import_name: Arc::from(interface),
                     export_name: Arc::from(func.name),
                     plugin_component_id: Arc::clone(&component_id),
-                    func_idx,
+                    func_idx: scheduled.as_ref().map_or(func_idx, |s| s.entry(func_idx)),
                     param_tys: Arc::default(),
-                    target: LinkedTarget::Ephemeral(Arc::new(EphemeralLinkedCall {
-                        pre: pre.clone(),
-                        invocation: self.invocation.clone(),
-                        engine: engine.clone(),
-                        stream_payloads: self.stream_payloads.clone(),
-                        http_handler: self.http_handler.clone(),
-                        components: Arc::downgrade(&self.components),
-                        active_component_id: Arc::clone(&component_id),
-                        linked_component_ids: linked_component_ids.clone(),
-                        #[cfg(feature = "wasi-tls")]
-                        tls_provider: self.tls_provider.clone(),
-                        mode,
-                    })),
+                    target,
                 },
             );
         }
@@ -2955,10 +3243,8 @@ impl ResolvedWorkload {
     /// resolves these invocations and then discards them — a plugin routing to a
     /// component instead — must be able to take that back.
     ///
-    /// Every argument and result crosses as a relocated value, so the same
-    /// signatures a component may serve are exactly the ones a service may:
-    /// plain values, `stream<T>` and `future<T>`, and nothing carrying a
-    /// `resource` handle.
+    /// Resource proxies keep the service's identity across callbacks. The
+    /// running service processes destructor requests between calls.
     #[cfg(feature = "host-component-plugins")]
     pub(crate) fn service_export_invocations(
         &self,
@@ -2973,7 +3259,6 @@ impl ResolvedWorkload {
             .as_ref()
             .context("workload has no service to call into")?;
         let component = &service.metadata.component;
-        let payloads = &self.stream_payloads;
         let Some((ComponentItem::ComponentInstance(_), instance_idx)) =
             component.get_export(None, interface)
         else {
@@ -2995,15 +3280,6 @@ impl ResolvedWorkload {
                     func.name
                 );
             };
-            ensure!(
-                types_are_bridge_safe(func.param_tys, payloads)
-                    && types_are_bridge_safe(func.result_tys, payloads),
-                "{interface}#{} carries a handle that cannot cross the boundary between a \
-                 plugin's store and a workload's; only plain values, `stream<T>`, and \
-                 `future<T>` can; a `stream<T>`/`future<T>` of an \
-                 application-defined payload needs `Engine::stream_payloads().register`",
-                func.name
-            );
             let plain = types_are_ephemeral_safe(func.param_tys)
                 && types_are_ephemeral_safe(func.result_tys);
             invocations.insert(
@@ -3012,10 +3288,11 @@ impl ResolvedWorkload {
                     import_name: Arc::from(interface),
                     export_name: Arc::from(func.name),
                     plugin_component_id: Arc::clone(&service_id),
-                    func_idx,
+                    func_idx: service.metadata.dispatch_index(func_idx),
                     param_tys: Arc::default(),
                     target: LinkedTarget::Service(Arc::new(ServiceExportCall {
                         calls: Arc::clone(claim.calls()),
+                        components: Arc::downgrade(&self.components),
                         param_tys: func.param_tys.into(),
                         result_tys: func.result_tys.into(),
                         plain,
@@ -3521,6 +3798,53 @@ impl UnresolvedWorkload {
             .await
     }
 
+    async fn schedule_links(
+        &mut self,
+        host: &HashMap<IdFlavor, HashSet<WitInterface>>,
+    ) -> anyhow::Result<()> {
+        if self
+            .components
+            .values()
+            .all(|c| c.metadata.schedule_source.is_none())
+            && self
+                .service
+                .as_ref()
+                .is_none_or(|s| s.metadata.schedule_source.is_none())
+        {
+            return Ok(());
+        }
+        let mut exported = Vec::new();
+        for (id, component) in &self.components {
+            let names = component
+                .component_exports()?
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| {
+                    name != "wasmcloud:wash/plugin" && !name.starts_with("wasmcloud:wash/plugin@")
+                })
+                .collect();
+            exported.push((
+                ComponentExporter {
+                    id: id.clone(),
+                    name: component.name().into(),
+                },
+                names,
+            ));
+        }
+        let exports = build_export_map(&exported);
+        for (id, component) in &mut self.components {
+            component
+                .metadata
+                .schedule_links(&exports, host.get(&IdFlavor::Component(id.clone())))
+                .await?;
+        }
+        if let Some(service) = &mut self.service {
+            let assigned = host.get(&IdFlavor::Service(service.metadata.id.clone()));
+            service.metadata.schedule_links(&exports, assigned).await?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::type_complexity)]
     #[instrument(name = "bind_plugins", skip_all)]
     async fn bind_plugins_for_start(
@@ -3689,6 +4013,10 @@ impl UnresolvedWorkload {
                 }
             }
         }
+
+        // Every required host interface below must bind for the deployment to
+        // succeed. Finalize guest dispatch before plugins can cache export indexes.
+        self.schedule_links(&unmatched_interfaces).await?;
 
         // Entries the spec declares that no workload item uses. No item links
         // them, but declaring one still asks for the plugin serving it, so that
@@ -4336,6 +4664,7 @@ impl UnresolvedWorkload {
             self.bind_plugins_for_start(plugins, plugin_bindings, cleanup)
                 .await?
         } else {
+            self.schedule_links(&HashMap::new()).await?;
             Vec::new()
         };
 
@@ -4364,6 +4693,12 @@ impl UnresolvedWorkload {
             components: Arc::new(RwLock::new(self.components)),
             service: self.service.map(Arc::new),
             service_calls: Arc::default(),
+            #[cfg(feature = "host-component-plugins")]
+            callback_group: Arc::new(std::sync::Mutex::new(Some(Arc::new(
+                super::companion::CompanionGroup::with_max_fibers(
+                    crate::host::trigger_service::SERVICE_FIBERS,
+                ),
+            )))),
             released,
             host_interfaces: Arc::new(self.host_interfaces),
             teardown_bindings: Arc::default(),
@@ -8122,6 +8457,10 @@ mod tests {
     /// takes its siblings with it, so a plain `container` entry without one
     /// does not stay with the standalone and define the package's plain
     /// instances a second time.
+    #[cfg(all(
+        feature = "wasi-blobstore",
+        feature = "wasm_component_model_implements"
+    ))]
     #[tokio::test]
     async fn test_plain_entries_of_one_package_route_together() {
         use crate::plugin::wasi_blobstore::{InMemoryProvider, MultiplexedBlobstore};
@@ -10314,3 +10653,12 @@ mod contract_tests;
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "workload_runtime_tests.rs"]
 pub(super) mod runtime_tests;
+
+#[cfg(test)]
+#[path = "workload_companion_startup_tests.rs"]
+mod companion_startup_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "workload_producer_tests.rs"]
+mod producer_tests;

@@ -77,6 +77,35 @@ impl HttpGuest for Component {
                 }
             }
             format!("{{\"result\":{total},\"expected\":{expected}}}")
+        } else if path == "/nested-future" || path == "/drop-nested-future" {
+            let await_value = path == "/nested-future";
+            let mut stream = ops::inner(await_value).await;
+            let (_, mut items) = stream.read(Vec::with_capacity(1)).await;
+            drop(stream);
+            let future = items.pop().unwrap();
+            let result = if await_value {
+                future.await
+            } else {
+                drop(future);
+                0
+            };
+            format!("{{\"result\":{result},\"expected\":{result}}}")
+        } else if path == "/roundtrip" {
+            let (mut writer, reader) = bindings::wit_stream::new();
+            wit_bindgen::spawn_local(async move {
+                writer
+                    .write_all(vec![ops::Entry {
+                        label: "sample".into(),
+                        values: vec![13, 29],
+                    }])
+                    .await;
+            });
+            let mut result = ops::roundtrip(reader).await.await;
+            let (_, chunk) = result.read(Vec::with_capacity(1)).await;
+            let entry = chunk.into_iter().next().unwrap();
+            assert_eq!(entry.label, "sample");
+            let sum: u32 = entry.values.iter().sum();
+            format!("{{\"result\":{sum},\"expected\":42}}")
         } else if path.starts_with("/sum") {
             let (mut tx, rx) = bindings::wit_stream::new();
             wit_bindgen::spawn_local(async move {

@@ -213,10 +213,13 @@ pub mod guest_memory;
 pub(crate) mod instance_driver;
 pub(crate) mod instance_pool;
 pub(crate) mod lent_reply;
+mod scheduled;
+mod scheduled_imports;
 pub mod stream_payload;
 pub use instance_pool::{InstancePolicy, ReclaimPolicy};
 #[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
 mod address_space;
+pub(crate) mod companion;
 pub mod host_memory;
 pub(crate) mod linked_call;
 mod pool_gc;
@@ -226,6 +229,8 @@ pub mod pool_usage;
 pub mod process_memory;
 mod scratch;
 pub(crate) mod store;
+pub use store::dynamic_payload::instantiate_for_dispatch;
+
 pub(crate) mod store_settings;
 pub(crate) mod trap_remediation;
 mod value;
@@ -493,6 +498,8 @@ pub(crate) fn content_digest(bytes: &[u8]) -> String {
 #[derive(Clone)]
 pub struct CacheValue {
     component: Component,
+    scheduled: Option<Arc<scheduled::ScheduledExports>>,
+    waiting_imports: bool,
     may_use_gc: Arc<std::sync::OnceLock<bool>>,
 }
 
@@ -501,7 +508,9 @@ impl CacheValue {
     /// initializes GC metadata from the source when a workload first needs it.
     pub fn new(component: Component) -> Self {
         Self {
+            waiting_imports: scheduled::has_waiting_import(&component),
             component,
+            scheduled: None,
             may_use_gc: Arc::default(),
         }
     }
@@ -534,6 +543,7 @@ type LiveCompiles =
 pub(crate) struct LiveCompile {
     digest: String,
     compiled: CacheValue,
+    linked_compiles: std::sync::OnceLock<scheduled::LinkedCompiles>,
     live: std::sync::Weak<LiveCompiles>,
 }
 
@@ -1394,6 +1404,7 @@ impl Engine {
             }
         }
 
+        let source = service.bytes;
         let mut service = WorkloadService::new(
             workload_id.as_ref(),
             workload_name.as_ref(),
@@ -1409,7 +1420,7 @@ impl Engine {
         service.metadata.socket_policy = Arc::clone(&self.socket_policy);
         service.metadata.guest_memory = Arc::clone(&self.guest_memory);
         service.metadata.store_settings = self.store_settings;
-        service.metadata.compiled = Some(compiled);
+        service.metadata.attach_compile(compiled, source);
 
         let world = service.world();
 
@@ -1453,7 +1464,12 @@ impl Engine {
         let component = Component::new(&self.inner, bytes)
             .map_err(|e| self.explain_compile_failure(e))
             .context("failed to compile component from bytes")?;
-        Ok(CacheValue::new(component))
+        let (component, scheduled) = scheduled::prepare(component, bytes)?;
+        let mut value = CacheValue::new(component);
+        if !scheduled.is_empty() {
+            value.scheduled = Some(Arc::new(scheduled));
+        }
+        Ok(value)
     }
 
     /// [`Self::may_use_gc`] for `compiled`, read off `bytes`, its source,
@@ -1686,6 +1702,7 @@ impl Engine {
         let entry = Arc::new(LiveCompile {
             digest: digest.to_string(),
             compiled,
+            linked_compiles: Default::default(),
             live: Arc::downgrade(&self.live_compiles),
         });
         live.insert(digest.to_string(), Arc::downgrade(&entry));
@@ -1761,6 +1778,7 @@ impl Engine {
         }
 
         // Create the WorkloadComponent with volume mounts
+        let source = component.bytes;
         let mut workload_component = WorkloadComponent::new(
             workload_id.as_ref(),
             workload_name.as_ref(),
@@ -1777,7 +1795,7 @@ impl Engine {
         workload_component.metadata.socket_policy = Arc::clone(&self.socket_policy);
         workload_component.metadata.guest_memory = Arc::clone(&self.guest_memory);
         workload_component.metadata.store_settings = self.store_settings;
-        workload_component.metadata.compiled = Some(compiled);
+        workload_component.metadata.attach_compile(compiled, source);
         // From the source alone. A component wasmtime cannot cost
         // (`resources_required` is `None`) imports a core module, which no
         // linker here provides, so it never instantiates to need a heap.
@@ -1903,6 +1921,7 @@ impl WasmProposal {
         match self {
             WasmProposal::ComponentModelAsync => {
                 cfg.wasm_component_model_async(true);
+                cfg.wasm_component_model_error_context(true);
             }
             #[cfg(feature = "wasm_component_model_implements")]
             WasmProposal::WasmComponentModelImplements => {
@@ -3000,7 +3019,7 @@ fn is_pooling_allocator_supported() -> anyhow::Result<bool> {
     let mut store = wasmtime::Store::new(&engine, ());
     // NB: the maximum size is in wasm pages to take out the 16-bits of wasm
     // page size here from the maximum size.
-    let ty = wasmtime::MemoryType::new64(0, Some(1 << (BITS_TO_TEST - 16)));
+    let ty = wasmtime::MemoryType::new64(0, Some(1 << (BITS_TO_TEST - 16)))?;
     Ok(wasmtime::Memory::new(&mut store, ty).is_ok())
 }
 
@@ -3726,7 +3745,7 @@ mod tests {
                 .with_guest_memory(engine.guest_memory());
             let mut store = wasmtime::Store::new(engine.inner(), ctx);
             install_memory_limiter(&mut store);
-            let memory = wasmtime::Memory::new(&mut store, wasmtime::MemoryType::new(16, None))?;
+            let memory = wasmtime::Memory::new(&mut store, wasmtime::MemoryType::new(16, None)?)?;
             memory.grow(&mut store, 16)?;
             assert_eq!(memory.data_size(&store) as u64, 2 * MIB);
             assert_eq!(engine.guest_memory().in_use(), 2 * MIB);

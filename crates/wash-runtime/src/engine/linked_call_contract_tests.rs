@@ -97,7 +97,6 @@ fn optional_stream_element(function: &ComponentFunc) -> Type {
 
 #[test]
 fn linked_signature_routing_checks_nested_streams_and_store_bound_handles() {
-    let payloads = StreamPayloads::default();
     for aggregate in [
         "(list $payload)",
         "(list $payload 2)",
@@ -107,14 +106,13 @@ fn linked_signature_routing_checks_nested_streams_and_store_bound_handles() {
         "(variant (case \"empty\") (case \"value\" $payload))",
         "(result $payload (error string))",
         "(result string (error $payload))",
-        "(map string $payload)",
     ] {
         for (payload, ephemeral, bridge) in [
             ("u32", true, true),
             ("(stream u8)", false, true),
             ("(future)", false, true),
             ("(future string)", false, true),
-            ("error-context", false, false),
+            ("error-context", false, true),
             ("(own $resource)", false, false),
         ] {
             for position in POSITIONS {
@@ -125,7 +123,7 @@ fn linked_signature_routing_checks_nested_streams_and_store_bound_handles() {
                     "{payload} in {aggregate} as {position:?}"
                 );
                 assert_eq!(
-                    func_is_bridge_safe(&function, &payloads),
+                    func_is_bridge_safe(&function),
                     bridge,
                     "{payload} in {aggregate} as {position:?}"
                 );
@@ -139,8 +137,7 @@ fn linked_signature_routing_checks_nested_streams_and_store_bound_handles() {
                         "{payload} in {aggregate} as {position:?}"
                     );
                     assert_eq!(
-                        types_are_bridge_safe(&params, &payloads)
-                            && types_are_bridge_safe(&results, &payloads),
+                        types_are_bridge_safe(&params) && types_are_bridge_safe(&results),
                         bridge,
                         "{payload} in {aggregate} as {position:?}"
                     );
@@ -148,35 +145,39 @@ fn linked_signature_routing_checks_nested_streams_and_store_bound_handles() {
             }
         }
     }
-}
-
-#[test]
-fn bare_streams_pin_the_store_but_bare_futures_bridge() {
-    let payloads = StreamPayloads::default();
-    for (payload, bridge) in [
-        ("(stream)", false),
-        ("(future)", true),
-        ("(stream $bytes)", false),
-        ("(future (own $resource))", false),
-        ("(borrow $resource)", false),
-    ] {
-        for aggregate in ["(option $payload)", "(map $payload string)"] {
-            let function = signature(payload, aggregate, Position::Param);
-            assert!(
-                !func_is_ephemeral_safe(&function),
-                "{payload} in {aggregate}"
-            );
-            assert_eq!(
-                func_is_bridge_safe(&function, &payloads),
-                bridge,
-                "{payload} in {aggregate}"
-            );
-        }
+    // Component-model maps disallow handle-bearing keys and values, so only
+    // plain payloads are valid map entries.
+    for position in POSITIONS {
+        let function = signature("u32", "(map string $payload)", position);
+        assert!(func_is_ephemeral_safe(&function));
+        assert!(func_is_bridge_safe(&function));
     }
 }
 
 #[test]
-fn typed_payload_registration_enables_only_the_registered_stream_shape() -> anyhow::Result<()> {
+fn bare_streams_and_futures_bridge() {
+    for (payload, bridge) in [
+        ("(stream)", true),
+        ("(future)", true),
+        ("(stream $bytes)", true),
+        ("(future (own $resource))", false),
+        ("(borrow $resource)", false),
+    ] {
+        let function = signature(payload, "(option $payload)", Position::Param);
+        assert!(
+            !func_is_ephemeral_safe(&function),
+            "{payload} in (option $payload)"
+        );
+        assert_eq!(
+            func_is_bridge_safe(&function),
+            bridge,
+            "{payload} in (option $payload)"
+        );
+    }
+}
+
+#[test]
+fn typed_payload_registration_is_optional_for_structured_streams() -> anyhow::Result<()> {
     let function = signature(
         "(stream (tuple u32 string))",
         "(option $payload)",
@@ -184,9 +185,9 @@ fn typed_payload_registration_enables_only_the_registered_stream_shape() -> anyh
     );
     let element = optional_stream_element(&function);
     let payloads = StreamPayloads::default();
-    assert!(!func_is_bridge_safe(&function, &payloads));
+    assert!(func_is_bridge_safe(&function));
     payloads.register::<(u32, String)>(element.clone())?;
-    assert!(func_is_bridge_safe(&function, &payloads));
+    assert!(func_is_bridge_safe(&function));
     assert!(payloads.register::<(u32, String)>(element).is_err());
     assert!(!func_is_ephemeral_safe(&function));
     Ok(())
@@ -209,7 +210,7 @@ fn payload_registration_refuses_store_bound_elements() {
             .contains("stream/future payload adapters cannot carry store-bound handles"),
         "{error:#}"
     );
-    assert!(!func_is_bridge_safe(&function, &payloads));
+    assert!(!func_is_bridge_safe(&function));
 }
 
 fn plain_store() -> wasmtime::Store<SharedCtx> {
@@ -297,6 +298,8 @@ fn engine_builder() -> crate::engine::EngineBuilder {
 
 fn template(engine: &crate::engine::Engine, id: &str) -> ComponentCtxTemplate {
     ComponentCtxTemplate {
+        error_context: None,
+        shared_store_components: Default::default(),
         component_id: id.into(),
         workload_id: "contract-workload".into(),
         workload_namespace: "default".into(),
@@ -308,6 +311,7 @@ fn template(engine: &crate::engine::Engine, id: &str) -> ComponentCtxTemplate {
         socket_policy: Arc::new(crate::sockets::policy::SocketPolicy::default()),
         guest_memory: Arc::clone(engine.guest_memory()),
         store_settings: engine.store_settings,
+        initial_fibers: crate::engine::store_settings::DEFAULT_MAX_FIBERS,
         trap_hints: Arc::default(),
         run_released: Arc::default(),
         #[cfg(feature = "wasi-tls")]
@@ -349,7 +353,8 @@ async fn linked_store_templates_share_identity_and_restore_the_active_component(
 #[tokio::test]
 async fn linked_instantiation_runs_under_the_callees_context() -> anyhow::Result<()> {
     let engine = engine_builder().build()?;
-    let active = template(&engine, "caller");
+    let mut active = template(&engine, "caller");
+    active.initial_fibers = 320;
     let linked = template(&engine, "callee");
     let component = Component::new(
         engine.inner(),
@@ -369,7 +374,15 @@ async fn linked_instantiation_runs_under_the_callees_context() -> anyhow::Result
     let mut linker = wasmtime::component::Linker::<SharedCtx>::new(engine.inner());
     linker.root().func_wrap(
         "probe",
-        move |store: StoreContextMut<'_, SharedCtx>, (): ()| {
+        move |mut store: StoreContextMut<'_, SharedCtx>, (): ()| {
+            assert_eq!(
+                store
+                    .data_mut()
+                    .companion_group()
+                    .unwrap()
+                    .inherited_max_fibers(),
+                320
+            );
             probed
                 .lock()
                 .unwrap()
@@ -378,7 +391,7 @@ async fn linked_instantiation_runs_under_the_callees_context() -> anyhow::Result
         },
     )?;
     let pre = linker.instantiate_pre(&component)?;
-    let store = new_store_from_templates(
+    let mut store = new_store_from_templates(
         engine.inner(),
         engine.stream_payloads(),
         &crate::host::HostRef::detached(),
@@ -395,6 +408,8 @@ async fn linked_instantiation_runs_under_the_callees_context() -> anyhow::Result
         .map(|id| id.to_string())
         .collect::<Vec<_>>();
     assert_eq!(probed, ["callee"]);
+    crate::engine::store_settings::apply_fiber_budget(&mut store, 64);
+    assert_eq!(store.data().effective_max_fibers, 320);
     assert_eq!(store.data().active_ctx.component_id.as_ref(), "caller");
     Ok(())
 }
@@ -490,7 +505,7 @@ async fn linked_store_instantiation_failures_name_the_callee() -> anyhow::Result
 }
 
 #[tokio::test]
-async fn shared_store_sync_calls_need_a_pre_instantiated_exporter() -> anyhow::Result<()> {
+async fn shared_store_calls_need_a_pre_instantiated_exporter() -> anyhow::Result<()> {
     let engine = engine_builder().build()?;
     let active = template(&engine, "caller");
     let linked = template(&engine, "callee");
@@ -523,8 +538,11 @@ async fn shared_store_sync_calls_need_a_pre_instantiated_exporter() -> anyhow::R
         false,
     )
     .await?;
-    let error = invoke_linked_sync_export(store.as_context_mut(), &[], &mut [], &inv)
-        .await
+    let error = store
+        .run_concurrent(async |accessor| {
+            invoke_linked_async_export(accessor, &[], &mut [], &inv).await
+        })
+        .await?
         .expect_err("a callee that was never instantiated must be refused");
     assert!(
         format!("{error:#}")
@@ -543,7 +561,11 @@ async fn shared_store_sync_calls_need_a_pre_instantiated_exporter() -> anyhow::R
         false,
     )
     .await?;
-    invoke_linked_sync_export(store.as_context_mut(), &[], &mut [], &inv).await?;
+    store
+        .run_concurrent(async |accessor| {
+            invoke_linked_async_export(accessor, &[], &mut [], &inv).await
+        })
+        .await??;
     assert_eq!(store.data().active_ctx.component_id.as_ref(), "caller");
     assert!(inv.param_tys.get().is_some_and(|tys| tys.is_empty()));
     Ok(())
@@ -613,7 +635,7 @@ async fn ephemeral_store_recipe_names_missing_components() -> anyhow::Result<()>
     let store = new_ephemeral_store(&call).await?;
     assert_eq!(store.data().active_ctx.component_id.as_ref(), "ghost");
     assert!(store.data().contexts.contains_key("missing"));
-    assert!(store.data().exporter_instances.contains_key("missing"));
+    assert!(store.data().exporter_instances.is_empty());
     Ok(())
 }
 
@@ -860,6 +882,39 @@ async fn ephemeral_invoke(
         .await
         .map_err(|e| wasmtime::format_err!("{e:#}"))?;
     invoke(&mut caller, &inv, params, results_len).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn companion_deadline_includes_waiting_to_create_the_store() -> anyhow::Result<()> {
+    let callee = Callee::new(CALLEE, instance_pool::InstancePolicy::Ephemeral)?;
+    let call = callee
+        .ephemeral(EphemeralCallMode::PlainValue, Default::default())
+        .await?;
+    let (param_tys, result_tys) = callee.signature("add-one");
+    let target = crate::engine::companion::CompanionTarget {
+        call,
+        callback_group: None,
+        param_tys,
+        result_tys,
+    };
+    let inv = callee.invocation("add-one", LinkedTarget::Companion(Arc::new(target)));
+    let mut caller = callee.store("caller", Linked::No).await?;
+    let params = [Val::U32(41)];
+    let lock = callee.components.write().await;
+    {
+        let call = invoke(&mut caller, &inv, &params, 1);
+        tokio::pin!(call);
+        assert!(futures::poll!(&mut call).is_pending());
+        tokio::time::advance(crate::timeouts::shared_store_call()).await;
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), call)
+            .await
+            .context("cold start exceeded the dispatch deadline")?
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+    }
+    drop(lock);
+    assert_eq!(invoke(&mut caller, &inv, &params, 1).await?, [Val::U32(42)]);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1263,6 +1318,7 @@ mod service {
         plain: bool,
     ) -> LinkedTarget {
         LinkedTarget::Service(Arc::new(ServiceExportCall {
+            components: Weak::new(),
             calls: Arc::clone(calls),
             param_tys,
             result_tys,
