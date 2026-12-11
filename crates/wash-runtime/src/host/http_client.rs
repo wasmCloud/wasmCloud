@@ -1230,6 +1230,39 @@ fn without_identity(config: &rustls::ClientConfig) -> Arc<rustls::ClientConfig> 
     Arc::new(config)
 }
 
+/// Wraps a base [`ClientTlsConfigResolver`] so per-destination trust overrides
+/// (such as private CAs) still apply while stripping any client certificate.
+struct WithoutIdentityResolver(Arc<dyn ClientTlsConfigResolver>);
+
+impl ClientTlsConfigResolver for WithoutIdentityResolver {
+    fn config_for(&self, workload_id: &str) -> Arc<rustls::ClientConfig> {
+        without_identity(&self.0.config_for(workload_id))
+    }
+
+    fn host_config(&self) -> Arc<rustls::ClientConfig> {
+        without_identity(&self.0.host_config())
+    }
+
+    fn host_trusts_destination_overrides(&self) -> bool {
+        self.0.host_trusts_destination_overrides()
+    }
+
+    fn destination_tls(&self, workload_id: &str, host: &str, port: u16) -> Option<DestinationTls> {
+        let mut dest = self.0.destination_tls(workload_id, host, port)?;
+        dest.config = without_identity(&dest.config);
+        Some(dest)
+    }
+}
+
+/// Format an internal egress caller id for logs, replacing the plugin
+/// namespace sentinel (`\u{1f}plugin\u{1f}<id>`) with `plugin:<id>`.
+pub(crate) fn display_caller_id(id: &str) -> std::borrow::Cow<'_, str> {
+    match id.strip_prefix("\u{1f}plugin\u{1f}") {
+        Some(plugin) => std::borrow::Cow::Owned(format!("plugin:{plugin}")),
+        None => std::borrow::Cow::Borrowed(id),
+    }
+}
+
 /// Maximum number of per-selection TLS pools retained in [`WorkloadClients`].
 const MAX_SELECTED_CLIENTS: u64 = 1024;
 
@@ -1281,7 +1314,7 @@ pub struct WorkloadClients {
     /// `invalidate` and allocated monotonically from `next_selected_generation`,
     /// keeping the map bounded to live callers while preventing stale concurrent
     /// insertions from being hit after invalidation.
-    selected_generations: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
+    selected_generations: Arc<std::sync::RwLock<BTreeMap<String, u64>>>,
     next_selected_generation: Arc<std::sync::atomic::AtomicU64>,
     selected_clients: moka::sync::Cache<SelectedCacheKey, PooledClient>,
     /// The address check every client's new connections pass; see
@@ -1653,10 +1686,26 @@ impl WorkloadClients {
         selection: SelectedPoolKey,
         config: impl FnOnce() -> Arc<rustls::ClientConfig>,
     ) -> PooledClient {
+        let existing_gen = self
+            .selected_generations
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(workload_id)
+            .copied();
+        if let Some(generation) = existing_gen {
+            let cache_key = SelectedCacheKey {
+                caller: Arc::from(workload_id),
+                generation,
+                selection: selection.clone(),
+            };
+            if let Some(client) = self.selected_clients.get(&cache_key) {
+                return client;
+            }
+        }
         let generation = {
             let mut generations = self
                 .selected_generations
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner());
             *generations
                 .entry(workload_id.to_string())
@@ -1665,6 +1714,10 @@ impl WorkloadClients {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 })
         };
+        let destination_tls = matches!(selection, SelectedPoolKey::WithoutIdentity).then(|| {
+            Arc::new(WithoutIdentityResolver(Arc::clone(&self.tls)))
+                as Arc<dyn ClientTlsConfigResolver>
+        });
         let cache_key = SelectedCacheKey {
             caller: Arc::from(workload_id),
             generation,
@@ -1681,7 +1734,7 @@ impl WorkloadClients {
                     idle_per_authority: 0,
                     policy: ConnectPolicy {
                         gate: Arc::clone(&self.egress),
-                        destination_tls: None,
+                        destination_tls,
                     },
                 },
             )
@@ -1704,7 +1757,7 @@ impl WorkloadClients {
         // pools; most workloads never do.
         let invalidated_gen = self
             .selected_generations
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(workload_id);
         if let Some(prev_gen) = invalidated_gen {
@@ -2078,7 +2131,7 @@ fn warn_permits_exhausted(
         *last = Some(std::time::Instant::now());
         drop(last);
         warn!(
-            workload_id = workload.unwrap_or("<none>"),
+            workload_id = %workload.map_or(std::borrow::Cow::Borrowed("<none>"), display_caller_id),
             workload_permits_available = quota.outbound_http_available(),
             // An unset host-wide ceiling reads as unbounded, keeping the
             // field numeric for log pipelines that alert on it.

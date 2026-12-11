@@ -183,7 +183,6 @@ fn is_reserved(wit: &WitInterface) -> bool {
 /// Runtime state shared between the plugin, the linker shims it installs, and
 /// its supervisor task.
 pub(crate) struct ComponentHostPluginState {
-    caller_identity_bindings: std::collections::BTreeSet<String>,
     id: &'static str,
     /// Sender for the *current* incarnation's capability channel. Swapped by the
     /// supervisor on a restart (so already-installed shims reach the new
@@ -388,7 +387,6 @@ impl ComponentHostPlugin {
         #[builder(default)] volume_mounts: Arc<[crate::types::VolumeMount]>,
         socket_policy: Option<Arc<crate::sockets::policy::SocketPolicy>>,
         tls_policy: Option<Arc<crate::plugin::PluginTlsPolicy>>,
-        #[builder(default)] caller_identity_bindings: Arc<[String]>,
     ) -> anyhow::Result<Self> {
         crate::host::declared_port::validate_plugin_ports(&ports, &format!("host plugin '{id}'"))?;
         let ResolvedPluginVolumes {
@@ -494,7 +492,6 @@ impl ComponentHostPlugin {
         );
 
         let state = Arc::new(ComponentHostPluginState {
-            caller_identity_bindings: caller_identity_bindings.iter().cloned().collect(),
             id,
             tx: ArcSwapOption::empty(),
             supervisor: Mutex::new(None),
@@ -520,6 +517,9 @@ impl ComponentHostPlugin {
             &state,
             &native_plugins,
             &config,
+            tls_policy
+                .as_deref()
+                .is_some_and(crate::plugin::PluginTlsPolicy::has_caller_identity),
         )
         .await?;
 
@@ -847,7 +847,6 @@ pub async fn load_component_plugin(
         .volumes(Arc::clone(&spec.volumes))
         .volume_mounts(Arc::clone(&spec.volume_mounts))
         .maybe_tls_policy(spec.tls_policy.clone())
-        .caller_identity_bindings(Arc::clone(&spec.caller_identity_bindings))
         .maybe_host_ref(host_ref)
         .socket_policy(socket_policy)
         .build()
@@ -1284,11 +1283,10 @@ fn is_base_wasi(wit: &WitInterface) -> bool {
 }
 
 /// Network interfaces served directly by the host rather than resolved as
-/// native plugin capabilities: the TLS dialer and caller-delegated egress.
+/// native plugin capabilities: the host-owned TLS dialer.
 /// Other versions remain unserved.
 fn is_host_network_interface(wit: &WitInterface) -> bool {
-    caller_egress::serves(wit)
-        || crate::plugin::tls::component::serves(&wit.namespace, &wit.package, wit.version.as_ref())
+    crate::plugin::tls::component::serves(&wit.namespace, &wit.package, wit.version.as_ref())
 }
 
 /// Resolve a plugin's remaining unsatisfied imports against the host's native
@@ -1585,8 +1583,25 @@ async fn build_plugin_linker(
     state: &Arc<ComponentHostPluginState>,
     native_plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
     config: &HashMap<String, String>,
+    has_caller_identity: bool,
 ) -> anyhow::Result<InstancePre<SharedCtx>> {
-    caller_egress::add_to_linker(&mut linker)?;
+    let imported_interfaces = introspect_imports(component)?;
+    if has_caller_identity {
+        for imported in &imported_interfaces {
+            if imported.wit.name.is_none()
+                && imported.wit.namespace == "wasi"
+                && imported.wit.package == "http"
+                && imported
+                    .wit
+                    .version
+                    .as_ref()
+                    .is_some_and(|version| version.major == 0 && version.minor == 3)
+                && imported.wit.interfaces.contains("client")
+            {
+                caller_egress::add_delegated_http_to_linker(&mut linker, &imported.name)?;
+            }
+        }
+    }
     install_host_identity(&mut linker, state)
         .with_context(|| format!("failed to install host identity on plugin '{id}'"))?;
     install_host_cancel(&mut linker, state)
@@ -1599,7 +1614,7 @@ async fn build_plugin_linker(
         .with_context(|| format!("failed to install TLS dialer on plugin '{id}'"))?;
 
     let mut linked = std::collections::HashSet::new();
-    for imported in introspect_imports(component)? {
+    for imported in imported_interfaces {
         // A self-import, plain or under a label, is the plugin calling its own
         // capability: it carries no binding, and routes to the export by the
         // export's name whatever the import is called.
@@ -2421,7 +2436,10 @@ fn build_plugin_store(
         ctx_builder = ctx_builder.with_host(host);
     }
     ctx_builder = ctx_builder.with_tls_provider(crate::engine::ctx::SharedTlsProvider::new(
-        crate::plugin::tls::provider::PluginTlsProvider::new(store_context.tls_policy.clone()),
+        crate::plugin::tls::provider::PluginTlsProvider::with_fallback(
+            store_context.tls_policy.clone(),
+            engine.tls_provider.clone(),
+        ),
     ));
     let mut ctx = ctx_builder.build();
     ctx.plugin_callers = store_context.delegation_state.clone();
@@ -2527,7 +2545,7 @@ fn component_plugin_socket_policy(
         crate::sockets::policy::GuestKind::Plugin {
             direct_binds: Arc::clone(direct_binds),
         },
-        id,
+        &plugin_egress_caller(id),
         Arc::clone(allowed_hosts),
         Arc::clone(allowed_host_loopback_ports),
     )
@@ -3639,7 +3657,6 @@ mod tests {
             lifecycle_timeout_ms: AtomicU64::new(1_000),
             native_plugins: HashMap::new(),
             workload_calls: WorkloadCalls::new(id, Vec::new()),
-            caller_identity_bindings: Default::default(),
         })
     }
 

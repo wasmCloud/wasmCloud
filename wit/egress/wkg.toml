@@ -1,9 +1,0 @@
-# Reuse the host's pinned WASI packages when building this interface.
-[overrides]
-"wasmcloud:tls" = { path = "../tls/wit" }
-"wasi:http" = { path = "../../crates/wash-runtime/wit/broker/deps/wasi-http-0.3.0" }
-"wasi:clocks" = { path = "../../crates/wash-runtime/wit/broker/deps/wasi-clocks-0.3.0" }
-"wasi:cli" = { path = "../../crates/wash-runtime/wit/broker/deps/wasi-cli-0.3.0" }
-"wasi:filesystem" = { path = "../../crates/wash-runtime/wit/broker/deps/wasi-filesystem-0.3.0" }
-"wasi:random" = { path = "../../crates/wash-runtime/wit/broker/deps/wasi-random-0.3.0" }
-"wasi:sockets" = { path = "../../crates/wash-runtime/wit/broker/deps/wasi-sockets-0.3.0" }

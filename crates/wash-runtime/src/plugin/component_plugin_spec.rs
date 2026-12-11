@@ -71,8 +71,6 @@ pub struct ComponentPluginSpec {
     /// import a supported HTTP or TLS client to load. Required TLS disables
     /// raw sockets and requires HTTPS or the host-owned TLS dialer.
     pub tls_policy: Option<Arc<crate::plugin::PluginTlsPolicy>>,
-    /// Operator-declared bindings permitted to use caller-delegated egress.
-    pub caller_identity_bindings: Arc<[String]>,
 }
 
 impl ComponentPluginSpec {
@@ -92,7 +90,6 @@ impl ComponentPluginSpec {
             volumes: Arc::from([]),
             volume_mounts: Arc::from([]),
             tls_policy: None,
-            caller_identity_bindings: Arc::from([]),
         }
     }
 }
@@ -243,7 +240,6 @@ impl FromStr for ComponentPluginSpec {
             volumes: Arc::from([]),
             volume_mounts: Arc::from([]),
             tls_policy: None,
-            caller_identity_bindings: Arc::from([]),
         })
     }
 }

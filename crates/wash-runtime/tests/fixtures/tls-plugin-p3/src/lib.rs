@@ -77,13 +77,12 @@ async fn ping_tls(sock: TcpSocket, server_name: String) -> String {
 thread_local! {
     static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HOLD_WAKE: std::cell::RefCell<Option<std::task::Waker>> = const { std::cell::RefCell::new(None) };
-    static SAVED_SESSION: std::cell::RefCell<Option<bindings::wasmcloud::egress::caller::Session>> = const { std::cell::RefCell::new(None) };
     static SAVED_CONNECTION: std::cell::RefCell<Option<bindings::wasmcloud::tls::dialer::Connection>> = const { std::cell::RefCell::new(None) };
 }
 
 impl Guest for Component {
     async fn delegated_get(endpoint: String, grpc: bool, mode: String) -> String {
-        use bindings::wasmcloud::egress::caller;
+        use bindings::wasi::http::client;
         if mode == "holding" {
             return if HOLDING.with(|holding| holding.get()) {
                 "holding"
@@ -99,38 +98,10 @@ impl Guest for Component {
             }
             return "released".into();
         }
-        let session = if mode == "reuse" {
-            match SAVED_SESSION.with(|saved| saved.borrow_mut().take()) {
-                Some(session) => session,
-                None => return "error: no saved session".into(),
-            }
-        } else {
-            match caller::open() {
-                Ok(session) => session,
-                Err(err) => return format!("error: {err}"),
-            }
-        };
-        if mode == "save" || mode == "hold" {
-            SAVED_SESSION.with(|saved| *saved.borrow_mut() = Some(session));
-            if mode == "hold" {
-                HOLDING.with(|holding| holding.set(true));
-                std::future::poll_fn(|cx| {
-                    if !HOLDING.with(|holding| holding.get()) {
-                        std::task::Poll::Ready(())
-                    } else {
-                        HOLD_WAKE.with(|wake| *wake.borrow_mut() = Some(cx.waker().clone()));
-                        std::task::Poll::Pending
-                    }
-                })
-                .await;
-                return "released".into();
-            }
-            return "saved".into();
-        }
         let Some(request) = http_request(&endpoint, grpc) else {
             return "error: endpoint".into();
         };
-        match session.send(request).await {
+        match client::send(request).await {
             Ok(response) => {
                 let (tx, done) = bindings::wit_future::new(|| Ok(()));
                 let (body, trailers) =
@@ -159,17 +130,28 @@ impl Guest for Component {
             else {
                 return "error: endpoint".into();
             };
-            let session = match bindings::wasmcloud::egress::caller::open() {
-                Ok(session) => session,
-                Err(err) => return format!("error: {err}"),
-            };
-            match session.connect(host.into(), port.parse().unwrap()).await {
+            match bindings::wasmcloud::tls::dialer::connect(host.into(), port.parse().unwrap())
+                .await
+            {
                 Ok(connection) => connection,
-                Err(err) => return format!("error: {err}"),
+                Err(err) => return format!("error: {}", err.to_debug_string()),
             }
         };
-        if mode == "save" {
+        if mode == "save" || mode == "hold" {
             SAVED_CONNECTION.with(|saved| *saved.borrow_mut() = Some(connection));
+            if mode == "hold" {
+                HOLDING.with(|holding| holding.set(true));
+                std::future::poll_fn(|cx| {
+                    if !HOLDING.with(|holding| holding.get()) {
+                        std::task::Poll::Ready(())
+                    } else {
+                        HOLD_WAKE.with(|wake| *wake.borrow_mut() = Some(cx.waker().clone()));
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                return "released".into();
+            }
             return "saved".into();
         }
         let (rx, received) = connection.receive();

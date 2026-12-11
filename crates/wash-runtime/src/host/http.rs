@@ -1715,10 +1715,17 @@ impl DefaultOutgoingHandler {
         uri: &http::Uri,
         tls: crate::host::http_client::TlsSelection,
     ) -> Result<crate::host::http_client::PooledClient, wasmtime_wasi_http::Error> {
-        self.clients().client_with(workload_id, tls).map_err(|reason| {
-            warn!(workload_id, uri = %uri, reason = %reason, "outgoing request refused by its TLS policy");
-            wasmtime_wasi_http::Error::HttpRequestDenied
-        })
+        self.clients()
+            .client_with(workload_id, tls)
+            .map_err(|reason| {
+                warn!(
+                    workload_id = %crate::host::http_client::display_caller_id(workload_id),
+                    uri = %uri,
+                    reason = %reason,
+                    "outgoing request refused by its TLS policy"
+                );
+                wasmtime_wasi_http::Error::HttpRequestDenied
+            })
     }
 
     fn clients(&self) -> &crate::host::http_client::WorkloadClients {
@@ -1745,10 +1752,6 @@ impl OutgoingHandler for DefaultOutgoingHandler {
         options: Option<RequestOptions>,
         fut: RequestIoFuture,
     ) -> SendFuture {
-        if request.extensions().get::<CarriesSecret>().is_some() {
-            let client = self.clients().client_carrying_secret(workload_id);
-            return Box::new(async move { client.send_request(request, options).await });
-        }
         let tls = self.selection(workload_id, request.uri());
         self.send_request_with(workload_id, request, options, fut, tls)
     }
@@ -1761,7 +1764,9 @@ impl OutgoingHandler for DefaultOutgoingHandler {
         _fut: RequestIoFuture,
         tls: crate::host::http_client::TlsSelection,
     ) -> SendFuture {
-        if request.extensions().get::<CarriesSecret>().is_some() {
+        if request.extensions().get::<CarriesSecret>().is_some()
+            && matches!(tls, crate::host::http_client::TlsSelection::Default)
+        {
             let client = self.clients().client_carrying_secret(workload_id);
             return Box::new(async move { client.send_request(request, options).await });
         }
@@ -2916,17 +2921,39 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
         &self,
         workload_id: &str,
         request: &hyper::Request<B>,
+        tls: Option<&crate::host::http_client::TlsSelection>,
     ) -> Result<Option<crate::host::http_client::PooledClient>, CredentialError> {
         if !is_grpc_request(request) {
             return Ok(None);
         }
-        let transport = self
-            .outgoing_handler
-            .grpc_transport_carrying_secret(workload_id);
-        if transport.is_none() && self.outgoing_handler.grpc_transport(workload_id).is_some() {
-            return Err(CredentialError::Unsupported);
+        match tls {
+            Some(crate::host::http_client::TlsSelection::Refused(_)) => {
+                Err(CredentialError::TlsRefused)
+            }
+            Some(selection)
+                if !matches!(selection, crate::host::http_client::TlsSelection::Default) =>
+            {
+                let transport = self
+                    .outgoing_handler
+                    .grpc_transport_with(workload_id, request.uri(), selection.clone())
+                    .map_err(|_| CredentialError::TlsRefused)?;
+                if transport.is_none() {
+                    return Err(CredentialError::Unsupported);
+                }
+                Ok(transport)
+            }
+            _ => {
+                let transport = self
+                    .outgoing_handler
+                    .grpc_transport_carrying_secret(workload_id);
+                if transport.is_none()
+                    && self.outgoing_handler.grpc_transport(workload_id).is_some()
+                {
+                    return Err(CredentialError::Unsupported);
+                }
+                Ok(transport)
+            }
         }
-        Ok(transport)
     }
 
     /// Egress `request` over the network, bypassing same-host routing.
@@ -2942,7 +2969,7 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
         let identity = self.identity_destination(workload_id, request.uri());
         if identity && !self.outgoing_handler.presents_workload_identity() {
             warn!(
-                workload_id,
+                workload_id = %crate::host::http_client::display_caller_id(workload_id),
                 authority = audit_authority(request.uri()),
                 "outgoing request denied: the outgoing handler cannot present the workload's X.509-SVID"
             );
@@ -3000,7 +3027,7 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
             }
             None if identity || non_default_tls => {
                 warn!(
-                    workload_id,
+                    workload_id = %crate::host::http_client::display_caller_id(workload_id),
                     authority = audit_authority(request.uri()),
                     "outgoing gRPC request denied: no transport can apply the required TLS or workload identity"
                 );
@@ -4107,15 +4134,32 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
         }
         let inner: SendFuture = if brokered {
             if self.outgoing_handler.accepts_secrets() {
-                match self.credential_grpc_transport(workload_id, &request) {
-                    Ok(transport) => {
-                        self.send_over_network(workload_id, request, options, fut, transport, None)
+                let tls = self
+                    .outgoing_handler
+                    .destination_tls(workload_id, request.uri());
+                if matches!(tls, crate::host::http_client::TlsSelection::Refused(_)) {
+                    warn!(
+                        workload_id = %crate::host::http_client::display_caller_id(workload_id),
+                        component_id,
+                        "brokered request refused by the caller's TLS policy"
+                    );
+                    deny_request(request)
+                } else {
+                    match self.credential_grpc_transport(workload_id, &request, Some(&tls)) {
+                        Ok(transport) => self.send_over_network(
+                            workload_id,
+                            request,
+                            options,
+                            fut,
+                            transport,
+                            Some(tls),
+                        ),
+                        Err(_) => deny_request(request),
                     }
-                    Err(_) => deny_request(request),
                 }
             } else {
                 warn!(
-                    workload_id,
+                    workload_id = %crate::host::http_client::display_caller_id(workload_id),
                     component_id,
                     "brokered request refused: the outgoing handler does not accept secrets"
                 );
@@ -4125,14 +4169,23 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
             self.router
                 .allow_outgoing_request(workload_id, &request, options, allowed_hosts)
         {
-            warn!(workload_id = %workload_id, err = %e, "outgoing request denied by allowed_hosts policy");
+            warn!(
+                workload_id = %crate::host::http_client::display_caller_id(workload_id),
+                err = %e,
+                "outgoing request denied by allowed_hosts policy"
+            );
             deny_request(request)
         } else {
+            let tls = self
+                .outgoing_handler
+                .destination_tls(workload_id, request.uri());
             let mut secret_grpc = None;
             let substituted = if !carries_placeholder(&request) {
                 Some(Substituted::default())
             } else {
-                let decided = if self.outgoing_handler.accepts_secrets() {
+                let decided = if matches!(tls, crate::host::http_client::TlsSelection::Refused(_)) {
+                    Err(CredentialError::TlsRefused)
+                } else if self.outgoing_handler.accepts_secrets() {
                     self.router
                         .egress_secrets_for(caller)
                         .and_then(|secrets| Ok((secrets, self.router.egress_signers_for(caller)?)))
@@ -4153,7 +4206,8 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
                     })
                     .and_then(|done| {
                         if !done.used.is_empty() {
-                            secret_grpc = self.credential_grpc_transport(workload_id, &request)?;
+                            secret_grpc =
+                                self.credential_grpc_transport(workload_id, &request, Some(&tls))?;
                         }
                         Ok(done)
                     });
@@ -4176,7 +4230,7 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
                     }
                     Err(refused) => {
                         warn!(
-                            workload_id,
+                            workload_id = %crate::host::http_client::display_caller_id(workload_id),
                             component_id,
                             authority,
                             err = %refused.error,
@@ -4201,7 +4255,7 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
                         options,
                         fut,
                         secret_grpc,
-                        None,
+                        Some(tls),
                     ));
                     Box::new(async move {
                         let (mut response, io) = send.await?;
@@ -4222,9 +4276,6 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
                 }
                 Some(_) => {
                     use crate::host::http_client::TlsSelection;
-                    let tls = self
-                        .outgoing_handler
-                        .destination_tls(workload_id, request.uri());
                     let local = if is_grpc_request(&request)
                         || matches!(
                             tls,

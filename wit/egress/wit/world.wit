@@ -1,5 +1,0 @@
-package wasmcloud:egress@0.1.0;
-
-world imports {
-    import caller;
-}
