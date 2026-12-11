@@ -23,6 +23,7 @@ pub(crate) const P2_FIXTURES: &[&str] = &[
     "config-caller",
     "config-callee",
     "http-allowed-hosts",
+    "http-internal-fetch",
     "http-egress-pool",
     "http-ip-name-lookup",
     "broker-managed-p2",

@@ -715,6 +715,9 @@ struct CtxHttpHooks {
     /// Set once this store has explained a refused HTTP loopback request, so
     /// a guest retrying it does not repeat the explanation.
     warned_host_loopback: bool,
+    /// The workload's virtual network, which `service.wasmcloud.internal`
+    /// dials. The outgoing handler is host-scoped and cannot reach it.
+    loopback: Arc<std::sync::Mutex<crate::sockets::loopback::Network>>,
 }
 
 /// `send`, refused at any poll once `released` is set. A request accepted
@@ -753,6 +756,28 @@ impl WasiHttpHooks for CtxHttpHooks {
                 "refused an outgoing request from a workload run that has begun teardown"
             );
             return crate::host::http::deny_request(request);
+        }
+        // The workload's own service is answered here, inside its virtual
+        // network, and never reaches the outgoing handler. It needs an
+        // `allowedHosts` entry that names it; `*` grants the internet only.
+        if let Some(target) = crate::host::loopback_http::service_target(request.uri()) {
+            if !crate::host::loopback_http::service_granted(request.uri(), &self.allowed_hosts) {
+                tracing::debug!(
+                    workload_id = %self.workload_id,
+                    "refused an HTTP request to service.wasmcloud.internal: list it in \
+                     `allowedHosts`; `*` does not grant the workload's own service"
+                );
+                return crate::host::http::deny_request(request);
+            }
+            return until_released(
+                Box::new(crate::host::loopback_http::send(
+                    Arc::clone(&self.loopback),
+                    target,
+                    request,
+                    options,
+                )),
+                self.run_released.clone(),
+            );
         }
         // This grant belongs to wasi:http only. Raw socket loopback stays on
         // the virtual network and the host sentinel still needs its port grant.
@@ -1064,6 +1089,7 @@ impl CtxBuilder {
             http_egress_gate: sockets.http_egress_gate.clone(),
             warned_unserved: false,
             warned_host_loopback: false,
+            loopback: Arc::clone(&sockets.loopback),
         };
 
         Ctx {
