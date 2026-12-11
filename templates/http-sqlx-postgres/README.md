@@ -30,7 +30,7 @@ flowchart TB
         todos -->|"loopback 127.0.0.1:6432<br/>in-process, no credentials"| pool
     end
 
-    pool -->|"wasi:sockets<br/>credentials held only here"| pg[(Postgres)]
+    pool -->|"wasi:sockets + optional wasi:tls<br/>password from wasmcloud:secrets"| pg[(Postgres)]
 ```
 
 ## Why this shape
@@ -44,8 +44,12 @@ flowchart TB
   in-process byte stream — no real TCP, no TLS, no password. sqlx neither
   knows nor cares: it speaks normal Postgres protocol to `127.0.0.1:6432`.
 - **Credentials stay in one place.** Only the `service` holds the database
-  user/password; it pre-authenticates each pooled session. The stateless
-  components' DSN has no secret in it.
+  password, and it gets it from a wasmCloud secret rather than config. It
+  pre-authenticates each pooled session. The stateless components' DSN has no
+  secret in it.
+- **The real network hop can be encrypted.** The Service can upgrade each
+  upstream session to TLS over `wasi:tls`, verifying the server's certificate
+  before it sends the password.
 - **Both backends share the same pool.** `users` and `todos` queries are
   served over the same bounded set of upstream sessions. When a client
   disconnects — cleanly or because a serverless instance was torn down — the
@@ -53,7 +57,9 @@ flowchart TB
 
 ## Prerequisites
 
-- A `wash` built with WASI 0.3 support (the `wasip3` feature).
+- A `wash` built with WASI 0.3 support (the `wasip3` feature) and the
+  `wash-runtime/wasi-tls` feature. The Service imports `wasi:tls` even when TLS
+  is off, so a `wash` without it cannot link the component.
 - The `wasm32-wasip2` Rust target: `rustup target add wasm32-wasip2`.
 - Docker (for the local Postgres).
 
@@ -81,6 +87,11 @@ flowchart TB
        config:
          UPSTREAM_ADDR: "<YOUR_HOST_IP>:5432"
    ```
+
+   The password comes from the `upstream-credentials` entry of the `secrets`
+   catalog in the same file, bound to the Service's `upstream-password`
+   import. The inline value matches `docker-compose.yml`. Use `fromEnv` or
+   `dir` for anything real, so the password stays out of the file.
 
 3. **Run:**
 
@@ -159,7 +170,7 @@ sequenceDiagram
     alt idle session available
         P->>P: take idle session
     else below the cap of 16
-        P->>PG: dial and authenticate with the pool's credentials
+        P->>PG: dial, upgrade to TLS if configured, authenticate with the secret password
         PG-->>P: AuthenticationOk, ParameterStatus, ReadyForQuery
     else at the cap
         P->>P: wait for a session to be returned
@@ -213,9 +224,32 @@ its query under `block_on` and serializes at the query boundary. One warm
 instance therefore handles one query at a time; `poolSize` is what gives you
 several in flight at once.
 
+### Credentials and TLS
+
+The password is never config. The Service imports a labeled secret,
+
+```wit
+import upstream-password: wasmcloud:secrets/secret@2.1.0;
+```
+
+and reveals it once at startup. The label is the secret's key, so the host
+binds `upstream-password` from whichever catalog entry `.wash/config.yaml`
+names.
+
+Set `UPSTREAM_TLS_SERVER_NAME` to encrypt the upstream hop. Each session then
+sends Postgres's `SSLRequest`, runs the TLS handshake over `wasi:tls` on the
+same connection, and only then authenticates, so the password never crosses
+the network in the clear. The server's certificate must match the name you
+set. It is verified against the host's `wasi:tls` trust roots, which are the
+public web PKI roots by default, so a server with a private CA needs a host
+configured to trust it. Configure Postgres to require TLS too (`hostssl` in
+`pg_hba.conf`), so a misconfigured client fails instead of falling back to
+plaintext. The local `docker-compose.yml` runs without TLS.
+
+The loopback hop between the backends and the pool is never encrypted. It is
+an in-process stream that only components in the workload can reach.
+
 ### Scope
 
 This is session pooling for a template: the `COPY` sub-protocol,
-`CancelRequest`, and TLS on the (in-process) loopback hop are out of scope.
-Production traffic to a database outside a trusted network should terminate
-TLS at the pool.
+`CancelRequest` and SCRAM authentication are out of scope.

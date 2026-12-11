@@ -17,6 +17,12 @@
 //! both components and across instance churn. The database credentials exist
 //! only in this component; the stateless components never see them.
 //!
+//! Upstream sessions authenticate with a password read from the
+//! `upstream-password` labeled `wasmcloud:secrets` import, never from config.
+//! When `UPSTREAM_TLS_SERVER_NAME` is set, each session is upgraded to TLS
+//! over `wasi:tls` before it authenticates, and the server's certificate must
+//! match that name under the host's trust roots.
+//!
 //! Lifecycle of one client connection:
 //!
 //!  1. The client (sqlx in `users`/`todos`) connects to `127.0.0.1:6432` and
@@ -35,7 +41,8 @@
 //!     next client. Sessions that fail to reset are closed, freeing capacity.
 //!
 //! Not supported (out of scope for a session-pooling template): `COPY`
-//! sub-protocol, `CancelRequest`, and TLS on the loopback hop.
+//! sub-protocol, `CancelRequest`, SCRAM authentication, and TLS on the
+//! loopback hop.
 
 mod bindings {
     #![allow(unsafe_code)]
@@ -45,6 +52,8 @@ mod bindings {
         generate_all,
     });
 }
+
+mod tls;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -58,6 +67,8 @@ use bindings::wasi::sockets::types::{
     IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, TcpSocket,
 };
 use bindings::wasmcloud::app::{todos, users};
+use bindings::wasmcloud::secrets::reveal::reveal;
+use bindings::wasmcloud::secrets::store::SecretValue;
 
 /// Loopback Postgres endpoint the stateless backends connect to.
 const POOLER_ADDR: Ipv4SocketAddress = Ipv4SocketAddress {
@@ -185,12 +196,12 @@ fn make_response(status: u16, content_type: &str, body: Vec<u8>) -> Response {
 
 impl RunGuest for Component {
     async fn run() -> Result<(), ()> {
-        let upstream = match upstream_config() {
-            Some(u) => u,
-            None => {
-                eprintln!("service: UPSTREAM_ADDR is not a valid host:port");
-                return Err(());
-            }
+        let password = upstream_password().await.map_err(|err| {
+            eprintln!("service: {err}");
+        })?;
+        let Some(upstream) = upstream_config(password) else {
+            eprintln!("service: UPSTREAM_ADDR is not a valid IPv4 host:port");
+            return Err(());
         };
 
         let listener = create_listener(POOLER_ADDR).map_err(|e| {
@@ -237,6 +248,8 @@ struct Upstream {
     user: String,
     password: String,
     database: String,
+    /// Set to require TLS: the server's certificate must match this name.
+    tls_server_name: Option<String>,
 }
 
 /// One checkout's place in the wait queue. Each freed slot is granted to
@@ -461,9 +474,11 @@ impl Pool {
     /// Dial the upstream and run the Postgres startup + authentication
     /// handshake with the pool's credentials.
     async fn dial(&self) -> Result<Session, String> {
-        let mut session = Session::connect(IpSocketAddress::Ipv4(self.upstream.addr))
-            .await
-            .ok_or_else(|| "upstream connect failed".to_string())?;
+        let mut session = Session::connect(
+            IpSocketAddress::Ipv4(self.upstream.addr),
+            self.upstream.tls_server_name.as_deref(),
+        )
+        .await?;
 
         session
             .tx
@@ -530,6 +545,9 @@ struct Session {
     // session: dropping it cancels the receive, which would make the next
     // (reused) read on a pooled session fail.
     _recv: RecvFuture,
+    // Set when `tx`/`rx` are the plaintext side of a TLS connection; keeps
+    // both directions of the transform running, for the same reason.
+    _tls: Option<tls::TlsGuards>,
     buf: Vec<u8>,
 }
 
@@ -540,26 +558,52 @@ type ByteReader = wit_bindgen::StreamReader<u8>;
 type RecvFuture = wit_bindgen::FutureReader<Result<(), bindings::wasi::sockets::types::ErrorCode>>;
 
 impl Session {
-    async fn connect(addr: IpSocketAddress) -> Option<Session> {
-        let sock = Rc::new(TcpSocket::create(IpAddressFamily::Ipv4).ok()?);
-        sock.connect(addr).await.ok()?;
-        Some(Session::from_socket(sock))
+    /// Connect to the upstream, upgrading to TLS when `tls_server_name` is
+    /// set. The certificate must match that name.
+    async fn connect(
+        addr: IpSocketAddress,
+        tls_server_name: Option<&str>,
+    ) -> Result<Session, String> {
+        let sock = TcpSocket::create(IpAddressFamily::Ipv4)
+            .map_err(|err| format!("upstream socket: {err:?}"))?;
+        sock.connect(addr)
+            .await
+            .map_err(|err| format!("upstream connect failed: {err:?}"))?;
+        let sock = Rc::new(sock);
+        let (tx, rx, recv) = open_streams(&sock);
+
+        let Some(server_name) = tls_server_name else {
+            return Ok(Session::new(sock, tx, rx, recv, None));
+        };
+        let upgraded = tls::upgrade(tx, rx, server_name).await?;
+        Ok(Session::new(
+            sock,
+            upgraded.tx,
+            upgraded.rx,
+            recv,
+            Some(upgraded.guards),
+        ))
     }
 
-    /// Wrap an already-connected socket (also used for accepted clients).
+    /// Wrap an accepted client socket. The loopback hop is never TLS.
     fn from_socket(sock: Rc<TcpSocket>) -> Session {
-        let (tx, out_rx) = bindings::wit_stream::new();
-        let send_sock = Rc::clone(&sock);
-        // Drive the outbound stream for the life of the session.
-        wit_bindgen::spawn_local(async move {
-            let _ = send_sock.send(out_rx).await;
-        });
-        let (rx, recv) = sock.receive();
+        let (tx, rx, recv) = open_streams(&sock);
+        Session::new(sock, tx, rx, recv, None)
+    }
+
+    fn new(
+        sock: Rc<TcpSocket>,
+        tx: ByteWriter,
+        rx: ByteReader,
+        recv: RecvFuture,
+        tls: Option<tls::TlsGuards>,
+    ) -> Session {
         Session {
             _sock: sock,
             tx,
             rx,
             _recv: recv,
+            _tls: tls,
             buf: Vec::new(),
         }
     }
@@ -569,6 +613,20 @@ impl Session {
     async fn read_msg(&mut self) -> Option<Msg> {
         read_pg_msg(&mut self.rx, &mut self.buf).await
     }
+}
+
+/// Start a connected socket's one `send` and one `receive`, returning the
+/// writer that feeds the send, the received bytes, and the receive's
+/// completion.
+fn open_streams(sock: &Rc<TcpSocket>) -> (ByteWriter, ByteReader, RecvFuture) {
+    let (tx, out_rx) = bindings::wit_stream::new();
+    let send_sock = Rc::clone(sock);
+    // Drive the outbound stream for the life of the session.
+    wit_bindgen::spawn_local(async move {
+        let _ = send_sock.send(out_rx).await;
+    });
+    let (rx, recv) = sock.receive();
+    (tx, rx, recv)
 }
 
 /// One regular Postgres protocol message, kept in wire form so it can be
@@ -669,6 +727,7 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
         tx: client_tx,
         rx: mut client_rx,
         _recv: client_recv,
+        _tls: _,
         buf: mut client_buf,
     } = client;
     let Session {
@@ -676,6 +735,7 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
         tx: mut session_tx,
         rx: mut session_rx,
         _recv: session_recv,
+        _tls: session_tls,
         buf: mut session_buf,
     } = session;
 
@@ -796,6 +856,7 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
         tx: session_tx,
         rx: session_rx,
         _recv: session_recv,
+        _tls: session_tls,
         buf: session_buf,
     };
     match fate.get() {
@@ -1082,7 +1143,9 @@ fn create_listener(addr: Ipv4SocketAddress) -> Result<TcpSocket, String> {
 
 /// Read the upstream address and credentials from workload config. The
 /// credentials live only in this component.
-fn upstream_config() -> Option<Upstream> {
+/// Read the upstream from config. The password is not config: it arrives
+/// separately, from the `upstream-password` secret.
+fn upstream_config(password: String) -> Option<Upstream> {
     let raw = std::env::var("UPSTREAM_ADDR").ok()?;
     let (host, port) = raw.rsplit_once(':')?;
     let port: u16 = port.parse().ok()?;
@@ -1101,9 +1164,22 @@ fn upstream_config() -> Option<Upstream> {
             address: (octets[0], octets[1], octets[2], octets[3]),
         },
         user: var("UPSTREAM_USER"),
-        password: var("UPSTREAM_PASSWORD"),
+        password,
         database: var("UPSTREAM_DB"),
+        tls_server_name: std::env::var("UPSTREAM_TLS_SERVER_NAME")
+            .ok()
+            .filter(|name| !name.is_empty()),
     })
+}
+
+/// The database password, from the `upstream-password` labeled secret.
+async fn upstream_password() -> Result<String, String> {
+    let secret = bindings::upstream_password::get().await;
+    match reveal(&secret).await {
+        SecretValue::String(value) => Ok(value),
+        SecretValue::Bytes(bytes) => String::from_utf8(bytes)
+            .map_err(|_| "the upstream-password secret is not UTF-8".to_string()),
+    }
 }
 
 mod export {
