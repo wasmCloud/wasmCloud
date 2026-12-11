@@ -8,11 +8,17 @@
 //! ordinary sqlx through the Service's pool of pre-authenticated sessions to
 //! the upstream Postgres.
 //!
+//! The Service reaches Postgres over TLS (`wasi:tls`, verified against a
+//! certificate the host trusts) and authenticates with a password delivered
+//! through its labeled `wasmcloud:secrets` import, not config. The server
+//! accepts only TLS connections, so a plaintext session would fail outright.
+//!
 //! The backends run with a deliberately low `max_invocations` so instances are
-//! recycled mid-test — the serverless-churn case the pool exists for. Two
+//! recycled mid-test — the serverless-churn case the pool exists for. These
 //! assertions then hold the template to its claims:
 //!
-//!  * concurrent server connections stay bounded by the pool cap, and
+//!  * concurrent server connections stay bounded by the pool cap,
+//!  * every pooled server connection is encrypted, and
 //!  * the *cumulative* session count stays flat, proving upstream sessions
 //!    were reused across requests and instance churn rather than re-dialed.
 //!
@@ -21,8 +27,9 @@
 //! default suite never pays the cost.
 //!
 //! Run with:
-//!   cargo test --test integration_postgres_e2e -- --ignored --nocapture
+//!   cargo test --features wasi-tls --test integration_postgres_e2e -- --ignored --nocapture
 
+#![cfg(feature = "wasi-tls")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{collections::HashMap, path::PathBuf, process::Command, time::Duration};
@@ -39,9 +46,29 @@ use wash_runtime::host::HostApi;
 use wash_runtime::types::{Component, LocalResources, Service, Workload, WorkloadStartRequest};
 
 mod common;
-use common::{http_only_host_interfaces, start_host_with_p3_http_handler};
+use common::tls::{engine_trusting, install_default_crypto_provider};
+use common::{
+    http_only_host_interfaces, labeled_secret_interfaces,
+    start_host_with_engine_and_p3_http_handler,
+};
 
 const HOST: &str = "pg-e2e";
+
+/// The name the Postgres certificate is issued for, and the name the Service
+/// verifies it against. The Service connects by IP, so the name is not
+/// resolved.
+const TLS_SERVER_NAME: &str = "postgres.test";
+
+/// Runs during Postgres's first-time init, after `pg_hba.conf` is written and
+/// before the restart that follows. It installs the certificate where
+/// Postgres looks for it by default, with the key permissions Postgres
+/// requires, turns TLS on, and refuses every non-TLS TCP connection.
+const TLS_INIT_SCRIPT: &str = r#"
+cp /tls/server.crt /tls/server.key "$PGDATA"/
+chmod 600 "$PGDATA"/server.key
+echo "ssl = on" >> "$PGDATA"/postgresql.conf
+sed -i 's/^host /hostssl /' "$PGDATA"/pg_hba.conf
+"#;
 
 /// The template's pool cap (`MAX_SESSIONS` in `service/src/lib.rs`).
 const POOL_CAP: i64 = 16;
@@ -152,11 +179,18 @@ fn workload(
 ) -> WorkloadStartRequest {
     let mut svc_env = HashMap::new();
     svc_env.insert("UPSTREAM_ADDR".to_string(), upstream.to_string());
-    // The credentials the Service authenticates its pooled sessions with. Note
-    // that the stateless backends receive no environment at all.
+    // The identity the Service authenticates its pooled sessions with; the
+    // password is the `upstream-password` secret below. Note that the
+    // stateless backends receive no environment at all.
     svc_env.insert("UPSTREAM_USER".to_string(), "app".to_string());
-    svc_env.insert("UPSTREAM_PASSWORD".to_string(), "app".to_string());
     svc_env.insert("UPSTREAM_DB".to_string(), "app".to_string());
+    svc_env.insert(
+        "UPSTREAM_TLS_SERVER_NAME".to_string(),
+        TLS_SERVER_NAME.to_string(),
+    );
+
+    let mut host_interfaces = http_only_host_interfaces(HOST);
+    host_interfaces.extend(labeled_secret_interfaces("upstream-password", "app"));
 
     WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
@@ -197,7 +231,7 @@ fn workload(
                     reclaim_min_instances: 0,
                 },
             ],
-            host_interfaces: http_only_host_interfaces(HOST),
+            host_interfaces,
             volumes: vec![],
             owner: None,
         },
@@ -272,6 +306,16 @@ async fn open_tcp_sessions(postgres: &ContainerAsync<GenericImage>) -> Result<i6
     .await
 }
 
+/// Of [`open_tcp_sessions`], those running over TLS.
+async fn encrypted_tcp_sessions(postgres: &ContainerAsync<GenericImage>) -> Result<i64> {
+    psql_i64(
+        postgres,
+        "SELECT count(*) FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid) \
+         WHERE a.usename = 'app' AND a.client_addr IS NOT NULL AND s.ssl",
+    )
+    .await
+}
+
 /// Cumulative sessions ever established against the app database.
 async fn total_sessions(postgres: &ContainerAsync<GenericImage>) -> Result<i64> {
     psql_i64(
@@ -287,13 +331,28 @@ async fn test_postgres_shared_pool_e2e() -> Result<()> {
     // Build the template components (sqlx backends + pool service).
     let (service_wasm, users_wasm, todos_wasm) = build_template()?;
 
-    // Start a real Postgres with password auth, mirroring the template's
-    // docker-compose.yml: the pool must actually authenticate its sessions.
+    // A certificate for the Service to verify, trusted by the host's
+    // `wasi:tls` provider below and by nothing else.
+    install_default_crypto_provider();
+    let cert = rcgen::generate_simple_self_signed(vec![TLS_SERVER_NAME.to_string()])
+        .context("failed to generate the Postgres certificate")?;
+
+    // Start a real Postgres that requires TLS and a password, so the pool must
+    // both encrypt and authenticate its sessions.
     let postgres = GenericImage::new("postgres", "17-alpine")
         .with_exposed_port(5432.tcp())
         .with_wait_for(WaitFor::message_on_stderr(
             "database system is ready to accept connections",
         ))
+        .with_copy_to("/tls/server.crt", cert.cert.pem().into_bytes())
+        .with_copy_to(
+            "/tls/server.key",
+            cert.signing_key.serialize_pem().into_bytes(),
+        )
+        .with_copy_to(
+            "/docker-entrypoint-initdb.d/tls.sh",
+            TLS_INIT_SCRIPT.as_bytes().to_vec(),
+        )
         .with_env_var("POSTGRES_USER", "app")
         .with_env_var("POSTGRES_PASSWORD", "app")
         .with_env_var("POSTGRES_DB", "app")
@@ -352,7 +411,8 @@ async fn test_postgres_shared_pool_e2e() -> Result<()> {
     let sessions_before = total_sessions(&postgres).await?;
 
     // Start the host and the shared-pool workload.
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let engine = engine_trusting(cert.cert.der())?;
+    let (addr, host) = start_host_with_engine_and_p3_http_handler(engine, "127.0.0.1:0").await?;
     host.workload_start(workload(service_wasm, users_wasm, todos_wasm, &upstream))
         .await
         .context("failed to start the shared-pool workload")?;
@@ -417,6 +477,14 @@ async fn test_postgres_shared_pool_e2e() -> Result<()> {
     assert!(
         (1..=POOL_CAP).contains(&open),
         "expected 1..={POOL_CAP} pooled server connections, found {open}"
+    );
+
+    //    Every one of them is encrypted. The server refuses plaintext TCP
+    //    connections, so this mostly guards the query itself.
+    let encrypted = encrypted_tcp_sessions(&postgres).await?;
+    assert_eq!(
+        encrypted, open,
+        "every pooled server connection must use TLS"
     );
 
     // 2. Sessions were REUSED, not re-dialed: 18 requests with several backend

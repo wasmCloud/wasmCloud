@@ -15,12 +15,17 @@
 //! upstream cost (sessions dialed, transactions executed) is measured from the
 //! server rather than inferred.
 //!
+//! The upstream hop runs in plaintext so the numbers measure the pool rather
+//! than TLS. The `wasi-tls` feature is still required, because the Service
+//! imports `wasi:tls` whether or not it is configured to use it.
+//!
 //! Requires Docker and `wash`. Marked `#[ignore]` so the default suite never
 //! pays the cost.
 //!
 //! Run with:
-//!   cargo test --test integration_postgres_bench -- --ignored --nocapture
+//!   cargo test --features wasi-tls --test integration_postgres_bench -- --ignored --nocapture
 
+#![cfg(feature = "wasi-tls")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
@@ -46,7 +51,9 @@ use wash_runtime::host::HostApi;
 use wash_runtime::types::{Component, LocalResources, Service, Workload, WorkloadStartRequest};
 
 mod common;
-use common::{http_only_host_interfaces, start_host_with_p3_http_handler};
+use common::{
+    http_only_host_interfaces, labeled_secret_interfaces, start_host_with_p3_http_handler,
+};
 
 const HOST: &str = "pg-bench";
 
@@ -156,8 +163,10 @@ fn workload(
     let mut svc_env = HashMap::new();
     svc_env.insert("UPSTREAM_ADDR".to_string(), upstream.to_string());
     svc_env.insert("UPSTREAM_USER".to_string(), "app".to_string());
-    svc_env.insert("UPSTREAM_PASSWORD".to_string(), "app".to_string());
     svc_env.insert("UPSTREAM_DB".to_string(), "app".to_string());
+
+    let mut host_interfaces = http_only_host_interfaces(HOST);
+    host_interfaces.extend(labeled_secret_interfaces("upstream-password", "app"));
 
     WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
@@ -195,7 +204,7 @@ fn workload(
                     reclaim_min_instances: 0,
                 },
             ],
-            host_interfaces: http_only_host_interfaces(HOST),
+            host_interfaces,
             volumes: vec![],
             owner: None,
         },

@@ -257,6 +257,15 @@ pub fn secrets_interface(config: HashMap<String, String>) -> WitInterface {
     }
 }
 
+/// The interfaces that bind one labeled `wasmcloud:secrets/secret` import to
+/// `value`: the import's label is both the binding name and the config key.
+pub fn labeled_secret_interfaces(label: &str, value: &str) -> Vec<WitInterface> {
+    let mut labeled = secrets_interface(HashMap::from([(label.to_string(), value.to_string())]));
+    labeled.interfaces = ["secret".to_string()].into_iter().collect();
+    labeled.name = Some(label.to_string());
+    vec![secrets_interface(HashMap::new()), labeled]
+}
+
 /// Interfaces for the `secrets-caller` workload: HTTP ingress plus the imported
 /// `wasmcloud:secrets` capability, carrying the credentials as interface config —
 /// which the secrets plugin captures in its `on-workload-bind`.
@@ -434,7 +443,21 @@ pub async fn start_host_with_tls(
 pub async fn start_host_with_p3_http_handler(
     addr: &str,
 ) -> Result<(std::net::SocketAddr, impl HostApi)> {
-    let engine = Engine::builder().build()?;
+    start_host_with_engine_and_p3_http_handler(Engine::builder().build()?, addr).await
+}
+
+/// [`start_host_with_p3_http_handler`] on a caller-built engine, such as one
+/// whose `wasi:tls` trusts a test certificate.
+#[cfg(all(
+    feature = "wasi-blobstore",
+    feature = "wasi-config",
+    feature = "wasi-keyvalue",
+    feature = "wasi-logging"
+))]
+pub async fn start_host_with_engine_and_p3_http_handler(
+    engine: Engine,
+    addr: &str,
+) -> Result<(std::net::SocketAddr, impl HostApi)> {
     let ingress = Ingress::new(DevRouter::default(), addr.parse()?).await?;
     let bound_addr = ingress.addr();
     let host = with_standard_plugins(
