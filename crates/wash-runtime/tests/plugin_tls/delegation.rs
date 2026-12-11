@@ -9,7 +9,7 @@ use wash_runtime::host::workload_identity::{
     IdentityGrant, IdentityIssuer, IssueRequest, IssuerError, JwtSvid, MtlsDestination,
     SchedulingLease, WorkloadCredentials, X509Svid, sha256_digest,
 };
-use wash_runtime::types::{WorkloadState, WorkloadStopRequest};
+use wash_runtime::types::WorkloadState;
 
 use super::*;
 
@@ -44,7 +44,6 @@ impl IdentityIssuer for CallerIssuer {
 struct Server {
     addr: SocketAddr,
     accepted: Arc<AtomicUsize>,
-    closed: Arc<AtomicUsize>,
     _task: tokio_util::task::AbortOnDropHandle<()>,
 }
 
@@ -58,12 +57,10 @@ impl Server {
         }
         let acceptor = tokio_rustls::TlsAcceptor::from(config);
         let accepted = Arc::new(AtomicUsize::new(0));
-        let closed = Arc::new(AtomicUsize::new(0));
-        let (accept_count, close_count) = (accepted.clone(), closed.clone());
+        let accept_count = accepted.clone();
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                let (acceptor, accepted, closed) =
-                    (acceptor.clone(), accept_count.clone(), close_count.clone());
+                let (acceptor, accepted) = (acceptor.clone(), accept_count.clone());
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(socket).await else {
                         return;
@@ -108,14 +105,12 @@ impl Server {
                         .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
                         .await;
                     }
-                    closed.fetch_add(1, Ordering::SeqCst);
                 });
             }
         });
         Ok(Self {
             addr,
             accepted,
-            closed,
             _task: tokio_util::task::AbortOnDropHandle::new(task),
         })
     }
@@ -125,8 +120,6 @@ struct TestHost {
     ingress: SocketAddr,
     host: Arc<wash_runtime::host::Host>,
     credentials: WorkloadCredentials,
-    quotas: Arc<wash_runtime::host::quota::QuotaRegistry>,
-    handler: std::sync::Weak<dyn wash_runtime::host::http::HostHandler>,
 }
 
 impl TestHost {
@@ -176,7 +169,6 @@ impl TestHost {
         }
         let addr = ingress.addr();
         let handler: Arc<dyn wash_runtime::host::http::HostHandler> = Arc::new(ingress);
-        let weak_handler = Arc::downgrade(&handler);
         let bindings = wash_runtime::plugin::PluginBindings::new().with_plugin(
             wash_runtime::plugin::PluginBindingSet::new(PLUGIN_ID)
                 .with_binding("delegated", Default::default())
@@ -217,8 +209,6 @@ impl TestHost {
             ingress: addr,
             host,
             credentials,
-            quotas,
-            handler: weak_handler,
         })
     }
 
@@ -395,147 +385,18 @@ async fn delegation_requires_the_caller_identity_grant_and_both_network_grants()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn saved_connections_cannot_escape_their_invocation_or_survive_redeployment() -> Result<()> {
-    let pki = Arc::new(Pki::new());
-    let server = Server::start(&pki, true).await?;
-    let host = TestHost::start(pki, &server, true).await?;
-    host.caller("caller-a", &server, true, true).await?;
-    host.caller("caller-b", &server, true, true).await?;
-    let path = format!("/dial?endpoint=tls://{}", server.addr);
-    for next in ["caller-a", "caller-b"] {
-        assert_eq!(
-            host.request("caller-a", &format!("{path}&mode=save"))
-                .await?,
-            "saved"
-        );
-        let denied = host.request(next, &format!("{path}&mode=reuse")).await?;
-        assert!(denied.starts_with("error:"), "{denied}");
-    }
-    assert_eq!(
-        host.request("caller-a", &format!("{path}&mode=save"))
-            .await?,
-        "saved"
-    );
-    host.host
-        .workload_stop(WorkloadStopRequest {
-            workload_id: "caller-a".into(),
-        })
-        .await?;
-    host.caller("caller-a", &server, true, true).await?;
-    let denied = host
-        .request("caller-a", &format!("{path}&mode=reuse"))
-        .await?;
-    assert!(denied.starts_with("error:"), "{denied}");
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn idle_raw_tls_closes_when_the_call_ends_and_saved_connections_are_denied() -> Result<()> {
-    let pki = Arc::new(Pki::new());
-    let server = Server::start(&pki, true).await?;
-    let host = TestHost::start(pki, &server, true).await?;
-    host.caller("caller-a", &server, true, true).await?;
-    host.caller("caller-b", &server, true, true).await?;
-    let path = format!("/dial?endpoint=tls://{}", server.addr);
-    let quota = host.quotas.for_guest("caller-a");
-    let held = quota.try_acquire_outbound_socket().unwrap();
-    let denied = host.request("caller-a", &path).await?;
-    assert!(denied.contains("quota exhausted"), "{denied}");
-    assert_eq!(server.accepted.load(Ordering::SeqCst), 0);
-    drop(held);
-    assert_eq!(
-        host.request("caller-a", &path).await?,
-        "spiffe://acme.test/workload/caller-a"
-    );
-    assert_eq!(
-        host.request("caller-a", &format!("{path}&mode=save"))
-            .await?,
-        "saved"
-    );
-    timeout(Duration::from_secs(5), async {
-        while server.closed.load(Ordering::SeqCst) != 2 || quota.outbound_sockets_available() != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("idle retained socket should close at invocation completion")?;
-    let denied = host
-        .request("caller-b", &format!("{path}&mode=reuse"))
-        .await?;
-    assert!(denied.starts_with("error:"), "{denied}");
-    assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
-    assert_eq!(quota.outbound_sockets_available(), 1);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn another_live_call_cannot_use_the_original_callers_connection() -> Result<()> {
-    let pki = Arc::new(Pki::new());
-    let server = Server::start(&pki, true).await?;
-    let host = Arc::new(TestHost::start(pki, &server, true).await?);
-    host.caller("caller-a", &server, true, true).await?;
-    host.caller("caller-b", &server, true, true).await?;
-    let dial_path = format!("/dial?endpoint=tls://{}", server.addr);
-    let http_path = format!("/http?endpoint=https://{}", server.addr);
-    let pending_host = host.clone();
-    let holding = format!("{dial_path}&mode=hold");
-    let pending = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        pending_host.request("caller-a", &holding).await
-    }));
-    timeout(Duration::from_secs(10), async {
-        while host
-            .request("caller-b", &format!("{http_path}&mode=holding"))
-            .await?
-            != "holding"
-        {
-            tokio::task::yield_now().await;
-        }
-        anyhow::Ok(())
-    })
-    .await??;
-    let denied = host
-        .request("caller-b", &format!("{dial_path}&mode=reuse"))
-        .await?;
-    assert!(denied.starts_with("error:"), "{denied}");
-    host.request("caller-b", &format!("{http_path}&mode=release"))
-        .await?;
-    assert_eq!(pending.await??, "released");
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_handlers_host_gate_cannot_be_bypassed_by_delegation() -> Result<()> {
     let pki = Arc::new(Pki::new());
     let server = Server::start(&pki, false).await?;
     let host = TestHost::start_with_gate(pki, &server, true, Some(SocketPolicy::default())).await?;
     host.caller("caller-a", &server, true, true).await?;
-    for path in [
-        format!("/http?endpoint=https://{}", server.addr),
-        format!("/dial?endpoint=tls://{}", server.addr),
-    ] {
-        let denied = host.request("caller-a", &path).await?;
-        assert!(denied.starts_with("error:"), "{denied}");
-    }
+    let denied = host
+        .request(
+            "caller-a",
+            &format!("/http?endpoint=https://{}", server.addr),
+        )
+        .await?;
+    assert!(denied.starts_with("error:"), "{denied}");
     assert_eq!(server.accepted.load(Ordering::SeqCst), 0);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retained_connection_does_not_keep_the_host_http_handler_alive() -> Result<()> {
-    let pki = Arc::new(Pki::new());
-    let server = Server::start(&pki, true).await?;
-    let host = TestHost::start(pki, &server, true).await?;
-    host.caller("caller-a", &server, true, true).await?;
-    let path = format!("/dial?endpoint=tls://{}&mode=save", server.addr);
-    assert_eq!(host.request("caller-a", &path).await?, "saved");
-    let handler = host.handler.clone();
-    drop(host);
-    timeout(Duration::from_secs(5), async {
-        while handler.upgrade().is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("a retained connection must not pin the host HTTP handler")?;
     Ok(())
 }

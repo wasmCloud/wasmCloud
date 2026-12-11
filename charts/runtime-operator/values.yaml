@@ -1054,16 +1054,14 @@ runtime:
       #                   `tls: {}` uses the public roots and no identity. An
       #                   identity (or `callerIdentity: true`, which presents
       #                   the active attested caller's workload X.509-SVID over
-      #                   `wasi:http/client` or `wasmcloud:tls/dialer`) needs an
-      #                   exact host, never a `*.suffix`; a trust bundle may
-      #                   cover a `*.suffix` of two or more labels, never `*` or
-      #                   `*.com`. A plugin that cannot apply the trust fails to load. HTTP and
-      #                   gRPC over HTTPS use the matching trust. With
-      #                   `required: true` in any entry's `tls`, a component
-      #                   must use HTTPS or wasmcloud:tls/dialer: raw
-      #                   sockets, listening ports and plaintext HTTP are
-      #                   disabled. Without it, raw sockets can still send
-      #                   plaintext.
+      #                   `wasi:http/client`) needs an exact host, never a
+      #                   `*.suffix`; a trust bundle may cover a `*.suffix` of
+      #                   two or more labels, never `*` or `*.com`. A plugin
+      #                   that cannot apply the trust fails to load. Declaring
+      #                   `tls` on an entry implicitly requires TLS for that
+      #                   endpoint (plaintext HTTP to it is refused, and HTTPS
+      #                   and gRPC use the matching trust). Non-HTTP component
+      #                   plugins use `wasi:sockets` with `wasi:tls/client`.
       #
       #                   The guarantee differs. A component plugin is
       #                   checked at the address a name resolved to, against

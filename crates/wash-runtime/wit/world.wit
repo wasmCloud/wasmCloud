@@ -76,8 +76,3 @@ world otel {
     import wasi:otel/metrics@0.2.0-rc.2;
     import wasi:otel/logs@0.2.0-rc.2;
 }
-
-/// Host-owned transport for plugins whose grants require TLS.
-world plugin-tls {
-    import wasmcloud:tls/dialer@0.1.0;
-}

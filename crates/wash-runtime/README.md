@@ -769,7 +769,6 @@ guest:
   the whole host (no port or scheme) applies, and a handshake no such grant
   declares `tls` for is refused. The plugin owns that socket, so whether it
   runs TLS at all is still its choice.
-- `wasmcloud:tls/dialer`: see below.
 
 A component plugin never presents the host's own client identity
 (`--http-client-cert-path`). A custom outgoing handler must either apply
@@ -787,36 +786,15 @@ What an identity's expiry reaches depends on the path:
 - `wasi:tls/client`: expiry and rotation reach the
   plugin's next handshake. A session already established stays authenticated
   until the plugin or the peer closes it.
-- `wasmcloud:tls/dialer`: `connect` refuses while the identity has expired. A
-  connection opened earlier stays open, and authenticated, until either side
-  closes it.
 
 None of these is revocation: a credential that must stop working now needs the
 server to stop accepting it.
 
-Without `required: true`, a component with raw socket permission can still
-send plaintext or run its own TLS; importing a TLS interface does not prove it
-uses it.
-
-If **any** grant sets `required: true`, the component plugin cannot create or
-use raw TCP or UDP sockets, even through wildcard or loopback grants, and
-cannot declare listening ports. Its outgoing HTTP requests must use HTTPS and
-match a TLS grant; plaintext requests and HTTPS without declared trust fail.
-These restrictions hold even when the host's socket policy is in count mode.
-
-For other protocols under `required: true`, import `wasmcloud:tls/dialer@0.1.0`
-and call `connect("nats.internal", 4222)`. The host checks the grant for
-`tls://nats.internal:4222`, DNS permission, resolved addresses, loopback
-grants, and connection quota, then completes TLS before returning a connection
-whose `send` and
-`receive` streams carry application bytes. The component never gets a raw
-socket. The dialer requires TLS from the start; it does not implement
-STARTTLS. The dialer is a wasmCloud addition with no `wasi:tls` counterpart;
-`wasi:tls/client` transforms a transport the guest already owns.
-
-The restrictions cover this plugin's own host networking interfaces. Other
-capabilities granted to the plugin keep their own policies; `required` does
-not impose TLS on another component's or native plugin's connections.
+Declaring `tls` on an `allowedHosts` entry implicitly requires TLS for that
+endpoint: plaintext HTTP to that host and port is refused, and native plugins
+such as `wasmcloud:nats` require TLS on connections covered by a `tls` grant.
+A component plugin that needs non-HTTP TLS streams builds on `wasi:sockets`
+and `wasi:tls/client`.
 
 `wash host` keeps workload `hostPath` volumes away from every file the catalogs
 name, as it does for its other credentials, and from kernel filesystems such as
@@ -847,14 +825,12 @@ The entry must name the host with no port or scheme. `wasi:tls/client` sees
 only the server name, so only a grant for the whole host applies; `api.example.com:443` with `tls: {}` loads but leaves
 every handshake refused. The same entry also permits egress to every port of
 that host, which is the cost of a handshake that cannot say which port it is
-on. A plugin that should reach only one port can use `wasmcloud:tls/dialer`,
-whose grants are per endpoint.
+on.
 
 ## Egress as the calling workload
 
 A host component plugin can present its active caller's X.509-SVID through its
-ordinary `wasi:http/client@0.3.0` (HTTPS and gRPC) and `wasmcloud:tls/dialer@0.1.0`
-(raw TLS) imports—no separate egress WIT is required.
+ordinary `wasi:http/client@0.3.0` (HTTPS and gRPC) import—no separate egress WIT is required.
 The operator enables caller identity per destination on the plugin's `allowedHosts` TLS grant:
 
 ```yaml
@@ -865,8 +841,6 @@ host:
       allowedHosts:
         - host: "https://api.internal:443"
           tls: { callerIdentity: true }
-        - host: "tls://broker.internal:4222"
-          tls: { callerIdentity: true }
 ```
 
 `callerIdentity: true` requires an exact host (never `*` or `*.suffix`) and is
@@ -874,7 +848,7 @@ mutually exclusive with static `identity` and `trust` on the same entry.
 The calling component's own `allowedHosts` must grant the destination,
 and its workload identity grant must approve the endpoint in `mtls_destinations`.
 Delegation intersects the component's and plugin's network permissions,
-including resolved address checks, DNS grants for raw TLS, loopback permissions,
+including resolved address checks, loopback permissions,
 and host-owned port exclusions.
 Address restrictions remain enforced in count mode.
 Connections consume the caller workload's quota and the host-wide quota.
@@ -887,7 +861,6 @@ component permissions constrain its use without creating a distinct component SV
 
 Connections belong to one invocation.
 Completion, cancellation, credential expiration, revocation, and workload teardown close their transports.
-A later call cannot reuse a saved `wasmcloud:tls/dialer` connection, even for the same workload ID after redeployment.
 There is no cross-request connection pooling.
 Streaming operations must finish before the capability invocation returns.
 Startup, lifecycle hooks, detached background tasks, and stores shared by linked components without an attested active caller fail closed without falling back to the plugin's or host's static identity.

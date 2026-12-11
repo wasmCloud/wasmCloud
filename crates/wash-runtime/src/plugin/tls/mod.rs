@@ -33,14 +33,13 @@
 //!
 //! A native plugin reads [`PluginTlsPolicy`] and hands the trust to its own TLS
 //! client; a component plugin's HTTPS requests use it, and so do its
-//! `wasi:tls` handshakes and `wasmcloud:tls/dialer` connections
-//! ([`component`]). A plugin that can do none of these refuses the declaration
-//! at load.
+//! `wasi:tls` handshakes ([`component`]). A plugin that can do neither refuses
+//! the declaration at load.
 //!
-//! A component with raw sockets can still send plaintext unless a grant sets
-//! `required: true`, which disables every raw socket and plaintext HTTP
-//! request for the plugin, including overlapping grants; its HTTPS requests
-//! and dialer connections then need matching TLS trust.
+//! Declaring `tls` on an `allowedHosts` entry implicitly requires TLS for that
+//! endpoint: plaintext HTTP to that host and port is refused, and native
+//! plugins such as `wasmcloud:nats` require TLS on connections covered by a
+//! `tls` grant.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -427,10 +426,6 @@ impl rustls::client::danger::ServerCertVerifier for RequireIdentity {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[non_exhaustive]
 pub struct TlsGrant {
-    /// Require host-owned TLS transport. Disables raw sockets and plaintext
-    /// HTTP for the entire component plugin, including overlapping grants.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub required: bool,
     /// A `trustBundles` entry. Omitted means the platform's default roots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust: Option<String>,
@@ -474,13 +469,6 @@ impl TlsGrant {
     #[must_use]
     pub fn with_caller_identity(mut self, caller_identity: bool) -> Self {
         self.caller_identity = caller_identity;
-        self
-    }
-
-    /// Set whether the plugin must carry TLS on every connection (`required`).
-    #[must_use]
-    pub fn with_required(mut self, required: bool) -> Self {
-        self.required = required;
         self
     }
 
@@ -741,12 +729,6 @@ impl PluginTlsPolicy {
         )
     }
 
-    /// Whether this component plugin must use host-owned TLS transports.
-    #[must_use]
-    pub fn requires_tls(&self) -> bool {
-        self.entries.iter().any(|entry| entry.trust.grant.required)
-    }
-
     /// Build the policy from a plugin's grants, resolving each selection
     /// against `catalog`.
     ///
@@ -905,10 +887,9 @@ impl PluginTlsPolicy {
 
 /// A plugin's outgoing HTTP: an HTTPS request to an endpoint a grant declares
 /// `tls` for uses that trust and identity, and a plaintext one to that host and
-/// port is refused, whatever scheme the grant pins; under `required`, any
-/// plaintext request, or HTTPS to an endpoint with no TLS grant, is refused.
-/// Anything else verifies the server as the host does, and presents no client
-/// certificate: the host's own identity is never the plugin's to use.
+/// port is refused, whatever scheme the grant pins. Anything else verifies the
+/// server as the host does, and presents no client certificate: the host's own
+/// identity is never the plugin's to use.
 impl crate::host::http_client::CallerTlsPolicy for PluginTlsPolicy {
     fn select(
         &self,
@@ -922,16 +903,14 @@ impl crate::host::http_client::CallerTlsPolicy for PluginTlsPolicy {
         if !https {
             // Compared whatever scheme the grant pins, so a mistyped `http://`
             // does not open in plaintext what the grant says is TLS.
-            return match (self.declares_tls_at(host, port), self.requires_tls()) {
-                (true, _) => TlsSelection::Refused(
+            return if self.declares_tls_at(host, port) {
+                TlsSelection::Refused(
                     "an allowedHosts entry declares `tls` for this endpoint, so plaintext HTTP \
                      to it is refused"
                         .into(),
-                ),
-                (false, true) => TlsSelection::Refused(
-                    "the plugin requires TLS; plaintext HTTP is refused".into(),
-                ),
-                (false, false) => TlsSelection::WithoutIdentity,
+                )
+            } else {
+                TlsSelection::WithoutIdentity
             };
         }
         match self.for_endpoint(host, port, &["https"]) {
@@ -952,11 +931,6 @@ impl crate::host::http_client::CallerTlsPolicy for PluginTlsPolicy {
                     config: trust.client_config(),
                 },
             },
-            Ok(None) if self.requires_tls() => TlsSelection::Refused(
-                "the plugin requires TLS, and no allowedHosts entry declares `tls` for this \
-                 endpoint"
-                    .into(),
-            ),
             Ok(None) => TlsSelection::WithoutIdentity,
             Err(err) => TlsSelection::Refused(format!("{err:#}").into()),
         }
@@ -1103,14 +1077,13 @@ fn canonical_name(name: &str) -> String {
     }
 }
 
-/// Network permissions for a host-owned plugin connection.
+/// Network permissions for a component plugin's delegated egress.
 #[cfg_attr(
     not(all(feature = "host-component-plugins", feature = "oci")),
     allow(dead_code)
 )]
 pub(crate) struct PluginNetwork {
     pub sockets: Arc<crate::sockets::policy::SocketPolicy>,
-    pub names: Arc<[crate::host::allowed_ip_name::AllowedIpName]>,
 }
 
 #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
@@ -1120,7 +1093,7 @@ impl PluginNetwork {
         let ip = addr.ip().to_canonical();
         ensure!(
             !crate::sockets::internal_names::is_host_sentinel(ip),
-            "TLS dialer requires a real endpoint"
+            "delegated egress requires a real endpoint"
         );
         if let Some(ports) = &self.sockets.host_owned_ports {
             let owned = |candidate: std::net::IpAddr| {
@@ -1159,143 +1132,6 @@ impl PluginNetwork {
         }
         Ok(())
     }
-
-    /// The resolved addresses a dial may try, in the resolver's order, and the
-    /// reason the last refused one was refused. A name resolving to a refused
-    /// address and a permitted one is dialed at the permitted one.
-    fn permitted_addresses(
-        &self,
-        addresses: impl IntoIterator<Item = std::net::SocketAddr>,
-        allow_loopback: bool,
-    ) -> (Vec<std::net::SocketAddr>, Option<anyhow::Error>) {
-        let mut permitted = Vec::new();
-        let mut refused = None;
-        for addr in addresses {
-            if addr.ip().to_canonical().is_loopback() && !allow_loopback {
-                refused = Some(anyhow::anyhow!(
-                    "{addr} was refused: external TLS hostname resolved to host loopback"
-                ));
-                continue;
-            }
-            match self.check_address(addr) {
-                Ok(()) => permitted.push(addr),
-                Err(err) => refused = Some(err.context(format!("{addr} was refused"))),
-            }
-        }
-        (permitted, refused)
-    }
-
-    pub(super) async fn dial(
-        &self,
-        policy: &PluginTlsPolicy,
-        server_name: &str,
-        port: u16,
-    ) -> anyhow::Result<(
-        tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
-        Option<crate::host::quota::ConnectionSlot>,
-    )> {
-        let (parsed, host, uri) = dial_target(server_name, port)?;
-        let allow_loopback = is_loopback_target(&parsed);
-        ensure!(
-            self.sockets
-                .allowed_hosts
-                .iter()
-                .any(|grant| grant.matches(&uri)),
-            "TLS endpoint is not permitted by allowedHosts"
-        );
-        if let url::Host::Domain(_) = parsed {
-            ensure!(
-                crate::host::allowed_ip_name::check_allowed_lookup(
-                    &self.names,
-                    &self.sockets.allowed_hosts,
-                    &parsed,
-                ),
-                "TLS endpoint is not permitted by allowedIpNameLookups"
-            );
-        }
-        let trust = policy
-            .for_endpoint(&host, port, &["tls"])?
-            .context("TLS endpoint has no declared trust")?;
-        let name = rustls::pki_types::ServerName::try_from(host.clone())?;
-        let permit = self
-            .sockets
-            .quota
-            .as_ref()
-            .map(|quota| {
-                quota
-                    .try_acquire_outbound_socket()
-                    .context("TLS connection quota exhausted")
-            })
-            .transpose()?;
-        let connect = async {
-            let (addresses, refused) = self.permitted_addresses(
-                tokio::net::lookup_host((host.as_str(), port)).await?,
-                allow_loopback,
-            );
-            let mut last_error = match refused {
-                Some(refused) => refused,
-                None => anyhow::anyhow!("TLS endpoint resolved to no addresses"),
-            };
-            for addr in addresses {
-                match tokio::net::TcpStream::connect(addr).await {
-                    Ok(socket) => {
-                        let connector = tokio_rustls::TlsConnector::from(trust.client_config());
-                        return Ok(connector.connect(name, socket).await?);
-                    }
-                    Err(err) => last_error = err.into(),
-                }
-            }
-            Err(last_error)
-        };
-        let stream = tokio::time::timeout(std::time::Duration::from_secs(30), connect)
-            .await
-            .context("TLS connection timed out")??;
-        Ok((stream, permit))
-    }
-}
-
-/// Whether `parsed` explicitly names a loopback target (literal loopback IP or
-/// `localhost`), as opposed to an external hostname that must not rebind to
-/// host loopback via DNS.
-#[cfg(all(feature = "host-component-plugins", feature = "oci"))]
-pub(crate) fn is_loopback_target(parsed: &url::Host) -> bool {
-    match parsed {
-        url::Host::Ipv4(ip) => ip.is_loopback(),
-        url::Host::Ipv6(ip) => ip.to_canonical().is_loopback(),
-        url::Host::Domain(name) => crate::host::http_client::http_loopback_addrs(name, 1).is_some(),
-    }
-}
-
-/// The dialer's endpoint in the one form every check uses: the parsed host,
-/// its [`canonical_name`], and `tls://host:port` for matching grants. An IDN
-/// takes its ASCII form, and an address its canonical spelling however it was
-/// written (`0x7f.1` is `127.0.0.1`).
-#[cfg(all(feature = "host-component-plugins", feature = "oci"))]
-pub(crate) fn dial_target(
-    server_name: &str,
-    port: u16,
-) -> anyhow::Result<(url::Host, String, http::Uri)> {
-    ensure!(port != 0, "TLS endpoint port must not be 0");
-    let address = |ip: std::net::IpAddr| match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => url::Host::Ipv4(v4),
-        std::net::IpAddr::V6(v6) => url::Host::Ipv6(v6),
-    };
-    let parsed = match server_name.parse::<std::net::IpAddr>() {
-        Ok(ip) => address(ip),
-        Err(_) => match url::Host::parse(server_name)
-            .with_context(|| format!("{server_name:?} is not a host name or address"))?
-        {
-            url::Host::Ipv6(ip) => address(ip.into()),
-            other => other,
-        },
-    };
-    let (host, authority) = match &parsed {
-        url::Host::Domain(name) => (canonical_name(name), name.clone()),
-        url::Host::Ipv4(ip) => (ip.to_string(), ip.to_string()),
-        url::Host::Ipv6(ip) => (ip.to_string(), format!("[{ip}]")),
-    };
-    let uri = format!("tls://{authority}:{port}").parse()?;
-    Ok((parsed, host, uri))
 }
 
 #[cfg(test)]

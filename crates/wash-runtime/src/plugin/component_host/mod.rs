@@ -283,7 +283,7 @@ impl ComponentHostPluginState {
 struct PluginStoreContext {
     allowed_hosts: Arc<[crate::host::allowed_hosts::AllowedHost]>,
     allowed_ip_name_lookups: Arc<[crate::host::allowed_ip_name::AllowedIpName]>,
-    /// The TLS trust declared for the plugin's standard client and host-owned dialer.
+    /// The TLS trust declared for the plugin's HTTP and `wasi:tls` clients.
     tls_policy: Option<Arc<crate::plugin::PluginTlsPolicy>>,
     /// The host lifetime and optional outgoing HTTP handler for this store.
     host_ref: Option<crate::host::HostRef>,
@@ -355,8 +355,7 @@ impl ComponentHostPlugin {
     /// a workload's `LocalResources` do. `host_ref` tracks host teardown and
     /// supplies its optional outgoing HTTP handler.
     /// `tls_policy` is the trust the `tls` blocks on those hosts declared,
-    /// served through its HTTP or TLS imports. Required TLS disables raw
-    /// sockets and requires HTTPS or the host-owned TLS dialer.
+    /// served through its HTTP or `wasi:tls` imports.
     /// `socket_policy` supplies the host-wide gate and address policy. If it is
     /// omitted, the default keeps host loopback closed; a non-empty loopback
     /// grant then warns and remains denied.
@@ -393,10 +392,6 @@ impl ComponentHostPlugin {
             mounts: volumes,
             registration: volume_registration,
         } = resolve_plugin_volumes(id, &volumes, &volume_mounts, engine.host_paths()).await?;
-        anyhow::ensure!(
-            !tls_policy.as_ref().is_some_and(|p| p.requires_tls()) || ports.is_empty(),
-            "host component plugin '{id}' requires TLS and cannot declare raw listening ports"
-        );
         let socket_policy = socket_policy.unwrap_or_default();
         let egress_policy = crate::plugin::PluginEgressPolicy::new(
             Arc::clone(&allowed_hosts),
@@ -457,19 +452,11 @@ impl ComponentHostPlugin {
              those interfaces"
         );
         anyhow::ensure!(
-            !tls_policy.as_ref().is_some_and(|p| p.requires_tls())
-                || clients.dialer
-                || clients.http_client,
-            "host component plugin '{id}' requires TLS but imports neither a host-owned TLS dialer nor an HTTP client"
+            !tls_policy.as_ref().is_some_and(|p| p.has_caller_identity()) || clients.http_client_p3,
+            "host component plugin '{id}' declares `callerIdentity: true` but does not import \
+             `wasi:http/client@0.3.x`"
         );
-        anyhow::ensure!(
-            !tls_policy.as_ref().is_some_and(|p| p.has_caller_identity())
-                || clients.dialer
-                || clients.http_client_p3,
-            "host component plugin '{id}' declares `callerIdentity: true` but imports neither \
-             `wasi:http/client@0.3.x` nor `wasmcloud:tls/dialer@0.1.0`"
-        );
-        if tls_policy.is_none() && (clients.tls_client || clients.dialer) {
+        if tls_policy.is_none() && clients.tls_client {
             warn!(
                 plugin_id = id,
                 "host component plugin imports client TLS, but no allowedHosts entry declares \
@@ -1289,13 +1276,6 @@ fn is_base_wasi(wit: &WitInterface) -> bool {
     wit.namespace == "wasi" && crate::wit::WASI_BASE_PACKAGES.contains(&wit.package.as_str())
 }
 
-/// Network interfaces served directly by the host rather than resolved as
-/// native plugin capabilities: the host-owned TLS dialer.
-/// Other versions remain unserved.
-fn is_host_network_interface(wit: &WitInterface) -> bool {
-    crate::plugin::tls::component::serves(&wit.namespace, &wit.package, wit.version.as_ref())
-}
-
 /// Resolve a plugin's remaining unsatisfied imports against the host's native
 /// (non-component) plugins — `config`, `secrets`, `keyvalue`, and so on — and
 /// wire them into `linker`. Delivers this plugin's own resolved bind-time
@@ -1335,7 +1315,7 @@ async fn link_native_imports(
             continue;
         }
         let wit = imported.wit;
-        if is_reserved(&wit) || is_base_wasi(&wit) || is_host_network_interface(&wit) {
+        if is_reserved(&wit) || is_base_wasi(&wit) {
             continue;
         }
         merged
@@ -1449,7 +1429,6 @@ fn is_self_satisfied(imported: &ExportedInterface, exports: &[ExportedInterface]
     exports.iter().any(|e| e.name == imported.name)
         || is_reserved(&imported.wit)
         || is_base_wasi(&imported.wit)
-        || is_host_network_interface(&imported.wit)
 }
 
 /// Whether the plugin declares that it calls workloads, by importing
@@ -1617,8 +1596,6 @@ async fn build_plugin_linker(
         .with_context(|| format!("failed to install host workload targeting on plugin '{id}'"))?;
     install_host_binding_secrets(&mut linker, state)
         .with_context(|| format!("failed to install host binding secrets on plugin '{id}'"))?;
-    crate::plugin::tls::component::add_to_linker(&mut linker)
-        .with_context(|| format!("failed to install TLS dialer on plugin '{id}'"))?;
 
     let mut linked = std::collections::HashSet::new();
     for imported in imported_interfaces {
@@ -2408,21 +2385,11 @@ fn build_plugin_store(
     let loopback = store_context.network.replace();
     // The policy is reused by every incarnation; the lookup history
     // `for_store` allocates is this incarnation's alone.
-    let mut sockets_ctx = crate::sockets::WasiSocketsCtx::for_store(
+    let sockets_ctx = crate::sockets::WasiSocketsCtx::for_store(
         policy,
         loopback,
         Arc::clone(&store_context.allowed_ip_name_lookups),
     );
-
-    if store_context
-        .tls_policy
-        .as_ref()
-        .is_some_and(|p| p.requires_tls())
-    {
-        sockets_ctx.socket_addr_check = crate::sockets::SocketAddrCheck::new(|_, _| {
-            crate::sockets::AddrDecision::Deny(crate::sockets::DenyReason::NotPermitted)
-        });
-    }
 
     let mut ctx_builder = Ctx::builder(id, id)
         .with_egress_caller(plugin_egress_caller(id))
@@ -2437,7 +2404,6 @@ fn build_plugin_store(
         .with_plugin_tls(store_context.tls_policy.clone())
         .with_plugin_network(crate::plugin::tls::PluginNetwork {
             sockets: Arc::clone(&store_context.socket_policy),
-            names: Arc::clone(&store_context.allowed_ip_name_lookups),
         });
     if let Some(host) = &store_context.host_ref {
         ctx_builder = ctx_builder.with_host(host);

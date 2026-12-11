@@ -6,7 +6,4 @@
 "wasi:random" = { path = "../p3-wit-deps/wasi-random-0.3.2" }
 "wasi:sockets" = { path = "../p3-wit-deps/wasi-sockets-0.3.2" }
 "wasi:tls" = { path = "../p3-wit-deps/wasi-tls-0.3.0-draft" }
-# The host defines `wasmcloud:tls` itself, so reference its canonical WIT and
-# the fixture cannot drift from what the host serves.
-"wasmcloud:tls" = { path = "../../../../../wit/tls/wit" }
 "acme:tlsprobe" = { path = "../acme-tlsprobe" }

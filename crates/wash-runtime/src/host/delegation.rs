@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::allowed_hosts::AllowedHost;
-use super::allowed_ip_name::AllowedIpName;
 use super::egress_policy::EgressAddressGate;
 use crate::sockets::{Plane, SocketAddrCheck, SocketAddrUse};
 
@@ -19,7 +18,6 @@ pub(crate) struct CallerNetwork {
     pub(crate) hosts: Arc<[AllowedHost]>,
     pub(crate) namespace: Arc<str>,
     pub(crate) owner: Option<crate::types::WorkloadOwner>,
-    pub(crate) names: Arc<[AllowedIpName]>,
     pub(crate) gate: EgressAddressGate,
     pub(crate) quota: super::quota::GuestConnectionQuota,
     released: Arc<AtomicBool>,
@@ -35,7 +33,6 @@ impl std::fmt::Debug for CallerNetwork {
 impl CallerNetwork {
     pub(crate) fn new(
         hosts: Arc<[AllowedHost]>,
-        names: Arc<[AllowedIpName]>,
         sockets: SocketAddrCheck,
         gate: EgressAddressGate,
         released: Arc<AtomicBool>,
@@ -47,7 +44,6 @@ impl CallerNetwork {
             owner: caller.owner().cloned(),
             quota,
             hosts,
-            names,
             sockets,
             gate,
             released,
@@ -126,7 +122,6 @@ mod tests {
         let gate = EgressAddressGate::from_socket_policy(&policy);
         CallerNetwork::new(
             Arc::from([host.parse().unwrap()]),
-            Arc::from([]),
             SocketAddrCheck::new(move |addr, reason| policy.decide(reason, addr)),
             gate,
             Arc::new(AtomicBool::new(false)),

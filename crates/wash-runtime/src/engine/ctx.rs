@@ -566,7 +566,6 @@ impl Ctx {
     pub(crate) fn delegated_network(&self) -> Option<Arc<crate::host::CallerNetwork>> {
         Some(Arc::new(crate::host::CallerNetwork::new(
             Arc::clone(&self.http_hooks.allowed_hosts),
-            Arc::clone(&self.sockets.allowed_ip_name_lookups),
             self.sockets.socket_addr_check.clone(),
             self.sockets.http_egress_gate.clone()?,
             Arc::clone(self.http_hooks.run_released.as_ref()?),

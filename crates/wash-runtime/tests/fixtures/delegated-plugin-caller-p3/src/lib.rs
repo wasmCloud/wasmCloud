@@ -26,7 +26,6 @@ impl HttpGuest for Component {
         let grpc = query_get(query, "grpc").as_deref() == Some("true");
         let reply = match route {
             "/http" => probe::delegated_get(endpoint, grpc, mode).await,
-            "/dial" => probe::delegated_dial(endpoint, mode).await,
             "/denied" => bindings::denied::delegated_get(endpoint, grpc, mode).await,
             _ => "error: route".into(),
         };

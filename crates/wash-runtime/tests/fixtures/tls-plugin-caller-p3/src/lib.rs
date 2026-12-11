@@ -22,7 +22,6 @@ impl HttpGuest for Component {
         let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
         let endpoint = query_get(query, "endpoint").unwrap_or_default();
         let reply = match route {
-            "/dial" => Some(probe::dial(endpoint).await),
             "/http" => Some(
                 probe::http_get(
                     endpoint,
@@ -30,7 +29,6 @@ impl HttpGuest for Component {
                 )
                 .await,
             ),
-            "/raw" => Some(probe::raw_denied().await.to_string()),
             _ => None,
         };
         if let Some(reply) = reply {
