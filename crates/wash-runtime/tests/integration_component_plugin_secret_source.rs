@@ -483,23 +483,22 @@ async fn a_plugin_only_secret_is_refused_to_workloads() -> Result<()> {
             .with_secret_catalog([("plugin-only".into(), entry)]),
     )
     .await?;
-    let plugin_only = start_error(
-        h.workload_start(secrets_caller_naming(
-            "billing-api",
-            vec![naming("plugin-only", &[])],
-        ))
-        .await,
-    )
-    .expect("plugin-only entry must be refused");
-    let unknown = start_error(
-        h.workload_start(secrets_caller_naming(
-            "billing-api",
-            vec![naming("nope", &[])],
-        ))
-        .await,
-    )
-    .expect("unknown entry must be refused");
-    assert_eq!(unknown.replace("`nope`", "`plugin-only`"), plugin_only);
+    let plugin_only_req = secrets_caller_naming("billing-api", vec![naming("plugin-only", &[])]);
+    let unknown_req = secrets_caller_naming("billing-api", vec![naming("nope", &[])]);
+    let plugin_only_id = plugin_only_req.workload_id.clone();
+    let unknown_id = unknown_req.workload_id.clone();
+
+    let plugin_only = start_error(h.workload_start(plugin_only_req).await)
+        .expect("plugin-only entry must be refused");
+    let unknown =
+        start_error(h.workload_start(unknown_req).await).expect("unknown entry must be refused");
+
+    assert_eq!(
+        unknown
+            .replace(&unknown_id, &plugin_only_id)
+            .replace("`nope`", "`plugin-only`"),
+        plugin_only
+    );
     assert!(!plugin_only.contains("hunter2"), "{plugin_only}");
     Ok(())
 }
