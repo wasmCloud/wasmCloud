@@ -58,8 +58,7 @@ impl TlsProvider for PluginTlsProvider {
                 })?;
             if trust.grant().caller_identity {
                 return Err(Error::msg(
-                    "wasi:tls/client cannot present a caller identity; use wasi:http or \
-                     wasmcloud:tls/dialer",
+                    "wasi:tls/client cannot present a caller identity; use wasi:http/client",
                 ));
             }
             let name = rustls::pki_types::ServerName::try_from(server_name)

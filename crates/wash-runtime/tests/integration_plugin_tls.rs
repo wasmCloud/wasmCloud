@@ -3,8 +3,8 @@
 //!
 //! `tls-plugin-p3` exports `acme:tlsprobe/probe`, which dials a local rustls
 //! echo server whose certificate a private CA issued, and handshakes through
-//! upstream `wasi:tls`. Additional probes exercise the host-owned TLS dialer
-//! and HTTP/gRPC egress. The `tls-plugin-caller-p3` workload drives them over HTTP.
+//! upstream `wasi:tls`. Additional probes exercise HTTP/gRPC egress and
+//! caller-identity delegation. The `tls-plugin-caller-p3` workload drives them over HTTP.
 
 #![cfg(feature = "host-component-plugins")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -459,37 +459,10 @@ async fn start_https(mut config: Arc<rustls::ServerConfig>) -> Result<SocketAddr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn required_tls_dialer_connects_but_raw_sockets_are_denied() -> Result<()> {
-    let pki = Pki::new();
-    let echo = start_echo(pki.server_config(true)).await?;
-    let (ingress, _host) =
-        start_host(&pki, echo.port(), pki.mtls_grant().with_required(true)).await?;
-    assert_eq!(request(ingress, "/raw").await?, "true");
-    assert_eq!(
-        request(
-            ingress,
-            &format!("/dial?endpoint=tls://127.0.0.1:{}", echo.port())
-        )
-        .await?,
-        "PONG\r\n"
-    );
-    let denied = request(
-        ingress,
-        &format!("/http?endpoint=http://127.0.0.1:{}", echo.port()),
-    )
-    .await?;
-    assert!(denied.contains("HttpRequestDenied"), "{denied}");
-    let denied = request(ingress, "/dial?endpoint=tls://127.0.0.1:1").await?;
-    assert!(denied.contains("allowedHostLoopbackPorts"), "{denied}");
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p3_https_and_grpc_use_the_grants_identity_and_roots() -> Result<()> {
     let pki = Pki::new();
     let server = start_https(pki.server_config(true)).await?;
-    let (ingress, _host) =
-        start_host(&pki, server.port(), pki.mtls_grant().with_required(true)).await?;
+    let (ingress, _host) = start_host(&pki, server.port(), pki.mtls_grant()).await?;
     for grpc in [false, true] {
         assert_eq!(
             request(
@@ -526,7 +499,7 @@ async fn http_only_p2_plugin_uses_the_grant_without_a_tls_import() -> Result<()>
     let (ingress, _host) = start_host_with_plugin(
         &pki,
         server.port(),
-        pki.mtls_grant().with_required(true),
+        pki.mtls_grant(),
         HTTP_PLUGIN_WASM,
         HTTP_CALLER_WASM,
         WitInterface::from("acme:httpegress/fetch@0.1.0"),

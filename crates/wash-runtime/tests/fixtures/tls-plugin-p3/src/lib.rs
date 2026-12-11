@@ -1,4 +1,4 @@
-//! Standard wasi:tls client and host-owned dialer probes.
+//! Standard wasi:tls and wasi:http client probes.
 
 mod bindings {
     wit_bindgen::generate!({
@@ -74,30 +74,9 @@ async fn ping_tls(sock: TcpSocket, server_name: String) -> String {
     }
 }
 
-thread_local! {
-    static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static HOLD_WAKE: std::cell::RefCell<Option<std::task::Waker>> = const { std::cell::RefCell::new(None) };
-    static SAVED_CONNECTION: std::cell::RefCell<Option<bindings::wasmcloud::tls::dialer::Connection>> = const { std::cell::RefCell::new(None) };
-}
-
 impl Guest for Component {
-    async fn delegated_get(endpoint: String, grpc: bool, mode: String) -> String {
+    async fn delegated_get(endpoint: String, grpc: bool, _mode: String) -> String {
         use bindings::wasi::http::client;
-        if mode == "holding" {
-            return if HOLDING.with(|holding| holding.get()) {
-                "holding"
-            } else {
-                "none"
-            }
-            .into();
-        }
-        if mode == "release" {
-            HOLDING.with(|holding| holding.set(false));
-            if let Some(waker) = HOLD_WAKE.with(|wake| wake.borrow_mut().take()) {
-                waker.wake();
-            }
-            return "released".into();
-        }
         let Some(request) = http_request(&endpoint, grpc) else {
             return "error: endpoint".into();
         };
@@ -115,94 +94,6 @@ impl Guest for Component {
             }
             Err(err) => format!("error: {err:?}"),
         }
-    }
-
-    async fn delegated_dial(endpoint: String, mode: String) -> String {
-        let connection = if mode == "reuse" {
-            match SAVED_CONNECTION.with(|saved| saved.borrow_mut().take()) {
-                Some(connection) => connection,
-                None => return "error: no saved connection".into(),
-            }
-        } else {
-            let Some((host, port)) = endpoint
-                .strip_prefix("tls://")
-                .and_then(|rest| rest.rsplit_once(':'))
-            else {
-                return "error: endpoint".into();
-            };
-            match bindings::wasmcloud::tls::dialer::connect(host.into(), port.parse().unwrap())
-                .await
-            {
-                Ok(connection) => connection,
-                Err(err) => return format!("error: {}", err.to_debug_string()),
-            }
-        };
-        if mode == "save" || mode == "hold" {
-            SAVED_CONNECTION.with(|saved| *saved.borrow_mut() = Some(connection));
-            if mode == "hold" {
-                HOLDING.with(|holding| holding.set(true));
-                std::future::poll_fn(|cx| {
-                    if !HOLDING.with(|holding| holding.get()) {
-                        std::task::Poll::Ready(())
-                    } else {
-                        HOLD_WAKE.with(|wake| *wake.borrow_mut() = Some(cx.waker().clone()));
-                        std::task::Poll::Pending
-                    }
-                })
-                .await;
-                return "released".into();
-            }
-            return "saved".into();
-        }
-        let (rx, received) = connection.receive();
-        let reply = rx.collect().await;
-        match received.await {
-            Ok(()) => String::from_utf8_lossy(&reply).into_owned(),
-            Err(err) => format!("error: {}", err.to_debug_string()),
-        }
-    }
-
-    async fn raw_denied() -> bool {
-        use bindings::wasi::sockets::types::UdpSocket;
-        TcpSocket::create(IpAddressFamily::Ipv4).is_err()
-            && TcpSocket::create(IpAddressFamily::Ipv6).is_err()
-            && UdpSocket::create(IpAddressFamily::Ipv4).is_err()
-            && UdpSocket::create(IpAddressFamily::Ipv6).is_err()
-    }
-
-    async fn dial(endpoint: String) -> String {
-        let Some((host, port)) = endpoint
-            .strip_prefix("tls://")
-            .and_then(|rest| rest.rsplit_once(':'))
-            .and_then(|(host, port)| Some((host.to_string(), port.parse::<u16>().ok()?)))
-        else {
-            return format!("error: {endpoint:?} is not tls://host:port");
-        };
-        let conn = match bindings::wasmcloud::tls::dialer::connect(host, port).await {
-            Ok(conn) => conn,
-            Err(err) => return format!("error: {}", err.to_debug_string()),
-        };
-        let (rx, received) = conn.receive();
-        let (mut tx, data) = wit_stream::new();
-        let sent = conn.send(data);
-        let mut payload = vec![b'x'; PAYLOAD];
-        payload.extend_from_slice(b"\r\n");
-        let write = async move {
-            let unwritten = tx.write_all(payload).await;
-            drop(tx);
-            unwritten.is_empty()
-        };
-        let (written, reply) = futures::join!(write, rx.collect());
-        if !written {
-            return "error: write".to_string();
-        }
-        if let Err(e) = sent.await {
-            return format!("error: send: {}", e.to_debug_string());
-        }
-        if let Err(e) = received.await {
-            return format!("error: receive: {}", e.to_debug_string());
-        }
-        String::from_utf8_lossy(&reply).into_owned()
     }
 
     async fn http_get(endpoint: String, grpc: bool) -> String {
