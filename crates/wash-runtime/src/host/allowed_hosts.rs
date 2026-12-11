@@ -251,8 +251,8 @@ impl AllowedHost {
             }
 
             AllowedHost::Url(url) => {
-                // A host-owned TLS dialer checks raw loopback port grants
-                // separately. HTTP loopback remains an exact HTTP(S) URL grant.
+                // Non-HTTP `tls://` URLs (such as NATS) check loopback port
+                // grants separately; HTTP loopback remains an exact HTTP(S) URL grant.
                 if (is_http_loopback_host(request_host) || host_loopback)
                     && request_scheme != Some("tls")
                 {

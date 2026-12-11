@@ -66,7 +66,7 @@ fn scheme_permits(allowed: &AllowedHost, admitting: &[&str]) -> bool {
 
 /// `server` with any userinfo replaced, so an error naming a malformed NATS
 /// url does not carry its credentials.
-fn redact_userinfo(server: &str) -> String {
+pub(crate) fn redact_userinfo(server: &str) -> String {
     let (prefix, rest) = match server.find("://") {
         Some(i) => server.split_at(i + 3),
         None => ("", server),

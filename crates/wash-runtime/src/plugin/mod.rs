@@ -61,8 +61,8 @@ mod egress;
 pub use egress::PluginEgressPolicy;
 pub mod tls;
 pub use tls::{
-    IdentitySource, PluginAllowedHost, PluginTlsPolicy, TlsCatalog, TlsGrant, TlsRoots, TlsTrust,
-    TrustBundle,
+    IdentitySource, PluginAllowedHost, PluginTlsPolicy, TlsCatalog, TlsGrant, TlsIdentity,
+    TlsRoots, TlsTrust, TrustBundle,
 };
 
 /// NATS-native capability: core pub/sub, JetStream, and KV.
@@ -496,7 +496,7 @@ pub trait HostPlugin: std::any::Any + Send + Sync + 'static {
     ///
     /// A plugin that accepts it must connect with TLS, using the returned
     /// [`TlsTrust::client_config`], to every destination
-    /// [`PluginTlsPolicy::for_url`] returns trust for. The default refuses the
+    /// [`PluginTlsPolicy::for_endpoint`] returns trust for. The default refuses the
     /// declaration, for the reason [`HostPlugin::configure_egress_policy`]
     /// does: a plugin whose client never reads the trust would connect without
     /// it, and possibly without TLS at all. Reached only when an entry declares

@@ -1418,18 +1418,19 @@ pub trait OutgoingHandler: Send + Sync + 'static {
 
     /// [`Self::grpc_transport_carrying_secret`] under a caller TLS `tls`
     /// decision. The default falls back to [`Self::grpc_transport_carrying_secret`]
-    /// for `Default` and [`Self::grpc_transport_with`] otherwise.
+    /// for `Default` and returns `Ok(None)` otherwise so custom handlers fail
+    /// closed rather than silently falling back to a non-secret transport.
     fn grpc_transport_carrying_secret_with(
         &self,
         workload_id: &str,
-        uri: &http::Uri,
+        _uri: &http::Uri,
         tls: crate::host::http_client::TlsSelection,
     ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error> {
         match tls {
             crate::host::http_client::TlsSelection::Default => {
                 Ok(self.grpc_transport_carrying_secret(workload_id))
             }
-            other => self.grpc_transport_with(workload_id, uri, other),
+            _ => Ok(None),
         }
     }
 
@@ -4056,10 +4057,7 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
         let is_https = uri
             .scheme_str()
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"));
-        let is_tls = uri
-            .scheme_str()
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("tls"));
-        anyhow::ensure!(is_https || is_tls, "delegated egress requires TLS");
+        anyhow::ensure!(is_https, "delegated egress requires HTTPS");
         anyhow::ensure!(
             uri.authority()
                 .is_some_and(|authority| !authority.as_str().contains('@')),
@@ -4069,7 +4067,7 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
             .allow_outgoing_request(caller.workload_id(), request, None, allowed_hosts)?;
         let host = uri.host().context("delegated endpoint has no host")?;
         let port = uri.port_u16().unwrap_or(443);
-        if is_https && crate::host::http_client::http_loopback_addrs(host, port).is_some() {
+        if crate::host::http_client::http_loopback_addrs(host, port).is_some() {
             anyhow::ensure!(
                 allowed_hosts
                     .iter()

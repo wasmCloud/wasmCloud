@@ -840,11 +840,11 @@ host:
       file: application-plugin.wasm
       allowedHosts:
         - host: "https://api.internal:443"
-          tls: { callerIdentity: true }
+          tls: { identity: { caller: true } }
 ```
 
-`callerIdentity: true` requires an exact host (never `*` or `*.suffix`) and is
-mutually exclusive with static `identity` and `trust` on the same entry.
+`identity: { caller: true }` requires an exact host (never `*` or `*.suffix`) and
+cannot be combined with `trust` on the same entry.
 The calling component's own `allowedHosts` must grant the destination,
 and its workload identity grant must approve the endpoint in `mtls_destinations`.
 Delegation intersects the component's and plugin's network permissions,
@@ -864,7 +864,7 @@ Completion, cancellation, credential expiration, revocation, and workload teardo
 There is no cross-request connection pooling.
 Streaming operations must finish before the capability invocation returns.
 Startup, lifecycle hooks, detached background tasks, and stores shared by linked components without an attested active caller fail closed without falling back to the plugin's or host's static identity.
-`wasi:tls/client` and native plugins such as `wasmcloud-nats` refuse `callerIdentity: true`.
+`wasi:tls/client` and native plugins such as `wasmcloud-nats` refuse `identity: { caller: true }`.
 
 Custom `HostEgress` implementations refuse delegation by default.
 `Ingress` requires its `OutgoingHandler` to permit host-owned delegated transports

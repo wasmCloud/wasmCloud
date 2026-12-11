@@ -453,10 +453,10 @@ impl ComponentHostPlugin {
         );
         anyhow::ensure!(
             !tls_policy.as_ref().is_some_and(|p| p.has_caller_identity()) || clients.http_client_p3,
-            "host component plugin '{id}' declares `callerIdentity: true` but does not import \
-             `wasi:http/client@0.3.x`"
+            "host component plugin '{id}' declares `identity: {{ caller: true }}` but does not \
+             import `wasi:http/client@0.3.x`"
         );
-        if tls_policy.is_none() && clients.tls_client {
+        if tls_policy.is_none() && clients.tls_client && engine.tls_provider.is_none() {
             warn!(
                 plugin_id = id,
                 "host component plugin imports client TLS, but no allowedHosts entry declares \

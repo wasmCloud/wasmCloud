@@ -244,17 +244,18 @@ impl WasmcloudNats {
         };
         let mut chosen: Option<(String, Option<Arc<crate::plugin::TlsTrust>>)> = None;
         for server in &config.servers {
+            let redacted = crate::plugin::egress::redact_userinfo(server);
             let addr = server
                 .parse::<async_nats::ServerAddr>()
-                .with_context(|| format!("NATS server {server:?} is invalid"))?;
+                .with_context(|| format!("NATS server {redacted:?} is invalid"))?;
             // `nats://` and `tls://` are one protocol, which negotiates TLS
             // itself; an entry for any other protocol on this port is not.
             let schemes = &["nats", "tls"];
             let trust = policy
                 .for_endpoint(addr.host(), addr.port(), schemes)
-                .with_context(|| format!("NATS server {server:?}"))?;
+                .with_context(|| format!("NATS server {redacted:?}"))?;
             match &chosen {
-                None => chosen = Some((server.clone(), trust)),
+                None => chosen = Some((redacted, trust)),
                 Some((first, first_trust)) => {
                     let same = match (first_trust, &trust) {
                         (None, None) => true,
@@ -263,7 +264,7 @@ impl WasmcloudNats {
                     };
                     anyhow::ensure!(
                         same,
-                        "NATS servers {first:?} and {server:?} share one connection but \
+                        "NATS servers {first:?} and {redacted:?} share one connection but \
                          allowedHosts declares different `tls` for them; declare the same `tls` \
                          block for every server of a binding"
                     );
@@ -273,8 +274,8 @@ impl WasmcloudNats {
         let trust = chosen.and_then(|(_, trust)| trust);
         if let Some(trust) = &trust {
             anyhow::ensure!(
-                !trust.grant().caller_identity,
-                "wasmcloud-nats does not support `callerIdentity` TLS grants"
+                !trust.grant().is_caller_identity(),
+                "wasmcloud-nats does not support `identity: {{ caller: true }}` TLS grants"
             );
             anyhow::ensure!(
                 config.tls.ca.is_none() && config.tls.cert.is_none() && config.tls.key.is_none(),
@@ -829,7 +830,7 @@ impl HostPlugin for WasmcloudNats {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !policy.has_caller_identity(),
-            "wasmcloud-nats does not support `callerIdentity` TLS grants"
+            "wasmcloud-nats does not support `identity: {{ caller: true }}` TLS grants"
         );
         self.tls_policy.store(Some(policy));
         Ok(())

@@ -288,7 +288,10 @@ impl TlsCatalog {
         grant: &TlsGrant,
         host: &AllowedHost,
     ) -> anyhow::Result<Arc<rustls::ClientConfig>> {
-        let key = (grant.trust.clone(), grant.identity.clone());
+        let key = (
+            grant.trust.clone(),
+            grant.named_identity().map(str::to_owned),
+        );
         let mut configs = self
             .configs
             .lock()
@@ -305,7 +308,7 @@ impl TlsCatalog {
             })?,
             None => &self.default_roots,
         };
-        let config = match &grant.identity {
+        let config = match grant.named_identity() {
             Some(name) => {
                 let identity = self.identities.get(name).with_context(|| {
                     format!(
@@ -321,7 +324,7 @@ impl TlsCatalog {
                     .with_custom_certificate_verifier(Arc::new(RequireIdentity {
                         verifier,
                         identity: Arc::clone(identity),
-                        name: name.clone(),
+                        name: name.to_owned(),
                         last_report: std::sync::Mutex::new(None),
                     }))
                     .with_client_cert_resolver(Arc::clone(identity) as _);
@@ -420,8 +423,81 @@ impl rustls::client::danger::ServerCertVerifier for RequireIdentity {
     }
 }
 
+/// The client identity a [`TlsGrant`] presents.
+///
+/// Serializes as a plain string (`"db-client"`) for a named entry from
+/// `identities:`, or `{ "caller": true }` to delegate the active attested
+/// calling workload's X.509-SVID over `wasi:http/client@0.3.x`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TlsIdentity {
+    /// An `identities` catalog entry by name.
+    Named(String),
+    /// The active attested calling workload's X.509-SVID.
+    Caller,
+}
+
+impl Serialize for TlsIdentity {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct CallerTag {
+            caller: bool,
+        }
+        match self {
+            Self::Named(name) => serializer.serialize_str(name),
+            Self::Caller => CallerTag { caller: true }.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TlsIdentity {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IdentityVisitor;
+
+        impl<'de> Visitor<'de> for IdentityVisitor {
+            type Value = TlsIdentity;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an identity name string or `{ caller: true }`")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(TlsIdentity::Named(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(TlsIdentity::Named(value))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut caller: Option<bool> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "caller" => {
+                            if caller.is_some() {
+                                return Err(de::Error::duplicate_field("caller"));
+                            }
+                            caller = Some(map.next_value()?);
+                        }
+                        other => return Err(de::Error::unknown_field(other, &["caller"])),
+                    }
+                }
+                match caller {
+                    Some(true) => Ok(TlsIdentity::Caller),
+                    Some(false) => Err(de::Error::custom(
+                        "`identity: { caller: false }` is invalid; omit `identity` to present no client certificate",
+                    )),
+                    None => Err(de::Error::missing_field("caller")),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(IdentityVisitor)
+    }
+}
+
 /// The `tls` block on one `allowedHosts` entry: which trust bundle to verify
-/// the server with and which identity to present, both by catalog name.
+/// the server with and which identity to present.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[non_exhaustive]
@@ -429,17 +505,12 @@ pub struct TlsGrant {
     /// A `trustBundles` entry. Omitted means the platform's default roots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust: Option<String>,
-    /// An `identities` entry, offered as the client certificate when the
-    /// server requests one. A server that does not request a certificate is
-    /// not sent one, so a grant cannot make a server authenticate the plugin;
-    /// that is the server's policy. Omitted, no certificate is offered.
+    /// Client identity offered when the server requests one: either a named
+    /// `identities` entry (`identity: db-client`) or the active attested
+    /// calling workload's X.509-SVID (`identity: { caller: true }`).
+    /// Omitted, no certificate is offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity: Option<String>,
-    /// Present the active attested caller's X.509-SVID during a capability
-    /// invocation, intersecting caller and plugin network grants. Mutually
-    /// exclusive with `identity` and `trust`, and restricted to exact hosts.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub caller_identity: bool,
+    pub identity: Option<TlsIdentity>,
 }
 
 impl TlsGrant {
@@ -453,23 +524,36 @@ impl TlsGrant {
     /// Present the `identities` entry `name`.
     #[must_use]
     pub fn with_identity(mut self, name: impl Into<String>) -> Self {
-        self.identity = Some(name.into());
+        self.identity = Some(TlsIdentity::Named(name.into()));
         self
+    }
+
+    /// Delegate the active attested calling workload's X.509-SVID.
+    #[must_use]
+    pub fn with_caller_identity(mut self) -> Self {
+        self.identity = Some(TlsIdentity::Caller);
+        self
+    }
+
+    /// Whether this grant delegates the active attested caller's identity.
+    #[must_use]
+    pub fn is_caller_identity(&self) -> bool {
+        matches!(self.identity, Some(TlsIdentity::Caller))
+    }
+
+    /// The named `identities` catalog entry, if a static identity is selected.
+    #[must_use]
+    pub fn named_identity(&self) -> Option<&str> {
+        match &self.identity {
+            Some(TlsIdentity::Named(name)) => Some(name.as_str()),
+            _ => None,
+        }
     }
 
     /// Whether `self` and `other` select the same trust bundle and identity.
     #[must_use]
     pub(crate) fn same_material(&self, other: &Self) -> bool {
-        self.trust == other.trust
-            && self.identity == other.identity
-            && self.caller_identity == other.caller_identity
-    }
-
-    /// Set whether this grant delegates the active attested caller's identity.
-    #[must_use]
-    pub fn with_caller_identity(mut self, caller_identity: bool) -> Self {
-        self.caller_identity = caller_identity;
-        self
+        self.trust == other.trust && self.identity == other.identity
     }
 
     /// Check the block against the entry it sits on.
@@ -483,15 +567,18 @@ impl TlsGrant {
                  carries TLS; use the TLS scheme, or drop the scheme from the entry"
             );
         }
-        if self.caller_identity {
-            ensure!(
-                self.identity.is_none(),
-                "allowedHosts entry '{host}' cannot set both `identity` and `callerIdentity`"
-            );
+        if self.is_caller_identity() {
+            if let Some(scheme) = host.scheme() {
+                ensure!(
+                    scheme.eq_ignore_ascii_case("https"),
+                    "allowedHosts entry '{host}' declares `identity: {{ caller: true }}`, which \
+                     only applies to HTTPS (`wasi:http/client`); use `https://` or drop the scheme"
+                );
+            }
             ensure!(
                 self.trust.is_none(),
-                "allowedHosts entry '{host}' cannot combine `callerIdentity` with `trust`; \
-                 caller delegation uses the calling workload's mTLS trust"
+                "allowedHosts entry '{host}' cannot combine `identity: {{ caller: true }}` with \
+                 `trust`; caller delegation uses the calling workload's mTLS trust"
             );
         }
         // An identity is presented to the servers its entry covers, so it is
@@ -501,13 +588,13 @@ impl TlsGrant {
         // `*.com`, where a private CA would vouch for any name.
         match host {
             AllowedHost::Any => ensure!(
-                self.trust.is_none() && self.identity.is_none() && !self.caller_identity,
+                self.trust.is_none() && self.identity.is_none(),
                 "allowedHosts entry '*' selects a trust bundle or an identity, which would apply \
                  it to every destination; name the host it is for"
             ),
             AllowedHost::SuffixWildcard { suffix, .. } => {
                 ensure!(
-                    self.identity.is_none() && !self.caller_identity,
+                    self.identity.is_none(),
                     "allowedHosts entry '{host}' selects an identity, which would be presented to \
                      every host under the suffix; name the exact host it is for"
                 );
@@ -704,16 +791,16 @@ pub struct PluginTlsPolicy {
 }
 
 impl PluginTlsPolicy {
-    /// Whether this policy declares any `callerIdentity: true` grant.
+    /// Whether this policy declares any `identity: { caller: true }` grant.
     #[must_use]
     pub fn has_caller_identity(&self) -> bool {
         self.entries
             .iter()
-            .any(|entry| entry.trust.grant.caller_identity)
+            .any(|entry| entry.trust.grant.is_caller_identity())
     }
 
-    /// Whether an outgoing HTTP request to `uri` is governed by a
-    /// `callerIdentity: true` grant.
+    /// Whether an outgoing HTTP request to `uri` is governed by an
+    /// `identity: { caller: true }` grant.
     #[must_use]
     pub fn uses_caller_identity_for_http(&self, uri: &http::Uri) -> bool {
         if uri.scheme() != Some(&http::uri::Scheme::HTTPS) {
@@ -725,7 +812,7 @@ impl PluginTlsPolicy {
         let port = uri.port_u16().unwrap_or(443);
         matches!(
             self.for_endpoint(host, port, &["https"]),
-            Ok(Some(trust)) if trust.grant.caller_identity
+            Ok(Some(trust)) if trust.grant.is_caller_identity()
         )
     }
 
@@ -783,11 +870,11 @@ impl PluginTlsPolicy {
                         NEXT_POOL_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     )
                     .into(),
-                    identity: tls.identity.as_ref().and_then(|name| {
+                    identity: tls.named_identity().and_then(|name| {
                         catalog
                             .identities
                             .get(name)
-                            .map(|identity| (name.clone(), Arc::clone(identity)))
+                            .map(|identity| (name.to_owned(), Arc::clone(identity)))
                     }),
                 }),
             });
@@ -914,7 +1001,7 @@ impl crate::host::http_client::CallerTlsPolicy for PluginTlsPolicy {
             };
         }
         match self.for_endpoint(host, port, &["https"]) {
-            Ok(Some(trust)) if trust.grant.caller_identity => TlsSelection::Refused(
+            Ok(Some(trust)) if trust.grant.is_caller_identity() => TlsSelection::Refused(
                 "this endpoint requires an attested caller identity; call it over wasi:http/client \
                  during an active capability invocation"
                     .into(),
