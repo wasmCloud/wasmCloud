@@ -1269,6 +1269,7 @@ const MAX_SELECTED_CLIENTS: u64 = 1024;
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum SelectedPoolKey {
     WithoutIdentity,
+    WithoutIdentitySecret,
     Selected(Arc<str>),
 }
 
@@ -1680,6 +1681,36 @@ impl WorkloadClients {
         }
     }
 
+    /// The secret-carrying pooled client under a caller TLS `selection`.
+    ///
+    /// Preserves the secret-carrying TLS invariants: `Default` uses
+    /// [`Self::client_carrying_secret`], and `WithoutIdentity` uses the host's
+    /// own root configuration (`host_config()`) without any client certificate
+    /// and applies base per-destination overrides only when
+    /// `host_trusts_destination_overrides()` is true.
+    ///
+    /// # Errors
+    ///
+    /// The decision refused the request; the reason is returned.
+    pub fn client_carrying_secret_with(
+        &self,
+        workload_id: &str,
+        selection: TlsSelection,
+    ) -> Result<PooledClient, Arc<str>> {
+        match selection {
+            TlsSelection::Default => Ok(self.client_carrying_secret(workload_id)),
+            TlsSelection::WithoutIdentity => Ok(self.selected_pool(
+                workload_id,
+                SelectedPoolKey::WithoutIdentitySecret,
+                || without_identity(&self.tls.host_config()),
+            )),
+            TlsSelection::Selected { key, config } => {
+                Ok(self.selected_pool(workload_id, SelectedPoolKey::Selected(key), || config))
+            }
+            TlsSelection::Refused(reason) => Err(reason),
+        }
+    }
+
     fn selected_pool(
         &self,
         workload_id: &str,
@@ -1714,10 +1745,19 @@ impl WorkloadClients {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 })
         };
-        let destination_tls = matches!(selection, SelectedPoolKey::WithoutIdentity).then(|| {
-            Arc::new(WithoutIdentityResolver(Arc::clone(&self.tls)))
-                as Arc<dyn ClientTlsConfigResolver>
-        });
+        let destination_tls = match &selection {
+            SelectedPoolKey::WithoutIdentity => {
+                Some(Arc::new(WithoutIdentityResolver(Arc::clone(&self.tls)))
+                    as Arc<dyn ClientTlsConfigResolver>)
+            }
+            SelectedPoolKey::WithoutIdentitySecret
+                if self.tls.host_trusts_destination_overrides() =>
+            {
+                Some(Arc::new(WithoutIdentityResolver(Arc::clone(&self.tls)))
+                    as Arc<dyn ClientTlsConfigResolver>)
+            }
+            SelectedPoolKey::WithoutIdentitySecret | SelectedPoolKey::Selected(_) => None,
+        };
         let cache_key = SelectedCacheKey {
             caller: Arc::from(workload_id),
             generation,

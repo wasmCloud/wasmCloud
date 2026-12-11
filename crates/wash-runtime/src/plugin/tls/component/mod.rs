@@ -40,6 +40,8 @@ pub(crate) struct ClientImports {
     pub(crate) dialer: bool,
     /// `wasi:http`, whose outgoing requests take the grant's trust.
     pub(crate) http_client: bool,
+    /// `wasi:http/client@0.3.x`, which can also apply `callerIdentity: true`.
+    pub(crate) http_client_p3: bool,
 }
 
 impl ClientImports {
@@ -53,11 +55,12 @@ impl ClientImports {
             clients.tls_client |=
                 wit.is_host_builtin() && wit.package == "tls" && wit.interfaces.contains("client");
             if (wit.namespace.as_str(), wit.package.as_str()) == ("wasi", "http") {
-                clients.http_client |= match version.map(|v| (v.major, v.minor)) {
-                    Some((0, 2)) => wit.interfaces.contains("outgoing-handler"),
-                    Some((0, 3)) => wit.interfaces.contains("client"),
-                    _ => false,
-                };
+                let p2 = version.map(|v| (v.major, v.minor)) == Some((0, 2))
+                    && wit.interfaces.contains("outgoing-handler");
+                let p3 = version.map(|v| (v.major, v.minor)) == Some((0, 3))
+                    && wit.interfaces.contains("client");
+                clients.http_client |= p2 || p3;
+                clients.http_client_p3 |= p3;
             }
         }
         clients

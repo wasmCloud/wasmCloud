@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use wasmtime::{
     AsContextMut, StoreContextMut,
-    component::{Accessor, Linker, Resource},
+    component::{Accessor, AccessorTask, HasData, Linker, Resource},
 };
 use wasmtime_wasi_http::p3::bindings::http::types::{
     DnsErrorPayload, ErrorCode, TlsAlertReceivedPayload,
@@ -324,11 +324,28 @@ enum PreparedHttp {
     Delegated(Box<DelegatedHttp>),
 }
 
+struct StandardUploadTask(
+    Option<crate::host::http::RequestIoFuture>,
+    Option<oneshot::Sender<Result<(), wasmtime_wasi_http::Error>>>,
+);
+
+impl<D: HasData + ?Sized> AccessorTask<SharedCtx, D> for StandardUploadTask {
+    async fn run(mut self, _accessor: &Accessor<SharedCtx, D>) -> wasmtime::Result<()> {
+        if let (Some(io), Some(tx)) = (self.0.take(), self.1.take()) {
+            let _ = tx.send(Box::into_pin(io).await);
+        }
+        Ok(())
+    }
+}
+
 async fn send_http(
     accessor: &Accessor<SharedCtx>,
     request: Resource<Request>,
 ) -> HttpResult<Resource<Response>> {
     let (upload_tx, upload_rx) = oneshot::channel();
+    let (outcome_tx, outcome_rx) = oneshot::channel::<
+        Pin<Box<dyn std::future::Future<Output = Result<(), wasmtime_wasi_http::Error>> + Send>>,
+    >();
     let prepared = accessor.with(|mut store| -> HttpResult<PreparedHttp> {
         let request = store
             .data_mut()
@@ -348,10 +365,16 @@ async fn send_http(
             .as_deref()
             .is_some_and(|policy| policy.uses_caller_identity_for_http(request.uri()));
         if !delegated {
+            let outcome_fut = Box::new(async move {
+                match outcome_rx.await {
+                    Ok(fut) => fut.await,
+                    Err(_) => Ok(()),
+                }
+            });
             let send = store.data_mut().http().hooks.send_request(
                 request,
                 options.as_deref().copied(),
-                Box::new(async { Ok(()) }),
+                outcome_fut,
             );
             return Ok(PreparedHttp::Standard(send));
         }
@@ -392,15 +415,23 @@ async fn send_http(
 
     match prepared {
         PreparedHttp::Standard(send) => {
-            let (response, io) = Box::into_pin(send).await.map_err(http_error_code)?;
+            let (response, io) = match Box::into_pin(send).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let code = http_error_code(&err);
+                    let _ = upload_tx.send(Err(err));
+                    return Err(code.into());
+                }
+            };
             let response = accessor.with(|mut store| -> HttpResult<Resource<Response>> {
                 let view = store.data_mut().http();
-                let (response, _outcome) = Response::from_http(view.hooks, response);
+                let (response, outcome) = Response::from_http(view.hooks, response);
+                let _ = outcome_tx.send(Box::pin(outcome));
                 view.table.push(response).map_err(HttpError::trap)
             })?;
-            tokio::spawn(async move {
-                let _ = upload_tx.send(Box::into_pin(io).await);
-            });
+            accessor
+                .spawn(StandardUploadTask(Some(io), Some(upload_tx)))
+                .map_err(HttpError::trap)?;
             Ok(response)
         }
         PreparedHttp::Delegated(delegated) => {
@@ -421,14 +452,20 @@ async fn send_http(
                     client.send_request(request, options).await
                 }
             };
-            let (response, io) = tokio::select! {
+            let (response, io) = match tokio::select! {
                 biased;
                 () = caller.scope.ended.cancelled() => {
                     Err(wasmtime_wasi_http::Error::HttpRequestDenied)
                 }
                 response = send => response,
-            }
-            .map_err(http_error_code)?;
+            } {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let code = http_error_code(&err);
+                    let _ = upload_tx.send(Err(err));
+                    return Err(code.into());
+                }
+            };
             let response = accessor.with(|mut store| -> HttpResult<Resource<Response>> {
                 if !caller.active() {
                     return Err(ErrorCode::HttpRequestDenied.into());
@@ -527,13 +564,14 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for RevocableIo<IO> {
     }
 }
 
-fn http_error_code(err: wasmtime_wasi_http::Error) -> ErrorCode {
+fn http_error_code(err: &wasmtime_wasi_http::Error) -> ErrorCode {
     use wasmtime_wasi_http::Error;
     match err {
         Error::DnsTimeout => ErrorCode::DnsTimeout,
-        Error::DnsError { rcode, info_code } => {
-            ErrorCode::DnsError(DnsErrorPayload { rcode, info_code })
-        }
+        Error::DnsError { rcode, info_code } => ErrorCode::DnsError(DnsErrorPayload {
+            rcode: rcode.clone(),
+            info_code: *info_code,
+        }),
         Error::DestinationNotFound => ErrorCode::DestinationNotFound,
         Error::DestinationUnavailable => ErrorCode::DestinationUnavailable,
         Error::DestinationIpProhibited => ErrorCode::DestinationIpProhibited,
@@ -550,14 +588,14 @@ fn http_error_code(err: wasmtime_wasi_http::Error) -> ErrorCode {
             alert_id,
             alert_message,
         } => ErrorCode::TlsAlertReceived(TlsAlertReceivedPayload {
-            alert_id,
-            alert_message,
+            alert_id: *alert_id,
+            alert_message: alert_message.clone(),
         }),
         Error::HttpRequestDenied => ErrorCode::HttpRequestDenied,
         Error::HttpRequestMethodInvalid => ErrorCode::HttpRequestMethodInvalid,
         Error::HttpRequestUriInvalid => ErrorCode::HttpRequestUriInvalid,
         Error::HttpProtocolError => ErrorCode::HttpProtocolError,
-        Error::InternalError(msg) => ErrorCode::InternalError(msg),
+        Error::InternalError(msg) => ErrorCode::InternalError(msg.clone()),
         other => ErrorCode::InternalError(Some(other.to_string())),
     }
 }
