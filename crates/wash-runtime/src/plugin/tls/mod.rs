@@ -669,6 +669,7 @@ impl TlsTrust {
     }
 
     /// Process-unique key isolating pools built for this trust.
+    #[cfg(feature = "wasmcloud-nats")]
     #[must_use]
     pub(crate) fn pool_key(&self) -> &Arc<str> {
         &self.pool_key
