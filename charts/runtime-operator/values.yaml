@@ -1052,11 +1052,11 @@ runtime:
       #                     - host: cluster.internal:11207
       #                       tls: { trust: couchbase-ca, identity: couchbase }
       #                   `tls: {}` uses the public roots and no identity. An
-      #                   identity (or `callerIdentity: true`, which presents
-      #                   the active attested caller's workload X.509-SVID over
-      #                   `wasi:http/client`) needs an exact host, never a
-      #                   `*.suffix`; a trust bundle may cover a `*.suffix` of
-      #                   two or more labels, never `*` or `*.com`. A plugin
+      #                   identity (a named entry or `{ caller: true }`, which
+      #                   presents the active attested caller's workload
+      #                   X.509-SVID over `wasi:http/client`) needs an exact
+      #                   host, never a `*.suffix`; a trust bundle may cover a
+      #                   `*.suffix` of two or more labels, never `*` or `*.com`. A plugin
       #                   that cannot apply the trust fails to load. Declaring
       #                   `tls` on an entry implicitly requires TLS for that
       #                   endpoint (plaintext HTTP to it is refused, and HTTPS

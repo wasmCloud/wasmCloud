@@ -10,7 +10,7 @@ pub(crate) struct ClientImports {
     pub(crate) tls_client: bool,
     /// `wasi:http`, whose outgoing requests take the grant's trust.
     pub(crate) http_client: bool,
-    /// `wasi:http/client@0.3.x`, which can also apply `callerIdentity: true`.
+    /// `wasi:http/client@0.3.x`, which can also apply `identity: { caller: true }`.
     pub(crate) http_client_p3: bool,
 }
 

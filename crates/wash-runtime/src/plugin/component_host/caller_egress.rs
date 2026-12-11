@@ -1,9 +1,11 @@
 //! Invocation-scoped HTTP egress using the attested caller's workload credential.
 //!
-//! Activated when a plugin's `allowedHosts[].tls` entry sets `callerIdentity: true`,
+//! Activated when a plugin's `allowedHosts[].tls` entry sets `identity: { caller: true }`,
 //! and served through the plugin's standard `wasi:http/client@0.3.0` import rather
 //! than a separate egress WIT.
 
+use std::error::Error as _;
+use std::io::ErrorKind;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -15,10 +17,10 @@ use wasmtime::{
     component::{Accessor, AccessorTask, HasData, Linker, Resource},
 };
 use wasmtime_wasi_http::p3::bindings::http::types::{
-    DnsErrorPayload, ErrorCode, TlsAlertReceivedPayload,
+    DnsErrorPayload, ErrorCode, FieldSizePayload, TlsAlertReceivedPayload,
 };
 use wasmtime_wasi_http::p3::{Request, Response};
-use wasmtime_wasi_http::{WasiBody, WasiHttpView};
+use wasmtime_wasi_http::{WasiBody, WasiHttpHooks, WasiHttpView};
 
 use super::{ComponentHostPluginState, SharedCtx, WorkloadCaller, caller_root_task};
 use crate::host::http_client::{DestinationTls, PooledClient};
@@ -27,8 +29,8 @@ use crate::plugin::tls::PluginNetwork;
 type HttpError = wasmtime_wasi::TrappableError<ErrorCode>;
 type HttpResult<T> = Result<T, HttpError>;
 
-/// Shadow `wasi:http/client@0.3.x` on a plugin linker so requests matching a
-/// `callerIdentity: true` grant execute under the active attested caller's
+/// Shadow `wasi:http/client@0.3.x` on a plugin linker so requests matching an
+/// `identity: { caller: true }` grant execute under the active attested caller's
 /// workload identity and intersected network policy, while all other requests
 /// flow through the standard `WasiHttpHooks::send_request` path.
 pub(super) fn add_delegated_http_to_linker(
@@ -127,7 +129,7 @@ impl DelegatedCaller {
             !self.ended.is_cancelled(),
             "the delegated invocation has ended"
         );
-        self.network.authorize(uri, false)?;
+        self.network.authorize(uri)?;
         ensure!(
             self.plugin
                 .sockets
@@ -287,7 +289,8 @@ async fn send_http(
             let (response, io) = match Box::into_pin(send).await {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let code = http_error_code(&err);
+                    let code = accessor
+                        .with(|mut store| http_error_code(store.data_mut().http().hooks, &err));
                     let _ = upload_tx.send(Err(err));
                     return Err(code.into());
                 }
@@ -330,7 +333,8 @@ async fn send_http(
             } {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let code = http_error_code(&err);
+                    let code = accessor
+                        .with(|mut store| http_error_code(store.data_mut().http().hooks, &err));
                     let _ = upload_tx.send(Err(err));
                     return Err(code.into());
                 }
@@ -357,9 +361,35 @@ async fn send_http(
     }
 }
 
-fn http_error_code(err: &wasmtime_wasi_http::Error) -> ErrorCode {
+fn http_error_code(hooks: &mut dyn WasiHttpHooks, err: &wasmtime_wasi_http::Error) -> ErrorCode {
     use wasmtime_wasi_http::Error;
     match err {
+        Error::Hyper(hyper_err) => {
+            if let Some(cause) = hyper_err.source() {
+                if let Some(code) = cause.downcast_ref::<ErrorCode>() {
+                    return code.clone();
+                }
+                if let Some(inner) = cause.downcast_ref::<Error>() {
+                    return http_error_code(hooks, inner);
+                }
+            }
+            hooks.p3_error_from_hyper(hyper_err)
+        }
+        Error::Connect(io_err) => {
+            if io_err.kind() == ErrorKind::AddrNotAvailable
+                || io_err
+                    .to_string()
+                    .starts_with("failed to lookup address information")
+            {
+                return ErrorCode::DnsError(DnsErrorPayload {
+                    rcode: Some("address not available".to_string()),
+                    info_code: None,
+                });
+            }
+            hooks.p3_error_from_connect(io_err)
+        }
+        Error::Tls(tls_err) => hooks.p3_error_from_tls(tls_err),
+        Error::InvalidDnsNameError(dns_err) => hooks.p3_error_from_dns(dns_err),
         Error::DnsTimeout => ErrorCode::DnsTimeout,
         Error::DnsError { rcode, info_code } => ErrorCode::DnsError(DnsErrorPayload {
             rcode: rcode.clone(),
@@ -385,10 +415,65 @@ fn http_error_code(err: &wasmtime_wasi_http::Error) -> ErrorCode {
             alert_message: alert_message.clone(),
         }),
         Error::HttpRequestDenied => ErrorCode::HttpRequestDenied,
+        Error::HttpRequestLengthRequired => ErrorCode::HttpRequestLengthRequired,
+        Error::HttpRequestBodySize(payload) => ErrorCode::HttpRequestBodySize(*payload),
         Error::HttpRequestMethodInvalid => ErrorCode::HttpRequestMethodInvalid,
         Error::HttpRequestUriInvalid => ErrorCode::HttpRequestUriInvalid,
+        Error::HttpRequestUriTooLong => ErrorCode::HttpRequestUriTooLong,
+        Error::HttpRequestHeaderSectionSize(payload) => {
+            ErrorCode::HttpRequestHeaderSectionSize(*payload)
+        }
+        Error::HttpRequestHeaderSize {
+            field_name,
+            field_size,
+        } => ErrorCode::HttpRequestHeaderSize(Some(FieldSizePayload {
+            field_name: field_name.clone(),
+            field_size: *field_size,
+        })),
+        Error::HttpRequestTrailerSectionSize(payload) => {
+            ErrorCode::HttpRequestTrailerSectionSize(*payload)
+        }
+        Error::HttpRequestTrailerSize {
+            field_name,
+            field_size,
+        } => ErrorCode::HttpRequestTrailerSize(FieldSizePayload {
+            field_name: field_name.clone(),
+            field_size: *field_size,
+        }),
+        Error::HttpResponseIncomplete => ErrorCode::HttpResponseIncomplete,
+        Error::HttpResponseHeaderSectionSize(payload) => {
+            ErrorCode::HttpResponseHeaderSectionSize(*payload)
+        }
+        Error::HttpResponseHeaderSize {
+            field_name,
+            field_size,
+        } => ErrorCode::HttpResponseHeaderSize(FieldSizePayload {
+            field_name: field_name.clone(),
+            field_size: *field_size,
+        }),
+        Error::HttpResponseBodySize(payload) => ErrorCode::HttpResponseBodySize(*payload),
+        Error::HttpResponseTrailerSectionSize(payload) => {
+            ErrorCode::HttpResponseTrailerSectionSize(*payload)
+        }
+        Error::HttpResponseTrailerSize {
+            field_name,
+            field_size,
+        } => ErrorCode::HttpResponseTrailerSize(FieldSizePayload {
+            field_name: field_name.clone(),
+            field_size: *field_size,
+        }),
+        Error::HttpResponseTransferCoding(payload) => {
+            ErrorCode::HttpResponseTransferCoding(payload.clone())
+        }
+        Error::HttpResponseContentCoding(payload) => {
+            ErrorCode::HttpResponseContentCoding(payload.clone())
+        }
+        Error::HttpResponseTimeout => ErrorCode::HttpResponseTimeout,
+        Error::HttpUpgradeFailed => ErrorCode::HttpUpgradeFailed,
         Error::HttpProtocolError => ErrorCode::HttpProtocolError,
-        Error::InternalError(msg) => ErrorCode::InternalError(msg.clone()),
-        other => ErrorCode::InternalError(Some(other.to_string())),
+        Error::LoopDetected => ErrorCode::LoopDetected,
+        Error::ConfigurationError => ErrorCode::ConfigurationError,
+        Error::InternalError(payload) => ErrorCode::InternalError(payload.clone()),
+        _ => ErrorCode::InternalError(None),
     }
 }

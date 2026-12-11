@@ -54,25 +54,23 @@ impl CallerNetwork {
         !self.released.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn authorize(&self, uri: &http::Uri, raw: bool) -> anyhow::Result<()> {
+    pub(crate) fn authorize(&self, uri: &http::Uri) -> anyhow::Result<()> {
         anyhow::ensure!(self.active(), "the calling workload has stopped");
         anyhow::ensure!(
             self.hosts.iter().any(|host| host.matches(uri)),
             "the component does not grant this destination"
         );
-        if let Some(addrs) = uri.host().and_then(|host| {
-            super::http_client::http_loopback_addrs(host, uri.port_u16().unwrap_or(443))
-        }) {
-            if raw {
-                for addr in addrs {
-                    self.check_raw_address(addr)?;
-                }
-            } else {
-                anyhow::ensure!(
-                    self.hosts.iter().any(|host| host.grants_http_loopback(uri)),
-                    "the component does not grant HTTP loopback"
-                );
-            }
+        if uri
+            .host()
+            .and_then(|host| {
+                super::http_client::http_loopback_addrs(host, uri.port_u16().unwrap_or(443))
+            })
+            .is_some()
+        {
+            anyhow::ensure!(
+                self.hosts.iter().any(|host| host.grants_http_loopback(uri)),
+                "the component does not grant HTTP loopback"
+            );
         } else if let Some(addr) = uri.host().and_then(|host| {
             super::http_client::host_loopback_addr(host, uri.port_u16().unwrap_or(443))
         }) {
@@ -81,7 +79,7 @@ impl CallerNetwork {
         Ok(())
     }
 
-    pub(crate) fn check_raw_address(&self, addr: std::net::SocketAddr) -> anyhow::Result<()> {
+    fn check_raw_address(&self, addr: std::net::SocketAddr) -> anyhow::Result<()> {
         anyhow::ensure!(self.active(), "the calling workload has stopped");
         if addr.ip().to_canonical().is_loopback() {
             let sentinel = std::net::SocketAddr::new(
@@ -136,29 +134,14 @@ mod tests {
     }
 
     #[test]
-    fn resolved_loopback_still_needs_the_callers_raw_port_grant() -> anyhow::Result<()> {
-        let without_port = network("tls://endpoint.test:443", &[]);
-        without_port.authorize(&"tls://endpoint.test:443".parse()?, true)?;
-        for address in ["127.0.0.1:443", "[::1]:443", "[::ffff:127.0.0.1]:443"] {
-            assert!(without_port.check_raw_address(address.parse()?).is_err());
-            assert!(
-                network("tls://endpoint.test:443", &[443])
-                    .check_raw_address(address.parse()?)
-                    .is_ok()
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
     fn http_loopback_needs_an_explicit_url_and_release_removes_authority() -> anyhow::Result<()> {
         let wildcard = network("*", &[443]);
         let uri = "https://127.0.0.1:443".parse()?;
-        assert!(wildcard.authorize(&uri, false).is_err());
+        assert!(wildcard.authorize(&uri).is_err());
         let explicit = network("https://127.0.0.1:443", &[]);
-        explicit.authorize(&uri, false)?;
+        explicit.authorize(&uri)?;
         explicit.released.store(true, Ordering::SeqCst);
-        assert!(explicit.authorize(&uri, false).is_err());
+        assert!(explicit.authorize(&uri).is_err());
         Ok(())
     }
 
@@ -166,10 +149,10 @@ mod tests {
     fn host_internal_loopback_requires_the_callers_port_grant() -> anyhow::Result<()> {
         let uri = "https://host.wasmcloud.internal:8443".parse()?;
         let without_port = network("*", &[]);
-        assert!(without_port.authorize(&uri, false).is_err());
+        assert!(without_port.authorize(&uri).is_err());
 
         let with_port = network("*", &[8443]);
-        with_port.authorize(&uri, false)?;
+        with_port.authorize(&uri)?;
         Ok(())
     }
 }
