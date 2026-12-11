@@ -3,6 +3,7 @@
 use super::*;
 use bindings::wasmcloud::tls::dialer;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use wasmtime::AsContextMut as _;
 
 type Io = Shared<ConnectionIo>;
 
@@ -66,26 +67,68 @@ impl AsyncWrite for ConnectionIo {
 
 impl dialer::Host for PluginTlsView<'_> {}
 
-impl<T: 'static> dialer::HostWithStore<T> for PluginTls {
+impl dialer::HostWithStore<SharedCtx> for PluginTls {
     async fn connect(
-        accessor: &Accessor<T, Self>,
+        accessor: &Accessor<SharedCtx, Self>,
         server_name: String,
         port: u16,
     ) -> wasmtime::Result<Result<Resource<Connection>, Resource<TlsError>>> {
-        let (policy, network) = accessor.with(|mut access| {
-            let view = access.get();
-            (view.policy.cloned(), view.network.cloned())
+        enum DialPlan {
+            Static {
+                policy: Arc<PluginTlsPolicy>,
+                network: Arc<crate::plugin::tls::PluginNetwork>,
+            },
+            Delegated(crate::plugin::component_host::caller_egress::DelegatedCaller),
+            Error(anyhow::Error),
+        }
+
+        let plan = accessor.with(|mut access| {
+            let (policy, network) = {
+                let view = access.get();
+                (view.policy.cloned(), view.network.cloned())
+            };
+            let (Some(policy), Some(network)) = (policy, network) else {
+                return DialPlan::Error(anyhow::anyhow!("TLS dialer has no plugin network grant"));
+            };
+            let target = crate::plugin::tls::dial_target(&server_name, port);
+            let delegated = match target {
+                Ok((_, host, _)) => match policy.for_endpoint(&host, port, &["tls"]) {
+                    Ok(Some(trust)) => trust.grant().caller_identity,
+                    Ok(None) => false,
+                    Err(err) => return DialPlan::Error(err),
+                },
+                Err(err) => return DialPlan::Error(err),
+            };
+            if delegated {
+                match crate::plugin::component_host::caller_egress::DelegatedCaller::from_active_store(
+                    &mut access.as_context_mut(),
+                ) {
+                    Ok(caller) => DialPlan::Delegated(caller),
+                    Err(err) => DialPlan::Error(err),
+                }
+            } else {
+                DialPlan::Static { policy, network }
+            }
         });
-        let result = match (policy, network) {
-            (Some(policy), Some(network)) => network.dial(&policy, &server_name, port).await,
-            _ => Err(anyhow::anyhow!("TLS dialer has no plugin network grant")),
+
+        let result = match plan {
+            DialPlan::Static { policy, network } => network
+                .dial(&policy, &server_name, port)
+                .await
+                .map(|(stream, permit)| (Connection::scoped(stream, permit, None), None)),
+            DialPlan::Delegated(caller) => caller
+                .dial(&server_name, port)
+                .await
+                .map(|conn| (conn, Some(caller))),
+            DialPlan::Error(err) => Err(err),
         };
         accessor.with(|mut access| {
             let table = access.get().table;
             match result {
-                Ok((stream, permit)) => {
-                    Ok(Ok(table.push(Connection::scoped(stream, permit, None))?))
-                }
+                Ok((_connection, Some(caller))) if !caller.active() => Ok(Err(table.push(
+                    TlsError::msg("TLS dial failed: the delegated invocation has ended"),
+                )?)),
+                Ok((connection, _)) => Ok(Ok(table.push(connection)?)),
                 Err(err) => Ok(Err(
                     table.push(TlsError::msg(format!("TLS dial failed: {err:#}")))?
                 )),

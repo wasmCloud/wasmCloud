@@ -440,6 +440,11 @@ pub struct TlsGrant {
     /// that is the server's policy. Omitted, no certificate is offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
+    /// Present the active attested caller's X.509-SVID during a capability
+    /// invocation, intersecting caller and plugin network grants. Mutually
+    /// exclusive with `identity` and `trust`, and restricted to exact hosts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub caller_identity: bool,
 }
 
 impl TlsGrant {
@@ -460,7 +465,16 @@ impl TlsGrant {
     /// Whether `self` and `other` select the same trust bundle and identity.
     #[must_use]
     pub(crate) fn same_material(&self, other: &Self) -> bool {
-        self.trust == other.trust && self.identity == other.identity
+        self.trust == other.trust
+            && self.identity == other.identity
+            && self.caller_identity == other.caller_identity
+    }
+
+    /// Set whether this grant delegates the active attested caller's identity.
+    #[must_use]
+    pub fn with_caller_identity(mut self, caller_identity: bool) -> Self {
+        self.caller_identity = caller_identity;
+        self
     }
 
     /// Set whether the plugin must carry TLS on every connection (`required`).
@@ -481,6 +495,17 @@ impl TlsGrant {
                  carries TLS; use the TLS scheme, or drop the scheme from the entry"
             );
         }
+        if self.caller_identity {
+            ensure!(
+                self.identity.is_none(),
+                "allowedHosts entry '{host}' cannot set both `identity` and `callerIdentity`"
+            );
+            ensure!(
+                self.trust.is_none(),
+                "allowedHosts entry '{host}' cannot combine `callerIdentity` with `trust`; \
+                 caller delegation uses the calling workload's mTLS trust"
+            );
+        }
         // An identity is presented to the servers its entry covers, so it is
         // granted to exact hosts only: a suffix such as `*.co.uk` covers
         // hosts nobody vouched for. A trust bundle only verifies servers, so
@@ -488,13 +513,13 @@ impl TlsGrant {
         // `*.com`, where a private CA would vouch for any name.
         match host {
             AllowedHost::Any => ensure!(
-                self.trust.is_none() && self.identity.is_none(),
+                self.trust.is_none() && self.identity.is_none() && !self.caller_identity,
                 "allowedHosts entry '*' selects a trust bundle or an identity, which would apply \
                  it to every destination; name the host it is for"
             ),
             AllowedHost::SuffixWildcard { suffix, .. } => {
                 ensure!(
-                    self.identity.is_none(),
+                    self.identity.is_none() && !self.caller_identity,
                     "allowedHosts entry '{host}' selects an identity, which would be presented to \
                      every host under the suffix; name the exact host it is for"
                 );
@@ -690,6 +715,31 @@ pub struct PluginTlsPolicy {
 }
 
 impl PluginTlsPolicy {
+    /// Whether this policy declares any `callerIdentity: true` grant.
+    #[must_use]
+    pub fn has_caller_identity(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.trust.grant.caller_identity)
+    }
+
+    /// Whether an outgoing HTTP request to `uri` is governed by a
+    /// `callerIdentity: true` grant.
+    #[must_use]
+    pub fn uses_caller_identity_for_http(&self, uri: &http::Uri) -> bool {
+        if uri.scheme() != Some(&http::uri::Scheme::HTTPS) {
+            return false;
+        }
+        let Some(host) = uri.host() else {
+            return false;
+        };
+        let port = uri.port_u16().unwrap_or(443);
+        matches!(
+            self.for_endpoint(host, port, &["https"]),
+            Ok(Some(trust)) if trust.grant.caller_identity
+        )
+    }
+
     /// Whether this component plugin must use host-owned TLS transports.
     #[must_use]
     pub fn requires_tls(&self) -> bool {
@@ -884,6 +934,11 @@ impl crate::host::http_client::CallerTlsPolicy for PluginTlsPolicy {
             };
         }
         match self.for_endpoint(host, port, &["https"]) {
+            Ok(Some(trust)) if trust.grant.caller_identity => TlsSelection::Refused(
+                "this endpoint requires an attested caller identity; call it over wasi:http/client \
+                 during an active capability invocation"
+                    .into(),
+            ),
             // Checked per request, since a pooled connection opened before the
             // identity expired skips the handshake that would refuse it.
             Ok(Some(trust)) => match trust.expired_identity() {

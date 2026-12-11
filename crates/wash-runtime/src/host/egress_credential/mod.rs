@@ -268,6 +268,8 @@ pub enum CredentialError {
     Undecided,
     /// The host's outgoing handler has not declared it can carry secrets.
     Unsupported,
+    /// The caller's TLS policy refused this request.
+    TlsRefused,
 }
 
 impl std::fmt::Display for CredentialError {
@@ -285,6 +287,7 @@ impl std::fmt::Display for CredentialError {
             Self::InvalidValue => "secret is too short or not a valid value where it is placed",
             Self::Undecided => "no decision on which secrets this caller holds",
             Self::Unsupported => "the host's egress transport does not carry secrets",
+            Self::TlsRefused => "the caller's TLS policy refused this request",
         })
     }
 }
