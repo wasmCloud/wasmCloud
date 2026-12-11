@@ -1416,6 +1416,23 @@ pub trait OutgoingHandler: Send + Sync + 'static {
         false
     }
 
+    /// [`Self::grpc_transport_carrying_secret`] under a caller TLS `tls`
+    /// decision. The default falls back to [`Self::grpc_transport_carrying_secret`]
+    /// for `Default` and [`Self::grpc_transport_with`] otherwise.
+    fn grpc_transport_carrying_secret_with(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+        tls: crate::host::http_client::TlsSelection,
+    ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error> {
+        match tls {
+            crate::host::http_client::TlsSelection::Default => {
+                Ok(self.grpc_transport_carrying_secret(workload_id))
+            }
+            other => self.grpc_transport_with(workload_id, uri, other),
+        }
+    }
+
     /// [`Self::grpc_transport`] for a request to `uri`, so a handler applying
     /// per-caller TLS can select it per destination. The default ignores `uri`.
     ///
@@ -1764,13 +1781,22 @@ impl OutgoingHandler for DefaultOutgoingHandler {
         _fut: RequestIoFuture,
         tls: crate::host::http_client::TlsSelection,
     ) -> SendFuture {
-        if request.extensions().get::<CarriesSecret>().is_some()
-            && matches!(tls, crate::host::http_client::TlsSelection::Default)
-        {
-            let client = self.clients().client_carrying_secret(workload_id);
-            return Box::new(async move { client.send_request(request, options).await });
-        }
-        match self.client_with(workload_id, request.uri(), tls) {
+        let client = if request.extensions().get::<CarriesSecret>().is_some() {
+            self.clients()
+                .client_carrying_secret_with(workload_id, tls)
+                .map_err(|reason| {
+                    warn!(
+                        workload_id = %crate::host::http_client::display_caller_id(workload_id),
+                        uri = %request.uri(),
+                        reason = %reason,
+                        "outgoing request refused by its TLS policy"
+                    );
+                    wasmtime_wasi_http::Error::HttpRequestDenied
+                })
+        } else {
+            self.client_with(workload_id, request.uri(), tls)
+        };
+        match client {
             Ok(client) => Box::new(async move { client.send_request(request, options).await }),
             // Drained as an allowed-hosts denial is, so a 0.2 guest still
             // writing its body sees the denial rather than a reset.
@@ -1799,6 +1825,26 @@ impl OutgoingHandler for DefaultOutgoingHandler {
         workload_id: &str,
     ) -> Option<crate::host::http_client::PooledClient> {
         Some(self.clients().client_carrying_secret(workload_id))
+    }
+
+    fn grpc_transport_carrying_secret_with(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+        tls: crate::host::http_client::TlsSelection,
+    ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error> {
+        self.clients()
+            .client_carrying_secret_with(workload_id, tls)
+            .map(Some)
+            .map_err(|reason| {
+                warn!(
+                    workload_id = %crate::host::http_client::display_caller_id(workload_id),
+                    uri = %uri,
+                    reason = %reason,
+                    "outgoing gRPC request refused by its TLS policy"
+                );
+                wasmtime_wasi_http::Error::HttpRequestDenied
+            })
     }
 
     /// Its pooled clients never follow redirects, and send a secret only over
@@ -2935,7 +2981,11 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
             {
                 let transport = self
                     .outgoing_handler
-                    .grpc_transport_with(workload_id, request.uri(), selection.clone())
+                    .grpc_transport_carrying_secret_with(
+                        workload_id,
+                        request.uri(),
+                        selection.clone(),
+                    )
                     .map_err(|_| CredentialError::TlsRefused)?;
                 if transport.is_none() {
                     return Err(CredentialError::Unsupported);
