@@ -20,8 +20,8 @@ require (
 	github.com/nats-io/jwt/v2 v2.8.3
 	github.com/nats-io/nats-server/v2 v2.15.3
 	github.com/nats-io/nats.go v1.56.0
-	github.com/nats-io/nkeys v0.4.17
-	github.com/onsi/ginkgo/v2 v2.34.0
+	github.com/nats-io/nkeys v0.4.18
+	github.com/onsi/ginkgo/v2 v2.35.0
 	github.com/onsi/gomega v1.44.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/time v0.16.0
