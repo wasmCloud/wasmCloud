@@ -118,8 +118,7 @@ impl Pki {
 fn select(trust: Option<&str>, identity: Option<&str>) -> TlsGrant {
     TlsGrant {
         trust: trust.map(str::to_string),
-        identity: identity.map(str::to_string),
-        ..Default::default()
+        identity: identity.map(|name| TlsIdentity::Named(name.to_string())),
     }
 }
 
@@ -1271,24 +1270,19 @@ fn caller_identity_requires_exact_host_and_rejects_static_material() {
     use crate::host::http_client::{CallerTlsPolicy as _, TlsRequest, TlsSelection};
     let pki = Pki::new();
     let catalog = pki.catalog();
-    let caller = TlsGrant::default().with_caller_identity(true);
+    let caller = TlsGrant::default().with_caller_identity();
 
-    for bad_host in ["*", "*.corp.internal"] {
+    for bad_host in [
+        "*",
+        "*.corp.internal",
+        "tls://api.internal:443",
+        "wss://api.internal:443",
+    ] {
         assert!(
             policy(&catalog, &[(bad_host, Some(caller.clone()))]).is_err(),
             "{bad_host}"
         );
     }
-    assert!(
-        policy(
-            &catalog,
-            &[(
-                "https://api.internal:443",
-                Some(caller.clone().with_identity("client")),
-            )],
-        )
-        .is_err()
-    );
     assert!(
         policy(
             &catalog,
@@ -1300,6 +1294,44 @@ fn caller_identity_requires_exact_host_and_rejects_static_material() {
         .is_err()
     );
 
+    // Serde round-trip for named and caller identities, and rejection of invalid shapes.
+    let named: PluginAllowedHost =
+        serde_json::from_str(r#"{"host":"https://api.internal:443","tls":{"identity":"client"}}"#)
+            .unwrap();
+    assert_eq!(
+        named.tls.as_ref().and_then(|t| t.named_identity()),
+        Some("client")
+    );
+    let named_roundtrip: PluginAllowedHost =
+        serde_json::from_str(&serde_json::to_string(&named).unwrap()).unwrap();
+    assert_eq!(named, named_roundtrip);
+
+    let caller_entry: PluginAllowedHost = serde_json::from_str(
+        r#"{"host":"https://api.internal:443","tls":{"identity":{"caller":true}}}"#,
+    )
+    .unwrap();
+    assert!(
+        caller_entry
+            .tls
+            .as_ref()
+            .is_some_and(TlsGrant::is_caller_identity)
+    );
+    let caller_roundtrip: PluginAllowedHost =
+        serde_json::from_str(&serde_json::to_string(&caller_entry).unwrap()).unwrap();
+    assert_eq!(caller_entry, caller_roundtrip);
+
+    for bad_json in [
+        r#"{"host":"https://api.internal:443","tls":{"identity":{"caller":false}}}"#,
+        r#"{"host":"https://api.internal:443","tls":{"identity":{}}}"#,
+        r#"{"host":"https://api.internal:443","tls":{"identity":{"caller":true,"extra":1}}}"#,
+        r#"{"host":"https://api.internal:443","tls":{"callerIdentity":true}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<PluginAllowedHost>(bad_json).is_err(),
+            "{bad_json}"
+        );
+    }
+
     let ok = policy(&catalog, &[("https://api.internal:443", Some(caller))])
         .unwrap()
         .unwrap();
@@ -1309,7 +1341,7 @@ fn caller_identity_requires_exact_host_and_rejects_static_material() {
     assert!(ok.uses_caller_identity_for_http(&https_uri));
     assert!(!ok.uses_caller_identity_for_http(&http_uri));
     // Fallback CallerTlsPolicy::select fails closed so unattested HTTP paths
-    // cannot reach a callerIdentity endpoint.
+    // cannot reach a caller-identity endpoint.
     assert!(matches!(
         ok.select(&TlsRequest::new("plugin", &https_uri)),
         TlsSelection::Refused(_)

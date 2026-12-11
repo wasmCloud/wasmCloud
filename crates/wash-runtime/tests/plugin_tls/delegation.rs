@@ -302,19 +302,13 @@ fn grants(addr: SocketAddr) -> Arc<[wash_runtime::host::allowed_hosts::AllowedHo
 fn caller_tls_policy(addr: SocketAddr) -> Result<Arc<wash_runtime::plugin::PluginTlsPolicy>> {
     use wash_runtime::plugin::{PluginAllowedHost, PluginTlsPolicy, TlsCatalog, TlsGrant};
     let catalog = TlsCatalog::empty()?;
-    let grant = TlsGrant::default().with_caller_identity(true);
-    let entries = vec![
-        PluginAllowedHost {
-            host: format!("https://{addr}").parse()?,
-            tls: Some(grant.clone()),
-        },
-        PluginAllowedHost {
-            host: format!("tls://{addr}").parse()?,
-            tls: Some(grant),
-        },
-    ];
+    let grant = TlsGrant::default().with_caller_identity();
+    let entries = vec![PluginAllowedHost {
+        host: format!("https://{addr}").parse()?,
+        tls: Some(grant),
+    }];
     Ok(Arc::new(
-        PluginTlsPolicy::from_grants(&entries, &catalog)?.expect("callerIdentity policy"),
+        PluginTlsPolicy::from_grants(&entries, &catalog)?.expect("caller-identity policy"),
     ))
 }
 

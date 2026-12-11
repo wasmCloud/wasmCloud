@@ -56,10 +56,15 @@ impl TlsProvider for PluginTlsProvider {
                      scheme, declares `tls` for this plugin; wasi:tls sees only the server name"
                     ))
                 })?;
-            if trust.grant().caller_identity {
+            if trust.grant().is_caller_identity() {
                 return Err(Error::msg(
                     "wasi:tls/client cannot present a caller identity; use wasi:http/client",
                 ));
+            }
+            if let Some(name) = trust.expired_identity() {
+                return Err(Error::msg(format!(
+                    "identity '{name}' has expired, and this connection must present it"
+                )));
             }
             let name = rustls::pki_types::ServerName::try_from(server_name)
                 .map_err(|err| Error::msg(format!("invalid TLS server name: {err}")))?;
