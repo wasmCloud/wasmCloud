@@ -1650,18 +1650,28 @@ impl ResolvedWorkload {
         self.stop_service();
     }
 
-    /// Unbind plugins and HTTP, then remove the scratch; a failed unbind is logged, not retried.
+    /// Unbind plugins and HTTP, then remove the scratch if HTTP unbound cleanly.
+    /// A failed HTTP hook leaves the scratch for the last handle's drop, so
+    /// requests still routed to this workload do not see a missing directory.
     /// Keep the workload id reserved over the call; see [`crate::host::HostApi::workload_stop`].
-    pub(crate) async fn release_unjournaled(&self) {
+    pub(crate) async fn release_unjournaled(&self) -> anyhow::Result<()> {
         self.begin_teardown();
-        if let Err(e) = self.unbind_all_plugins().await {
-            warn!(
-                workload_id = %self.id,
-                error = ?e,
-                "error unbinding plugins during teardown, continuing"
-            );
-        }
+        // A failed hook is returned immediately. In particular, do not retry
+        // here: rollback runs before the caller has returned its error and a
+        // persistent handler failure must not hold that future forever. The
+        // handler's retained workload clone keeps scratch alive until its last
+        // handle drops.
+        self.unbind_all_plugins().await?;
         self.remove_scratch().await;
+        Ok(())
+    }
+
+    async fn close_instances(&self) {
+        for component in self.components.read().await.values() {
+            // Warm instances hold guest resources while parked. Close the pool
+            // against calls that are building one now.
+            component.instances.close();
+        }
     }
 
     /// The service, for one of the few writes after resolution. Copies it
@@ -3033,7 +3043,9 @@ impl ResolvedWorkload {
     ///
     /// This should be called when stopping a workload to ensure proper cleanup
     /// of plugin resources. Errors from individual plugin unbind operations are
-    /// logged but do not prevent the overall unbind from completing.
+    /// logged and do not prevent completion, whereas a failed HTTP handler
+    /// unbind is logged and returned as an error after all remaining unbind
+    /// hooks have run.
     #[instrument(name="unbind_all_plugins", skip_all, fields(workload.id = self.id.as_ref(), workload.name = self.name.as_ref()))]
     pub async fn unbind_all_plugins(&self) -> anyhow::Result<()> {
         trace!(
@@ -3042,16 +3054,44 @@ impl ResolvedWorkload {
             "unbinding all plugins from workload"
         );
 
-        for component in self.components.read().await.values() {
-            // Warm instances hold guest resources (sockets, open files) for as
-            // long as they stay parked, so release them with the rest of the
-            // workload's teardown, and close the pool against a call that is
-            // building one right now. Calls still in flight own their own
-            // stores and are unaffected.
-            component.instances.close();
-        }
+        self.close_instances().await;
 
         // Newest first, the reverse of bind order, as a failed bind rolls back.
+        self.unbind_plugins().await;
+
+        let mut http_failure = None;
+        if let Some(handler) = self.http_handler.handler() {
+            for step in self.http_unbind_steps() {
+                if let Err(error) = Self::unbind_http_step(&handler, self.id(), step).await {
+                    match step {
+                        PendingHttpUnbind::Workload => warn!(
+                            workload_id = self.id.as_ref(),
+                            error = ?error,
+                            "failed to unbind HTTP handler from workload, continuing cleanup"
+                        ),
+                        PendingHttpUnbind::ServiceHttp => tracing::error!(
+                            workload.id = %self.id(), err = %error,
+                            "failed to unbind service HTTP handler, continuing"
+                        ),
+                        PendingHttpUnbind::ServiceMessaging => tracing::error!(
+                            workload.id = %self.id(), err = %error,
+                            "failed to unbind trigger service messaging handler, continuing"
+                        ),
+                    }
+                    if http_failure.is_none() {
+                        http_failure = Some(error);
+                    }
+                }
+            }
+        }
+
+        match http_failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn unbind_plugins(&self) {
         for (plugin, interfaces) in self.plugin_bindings.iter().rev() {
             trace!(
                 plugin_id = plugin.id(),
@@ -3070,39 +3110,33 @@ impl ResolvedWorkload {
                 );
             }
         }
+    }
 
-        // Once per workload, whatever it exports: a workload that only sends
-        // HTTP still holds egress state (pooled connections, TLS sessions,
-        // connection permits) to release. A handler that is already gone has
-        // nothing left to unbind from, so teardown treats that as done.
-        if let Some(http_handler) = self.http_handler.handler()
-            && let Err(e) = http_handler.on_workload_unbind(self.id()).await
-        {
-            warn!(
-                workload_id = self.id.as_ref(),
-                error = ?e,
-                "failed to unbind HTTP handler from workload, continuing cleanup"
-            );
+    fn http_unbind_steps(&self) -> Vec<PendingHttpUnbind> {
+        let mut steps = vec![PendingHttpUnbind::Workload];
+        if self.service.is_some() {
+            steps.extend([
+                PendingHttpUnbind::ServiceHttp,
+                PendingHttpUnbind::ServiceMessaging,
+            ]);
         }
+        steps
+    }
 
-        // A trigger service registered its HTTP/messaging handlers at start
-        // (`execute_trigger_service`); drop those registrations on stop so it no
-        // longer receives host-invoked deliveries on a torn-down instance.
-        if self.service.is_some()
-            && let Some(http_handler) = self.http_handler.handler()
-        {
-            if let Err(e) = http_handler.on_service_http_unbind(self.id()).await {
-                tracing::error!(workload.id = %self.id(), err = %e, "failed to unbind service HTTP handler, continuing");
-            }
-            if let Err(e) = http_handler
-                .on_trigger_service_messaging_unbind(self.id())
-                .await
-            {
-                tracing::error!(workload.id = %self.id(), err = %e, "failed to unbind trigger service messaging handler, continuing");
+    async fn unbind_http_step(
+        handler: &Arc<dyn crate::host::http::HostHandler>,
+        workload_id: &str,
+        step: PendingHttpUnbind,
+    ) -> anyhow::Result<()> {
+        match step {
+            PendingHttpUnbind::Workload => handler.on_workload_unbind(workload_id).await,
+            PendingHttpUnbind::ServiceHttp => handler.on_service_http_unbind(workload_id).await,
+            PendingHttpUnbind::ServiceMessaging => {
+                handler
+                    .on_trigger_service_messaging_unbind(workload_id)
+                    .await
             }
         }
-
-        Ok(())
     }
 }
 
@@ -3255,9 +3289,7 @@ impl WorkloadResources {
         // workload holds its volumes open, and Windows cannot remove them.
         if let Some(resolved) = state.resolved.take() {
             resolved.begin_teardown();
-            for component in resolved.components.read().await.values() {
-                component.instances.close();
-            }
+            resolved.close_instances().await;
             if let Some(handler) = resolved.http_handler.handler() {
                 // Each hook tolerates an ID that was never registered.
                 for step in state.http_unbinds {
@@ -4385,8 +4417,10 @@ impl UnresolvedWorkload {
                 error = ?e,
                 "failed to link components, unbinding all plugins"
             );
-            if cleanup.is_none() {
-                resolved_workload.release_unjournaled().await;
+            if cleanup.is_none()
+                && let Err(error) = resolved_workload.release_unjournaled().await
+            {
+                warn!(error = ?error, "failed to finish unjournaled workload rollback");
             }
             bail!(e);
         }
@@ -4412,8 +4446,10 @@ impl UnresolvedWorkload {
                 error = ?e,
                 "failed to resolve component volume mounts, unbinding all plugins"
             );
-            if cleanup.is_none() {
-                resolved_workload.release_unjournaled().await;
+            if cleanup.is_none()
+                && let Err(error) = resolved_workload.release_unjournaled().await
+            {
+                warn!(error = ?error, "failed to finish unjournaled workload rollback");
             }
             bail!(e);
         }
@@ -4451,8 +4487,10 @@ impl UnresolvedWorkload {
                         error = ?e,
                         "failed to notify plugin of resolved workload, unbinding all plugins"
                     );
-                    if cleanup.is_none() {
-                        resolved_workload.release_unjournaled().await;
+                    if cleanup.is_none()
+                        && let Err(error) = resolved_workload.release_unjournaled().await
+                    {
+                        warn!(error = ?error, "failed to finish unjournaled workload rollback");
                     }
                     bail!(e);
                 }
@@ -4470,8 +4508,10 @@ impl UnresolvedWorkload {
                 error = ?e,
                 "failed to notify HTTP handler of resolved workload, unbinding all plugins"
             );
-            if cleanup.is_none() {
-                resolved_workload.release_unjournaled().await;
+            if cleanup.is_none()
+                && let Err(error) = resolved_workload.release_unjournaled().await
+            {
+                warn!(error = ?error, "failed to finish unjournaled workload rollback");
             }
             bail!(e);
         }
