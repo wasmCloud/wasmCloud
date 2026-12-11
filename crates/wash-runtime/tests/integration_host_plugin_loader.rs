@@ -39,8 +39,16 @@ async fn loads_component_plugin_from_file() -> Result<()> {
         ComponentSource::File(kv_plugin_path()),
     );
 
-    let plugin =
-        load_component_plugin(&spec, &engine, OciConfig::default(), &natives(), None, None).await?;
+    let plugin = load_component_plugin(
+        &spec,
+        &engine,
+        OciConfig::default(),
+        &natives(),
+        None,
+        None,
+        None,
+    )
+    .await?;
 
     assert_eq!(plugin.id(), "acme-kv-plugin");
     let world = plugin.world();
@@ -86,7 +94,8 @@ async fn loads_component_plugin_from_oci() -> Result<()> {
         ..OciConfig::default()
     };
 
-    let plugin = load_component_plugin(&spec, &engine, oci_config, &natives(), None, None).await?;
+    let plugin =
+        load_component_plugin(&spec, &engine, oci_config, &natives(), None, None, None).await?;
 
     assert_eq!(plugin.id(), "acme-kv-plugin");
     assert!(
@@ -116,6 +125,7 @@ async fn rejects_digest_pin_on_file_source() {
         &HashMap::new(),
         None,
         None,
+        None,
     )
     .await
     .err()
@@ -139,6 +149,7 @@ async fn missing_file_errors_with_id_and_context() {
         &engine,
         OciConfig::default(),
         &HashMap::new(),
+        None,
         None,
         None,
     )
