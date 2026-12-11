@@ -65,6 +65,9 @@ Notes on the steps:
 - Tests and benchmarks embed the Wasm fixtures at compile time,
   so build them before tests or Clippy, and rebuild after changing `crates/wash-runtime/tests/fixtures/`.
   See [Running Tests](../../../CONTRIBUTING.md#running-tests) for the build prerequisites.
+- Set `publish = false` in `[package]` for every new Wasm test fixture crate under `crates/wash-runtime/tests/fixtures/`
+  (and any other internal non-published crate without a `license` field),
+  or `cargo-deny` fails with `error[unlicensed]`.
 - Plain `cargo test` selects only the default member, `crates/wash`.
 - The ignored tests also need Docker and registry access;
   run them with the same test command followed by `-- --ignored` when relevant.
