@@ -122,7 +122,7 @@ These are design elements that make wasmCloud secure and are not configurable.
 - **Host-asserted identity.** The host tells plugins which workload is calling, and the guest cannot forge it.
 - **`wasi:http` egress check.** HTTP requests to hosts outside `allowedHosts` are refused in every mode.
 - **Host loopback.** The machine's own loopback needs both `--allow-host-loopback` and a grant in the spec, and never reaches a port the host owns.
-- **No inbound listening.** A component cannot accept connections. A service listens only on its workload's virtual network, and outside it only on ports its spec publishes.
+- **No inbound listening.** A component cannot accept connections. A service listens only on its workload's virtual network, and outside it only on ports its spec publishes, which also needs `--publish-ports` on the host.
 - **`hostPath` gate.** A `hostPath` volume must lie inside an `--allowed-host-path` directory and may never expose a reserved path, a kernel filesystem or another workload's scratch volume.
 - **Connection limits.** Per-workload and host-wide connection limits are always enforced.
 

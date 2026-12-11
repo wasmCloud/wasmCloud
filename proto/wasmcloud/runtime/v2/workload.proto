@@ -155,6 +155,23 @@ enum WorkloadState {
 // - Batch Processing
 // - Local Healthcheck
 
+// A port a workload's service listens on inside the workload's virtual
+// network, and whether the host exposes it on a real address.
+message Port {
+  // Names this port within the workload. Appears in logs and in the error
+  // when two declarations claim the same real port.
+  string name = 1;
+  // The port the service binds on 127.0.0.1 inside its virtual network.
+  uint32 port = 2;
+  // "TCP" (the default) or "UDP". A UDP port may be declared, so the
+  // workload's own components reach it, but only TCP can be published.
+  string protocol = 3;
+  // Real port the host binds, splicing accepted connections into the
+  // service's listener. 0 declares the port without exposing it. Needs a
+  // host that allows publishing.
+  uint32 publish = 4;
+}
+
 message Service {
   string image = 1;
   LocalResources local_resources = 2;
@@ -162,6 +179,10 @@ message Service {
   // Optional credentials for pulling the image from a private registry
   ImagePullSecret image_pull_secret = 4;
   ImagePullPolicy image_pull_policy = 5;
+  // Ports the service listens on inside the workload's virtual network, and
+  // which of them the host exposes on a real address. Empty, the service is
+  // reachable only by the workload's own components.
+  repeated Port ports = 6;
 }
 
 // Represents the WIT World (WebAssembly Interface Types)

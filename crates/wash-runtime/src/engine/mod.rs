@@ -4240,6 +4240,7 @@ mod tests {
                 digest: Some(DIGEST.into()),
                 local_resources: Default::default(),
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             ..component_workload(Some(DIGEST), vec![])
         }));

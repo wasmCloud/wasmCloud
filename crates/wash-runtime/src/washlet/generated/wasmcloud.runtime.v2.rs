@@ -532,6 +532,27 @@ pub struct MtlsDestination {
     #[prost(string, tag = "4")]
     pub server_spiffe_id: ::prost::alloc::string::String,
 }
+/// A port a workload's service listens on inside the workload's virtual
+/// network, and whether the host exposes it on a real address.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Port {
+    /// Names this port within the workload. Appears in logs and in the error
+    /// when two declarations claim the same real port.
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// The port the service binds on 127.0.0.1 inside its virtual network.
+    #[prost(uint32, tag = "2")]
+    pub port: u32,
+    /// "TCP" (the default) or "UDP". A UDP port may be declared, so the
+    /// workload's own components reach it, but only TCP can be published.
+    #[prost(string, tag = "3")]
+    pub protocol: ::prost::alloc::string::String,
+    /// Real port the host binds, splicing accepted connections into the
+    /// service's listener. 0 declares the port without exposing it. Needs a
+    /// host that allows publishing.
+    #[prost(uint32, tag = "4")]
+    pub publish: u32,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Service {
     #[prost(string, tag = "1")]
@@ -545,6 +566,11 @@ pub struct Service {
     pub image_pull_secret: ::core::option::Option<ImagePullSecret>,
     #[prost(enumeration = "ImagePullPolicy", tag = "5")]
     pub image_pull_policy: i32,
+    /// Ports the service listens on inside the workload's virtual network, and
+    /// which of them the host exposes on a real address. Empty, the service is
+    /// reachable only by the workload's own components.
+    #[prost(message, repeated, tag = "6")]
+    pub ports: ::prost::alloc::vec::Vec<Port>,
 }
 /// Represents the WIT World (WebAssembly Interface Types)
 /// World Resolution is the intersection of all Component 'root' interfaces with Host interfaces. It must overlap 100%.

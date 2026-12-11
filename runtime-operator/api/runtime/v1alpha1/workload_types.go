@@ -220,6 +220,38 @@ type WorkloadComponent struct {
 	LocalResources *LocalResources `json:"localResources,omitempty"`
 }
 
+// ServicePort is a port a workload's service listens on inside the workload's
+// virtual network, and whether the host exposes it on a real address.
+type ServicePort struct {
+	// Name identifies this port within the workload. It appears in logs and in
+	// the error when two declarations claim the same real port.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9-]*$`
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
+	// Port is what the service binds on 127.0.0.1 inside its virtual network.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Port int32 `json:"port"`
+	// Protocol is TCP (the default) or UDP. A UDP port may be declared, so the
+	// workload's own components reach it, but it cannot be published.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:Enum=TCP;UDP
+	Protocol string `json:"protocol,omitempty"`
+	// Publish is the real port the host binds, splicing accepted connections
+	// into the service's listener. The service keeps binding 127.0.0.1:Port.
+	// Absent declares the port without exposing it. Needs a host started with
+	// --publish-ports and a TCP port.
+	//
+	// A published service is reachable by every co-tenant on the machine
+	// unless the host enforces socket egress.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	Publish int32 `json:"publish,omitempty"`
+}
+
 // WorkloadService represents a long-running service that is part of the workload.
 // It is also sometimes referred to as a "sidecar" and is optional.
 // A Service differs from a Component in that it is long-running and represents the Workload's "localhost".
@@ -229,6 +261,11 @@ type WorkloadComponent struct {
 type WorkloadService struct {
 	// +kubebuilder:validation:Required
 	Image string `json:"image"`
+	// Ports this service listens on, and which of them the host publishes.
+	// +kubebuilder:validation:Optional
+	// +listType=map
+	// +listMapKey=name
+	Ports []ServicePort `json:"ports,omitempty"`
 	// +kubebuilder:validation:Optional
 	ImagePullSecret *corev1.LocalObjectReference `json:"imagePullSecret,omitempty"`
 	// +kubebuilder:validation:Optional

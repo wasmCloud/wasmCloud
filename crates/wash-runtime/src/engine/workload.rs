@@ -1003,6 +1003,11 @@ pub struct ResolvedWorkload {
     tls_provider: Option<SharedTlsProvider>,
     /// Where this workload's `emptyDir` volumes live; removed on release.
     scratch: Option<Arc<crate::engine::scratch::ScratchDir>>,
+    /// Real ports the host published for this workload's service. Shared by
+    /// every clone and emptied by [`Self::begin_teardown`], so stopping the
+    /// workload closes the listeners and releases their reservations even
+    /// while a plugin still holds a clone.
+    published_ports: Arc<std::sync::Mutex<Vec<crate::host::ports::PublishedPort>>>,
 }
 
 impl std::fmt::Debug for ResolvedWorkload {
@@ -1637,6 +1642,35 @@ impl ResolvedWorkload {
 
     /// Remove this workload's `emptyDir` volumes. Called on release, not left
     /// to whichever clone of this workload happens to drop last.
+    /// The workload's virtual network, if it has a service to own one.
+    ///
+    /// Shared by the service and every component, which is what lets a
+    /// component dial its service on `127.0.0.1`.
+    pub(crate) fn service_loopback(&self) -> Option<Arc<std::sync::Mutex<loopback::Network>>> {
+        self.service
+            .as_ref()
+            .map(|svc| Arc::clone(&svc.metadata.loopback))
+    }
+
+    /// Hand the workload the real listeners the host published for it, so they
+    /// close when it is torn down.
+    pub(crate) fn set_published_ports(&self, ports: Vec<crate::host::ports::PublishedPort>) {
+        *self
+            .published_ports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ports;
+    }
+
+    /// The real addresses this workload's ports are published on, by port name.
+    pub fn published_addresses(&self) -> Vec<(String, std::net::SocketAddr)> {
+        self.published_ports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|p| (p.name().to_string(), p.local_addr()))
+            .collect()
+    }
+
     pub(crate) async fn remove_scratch(&self) {
         if let Some(scratch) = &self.scratch {
             scratch.remove_on_blocking_pool().await;
@@ -1653,6 +1687,13 @@ impl ResolvedWorkload {
     pub(crate) fn begin_teardown(&self) {
         self.released
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Close the published listeners before the service stops, so a client
+        // is refused at once instead of waiting out a readiness window the
+        // stopping service can never meet.
+        self.published_ports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         // Close the dispatch ingress too, so a plugin mid-delivery to the
         // service is told now rather than waiting on a reply from a driver that
         // is about to be aborted.
@@ -4385,6 +4426,7 @@ impl UnresolvedWorkload {
             #[cfg(feature = "wasi-tls")]
             tls_provider: self.tls_provider,
             scratch: self.scratch,
+            published_ports: Arc::default(),
         };
 
         // Link components before plugin resolution
@@ -5934,6 +5976,7 @@ mod tests {
                     digest: None,
                     local_resources: Default::default(),
                     max_restarts: 0,
+                    ports: Vec::new(),
                 }),
                 components: vec![crate::types::Component {
                     name: "component".into(),
@@ -6302,6 +6345,7 @@ mod tests {
                         digest: None,
                         local_resources: Default::default(),
                         max_restarts: 0,
+                        ports: Vec::new(),
                     }),
                     components: vec![crate::types::Component {
                         name: "component".into(),

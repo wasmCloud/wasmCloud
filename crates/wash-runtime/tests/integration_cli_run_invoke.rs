@@ -45,6 +45,7 @@ fn cli_run_request(host: &str, mode: &str, pool_size: i32) -> WorkloadStartReque
                 bytes: bytes::Bytes::from_static(CLI_RUN_CALLER_WASM),
                 local_resources: LocalResources::default(),
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             components: vec![Component {
                 name: "command-p3".to_string(),

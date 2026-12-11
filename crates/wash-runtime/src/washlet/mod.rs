@@ -616,6 +616,14 @@ impl ClusterHostBuilder {
         self
     }
 
+    /// Let workload services publish declared ports; see
+    /// [`crate::host::HostBuilder::with_publish_config`].
+    #[must_use]
+    pub fn with_publish_config(mut self, config: Arc<crate::host::ports::PublishConfig>) -> Self {
+        self.host_builder = self.host_builder.with_publish_config(config);
+        self
+    }
+
     pub fn build(self) -> anyhow::Result<ClusterHost> {
         let Some(nats_client) = self.nats_client else {
             anyhow::bail!("nats_client is required");
@@ -1914,6 +1922,39 @@ fn image_pull_secret_to_oci_config(
 /// everywhere else. Split out from the pull loop so that stays true under test
 /// without an image pull. The instance limits travel verbatim — the runtime
 /// decodes them once, in [`crate::engine::InstancePolicy`].
+/// Convert a wire [`Port`](types::v2::Port) into a
+/// [`DeclaredPort`](crate::host::declared_port::DeclaredPort).
+///
+/// proto3 has no optional scalar without a wrapper, so `publish: 0` stands for
+/// "declared but not published", the same as an absent field.
+fn declared_port_from_wire(
+    port: &types::v2::Port,
+) -> anyhow::Result<crate::host::declared_port::DeclaredPort> {
+    use crate::host::declared_port::{DeclaredPort, Protocol};
+    let protocol = match port.protocol.trim().to_ascii_lowercase().as_str() {
+        "" | "tcp" => Protocol::Tcp,
+        "udp" => Protocol::Udp,
+        other => anyhow::bail!(
+            "port '{}' has unknown protocol {other:?}; expected TCP or UDP",
+            port.name
+        ),
+    };
+    let to_port = |value: u32, what: &str| {
+        u16::try_from(value)
+            .map_err(|_| anyhow::anyhow!("port '{}': {what} {value} is out of range", port.name))
+    };
+    Ok(DeclaredPort {
+        name: port.name.clone(),
+        port: to_port(port.port, "port")?,
+        protocol,
+        publish: match port.publish {
+            0 => None,
+            publish => Some(to_port(publish, "publish")?),
+        },
+        bind: None,
+    })
+}
+
 fn component_from_wire(
     wire: &types::v2::Component,
     loaded: LoadedComponent,
@@ -2103,6 +2144,18 @@ async fn workload_start(
         };
 
         let service = if let Some(service) = service {
+            // Checked before the pull, so a bad declaration fails fast and
+            // names the field the author wrote.
+            let ports = service
+                .ports
+                .iter()
+                .map(declared_port_from_wire)
+                .collect::<anyhow::Result<Vec<_>>>()
+                .and_then(|ports| {
+                    crate::host::declared_port::validate_workload_ports(&ports, "service.ports")
+                        .map(|()| ports)
+                })
+                .map_err(|e| format!("invalid ports for service: {e:#}"))?;
             host.check_start_memory()?;
             let oci_config = image_pull_secret_to_oci_config(
                 config,
@@ -2137,6 +2190,7 @@ async fn workload_start(
                 digest: loaded.digest,
                 local_resources,
                 max_restarts: service.max_restarts,
+                ports,
             })
         } else {
             None
@@ -2608,6 +2662,39 @@ mod tests {
     use super::*;
     use crate::host::allowed_hosts::AllowedHost;
     use crate::host::allowed_ip_name::AllowedIpName;
+
+    fn wire_port(protocol: &str, port: u32, publish: u32) -> types::v2::Port {
+        types::v2::Port {
+            name: "echo".into(),
+            port,
+            protocol: protocol.into(),
+            publish,
+        }
+    }
+
+    #[test]
+    fn a_wire_port_converts_with_tcp_as_the_default_protocol() {
+        use crate::host::declared_port::Protocol;
+        let port = declared_port_from_wire(&wire_port("", 7000, 31000)).unwrap();
+        assert_eq!(port.protocol, Protocol::Tcp);
+        assert_eq!(port.port, 7000);
+        assert_eq!(port.publish, Some(31000));
+        assert_eq!(port.bind, None);
+
+        let udp = declared_port_from_wire(&wire_port("UDP", 5353, 0)).unwrap();
+        assert_eq!(udp.protocol, Protocol::Udp);
+        assert_eq!(udp.publish, None, "publish 0 declares without exposing");
+    }
+
+    #[test]
+    fn a_wire_port_out_of_range_or_of_unknown_protocol_is_refused() {
+        let err = declared_port_from_wire(&wire_port("sctp", 7000, 0)).unwrap_err();
+        assert!(format!("{err:#}").contains("unknown protocol"), "{err:#}");
+        let err = declared_port_from_wire(&wire_port("tcp", 70000, 0)).unwrap_err();
+        assert!(format!("{err:#}").contains("port 70000"), "{err:#}");
+        let err = declared_port_from_wire(&wire_port("tcp", 7000, 70000)).unwrap_err();
+        assert!(format!("{err:#}").contains("publish 70000"), "{err:#}");
+    }
 
     #[tokio::test]
     async fn heartbeat_advertises_capabilities_in_legacy_wire_labels() -> anyhow::Result<()> {

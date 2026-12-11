@@ -1094,6 +1094,22 @@ runtime:
       #                   loopback URL directly.
       #                   Each entry is a port or `port/udp`; TCP is default.
       #                   Requires this host group's `allowHostLoopback`.
+      #   ports           ports this plugin listens on. Each entry needs `name`
+      #                   and `port` (what the plugin binds on 127.0.0.1 in
+      #                   its own virtual network), plus optional `protocol`
+      #                   (TCP or UDP, default TCP) and at most one of:
+      #                     publish  real port the host binds, splicing
+      #                              accepted connections into the plugin's
+      #                              listener. TCP only. Needs this host
+      #                              group's `networking.publishPorts`, or the
+      #                              plugin fails to start.
+      #                     bind     concrete non-loopback address the plugin
+      #                              binds itself.
+      #                   Setting neither declares the port without exposing
+      #                   it. A published port carries no host-asserted
+      #                   workload identity, so a plugin serving both a port
+      #                   and a capability must authenticate the port in its
+      #                   protocol.
       #   volumes         named volumes, each with a supported Pod volume source
       #                   (`persistentVolumeClaim`, `configMap`, `secret`,
       #                   `emptyDir`, `hostPath`, ...). `gitRepo` and
@@ -1156,6 +1172,9 @@ runtime:
       #           port: 50051
       #           protocol: TCP
       #           bind: 10.0.0.5     # the plugin binds this address itself
+      #         - name: admin
+      #           port: 9000
+      #           publish: 31900     # the host binds this and splices
       #     - id: model-server
       #       image: ghcr.io/example/model-server:1.0.0
       #       volumes:
@@ -1246,12 +1265,15 @@ runtime:
         # published port fails to start rather than coming up silently
         # unreachable. Publishing makes a service reachable by every co-tenant
         # on the machine unless socketEgress is `enforce`.
-        # NOTE: not yet wired to the host — there is no `wash host` flag behind
-        # this key, so setting it changes nothing today.
         publishPorts: false
+        # -- Address published ports bind. Empty keeps the host's default,
+        # loopback, which nothing outside the pod reaches. Set `0.0.0.0` or
+        # the pod IP to accept traffic from outside the pod, and list each
+        # published port under this host group's `ports` so the container
+        # exposes it.
+        publishBindAddress: ""
         # -- Restrict published ports to a range, e.g. "31000-32767". Empty
         # allows any port the OS will grant.
-        # NOTE: not yet wired to the host, as with `publishPorts` above.
         publishPortRange: ""
       # -- Which host directories a workload's `hostPath` volume may name. A
       # volume is judged by its canonical path, so `..` and symlinks cannot

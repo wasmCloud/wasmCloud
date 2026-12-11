@@ -145,6 +145,7 @@ async fn start_sleeper(host: &impl HostApi, name: &str, as_service: bool) -> Res
                 // A trapped service must come back: that restart is half of
                 // what the service test asserts.
                 max_restarts: 2,
+                ports: Vec::new(),
             }),
             vec![],
         )
@@ -575,6 +576,7 @@ async fn an_abandoned_message_delivery_traps_and_restarts_the_service() -> Resul
                 bytes: bytes::Bytes::from_static(MSG_COUNTER_WASM),
                 local_resources: LocalResources::default(),
                 max_restarts: 2,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces: vec![],
@@ -658,6 +660,7 @@ async fn a_chatty_messaging_handler_survives_being_abandoned() -> Result<()> {
                 bytes: bytes::Bytes::from_static(MSG_COUNTER_WASM),
                 local_resources: LocalResources::default(),
                 max_restarts: 2,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces: vec![],

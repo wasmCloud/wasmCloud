@@ -438,6 +438,15 @@ spec:
             {{- with .maxInboundSocketConnectionsPerWorkload }}
             - "--max-inbound-socket-connections-per-workload={{ . }}"
             {{- end }}
+            {{- if .publishPorts }}
+            - "--publish-ports"
+            {{- end }}
+            {{- with .publishBindAddress }}
+            - "--publish-bind-address={{ . }}"
+            {{- end }}
+            {{- with .publishPortRange }}
+            - "--publish-port-range={{ . }}"
+            {{- end }}
             {{- end }}
             {{- /* Which host directories a workload's hostPath volume may
                    name. Rendered only when set, like `networking`. */}}

@@ -121,6 +121,7 @@ async fn a_fuel_metering_host_runs_guest_code() -> Result<()> {
                 bytes: bytes::Bytes::from_static(CRON_SERVICE_WASM),
                 local_resources: Default::default(),
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             components: vec![Component {
                 name: "cron-component".to_string(),
