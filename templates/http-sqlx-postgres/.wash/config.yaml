@@ -18,16 +18,42 @@ workload:
     config:
       # Real upstream Postgres. NON-loopback, host-reachable (see README).
       UPSTREAM_ADDR: "192.168.1.100:5432"
-      # Credentials the Service authenticates its pooled sessions with
-      # (matching docker-compose.yml). Held only by the Service.
+      # The role and database the Service's pooled sessions use (matching
+      # docker-compose.yml). The password is not config: it is the
+      # `upstream-password` secret below.
       UPSTREAM_USER: "app"
-      UPSTREAM_PASSWORD: "app"
       UPSTREAM_DB: "app"
+      # Set to require TLS to the upstream: the server's certificate must be
+      # valid for this name and chain to a root the host's wasi:tls trusts.
+      # Unset, the pool connects in the clear.
+      # UPSTREAM_TLS_SERVER_NAME: "db.example.com"
+
+# Secret values, delivered to components through `wasmcloud:secrets` instead
+# of config. The inline value matches docker-compose.yml for local use; point
+# this at `fromEnv` or `dir` (one file per key) for anything real.
+secrets:
+  upstream-credentials:
+    inline:
+      upstream-password: "app"
+
+wit:
+  sources:
+    # wasi:tls is a draft and is not published to the registry; the template
+    # carries the revision the host implements.
+    "wasi:tls": "./wit-vendor/wasi-tls-0.3.0-draft"
 
 dev:
   wasip3: true
   # Make the Service the long-lived wasi:cli/run service.
   service: true
+  # Bind the Service's labeled `upstream-password` secret import. The binding
+  # name is the import's label, and the secret's key must match it too.
+  plugins:
+    - id: wasmcloud-secrets
+      bindings:
+        upstream-password:
+          secretFrom:
+            - upstream-credentials
   # The stateless backends the Service routes to.
   #
   # `poolSize` keeps that many instances of each warm between calls. Without

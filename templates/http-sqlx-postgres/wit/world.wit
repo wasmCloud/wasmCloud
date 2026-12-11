@@ -56,6 +56,13 @@ interface todos {
 /// ordinary sqlx and are invoked by the router over host-linked WIT calls.
 world service {
     import wasi:sockets/types@0.3.0;
+    // TLS to the upstream database, layered on a wasi:sockets connection.
+    import wasi:tls/client@0.3.0-draft;
+    import wasi:tls/types@0.3.0-draft;
+    // The database password, bound from the secrets catalog rather than
+    // config. The label is the secret's key.
+    import upstream-password: wasmcloud:secrets/secret@2.1.0;
+    import wasmcloud:secrets/reveal@2.1.0;
     import users;
     import todos;
     export wasi:cli/run@0.3.0;
