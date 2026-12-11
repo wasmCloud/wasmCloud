@@ -511,6 +511,7 @@ async fn shared_store_sync_calls_need_a_pre_instantiated_exporter() -> anyhow::R
         func_idx: component.get_export_index(None, "f").unwrap(),
         param_tys: Arc::default(),
         target: LinkedTarget::SharedStore,
+        is_cli_run: false,
     };
     let host = crate::host::HostRef::detached();
     let mut store = new_store_from_templates(
@@ -767,6 +768,7 @@ impl Callee {
             func_idx: self.component.get_export_index(None, export).unwrap(),
             param_tys: Arc::default(),
             target,
+            is_cli_run: false,
         }
     }
 

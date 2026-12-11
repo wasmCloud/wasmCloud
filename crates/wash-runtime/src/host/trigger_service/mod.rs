@@ -273,14 +273,14 @@ impl PreparedIngress {
         match self {
             PreparedIngress::Http { rx, replies, .. } => {
                 rx.close();
-                replies.fault(err);
+                replies.fault(err, false);
                 while let Ok(job) = rx.try_recv() {
                     let _ = job.resp_tx.send(Err(request_faulted(SERVICE_FAULTED, err)));
                 }
             }
             PreparedIngress::Messaging { rx, replies, .. } => {
                 rx.close();
-                replies.fault(err);
+                replies.fault(err, false);
                 while let Ok(job) = rx.try_recv() {
                     let _ = job
                         .result_tx
@@ -289,7 +289,7 @@ impl PreparedIngress {
             }
             PreparedIngress::Guest { rx, replies, .. } => {
                 rx.close();
-                replies.fault(err);
+                replies.fault(err, false);
                 while let Ok(job) = rx.try_recv() {
                     job.refuse(anyhow::anyhow!("{SERVICE_FAULTED}: {err:#}"));
                 }
@@ -297,7 +297,7 @@ impl PreparedIngress {
             #[cfg(feature = "host-component-plugins")]
             PreparedIngress::Capability { rx, replies, .. } => {
                 rx.close();
-                replies.fault(err);
+                replies.fault(err, false);
                 while let Ok(job) = rx.try_recv() {
                     match job {
                         CapabilityJob::Call(call) => {

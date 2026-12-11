@@ -198,6 +198,10 @@ impl Drop for InvocationSample {
 /// that ends its run loop once a retired instance has drained.
 struct DriverState {
     in_flight: AtomicUsize,
+    /// Calls spawned onto the store and not yet finished. Unlike `in_flight`,
+    /// this leaves out calls admitted but still queued or reserved, which
+    /// never reach the store.
+    on_store: AtomicUsize,
     /// Set once this instance must take no more calls — its invocation budget
     /// is spent, or a call ended leaving guest state indeterminate.
     retired: AtomicBool,
@@ -230,12 +234,44 @@ pub(crate) struct PoolSlot {
 }
 
 impl PoolSlot {
+    fn new(state: &Arc<DriverState>, guard: InFlightGuard) -> Self {
+        state.on_store.fetch_add(1, Ordering::SeqCst);
+        Self {
+            state: Arc::clone(state),
+            _in_flight: guard,
+        }
+    }
+
     /// Stops admissions and drops the store after active calls drain.
     ///
     /// Wasmtime cannot cancel one `call_concurrent` task, so a wedged task
     /// requires retiring its instance (bytecodealliance/wasmtime#11833).
     pub(crate) fn retire_instance(&self) {
         self.state.retire();
+    }
+}
+
+impl Drop for PoolSlot {
+    fn drop(&mut self) {
+        self.state.on_store.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What a linked call hears when its pooled instance faults.
+///
+/// The fault is the store's, shared by every call in flight, so the reply
+/// carries it as text. The exception is a guest leaving through
+/// `wasi:cli/exit`: its status is kept as a typed [`wasmtime_wasi::I32Exit`],
+/// so a linked `wasi:cli/run` caller can still read the exit as the run's
+/// answer rather than fault its own store on it (see
+/// `linked_call::contain_cli_run_exit`).
+fn linked_fault(err: &wasmtime::Error) -> wasmtime::Result<Vec<Val>> {
+    match err
+        .chain()
+        .find_map(|e| e.downcast_ref::<wasmtime_wasi::I32Exit>())
+    {
+        Some(exit) => Err(wasmtime_wasi::I32Exit(exit.0).into()),
+        None => Err(wasmtime::format_err!("{FAULTED}: {err:#}")),
     }
 }
 
@@ -467,6 +503,7 @@ impl InstanceDriver {
             tokio::sync::mpsc::channel::<(InstanceJob, InFlightGuard)>(max_concurrency.max(1));
         let state = Arc::new(DriverState {
             in_flight: AtomicUsize::new(0),
+            on_store: AtomicUsize::new(0),
             retired: AtomicBool::new(false),
             drained: tokio::sync::Notify::new(),
         });
@@ -495,10 +532,7 @@ impl InstanceDriver {
                         // One slot for whichever arm runs: it holds this call's
                         // in-flight guard, so it is moved exactly once and the
                         // arm that declines a job drops it right here.
-                        let slot = PoolSlot {
-                            state: Arc::clone(&task_state),
-                            _in_flight: guard,
-                        };
+                        let slot = PoolSlot::new(&task_state, guard);
                         let spawned = match job {
                             InstanceJob::Http(job) => {
                                 let ServiceHttpJob {
@@ -558,9 +592,7 @@ impl InstanceDriver {
                                 accessor.spawn(LinkedTask {
                                     instance,
                                     call,
-                                    reply: replies.lend(reply, |err| {
-                                        Err(wasmtime::format_err!("{FAULTED}: {err:#}"))
-                                    }),
+                                    reply: replies.lend(reply, linked_fault),
                                     slot,
                                 })
                             }
@@ -582,13 +614,25 @@ impl InstanceDriver {
             // hearing it is not admitted here.
             rx.close();
             if let Err(e) = outcome {
-                // The store is poisoned: every call in flight on this instance
-                // died with it, and is answered with the fault. The pool reaps
-                // the handle and the next call starts a fresh instance.
-                tracing::error!(err = ?e, "pooled instance faulted; its in-flight calls failed");
-                crate::engine::trap_remediation::note_guest_fault(store.data(), &e);
                 task_state.retire();
-                replies.fault(&e);
+                // Count only the calls running on this store. Sends reserved
+                // before close never reach it, and waiting for them first would
+                // hold every caller's answer hostage to whoever holds a permit.
+                let sole_in_flight = task_state.on_store.load(Ordering::SeqCst) == 1;
+                let clean_sole_exit = sole_in_flight
+                    && e.chain()
+                        .find_map(|cause| cause.downcast_ref::<wasmtime_wasi::I32Exit>())
+                        .is_some_and(|exit| exit.0 == 0);
+                if clean_sole_exit {
+                    tracing::debug!(err = ?e, "pooled instance exited cleanly");
+                } else {
+                    // The store is poisoned: every call in flight on this instance
+                    // died with it, and is answered with the fault. The pool reaps
+                    // the handle and the next call starts a fresh instance.
+                    tracing::error!(err = ?e, "pooled instance faulted; its in-flight calls failed");
+                }
+                crate::engine::trap_remediation::note_guest_fault(store.data(), &e);
+                replies.fault(&e, sole_in_flight);
                 drop(store);
                 // Sends reserved before close can still arrive.
                 while let Some((job, _guard)) = rx.recv().await {
@@ -699,6 +743,7 @@ impl InstanceDriver {
                 tx,
                 state: Arc::new(DriverState {
                     in_flight: AtomicUsize::new(0),
+                    on_store: AtomicUsize::new(0),
                     retired: AtomicBool::new(false),
                     drained: tokio::sync::Notify::new(),
                 }),
