@@ -1052,10 +1052,12 @@ runtime:
       #                     - host: cluster.internal:11207
       #                       tls: { trust: couchbase-ca, identity: couchbase }
       #                   `tls: {}` uses the public roots and no identity. An
-      #                   identity needs an exact host, never a `*.suffix`;
-      #                   a trust bundle may cover a `*.suffix` of two or
-      #                   more labels, never `*` or `*.com`. A plugin that
-      #                   cannot apply the trust fails to load. HTTP and
+      #                   identity (or `callerIdentity: true`, which presents
+      #                   the active attested caller's workload X.509-SVID over
+      #                   `wasi:http/client` or `wasmcloud:tls/dialer`) needs an
+      #                   exact host, never a `*.suffix`; a trust bundle may
+      #                   cover a `*.suffix` of two or more labels, never `*` or
+      #                   `*.com`. A plugin that cannot apply the trust fails to load. HTTP and
       #                   gRPC over HTTPS use the matching trust. With
       #                   `required: true` in any entry's `tls`, a component
       #                   must use HTTPS or wasmcloud:tls/dialer: raw

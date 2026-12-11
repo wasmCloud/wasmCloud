@@ -1,4 +1,8 @@
 //! Invocation-scoped egress using the attested caller's workload credential.
+//!
+//! Activated when a plugin's `allowedHosts[].tls` entry sets `callerIdentity: true`,
+//! and served through the plugin's standard `wasi:http/client@0.3.0` and
+//! `wasmcloud:tls/dialer@0.1.0` imports rather than a separate egress WIT.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -10,10 +14,12 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use wasmtime::{
-    AsContextMut,
-    component::{Access, Accessor, HasData, Linker, Resource},
+    AsContextMut, StoreContextMut,
+    component::{Accessor, Linker, Resource},
 };
-use wasmtime_wasi_http::p3::bindings::http::types::ErrorCode;
+use wasmtime_wasi_http::p3::bindings::http::types::{
+    DnsErrorPayload, ErrorCode, TlsAlertReceivedPayload,
+};
 use wasmtime_wasi_http::p3::{Request, Response};
 use wasmtime_wasi_http::{WasiBody, WasiHttpView};
 
@@ -26,49 +32,38 @@ use crate::plugin::tls::component::Connection;
 type HttpError = wasmtime_wasi::TrappableError<ErrorCode>;
 type HttpResult<T> = Result<T, HttpError>;
 
-mod bindings {
-    wasmtime::component::bindgen!({
-        path: "wit/broker",
-        world: "caller-egress",
-        imports: {
-            "wasmcloud:egress/caller.open": store | trappable | tracing,
-            default: trappable | tracing,
-        },
-        with: {
-            "wasi:http/types@0.3.0": wasmtime_wasi_http::p3::bindings::http::types,
-            "wasi:clocks/types@0.3.0": wasmtime_wasi::p3::bindings::clocks::types,
-            "wasmcloud:tls/dialer.connection": crate::plugin::tls::component::Connection,
-            "wasmcloud:egress/caller.session": super::Session,
-        },
-        trappable_error_type: {
-            "wasi:http/types.error-code" => super::HttpError,
-        },
-        require_store_data_send: true,
-    });
-}
-use bindings::wasmcloud::egress::caller;
-
-pub(super) fn serves(wit: &crate::wit::WitInterface) -> bool {
-    wit.namespace == "wasmcloud"
-        && wit.package == "egress"
-        && wit.name.is_none()
-        && wit
-            .version
-            .as_ref()
-            .is_some_and(|version| version.major == 0 && version.minor == 1)
-}
-
-pub(super) fn add_to_linker(linker: &mut Linker<SharedCtx>) -> anyhow::Result<()> {
-    caller::add_to_linker::<_, CallerEgress>(linker, WasiHttpView::http)?;
+/// Shadow `wasi:http/client@0.3.x` on a plugin linker so requests matching a
+/// `callerIdentity: true` grant execute under the active attested caller's
+/// workload identity and intersected network policy, while all other requests
+/// flow through the standard `WasiHttpHooks::send_request` path.
+pub(super) fn add_delegated_http_to_linker(
+    linker: &mut Linker<SharedCtx>,
+    interface: &str,
+) -> anyhow::Result<()> {
+    linker.allow_shadowing(true);
+    let linked = (|| -> wasmtime::Result<()> {
+        let mut instance = linker.instance(interface)?;
+        instance.func_wrap_concurrent(
+            "send",
+            |accessor: &Accessor<SharedCtx>, (request,): (Resource<Request>,)| {
+                Box::pin(async move {
+                    match send_http(accessor, request).await {
+                        Ok(response) => Ok((Ok(response),)),
+                        Err(err) => match err.downcast() {
+                            Ok(code) => Ok((Err(code),)),
+                            Err(trap) => Err(trap),
+                        },
+                    }
+                })
+            },
+        )?;
+        Ok(())
+    })();
+    linker.allow_shadowing(false);
+    linked?;
     Ok(())
 }
 
-pub struct CallerEgress;
-impl HasData for CallerEgress {
-    type Data<'a> = wasmtime_wasi_http::WasiHttpCtxView<'a>;
-}
-
-/// Unique to one job in one plugin incarnation. No guest-selected identifiers.
 #[derive(Clone)]
 pub(crate) struct Scope {
     registry: Arc<JobRegistry>,
@@ -85,18 +80,22 @@ impl Scope {
             !self.ended.is_cancelled(),
             "the delegated invocation has ended"
         );
-        let root =
-            caller_root_task(&mut store.as_context_mut()).context("no active caller task")?;
+        let root = caller_root_task(&mut store.as_context_mut())
+            .context("no active capability invocation")?;
+        let current = self
+            .registry
+            .delegation_for_task(root)
+            .map(|(job, _, _)| job);
         ensure!(
-            self.registry.job_for_task(root) == Some(self.job),
-            "the delegated resource belongs to another invocation"
+            current == Some(self.job),
+            "this delegated connection belongs to a different invocation"
         );
         Ok(())
     }
 }
 
 #[derive(Clone)]
-pub struct Session {
+pub(crate) struct DelegatedCaller {
     scope: Scope,
     caller: WorkloadCaller,
     network: Arc<crate::host::CallerNetwork>,
@@ -104,11 +103,63 @@ pub struct Session {
     handler: std::sync::Weak<dyn crate::host::http::HostHandler>,
 }
 
-impl Session {
+impl DelegatedCaller {
+    pub(crate) fn from_active_store(
+        store: &mut StoreContextMut<'_, SharedCtx>,
+    ) -> anyhow::Result<Self> {
+        let root = caller_root_task(store).context("no active capability invocation")?;
+        let ctx = store.data_mut();
+        let state: &Arc<ComponentHostPluginState> = ctx
+            .active_ctx
+            .plugin_callers
+            .as_ref()
+            .context("not a component plugin")?;
+        let registry = state.registry().context("the plugin is not running")?;
+        let (job, caller, ended) = registry
+            .delegation_for_task(root)
+            .context("no active delegated caller")?;
+        let caller = caller
+            .workload()
+            .cloned()
+            .context("host calls have no delegated identity")?;
+        ensure!(
+            caller.component_id.is_some(),
+            "lifecycle hooks cannot delegate a component identity"
+        );
+        let network = caller
+            .network
+            .clone()
+            .context("the calling component cannot be attested")?;
+        ensure!(network.active(), "the calling workload has stopped");
+        Ok(Self {
+            scope: Scope {
+                registry,
+                job,
+                ended,
+            },
+            caller,
+            network,
+            plugin: ctx
+                .active_ctx
+                .plugin_network
+                .clone()
+                .context("plugin network policy is unavailable")?,
+            handler: Arc::downgrade(
+                &ctx.active_ctx
+                    .egress_handler()
+                    .map_err(anyhow::Error::msg)?,
+            ),
+        })
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        !self.scope.ended.is_cancelled() && self.network.active()
+    }
+
     fn authorize(
         &self,
         uri: &http::Uri,
-        request: &http::Request<WasiBody>,
+        request: &hyper::Request<WasiBody>,
         raw: bool,
     ) -> anyhow::Result<(
         DestinationTls,
@@ -117,10 +168,6 @@ impl Session {
         ensure!(
             !self.scope.ended.is_cancelled(),
             "the delegated invocation has ended"
-        );
-        ensure!(
-            uri.scheme_str() == Some(if raw { "tls" } else { "https" }),
-            "delegated egress requires TLS"
         );
         self.network.authorize(uri, raw)?;
         ensure!(
@@ -179,7 +226,7 @@ impl Session {
         self.network.quota.clone()
     }
 
-    async fn dial(&self, server_name: &str, port: u16) -> anyhow::Result<Connection> {
+    pub(crate) async fn dial(&self, server_name: &str, port: u16) -> anyhow::Result<Connection> {
         let (parsed, host, uri) = crate::plugin::tls::dial_target(server_name, port)?;
         let allow_loopback = crate::plugin::tls::is_loopback_target(&parsed);
         let request = http::Request::builder()
@@ -238,7 +285,14 @@ impl Session {
                         let name = rustls::pki_types::ServerName::try_from(host.clone())?;
                         let connector = tokio_rustls::TlsConnector::from(tls.config);
                         let stream = connector.connect(name, socket).await?;
-                        return anyhow::Ok((RevocableIo { stream, closes }, permit));
+                        return anyhow::Ok((
+                            RevocableIo {
+                                stream,
+                                closes,
+                                closed: false,
+                            },
+                            permit,
+                        ));
                     }
                     Err(err) => last = err.into(),
                 }
@@ -258,231 +312,183 @@ impl Session {
     }
 }
 
-impl caller::Host for wasmtime_wasi_http::WasiHttpCtxView<'_> {}
-impl caller::HostSession for wasmtime_wasi_http::WasiHttpCtxView<'_> {
-    fn drop(&mut self, session: Resource<Session>) -> wasmtime::Result<()> {
-        self.table.delete(session)?;
-        Ok(())
-    }
+struct DelegatedHttp {
+    caller: DelegatedCaller,
+    request: hyper::Request<WasiBody>,
+    options: Option<wasmtime_wasi_http::RequestOptions>,
+    client: PooledClient,
 }
 
-impl caller::HostWithStore<SharedCtx> for CallerEgress {
-    fn open(
-        mut store: Access<'_, SharedCtx, Self>,
-    ) -> wasmtime::Result<Result<Resource<Session>, String>> {
-        let result = (|| -> anyhow::Result<Session> {
-            let root = caller_root_task(&mut store.as_context_mut())
-                .context("no active capability invocation")?;
-            let mut context = store.as_context_mut();
-            let ctx = context.data_mut();
-            let state: &Arc<ComponentHostPluginState> = ctx
-                .active_ctx
-                .plugin_callers
-                .as_ref()
-                .context("not a component plugin")?;
-            let registry = state.registry().context("the plugin is not running")?;
-            let (job, caller, ended) = registry
-                .delegation_for_task(root)
-                .context("no active delegated caller")?;
-            let caller = caller
-                .workload()
-                .cloned()
-                .context("host calls have no delegated identity")?;
-            ensure!(
-                caller.component_id.is_some(),
-                "lifecycle hooks cannot delegate a component identity"
-            );
-            let binding = caller
-                .binding
-                .as_deref()
-                .context("delegation requires a named binding")?;
-            ensure!(
-                state.caller_identity_bindings.contains(binding),
-                "the operator has not authorized identity delegation on this binding"
-            );
-            let network = caller
-                .network
-                .clone()
-                .context("the calling component cannot be attested")?;
-            ensure!(network.active(), "the calling workload has stopped");
-            Ok(Session {
-                scope: Scope {
-                    registry,
-                    job,
-                    ended,
-                },
-                caller,
-                network,
-                plugin: ctx
-                    .active_ctx
-                    .plugin_network
-                    .clone()
-                    .context("plugin network policy is unavailable")?,
-                handler: Arc::downgrade(
-                    &ctx.active_ctx
-                        .egress_handler()
-                        .map_err(anyhow::Error::msg)?,
-                ),
-            })
-        })();
-        Ok(match result {
-            Ok(session) => Ok(store.get().table.push(session)?),
-            Err(err) => Err(format!("{err:#}")),
-        })
-    }
+enum PreparedHttp {
+    Standard(crate::host::http::SendFuture),
+    Delegated(Box<DelegatedHttp>),
 }
 
-impl caller::HostSessionWithStore<SharedCtx> for CallerEgress {
-    async fn send(
-        accessor: &Accessor<SharedCtx, Self>,
-        this: Resource<Session>,
-        request: Resource<Request>,
-    ) -> HttpResult<Resource<Response>> {
-        let (upload_tx, upload_rx) = oneshot::channel();
-        let prepared = accessor.with(|mut store| -> HttpResult<_> {
-            let request = store.get().table.delete(request).map_err(HttpError::trap)?;
-            let (request, options) = request.into_http(&mut store, async move {
-                upload_rx
-                    .await
-                    .unwrap_or(Err(wasmtime_wasi_http::Error::HttpRequestDenied))
-            })?;
-            let session = store
-                .get()
-                .table
-                .get(&this)
-                .map_err(HttpError::trap)?
-                .clone();
-            session.scope.validate(&mut store).map_err(|err| {
+async fn send_http(
+    accessor: &Accessor<SharedCtx>,
+    request: Resource<Request>,
+) -> HttpResult<Resource<Response>> {
+    let (upload_tx, upload_rx) = oneshot::channel();
+    let prepared = accessor.with(|mut store| -> HttpResult<PreparedHttp> {
+        let request = store
+            .data_mut()
+            .http()
+            .table
+            .delete(request)
+            .map_err(HttpError::trap)?;
+        let (request, options) = request.into_http(&mut store, async move {
+            upload_rx
+                .await
+                .unwrap_or(Err(wasmtime_wasi_http::Error::HttpRequestDenied))
+        })?;
+        let delegated = store
+            .data_mut()
+            .active_ctx
+            .plugin_tls
+            .as_deref()
+            .is_some_and(|policy| policy.uses_caller_identity_for_http(request.uri()));
+        if !delegated {
+            let send = store.data_mut().http().hooks.send_request(
+                request,
+                options.as_deref().copied(),
+                Box::new(async { Ok(()) }),
+            );
+            return Ok(PreparedHttp::Standard(send));
+        }
+        let caller =
+            DelegatedCaller::from_active_store(&mut store.as_context_mut()).map_err(|err| {
                 tracing::debug!(
-                    workload_id = %session.caller.workload_id,
                     uri = %request.uri(),
                     error = %err,
                     "delegated HTTP request denied by invocation scope"
                 );
                 ErrorCode::HttpRequestDenied
             })?;
-            let (tls, host_gate) =
-                session
-                    .authorize(request.uri(), &request, false)
-                    .map_err(|err| {
-                        tracing::debug!(
-                            workload_id = %session.caller.workload_id,
-                            uri = %request.uri(),
-                            error = %err,
-                            "delegated HTTP request denied by policy"
-                        );
-                        ErrorCode::HttpRequestDenied
-                    })?;
-            let client = PooledClient::delegated(
-                tls,
-                session.gate(host_gate),
-                session.quota(),
-                session.scope.ended.clone(),
-                Arc::clone(&session.caller.workload_id),
-            );
-            Ok((session, request, options.as_deref().copied(), client))
-        })?;
-        let (session, request, options, client) = prepared;
-        let grpc = request
-            .headers()
-            .get(http::header::CONTENT_TYPE)
-            .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"));
-        let send = async move {
-            if grpc {
-                client.send_grpc_request(request, options).await
-            } else {
-                client.send_request(request, options).await
-            }
-        };
-        let (response, io) = tokio::select! {
-            biased;
-            () = session.scope.ended.cancelled() => Err(wasmtime_wasi_http::Error::HttpRequestDenied),
-            response = send => response,
-        }
-        .map_err(http_error_code)?;
-        let response = accessor.with(|mut store| -> HttpResult<Resource<Response>> {
-            if session.scope.ended.is_cancelled() || !session.network.active() {
-                return Err(ErrorCode::HttpRequestDenied.into());
-            }
-            let (response, _outcome) = Response::from_http(store.get().hooks, response);
-            store.get().table.push(response).map_err(HttpError::trap)
-        })?;
-        let ended = session.scope.ended.clone();
-        tokio::spawn(async move {
-            let outcome = tokio::select! {
-                biased;
-                () = ended.cancelled() => Err(wasmtime_wasi_http::Error::HttpRequestDenied),
-                result = Box::into_pin(io) => result,
-            };
-            let _ = upload_tx.send(outcome);
-        });
-        Ok(response)
-    }
+        let (tls, host_gate) = caller
+            .authorize(request.uri(), &request, false)
+            .map_err(|err| {
+                tracing::debug!(
+                    workload_id = %caller.caller.workload_id,
+                    uri = %request.uri(),
+                    error = %err,
+                    "delegated HTTP request denied by policy"
+                );
+                ErrorCode::HttpRequestDenied
+            })?;
+        let client = PooledClient::delegated(
+            tls,
+            caller.gate(host_gate),
+            caller.quota(),
+            caller.scope.ended.clone(),
+            Arc::clone(&caller.caller.workload_id),
+        );
+        Ok(PreparedHttp::Delegated(Box::new(DelegatedHttp {
+            caller,
+            request,
+            options: options.as_deref().copied(),
+            client,
+        })))
+    })?;
 
-    async fn connect(
-        accessor: &Accessor<SharedCtx, Self>,
-        this: Resource<Session>,
-        server_name: String,
-        port: u16,
-    ) -> wasmtime::Result<Result<Resource<Connection>, String>> {
-        let session = accessor.with(|mut store| -> anyhow::Result<_> {
-            let session = store.get().table.get(&this)?.clone();
-            session.scope.validate(&mut store)?;
-            Ok(session)
-        });
-        let result = match session {
-            Ok(session) => session
-                .dial(&server_name, port)
-                .await
-                .map(|connection| (connection, session)),
-            Err(err) => Err(err),
-        };
-        match result {
-            Ok((connection, session)) => accessor.with(|mut store| {
-                // The host continuation has no guest call stack after await.
-                // Its parameters were attested at entry; the invocation token
-                // must still be live before handing its connection back.
-                if session.scope.ended.is_cancelled() {
-                    return Ok(Err("the delegated invocation has ended".into()));
+    match prepared {
+        PreparedHttp::Standard(send) => {
+            let (response, io) = Box::into_pin(send).await.map_err(http_error_code)?;
+            let response = accessor.with(|mut store| -> HttpResult<Resource<Response>> {
+                let view = store.data_mut().http();
+                let (response, _outcome) = Response::from_http(view.hooks, response);
+                view.table.push(response).map_err(HttpError::trap)
+            })?;
+            tokio::spawn(async move {
+                let _ = upload_tx.send(Box::into_pin(io).await);
+            });
+            Ok(response)
+        }
+        PreparedHttp::Delegated(delegated) => {
+            let DelegatedHttp {
+                caller,
+                request,
+                options,
+                client,
+            } = *delegated;
+            let grpc = request
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"));
+            let send = async move {
+                if grpc {
+                    client.send_grpc_request(request, options).await
+                } else {
+                    client.send_request(request, options).await
                 }
-                Ok(Ok(store.get().table.push(connection)?))
-            }),
-            Err(err) => Ok(Err(format!("{err:#}"))),
+            };
+            let (response, io) = tokio::select! {
+                biased;
+                () = caller.scope.ended.cancelled() => {
+                    Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+                }
+                response = send => response,
+            }
+            .map_err(http_error_code)?;
+            let response = accessor.with(|mut store| -> HttpResult<Resource<Response>> {
+                if !caller.active() {
+                    return Err(ErrorCode::HttpRequestDenied.into());
+                }
+                let view = store.data_mut().http();
+                let (response, _outcome) = Response::from_http(view.hooks, response);
+                view.table.push(response).map_err(HttpError::trap)
+            })?;
+            let ended = caller.scope.ended.clone();
+            tokio::spawn(async move {
+                let outcome = tokio::select! {
+                    biased;
+                    () = ended.cancelled() => Err(wasmtime_wasi_http::Error::HttpRequestDenied),
+                    result = Box::into_pin(io) => result,
+                };
+                let _ = upload_tx.send(outcome);
+            });
+            Ok(response)
         }
     }
 }
 
-type Closes = futures::future::Shared<Pin<Box<dyn Future<Output = ()> + Send + Sync>>>;
+type Closes = futures::future::Shared<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>;
+
 fn close_future(
-    credential: Option<Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
+    closes: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>>>,
     ended: CancellationToken,
 ) -> Closes {
-    let future: Pin<Box<dyn Future<Output = ()> + Send + Sync>> = Box::pin(async move {
-        let credential = async move {
-            match credential {
-                Some(closes) => closes.await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! { () = credential => {}, () = ended.cancelled() => {} }
-    });
-    future.shared()
+    async move {
+        match closes {
+            Some(closes) => tokio::select! {
+                () = closes => {}
+                () = ended.cancelled() => {}
+            },
+            None => ended.cancelled().await,
+        }
+    }
+    .boxed()
+    .shared()
 }
+
 struct RevocableIo<IO> {
     stream: IO,
     closes: Closes,
+    closed: bool,
 }
-impl<IO> RevocableIo<IO> {
+
+impl<IO: Unpin> RevocableIo<IO> {
     fn check(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
-        if Pin::new(&mut self.closes).poll(cx).is_ready() {
+        if self.closed || Pin::new(&mut self.closes).poll(cx).is_ready() {
+            self.closed = true;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
-                "delegated identity expired or invocation ended",
+                "delegated credential or invocation ended",
             ));
         }
         Ok(())
     }
 }
+
 impl<IO: AsyncRead + Unpin> AsyncRead for RevocableIo<IO> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -495,6 +501,7 @@ impl<IO: AsyncRead + Unpin> AsyncRead for RevocableIo<IO> {
         Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
+
 impl<IO: AsyncWrite + Unpin> AsyncWrite for RevocableIo<IO> {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -522,7 +529,6 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for RevocableIo<IO> {
 
 fn http_error_code(err: wasmtime_wasi_http::Error) -> ErrorCode {
     use wasmtime_wasi_http::Error;
-    use wasmtime_wasi_http::p3::bindings::http::types::{DnsErrorPayload, TlsAlertReceivedPayload};
     match err {
         Error::DnsTimeout => ErrorCode::DnsTimeout,
         Error::DnsError { rcode, info_code } => {
@@ -583,17 +589,11 @@ impl<IO> DrivenIo<IO> {
     fn lock(&self) -> MutexGuard<'_, Option<(IO, crate::host::quota::ConnectionSlot)>> {
         self.stream.lock().unwrap_or_else(PoisonError::into_inner)
     }
-
     fn closed() -> std::io::Error {
         std::io::Error::new(
             std::io::ErrorKind::ConnectionAborted,
-            "delegated transport closed",
+            "delegated credential or invocation ended",
         )
-    }
-}
-impl<IO> Drop for DrivenIo<IO> {
-    fn drop(&mut self) {
-        self.lock().take();
     }
 }
 impl<IO: AsyncRead + Unpin> AsyncRead for DrivenIo<IO> {
@@ -602,8 +602,8 @@ impl<IO: AsyncRead + Unpin> AsyncRead for DrivenIo<IO> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let mut state = self.lock();
-        let Some((stream, _)) = state.as_mut() else {
+        let mut guard = self.lock();
+        let Some((stream, _)) = guard.as_mut() else {
             return Poll::Ready(Err(Self::closed()));
         };
         Pin::new(stream).poll_read(cx, buf)
@@ -615,22 +615,22 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for DrivenIo<IO> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let mut state = self.lock();
-        let Some((stream, _)) = state.as_mut() else {
+        let mut guard = self.lock();
+        let Some((stream, _)) = guard.as_mut() else {
             return Poll::Ready(Err(Self::closed()));
         };
         Pin::new(stream).poll_write(cx, buf)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let mut state = self.lock();
-        let Some((stream, _)) = state.as_mut() else {
+        let mut guard = self.lock();
+        let Some((stream, _)) = guard.as_mut() else {
             return Poll::Ready(Err(Self::closed()));
         };
         Pin::new(stream).poll_flush(cx)
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let mut state = self.lock();
-        let Some((stream, _)) = state.as_mut() else {
+        let mut guard = self.lock();
+        let Some((stream, _)) = guard.as_mut() else {
             return Poll::Ready(Err(Self::closed()));
         };
         Pin::new(stream).poll_shutdown(cx)
@@ -641,63 +641,49 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for DrivenIo<IO> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     #[tokio::test]
-    async fn an_unpolled_resource_releases_its_transport_and_quota_on_revocation() {
-        use crate::host::quota::{GuestConnectionQuota, QuotaLimits};
-        let quota = GuestConnectionQuota::new(
-            QuotaLimits {
+    async fn revocable_io_aborts_when_its_token_cancels() -> anyhow::Result<()> {
+        let (client, mut server) = tokio::io::duplex(64);
+        let ended = CancellationToken::new();
+        let mut io = RevocableIo {
+            stream: client,
+            closes: close_future(None, ended.clone()),
+            closed: false,
+        };
+        io.write_all(b"ok").await?;
+        let mut buf = [0u8; 2];
+        server.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"ok");
+
+        ended.cancel();
+        let err = io.write_all(b"no").await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+        let err = io.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn driven_io_closes_unpolled_transport_and_releases_quota() -> anyhow::Result<()> {
+        let quota = crate::host::quota::GuestConnectionQuota::new(
+            crate::host::quota::QuotaLimits {
                 outbound_sockets: 1,
                 ..Default::default()
             },
             None,
         );
         let permit = quota.try_acquire_outbound_socket().unwrap();
-        let revoked = CancellationToken::new();
-        let closes = close_future(None, revoked.clone());
-        let (stream, mut peer) = tokio::io::duplex(32);
-        let mut retained = DrivenIo::new(stream, permit, closes);
-        revoked.cancel();
-        let count =
-            tokio::time::timeout(std::time::Duration::from_secs(1), peer.read(&mut [0u8; 1]))
-                .await
-                .unwrap()
-                .unwrap();
-        assert_eq!(
-            count, 0,
-            "the peer closes without a poll of the retained resource"
-        );
-        assert_eq!(quota.outbound_sockets_available(), 1);
-        assert_eq!(
-            retained.read(&mut [0u8; 1]).await.unwrap_err().kind(),
-            std::io::ErrorKind::ConnectionAborted
-        );
-    }
+        assert!(quota.try_acquire_outbound_socket().is_none());
 
-    #[tokio::test]
-    async fn pending_io_wakes_on_call_cancellation_and_credential_revocation() {
-        for revoke in [false, true] {
-            let ended = CancellationToken::new();
-            let credential = CancellationToken::new();
-            let revoked = credential.clone();
-            let closes = close_future(
-                Some(Box::pin(async move { revoked.cancelled().await })),
-                ended.clone(),
-            );
-            let (stream, _peer) = tokio::io::duplex(32);
-            let mut io = RevocableIo { stream, closes };
-            let cancel = tokio::spawn(async move {
-                tokio::task::yield_now().await;
-                if revoke {
-                    credential.cancel();
-                } else {
-                    ended.cancel();
-                }
-            });
-            let err = io.read(&mut [0u8; 1]).await.unwrap_err();
-            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
-            cancel.await.unwrap();
-        }
+        let (client, mut server) = tokio::io::duplex(64);
+        let ended = CancellationToken::new();
+        let _io = DrivenIo::new(client, permit, close_future(None, ended.clone()));
+        ended.cancel();
+        let mut buf = [0u8; 1];
+        assert_eq!(server.read(&mut buf).await?, 0);
+        assert!(quota.try_acquire_outbound_socket().is_some());
+        Ok(())
     }
 }

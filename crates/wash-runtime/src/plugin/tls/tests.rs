@@ -1401,3 +1401,53 @@ fn required_on_star_is_allowed() {
             .requires_tls()
     );
 }
+
+#[test]
+fn caller_identity_requires_exact_host_and_rejects_static_material() {
+    use crate::host::http_client::{CallerTlsPolicy as _, TlsRequest, TlsSelection};
+    let pki = Pki::new();
+    let catalog = pki.catalog();
+    let caller = TlsGrant::default().with_caller_identity(true);
+
+    for bad_host in ["*", "*.corp.internal"] {
+        assert!(
+            policy(&catalog, &[(bad_host, Some(caller.clone()))]).is_err(),
+            "{bad_host}"
+        );
+    }
+    assert!(
+        policy(
+            &catalog,
+            &[(
+                "https://api.internal:443",
+                Some(caller.clone().with_identity("client")),
+            )],
+        )
+        .is_err()
+    );
+    assert!(
+        policy(
+            &catalog,
+            &[(
+                "https://api.internal:443",
+                Some(caller.clone().with_trust("add")),
+            )],
+        )
+        .is_err()
+    );
+
+    let ok = policy(&catalog, &[("https://api.internal:443", Some(caller))])
+        .unwrap()
+        .unwrap();
+    assert!(ok.has_caller_identity());
+    let https_uri: http::Uri = "https://api.internal/v1".parse().unwrap();
+    let http_uri: http::Uri = "http://api.internal/v1".parse().unwrap();
+    assert!(ok.uses_caller_identity_for_http(&https_uri));
+    assert!(!ok.uses_caller_identity_for_http(&http_uri));
+    // Fallback CallerTlsPolicy::select fails closed so unattested HTTP paths
+    // cannot reach a callerIdentity endpoint.
+    assert!(matches!(
+        ok.select(&TlsRequest::new("plugin", &https_uri)),
+        TlsSelection::Refused(_)
+    ));
+}

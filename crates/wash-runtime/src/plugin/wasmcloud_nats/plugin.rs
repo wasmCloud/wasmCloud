@@ -275,7 +275,11 @@ impl WasmcloudNats {
             }
         }
         let trust = chosen.and_then(|(_, trust)| trust);
-        if trust.is_some() {
+        if let Some(trust) = &trust {
+            anyhow::ensure!(
+                !trust.grant().caller_identity,
+                "wasmcloud-nats does not support `callerIdentity` TLS grants"
+            );
             anyhow::ensure!(
                 config.tls.ca.is_none() && config.tls.cert.is_none() && config.tls.key.is_none(),
                 "wasmcloud:nats binding sets `tls-ca`, `tls-cert` or `tls-key` for servers whose \
