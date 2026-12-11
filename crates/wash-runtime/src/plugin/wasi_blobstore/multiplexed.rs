@@ -67,10 +67,11 @@ use bindings::wasi::blobstore::types::{
 /// per-import closure, as `named_imports` requires.
 pub type BlobId = Arc<dyn BlobBackend>;
 
-/// Default ceiling on the size of a single object written through an
-/// `outgoing-value`'s `MemoryOutputPipe`. Generous but bounded so a runaway
-/// guest cannot exhaust host memory through one write.
-const DEFAULT_MAX_OBJECT_SIZE: usize = 64 * 1024 * 1024;
+/// Default ceiling on the size of a single object a guest writes: through an
+/// `outgoing-value`'s `MemoryOutputPipe` here, and through the `stream<u8>`
+/// the async `write-data` drains. Generous but bounded so a runaway guest
+/// cannot exhaust host memory through one write.
+pub(super) const DEFAULT_MAX_OBJECT_SIZE: usize = 64 * 1024 * 1024;
 
 const DEFAULT_BACKEND: &str = "in-memory";
 pub(crate) const MULTIPLEXED_BLOBSTORE_ID: &str = "wasi-blobstore-multiplexed";
