@@ -549,7 +549,9 @@ fn on_one_worker(test: impl Future<Output = ()> + Send + 'static) {
 
     let outcome = finished.recv_timeout(Duration::from_secs(20));
     if outcome == Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
-        std::panic::resume_unwind(runtime.block_on(test).unwrap_err().into_panic());
+        let panic = runtime.block_on(test).unwrap_err().into_panic();
+        runtime.shutdown_background();
+        std::panic::resume_unwind(panic);
     }
     // Dropping the runtime would wait forever for a blocked worker.
     runtime.shutdown_background();

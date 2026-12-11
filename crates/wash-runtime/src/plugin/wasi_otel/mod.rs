@@ -263,7 +263,6 @@ impl WasiOtel {
         let shutdowns = [
             tracer_provider.map(|provider| {
                 tokio::task::spawn_blocking(move || {
-                    let _ = provider.force_flush();
                     let _ = provider.shutdown();
                 })
             }),
