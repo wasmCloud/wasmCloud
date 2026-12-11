@@ -108,7 +108,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up gitsign
-        uses: chainguard-dev/actions/setup-gitsign@d496b2ab65497cac13d77ccd5038b8aae7e8c43b # v1.8.2
+        uses: chainguard-dev/actions/setup-gitsign@c66754a60e304cf975e46082140547262fbe76f4 # v1.8.4
 
       - name: Configure git
         run: |
@@ -579,7 +579,7 @@ jobs:
         # shell equivalent has to re-implement idempotent re-run handling,
         # glob fail-on-empty, and prerelease detection — ~25 lines of bash
         # on a release-critical step.
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           name: ${{ steps.ver.outputs.tag }}
           tag_name: ${{ steps.ver.outputs.tag }}
