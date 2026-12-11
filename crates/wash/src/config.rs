@@ -157,36 +157,6 @@ impl Config {
             .collect()
     }
 
-    /// Load `trustBundles:` and `identities:`, relative paths resolved against
-    /// `project_dir`. Identities with `refresh` start rotating, which needs the
-    /// host's async runtime.
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`wash_runtime::plugin::TlsCatalog::load`] reports.
-    pub fn tls_catalog(&self, project_dir: &Path) -> Result<Arc<wash_runtime::plugin::TlsCatalog>> {
-        let bundles = self
-            .trust_bundles
-            .iter()
-            .map(|(name, bundle)| {
-                let mut bundle = bundle.clone();
-                bundle.resolve_relative_to(project_dir);
-                (name.clone(), bundle)
-            })
-            .collect();
-        let identities = self
-            .identities
-            .iter()
-            .map(|(name, identity)| {
-                let mut identity = identity.clone();
-                identity.resolve_relative_to(project_dir);
-                (name.clone(), identity)
-            })
-            .collect();
-        wash_runtime::plugin::TlsCatalog::load(&bundles, &identities)
-            .context("failed to load `trustBundles`/`identities`")
-    }
-
     /// Get the WIT directory from the configuration, defaulting to "./wit" if not set
     pub fn wit_dir(&self) -> PathBuf {
         if let Some(wit_config) = &self.wit
@@ -1099,6 +1069,35 @@ fn merge_plugin_entries<'a>(
     Ok(all)
 }
 
+/// Load `trustBundles:` and `identities:` with relative paths resolved against
+/// `project_dir`. Identities with `refresh` start rotating, which needs the
+/// host's async runtime.
+fn load_tls_catalog(
+    config: &Config,
+    project_dir: &Path,
+) -> Result<Arc<wash_runtime::plugin::TlsCatalog>> {
+    let bundles = config
+        .trust_bundles
+        .iter()
+        .map(|(name, bundle)| {
+            let mut bundle = bundle.clone();
+            bundle.resolve_relative_to(project_dir);
+            (name.clone(), bundle)
+        })
+        .collect();
+    let identities = config
+        .identities
+        .iter()
+        .map(|(name, identity)| {
+            let mut identity = identity.clone();
+            identity.resolve_relative_to(project_dir);
+            (name.clone(), identity)
+        })
+        .collect();
+    wash_runtime::plugin::TlsCatalog::load(&bundles, &identities)
+        .context("failed to load `trustBundles`/`identities`")
+}
+
 /// Resolve every entry's operator declaration into one catalog.
 fn plugin_bindings_from(
     entries: &[&HostPluginConfig],
@@ -1123,7 +1122,7 @@ fn plugin_bindings_from(
         ));
     // Loaded once for every entry, so plugins selecting one identity share its
     // one rotating credential.
-    let catalog = config.tls_catalog(project_dir)?;
+    let catalog = load_tls_catalog(config, project_dir)?;
     for entry in entries {
         bindings = bindings.with_plugin(entry.to_binding_set(
             config,
@@ -3653,7 +3652,7 @@ host:
                 Path::new("."),
                 None,
                 WorkloadConfigPolicy::Deny,
-                &config.tls_catalog(Path::new(".")).unwrap(),
+                &load_tls_catalog(&config, Path::new(".")).unwrap(),
             )
             .unwrap();
         assert_eq!(
@@ -3739,7 +3738,7 @@ host:
                 Path::new("."),
                 None,
                 WorkloadConfigPolicy::Deny,
-                &config.tls_catalog(Path::new(".")).unwrap(),
+                &load_tls_catalog(&config, Path::new(".")).unwrap(),
             )
             .unwrap();
         assert!(!set.host_layer("app-db").contains_key("url"));
@@ -3924,7 +3923,7 @@ host:
 "#;
         let config: Config = serde_saphyr::from_str(yaml).unwrap();
         let hp = &config.host().plugins[0];
-        let catalog = config.tls_catalog(project.path()).unwrap();
+        let catalog = load_tls_catalog(&config, project.path()).unwrap();
         let set = hp
             .to_binding_set(
                 &config,
@@ -3948,9 +3947,7 @@ host:
         );
 
         // A bundle that does not load fails with its name.
-        let err = config
-            .tls_catalog(&project.path().join("elsewhere"))
-            .unwrap_err();
+        let err = load_tls_catalog(&config, &project.path().join("elsewhere")).unwrap_err();
         assert!(format!("{err:#}").contains("nats-ca"), "got: {err:#}");
 
         // A selection naming nothing declared fails with the plugin's id.
