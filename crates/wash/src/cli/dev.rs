@@ -71,7 +71,6 @@ fn dev_socket_policy(
 /// code, and needing a flag to reach a port on their own machine adds friction
 /// and no safety. The default bind address is loopback, so nothing is exposed
 /// to the network.
-#[cfg(feature = "host-component-plugins")]
 fn dev_publish_config() -> Arc<wash_runtime::host::ports::PublishConfig> {
     Arc::new(wash_runtime::host::ports::PublishConfig {
         enabled: true,
@@ -109,6 +108,12 @@ impl CliCommand for DevCommand {
         .context("failed to load config for development")?;
 
         let dev_config = config.dev();
+        // Checked before the session starts, so a bad declaration names the
+        // config entry the author wrote.
+        wash_runtime::host::declared_port::validate_workload_ports(
+            &dev_config.service_ports,
+            "dev.service_ports",
+        )?;
         let ingress_tls = dev_config.ingress_tls()?;
 
         // Before opening listeners or running the build.
@@ -172,9 +177,11 @@ impl CliCommand for DevCommand {
             .with_allowed_host_paths(dev_config.volumes.iter().map(|v| v.host_path.clone()));
         let engine = engine_builder.build()?;
 
+        let publish_config = dev_publish_config();
         let mut host_builder = Host::builder()
             .with_engine(engine.clone())
-            .with_meters(Meters::new(ctx.meters()));
+            .with_meters(Meters::new(ctx.meters()))
+            .with_publish_config(Arc::clone(&publish_config));
 
         // Enable wasi config. `copy_environment = true` surfaces each
         // component's `LocalResources.environment` via `wasi:config/store`,
@@ -449,7 +456,6 @@ impl CliCommand for DevCommand {
         {
             let native_plugins = host_builder.native_plugins();
             let host_ref = host_builder.host_ref();
-            let publish_config = dev_publish_config();
             for hp in dev_config.component_plugins()? {
                 let spec = hp.to_spec(&config, project_dir, Some(project_dir), &plugin_bindings)?;
                 let plugin = wash_runtime::plugin::component_host::load_component_plugin(
@@ -848,6 +854,7 @@ fn build_workload(
             bytes,
             digest: None,
             max_restarts: 0,
+            ports: dev_config.service_ports.clone(),
             local_resources: local_resources_for(resolved_workload),
         })
     } else {
@@ -868,6 +875,7 @@ fn build_workload(
                 bytes: configured_service.bytes,
                 digest: configured_service.digest,
                 max_restarts: 0,
+                ports: dev_config.service_ports.clone(),
                 local_resources: local_resources_for(resolved_workload),
             });
         }

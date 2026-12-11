@@ -44,6 +44,7 @@ async fn p2_service_udp_roundtrips_survive_empty_receive_polls() -> Result<()> {
                     digest: None,
                     bytes: bytes::Bytes::from_static(GUEST),
                     max_restarts: 0,
+                    ports: Vec::new(),
                     local_resources: LocalResources {
                         environment: HashMap::from([(
                             "WASH_UDP_PROGRESS_PEER".into(),

@@ -285,6 +285,7 @@ fn service_workload_with(
                     ..LocalResources::default()
                 },
                 max_restarts,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces: vec![acme_tasks_interface()],

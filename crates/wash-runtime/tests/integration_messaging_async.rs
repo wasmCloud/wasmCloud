@@ -83,6 +83,7 @@ fn async_echo_request(workload_id: &str, host_header: &str, subject: &str) -> Wo
                     ..Default::default()
                 },
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces,

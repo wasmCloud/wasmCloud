@@ -148,7 +148,7 @@ The following are enforced in every mode:
 
 - `wasi:http` requests to a host outside `allowedHosts`.
 - The machine's own loopback, which needs `--allow-host-loopback` *and* a grant in the workload's spec, and never reaches a port the host owns.
-- Listening: a component cannot accept connections. A service listens on its workload's virtual network, and outside it only on ports its spec publishes.
+- Listening: a component cannot accept connections. A service listens on its workload's virtual network, and outside it only on ports its spec publishes, which needs `--publish-ports` *and* a `publish` entry in the spec.
 - `hostPath` volumes: one must lie inside an `--allowed-host-path` directory, and none may expose a reserved host path, a kernel filesystem, or the `emptyDir` scratch holding other workloads' volumes.
 - Per-workload and host-wide connection limits.
 

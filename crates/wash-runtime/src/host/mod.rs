@@ -378,6 +378,12 @@ pub struct Host {
     pub(crate) http_handler: std::sync::Arc<dyn crate::host::http::HostHandler>,
     /// Keeps the HTTP ingress marked as host-owned for this host's lifetime.
     _port_reservations: Vec<crate::host::ports::PortReservation>,
+    /// The table workload published ports reserve from: the engine socket
+    /// policy's, so the ingress, plugins and workloads all see one another.
+    port_table: Arc<crate::host::ports::PortTable>,
+    /// Whether and where workload services may publish ports; see
+    /// [`HostBuilder::with_publish_config`].
+    publish_config: Arc<crate::host::ports::PublishConfig>,
     /// This host's own lifetime, handed out weakly; see [`HostLifetime`].
     lifetime: Arc<HostLifetime>,
     config: HostConfig,
@@ -1217,6 +1223,13 @@ impl Host {
             request.workload_id
         );
         let service_present = request.workload.service.is_some();
+        let service_ports = request
+            .workload
+            .service
+            .as_ref()
+            .map(|svc| svc.ports.clone())
+            .unwrap_or_default();
+        crate::host::declared_port::validate_workload_ports(&service_ports, "service.ports")?;
         let workload_id = request.workload_id.clone();
         let named = request
             .workload
@@ -1279,11 +1292,79 @@ impl Host {
             )
             .await?;
 
+        // Bind real ports before the service runs, so a conflict fails the
+        // start with both holders named. Connections that arrive before the
+        // service listens wait out the readiness window.
+        let published = self
+            .publish_service_ports(&workload_id, &service_ports, &resolved_workload)
+            .await?;
+        resolved_workload.set_published_ports(published);
+
         // The caller commits successful starts or releases their journal on failure.
         start_resolved(&workload_id, &mut resolved_workload, service_present).await?;
 
         cleanup.resolved(&resolved_workload);
         Ok(resolved_workload)
+    }
+}
+
+impl Host {
+    /// Bind a real listener for every service port that sets `publish`.
+    ///
+    /// A port without `publish` binds nothing here: the service binds it inside
+    /// the workload's virtual network, where only the workload's own components
+    /// reach it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if publishing is off, a port is outside the host's range, another
+    /// owner holds it, or the OS refuses the bind. The ports bound so far drop
+    /// on failure, so a workload that fails to start leaves no port claimed.
+    async fn publish_service_ports(
+        &self,
+        workload_id: &str,
+        ports: &[crate::host::declared_port::DeclaredPort],
+        workload: &ResolvedWorkload,
+    ) -> anyhow::Result<Vec<crate::host::ports::PublishedPort>> {
+        if !ports.iter().any(|p| p.published_port().is_some()) {
+            return Ok(Vec::new());
+        }
+        // `service.ports` lives on the service, so a workload with published
+        // ports always has one; this guards the invariant, not a user error.
+        let loopback = workload
+            .service_loopback()
+            .context("workload declares published ports but has no service to listen on them")?;
+        // Pinned rather than replaced per restart: the network is shared with
+        // the workload's components, which is how they dial the service.
+        let network = crate::host::ports::NetworkHandle::pinned(loopback);
+        let owner = crate::host::ports::PortOwner::Workload(Arc::from(workload_id));
+        let mut published = Vec::new();
+        for port in ports {
+            let Some(host_port) = port.published_port() else {
+                continue;
+            };
+            let target = std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port.port,
+            );
+            let request = crate::host::ports::PublishRequest::new(
+                port.protocol,
+                owner.clone(),
+                port.name.as_str(),
+                host_port,
+                target,
+                network.clone(),
+            )
+            // The allowance the workload's own sockets draw on, so its exposed
+            // ports cannot outrun what the workload as a whole may hold.
+            .with_quota(self.engine.socket_policy.quota_for(workload_id));
+            let handle =
+                crate::host::ports::publish(&self.publish_config, &self.port_table, request)
+                    .await
+                    .with_context(|| format!("failed to publish port '{}'", port.name))?;
+            published.push(handle);
+        }
+        Ok(published)
     }
 }
 
@@ -2026,6 +2107,7 @@ pub struct HostBuilder {
     environment: Option<String>,
     labels: HashMap<String, String>,
     http_handler: Option<Arc<dyn crate::host::http::HostHandler>>,
+    publish_config: Option<Arc<crate::host::ports::PublishConfig>>,
     lifetime: Arc<HostLifetime>,
     config: Option<HostConfig>,
     workload_credentials: Option<crate::host::workload_identity::WorkloadCredentials>,
@@ -2051,6 +2133,7 @@ impl Default for HostBuilder {
             environment: Default::default(),
             labels: Default::default(),
             http_handler: Default::default(),
+            publish_config: Default::default(),
             lifetime: Arc::new(HostLifetime(())),
             config: Default::default(),
             workload_credentials: Default::default(),
@@ -2127,6 +2210,18 @@ impl HostBuilder {
         credentials: crate::host::workload_identity::WorkloadCredentials,
     ) -> Self {
         self.workload_credentials = Some(credentials);
+        self
+    }
+
+    /// Let workload services publish declared ports under `config`.
+    ///
+    /// Unset, publishing is off and a service port that sets `publish` fails
+    /// its workload's start. Published ports reserve from the engine socket
+    /// policy's port table. Host component plugins take the same settings
+    /// through their own loader.
+    #[must_use]
+    pub fn with_publish_config(mut self, config: Arc<crate::host::ports::PublishConfig>) -> Self {
+        self.publish_config = Some(config);
         self
     }
 
@@ -2408,6 +2503,13 @@ impl HostBuilder {
             None => Arc::new(crate::host::http::NullServer::default()),
         };
         let port_reservations = reserve_http_ingress(&engine.socket_policy, http_handler.port())?;
+        // A host without a shared table still gets the OS's own collision check
+        // at bind; it just cannot name the other holder.
+        let port_table = engine
+            .socket_policy
+            .host_owned_ports
+            .clone()
+            .unwrap_or_default();
         // Every plugin is registered by now, so a binding declaration naming an
         // id this host does not have is a typo — and an inert one, which is the
         // dangerous shape: a `workloadConfig: deny` that never applies.
@@ -2528,6 +2630,8 @@ impl HostBuilder {
             system_monitor: Arc::new(RwLock::new(SystemMonitor::new())),
             http_handler,
             _port_reservations: port_reservations,
+            port_table,
+            publish_config: self.publish_config.unwrap_or_default(),
             lifetime: self.lifetime,
             config,
             meters,
@@ -3109,6 +3213,7 @@ mod tests {
                         digest: None,
                         local_resources: Default::default(),
                         max_restarts: 0,
+                        ports: Vec::new(),
                     }),
                     components: vec![],
                     host_interfaces: vec![],
@@ -3249,6 +3354,7 @@ mod tests {
                     digest: None,
                     local_resources: Default::default(),
                     max_restarts: 0,
+                    ports: Vec::new(),
                 }),
                 components: vec![],
                 host_interfaces: marker_interfaces(),

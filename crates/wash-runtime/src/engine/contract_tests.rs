@@ -41,6 +41,7 @@ fn service(bytes: &[u8]) -> Service {
         digest: None,
         local_resources: LocalResources::default(),
         max_restarts: 0,
+        ports: Vec::new(),
     }
 }
 

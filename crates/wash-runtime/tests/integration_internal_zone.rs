@@ -70,6 +70,7 @@ async fn a_granted_request_reaches_the_workloads_service() -> Result<()> {
         bytes: bytes::Bytes::from_static(include_bytes!("wasm/svc_tcp_echo_p2.wasm")),
         local_resources: LocalResources::default(),
         max_restarts: 0,
+        ports: Vec::new(),
     });
     h.workload_start(request).await?;
 

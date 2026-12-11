@@ -280,6 +280,10 @@
                 </li>
               
                 <li>
+                  <a href="#wasmcloud.runtime.v2.Port"><span class="badge">M</span>Port</a>
+                </li>
+              
+                <li>
                   <a href="#wasmcloud.runtime.v2.Service"><span class="badge">M</span>Service</a>
                 </li>
               
@@ -1234,6 +1238,55 @@ entry under its own name. </p></td>
 
         
       
+        <h3 id="wasmcloud.runtime.v2.Port">Port</h3>
+        <p>A port a workload's service listens on inside the workload's virtual</p><p>network, and whether the host exposes it on a real address.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>name</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Names this port within the workload. Appears in logs and in the error
+when two declarations claim the same real port. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>port</td>
+                  <td><a href="#uint32">uint32</a></td>
+                  <td></td>
+                  <td><p>The port the service binds on 127.0.0.1 inside its virtual network. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>protocol</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>&#34;TCP&#34; (the default) or &#34;UDP&#34;. A UDP port may be declared, so the
+workload&#39;s own components reach it, but only TCP can be published. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>publish</td>
+                  <td><a href="#uint32">uint32</a></td>
+                  <td></td>
+                  <td><p>Real port the host binds, splicing accepted connections into the
+service&#39;s listener. 0 declares the port without exposing it. Needs a
+host that allows publishing. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
         <h3 id="wasmcloud.runtime.v2.Service">Service</h3>
         <p></p>
 
@@ -1277,6 +1330,15 @@ entry under its own name. </p></td>
                   <td><a href="#wasmcloud.runtime.v2.ImagePullPolicy">ImagePullPolicy</a></td>
                   <td></td>
                   <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>ports</td>
+                  <td><a href="#wasmcloud.runtime.v2.Port">Port</a></td>
+                  <td>repeated</td>
+                  <td><p>Ports the service listens on inside the workload&#39;s virtual network, and
+which of them the host exposes on a real address. Empty, the service is
+reachable only by the workload&#39;s own components. </p></td>
                 </tr>
               
             </tbody>

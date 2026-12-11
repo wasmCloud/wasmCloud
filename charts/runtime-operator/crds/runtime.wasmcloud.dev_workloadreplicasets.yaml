@@ -767,6 +767,57 @@ spec:
                           maxRestarts:
                             format: int32
                             type: integer
+                          ports:
+                            description: Ports this service listens on, and which
+                              of them the host publishes.
+                            items:
+                              description: |-
+                                ServicePort is a port a workload's service listens on inside the workload's
+                                virtual network, and whether the host exposes it on a real address.
+                              properties:
+                                name:
+                                  description: |-
+                                    Name identifies this port within the workload. It appears in logs and in
+                                    the error when two declarations claim the same real port.
+                                  maxLength: 63
+                                  pattern: ^[a-z0-9][a-z0-9-]*$
+                                  type: string
+                                port:
+                                  description: Port is what the service binds on 127.0.0.1
+                                    inside its virtual network.
+                                  format: int32
+                                  maximum: 65535
+                                  minimum: 1
+                                  type: integer
+                                protocol:
+                                  description: |-
+                                    Protocol is TCP (the default) or UDP. A UDP port may be declared, so the
+                                    workload's own components reach it, but it cannot be published.
+                                  enum:
+                                  - TCP
+                                  - UDP
+                                  type: string
+                                publish:
+                                  description: |-
+                                    Publish is the real port the host binds, splicing accepted connections
+                                    into the service's listener. The service keeps binding 127.0.0.1:Port.
+                                    Absent declares the port without exposing it. Needs a host started with
+                                    --publish-ports and a TCP port.
+
+                                    A published service is reachable by every co-tenant on the machine
+                                    unless the host enforces socket egress.
+                                  format: int32
+                                  maximum: 65535
+                                  minimum: 1
+                                  type: integer
+                              required:
+                              - name
+                              - port
+                              type: object
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
                         required:
                         - image
                         type: object

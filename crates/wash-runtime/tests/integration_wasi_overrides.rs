@@ -85,6 +85,7 @@ async fn service_using_only_wasi_receives_its_opted_in_override() -> Result<()> 
                         digest: None,
                         local_resources: LocalResources::default(),
                         max_restarts: 0,
+                        ports: Vec::new(),
                     }),
                     host_interfaces: if opted_in {
                         vec!["test:override/opt-in".into()]

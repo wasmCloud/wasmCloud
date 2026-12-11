@@ -1687,6 +1687,152 @@ impl<'de> serde::Deserialize<'de> for PluginSecretRef {
         deserializer.deserialize_struct("wasmcloud.runtime.v2.PluginSecretRef", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for Port {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if self.port != 0 {
+            len += 1;
+        }
+        if !self.protocol.is_empty() {
+            len += 1;
+        }
+        if self.publish != 0 {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.Port", len)?;
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if self.port != 0 {
+            struct_ser.serialize_field("port", &self.port)?;
+        }
+        if !self.protocol.is_empty() {
+            struct_ser.serialize_field("protocol", &self.protocol)?;
+        }
+        if self.publish != 0 {
+            struct_ser.serialize_field("publish", &self.publish)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for Port {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "name",
+            "port",
+            "protocol",
+            "publish",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Name,
+            Port,
+            Protocol,
+            Publish,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "name" => Ok(GeneratedField::Name),
+                            "port" => Ok(GeneratedField::Port),
+                            "protocol" => Ok(GeneratedField::Protocol),
+                            "publish" => Ok(GeneratedField::Publish),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = Port;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct wasmcloud.runtime.v2.Port")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<Port, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut name__ = None;
+                let mut port__ = None;
+                let mut protocol__ = None;
+                let mut publish__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Port => {
+                            if port__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("port"));
+                            }
+                            port__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Protocol => {
+                            if protocol__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("protocol"));
+                            }
+                            protocol__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Publish => {
+                            if publish__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("publish"));
+                            }
+                            publish__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                    }
+                }
+                Ok(Port {
+                    name: name__.unwrap_or_default(),
+                    port: port__.unwrap_or_default(),
+                    protocol: protocol__.unwrap_or_default(),
+                    publish: publish__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("wasmcloud.runtime.v2.Port", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for Service {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -1710,6 +1856,9 @@ impl serde::Serialize for Service {
         if self.image_pull_policy != 0 {
             len += 1;
         }
+        if !self.ports.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.Service", len)?;
         if !self.image.is_empty() {
             struct_ser.serialize_field("image", &self.image)?;
@@ -1730,6 +1879,9 @@ impl serde::Serialize for Service {
                 .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.image_pull_policy)))?;
             struct_ser.serialize_field("imagePullPolicy", &v)?;
         }
+        if !self.ports.is_empty() {
+            struct_ser.serialize_field("ports", &self.ports)?;
+        }
         struct_ser.end()
     }
 }
@@ -1749,6 +1901,7 @@ impl<'de> serde::Deserialize<'de> for Service {
             "imagePullSecret",
             "image_pull_policy",
             "imagePullPolicy",
+            "ports",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -1758,6 +1911,7 @@ impl<'de> serde::Deserialize<'de> for Service {
             MaxRestarts,
             ImagePullSecret,
             ImagePullPolicy,
+            Ports,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -1784,6 +1938,7 @@ impl<'de> serde::Deserialize<'de> for Service {
                             "maxRestarts" | "max_restarts" => Ok(GeneratedField::MaxRestarts),
                             "imagePullSecret" | "image_pull_secret" => Ok(GeneratedField::ImagePullSecret),
                             "imagePullPolicy" | "image_pull_policy" => Ok(GeneratedField::ImagePullPolicy),
+                            "ports" => Ok(GeneratedField::Ports),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -1808,6 +1963,7 @@ impl<'de> serde::Deserialize<'de> for Service {
                 let mut max_restarts__ = None;
                 let mut image_pull_secret__ = None;
                 let mut image_pull_policy__ = None;
+                let mut ports__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Image => {
@@ -1842,6 +1998,12 @@ impl<'de> serde::Deserialize<'de> for Service {
                             }
                             image_pull_policy__ = Some(map_.next_value::<ImagePullPolicy>()? as i32);
                         }
+                        GeneratedField::Ports => {
+                            if ports__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ports"));
+                            }
+                            ports__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(Service {
@@ -1850,6 +2012,7 @@ impl<'de> serde::Deserialize<'de> for Service {
                     max_restarts: max_restarts__.unwrap_or_default(),
                     image_pull_secret: image_pull_secret__,
                     image_pull_policy: image_pull_policy__.unwrap_or_default(),
+                    ports: ports__.unwrap_or_default(),
                 })
             }
         }

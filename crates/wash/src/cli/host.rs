@@ -1247,7 +1247,6 @@ fn nats_auth(
 
 impl HostCommand {
     /// The publishing settings the `--publish-*` flags describe.
-    #[cfg(feature = "host-component-plugins")]
     fn publish_config(&self) -> wash_runtime::host::ports::PublishConfig {
         wash_runtime::host::ports::PublishConfig {
             enabled: self.publish_ports,
@@ -1737,7 +1736,6 @@ impl CliCommand for HostCommand {
         engine_builder = engine_builder.with_socket_policy(Arc::clone(&socket_policy));
         // Published ports reserve from the socket policy's port table, so a
         // collision with the ingress or another owner names both holders.
-        #[cfg(feature = "host-component-plugins")]
         let publish_config = Arc::new(self.publish_config());
         engine_builder = engine_builder.with_host_memory(host_memory);
         if let Some(layout) = memory_layout {
@@ -1819,6 +1817,7 @@ impl CliCommand for HostCommand {
 
         let mut cluster_host_builder = cluster_host_builder
             .with_engine(engine.clone())
+            .with_publish_config(Arc::clone(&publish_config))
             .with_host_config(host_config)
             .with_nats_client(Arc::new(scheduler_nats_client))
             .with_host_group(self.host_group.clone())

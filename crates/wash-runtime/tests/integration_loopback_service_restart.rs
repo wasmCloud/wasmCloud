@@ -78,6 +78,7 @@ async fn rebinds_its_port_after_a_trap(service: &'static [u8], host: &str) -> Re
                     bytes: bytes::Bytes::from_static(service),
                     local_resources: LocalResources::default(),
                     max_restarts: 2,
+                    ports: Vec::new(),
                 }),
                 components: vec![Component {
                     name: "http-loopback-gateway".to_string(),
