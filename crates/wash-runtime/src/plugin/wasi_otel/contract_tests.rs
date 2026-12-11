@@ -87,9 +87,9 @@ fn record(severity: Option<u8>) -> l::LogRecord {
     l::LogRecord {
         timestamp: Some(time()),
         observed_timestamp: Some(time()),
-        severity_text: None,
+        severity_text: Some("ERROR".into()),
         severity_number: severity,
-        body: Some("hello".into()),
+        body: Some("\"hello\"".into()),
         attributes: Some(attributes()),
         event_name: Some("guest-log".into()),
         resource: None,
@@ -348,7 +348,7 @@ async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
             .with_reader(PeriodicReader::builder(metrics_exporter.clone()).build())
             .build(),
     );
-    let service_name = plugin.config.service_name.clone();
+    let service_name = plugin.scope_name();
     let mut shared = context(Some(plugin.clone()));
     let mut ctx = extract_active_ctx(&mut shared);
     t::Host::on_end(&mut ctx, span()).await.unwrap();
@@ -370,10 +370,7 @@ async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
     );
     assert_eq!(exported.parent_span_id.to_string(), "fedcba9876543210");
     assert_eq!(exported.span_kind, SpanKind::Server);
-    assert_eq!(
-        exported.attributes,
-        vec![KeyValue::new("route", "\"/hello\"")]
-    );
+    assert_eq!(exported.attributes, vec![KeyValue::new("route", "/hello")]);
     assert_eq!(exported.status, Status::Ok);
     assert_eq!(exported.start_time, UNIX_EPOCH + Duration::new(10, 20));
     assert_eq!(exported.end_time, UNIX_EPOCH + Duration::new(10, 20));
@@ -390,6 +387,7 @@ async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
     let log = &emitted[0];
     assert_eq!(log.instrumentation.name(), service_name);
     assert_eq!(log.record.severity_number(), Some(Severity::Error));
+    assert_eq!(log.record.severity_text(), Some("ERROR"));
     assert_eq!(log.record.body(), Some(&AnyValue::String("hello".into())));
     let trace = log.record.trace_context().expect("trace context");
     assert_eq!(trace.trace_id.to_string(), span_context().trace_id);
@@ -401,18 +399,22 @@ async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
         .collect::<BTreeMap<_, _>>();
     assert_eq!(
         attributes.get("route"),
-        Some(&AnyValue::String("\"/hello\"".into()))
+        Some(&AnyValue::String("/hello".into()))
     );
     assert_eq!(
         attributes.get("resource.service.name"),
-        Some(&AnyValue::String(service_name.clone().into()))
+        plugin
+            .resource()
+            .get(&"service.name".into())
+            .map(|name| AnyValue::String(name.to_string().into()))
+            .as_ref()
     );
     assert_eq!(
         attributes.get("instrumentation_scope.name"),
         Some(&AnyValue::String("guest".into()))
     );
 
-    let route = vec![KeyValue::new("route", "\"/hello\"")];
+    let route = vec![KeyValue::new("route", "/hello")];
     let points = f64_points(&metrics_exporter.get_finished_metrics().unwrap());
     assert_eq!(points["temperature"], (None, 1.5, route.clone()));
     assert_eq!(points["requests"], (Some(true), 3.0, route.clone()));
@@ -423,6 +425,57 @@ async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
     assert!(plugin.tracer_provider.read().await.is_none());
     assert!(plugin.logger_provider.read().await.is_none());
     assert!(plugin.meter_provider.read().await.is_none());
+}
+
+#[tokio::test]
+async fn exported_records_carry_typed_values() {
+    let spans = InMemorySpanExporter::default();
+    let logs = InMemoryLogExporter::default();
+    let plugin = plugin_tracing_to(spans.clone()).await;
+    *plugin.logger_provider.write().await = Some(
+        SdkLoggerProvider::builder()
+            .with_simple_exporter(logs.clone())
+            .build(),
+    );
+    let mut shared = context(Some(plugin));
+    let mut ctx = extract_active_ctx(&mut shared);
+
+    let typed = || {
+        vec![types::KeyValue {
+            key: "status".into(),
+            value: "200".into(),
+        }]
+    };
+    let mut span = span();
+    span.attributes = typed();
+    span.events[0].attributes = typed();
+    span.links[0].attributes = typed();
+    t::Host::on_end(&mut ctx, span).await.unwrap();
+
+    let mut log = record(Some(9));
+    log.body = Some(r#"{"status":200}"#.into());
+    log.attributes = Some(typed());
+    l::Host::on_emit(&mut ctx, log).await.unwrap();
+
+    let expected = vec![KeyValue::new("status", 200_i64)];
+    let exported = spans.get_finished_spans().unwrap();
+    assert_eq!(exported[0].attributes, expected);
+    assert_eq!(exported[0].events.events[0].attributes, expected);
+    assert_eq!(exported[0].links.links[0].attributes, expected);
+
+    let emitted = logs.get_emitted_logs().unwrap();
+    assert_eq!(
+        emitted[0].record.body(),
+        Some(&AnyValue::Map(Box::new(std::collections::HashMap::from([
+            ("status".into(), AnyValue::Int(200))
+        ]))))
+    );
+    assert!(
+        emitted[0]
+            .record
+            .attributes_iter()
+            .any(|(key, value)| key.as_str() == "status" && *value == AnyValue::Int(200))
+    );
 }
 
 #[tokio::test]
@@ -890,6 +943,48 @@ async fn low_memory_counters_are_deltas_and_up_down_counters_are_totals() {
 }
 
 #[test]
+fn encodings_of_one_attribute_value_share_a_total() {
+    let counter = |encoded: &str, value| convert::CounterValue {
+        scope: "scope".into(),
+        name: "requests".into(),
+        value,
+        is_monotonic: true,
+        attributes: vec![("ratio".into(), encoded.into())],
+        series_start: Some((1, 0)),
+    };
+    let mut totals = CumulativeTotals::default();
+    assert_eq!(totals.increment(&counter("1.0", 2.0)), Some(2.0));
+    assert_eq!(totals.increment(&counter("1.00", 5.0)), Some(3.0));
+    assert_eq!(totals.increment(&counter(r#""1.0""#, 5.0)), Some(5.0));
+}
+
+#[tokio::test]
+async fn metric_attributes_are_exported_with_their_types() {
+    let (plugin, exporter) = metering_plugin().await;
+    let mut shared = context(Some(plugin));
+    let mut ctx = extract_active_ctx(&mut shared);
+
+    let mut export = metrics();
+    for metric in &mut export.scope_metrics[0].metrics {
+        let attributes = match &mut metric.data {
+            m::MetricData::F64Gauge(gauge) => &mut gauge.data_points[0].attributes,
+            m::MetricData::U64Sum(sum) | m::MetricData::S64Sum(sum) => {
+                &mut sum.data_points[0].attributes
+            }
+            _ => panic!("unexpected metric data"),
+        };
+        attributes[0].value = "200".into();
+    }
+    m::Host::export(&mut ctx, export).await.unwrap().unwrap();
+
+    let points = f64_points(&exporter.get_finished_metrics().unwrap());
+    let expected = vec![KeyValue::new("route", 200_i64)];
+    for name in ["temperature", "requests", "in-flight"] {
+        assert_eq!(points[name].2, expected, "{name}");
+    }
+}
+
+#[test]
 fn an_instance_stops_tracking_new_series_at_the_limit() {
     let counter = |name: String, value| convert::CounterValue {
         scope: "scope".into(),
@@ -944,4 +1039,157 @@ fn non_finite_values_are_dropped_and_leave_the_total_intact() {
     assert_eq!(totals.increment(&counter(f64::NAN)), None);
     assert_eq!(totals.increment(&counter(f64::INFINITY)), None);
     assert_eq!(totals.increment(&counter(5.0)), Some(3.0));
+}
+
+/// Keeps the resource its provider hands it.
+#[derive(Clone, Debug, Default)]
+struct SpanResource(Arc<Mutex<Option<Resource>>>);
+
+impl SpanExporter for SpanResource {
+    async fn export(&self, _: Vec<SpanData>) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        *self.0.lock().unwrap() = Some(resource.clone());
+    }
+}
+
+/// The resource each signal exports, in the order traces, logs, metrics, with
+/// the environment set to `vars`.
+fn exported_resources(plugin: Arc<WasiOtel>, vars: [(&str, Option<&str>); 2]) -> [Resource; 3] {
+    let spans = SpanResource::default();
+    let logs = InMemoryLogExporter::default();
+    let metrics_exporter = InMemoryMetricExporter::default();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+
+    crate::env_guard::with_vars(vars, || {
+        runtime.block_on(async {
+            *plugin.tracer_provider.write().await =
+                Some(plugin.build_tracer_provider(spans.clone()));
+            *plugin.logger_provider.write().await =
+                Some(plugin.build_logger_provider(logs.clone()));
+            *plugin.meter_provider.write().await =
+                Some(plugin.build_meter_provider(metrics_exporter.clone()));
+        })
+    });
+
+    runtime.block_on(async {
+        let mut shared = context(Some(plugin.clone()));
+        let mut ctx = extract_active_ctx(&mut shared);
+        let mut log = record(Some(9));
+        log.resource = Some(types::Resource {
+            attributes: vec![
+                types::KeyValue {
+                    key: "service.name".into(),
+                    value: r#""impostor""#.into(),
+                },
+                types::KeyValue {
+                    key: "region".into(),
+                    value: r#""eu""#.into(),
+                },
+            ],
+            schema_url: None,
+        });
+        log.attributes = Some(vec![types::KeyValue {
+            key: "resource.service.name".into(),
+            value: r#""impostor""#.into(),
+        }]);
+        l::Host::on_emit(&mut ctx, log).await.unwrap();
+        m::Host::export(&mut ctx, metrics()).await.unwrap().unwrap();
+    });
+    let tracer = runtime.block_on(plugin.tracer_provider.read()).clone();
+    tracer.unwrap().force_flush().unwrap();
+    let logger = runtime.block_on(plugin.logger_provider.read()).clone();
+    logger.unwrap().force_flush().unwrap();
+
+    let emitted = logs.get_emitted_logs().unwrap();
+    let service_name = emitted[0]
+        .resource
+        .get(&"service.name".into())
+        .unwrap()
+        .to_string();
+    let attributes = emitted[0]
+        .record
+        .attributes_iter()
+        .filter(|(key, _)| key.as_str().starts_with("resource."))
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        attributes,
+        [
+            (
+                "resource.service.name".to_string(),
+                AnyValue::String(service_name.into())
+            ),
+            // A workload's other resource attributes are forwarded as sent.
+            (
+                "resource.region".to_string(),
+                AnyValue::String(r#""eu""#.into())
+            ),
+        ]
+    );
+
+    let span_resource = spans.0.lock().unwrap().clone().unwrap();
+    let log_resource = emitted[0].resource.clone().into_owned();
+    let metric_resource = metrics_exporter.get_finished_metrics().unwrap()[0]
+        .resource()
+        .clone();
+    runtime.block_on(plugin.stop()).unwrap();
+
+    [span_resource, log_resource, metric_resource]
+}
+
+#[test]
+fn every_signal_carries_the_environments_resource() {
+    let configured = || {
+        Arc::new(WasiOtel {
+            config: WasiOtelConfig::builder().service_name("configured").build(),
+            ..Default::default()
+        })
+    };
+    let unconfigured = || Arc::new(WasiOtel::default());
+
+    for (plugin, service_name, attributes, expected) in [
+        (unconfigured(), None, "example.app.id=123", "wasi-otel"),
+        (
+            unconfigured(),
+            Some("from-env"),
+            "example.app.id=123",
+            "from-env",
+        ),
+        (
+            unconfigured(),
+            None,
+            "example.app.id=123,service.name=from-attributes",
+            "from-attributes",
+        ),
+        // The SDK reads the attributes after `OTEL_SERVICE_NAME`, as for the
+        // host's own resource.
+        (
+            unconfigured(),
+            Some("from-env"),
+            "example.app.id=123,service.name=from-attributes",
+            "from-attributes",
+        ),
+        (
+            configured(),
+            Some("from-env"),
+            "example.app.id=123,service.name=from-attributes",
+            "configured",
+        ),
+    ] {
+        let resources = exported_resources(
+            plugin,
+            [
+                ("OTEL_SERVICE_NAME", service_name),
+                ("OTEL_RESOURCE_ATTRIBUTES", Some(attributes)),
+            ],
+        );
+        for resource in resources {
+            let get = |key: &'static str| resource.get(&key.into()).map(|value| value.to_string());
+            assert_eq!(get("service.name").as_deref(), Some(expected));
+            assert_eq!(get("example.app.id").as_deref(), Some("123"));
+        }
+    }
 }

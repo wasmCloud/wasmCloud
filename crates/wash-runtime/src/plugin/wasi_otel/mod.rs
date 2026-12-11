@@ -4,6 +4,7 @@
 
 mod convert;
 mod ids;
+mod value;
 
 pub use convert::otel_span_context_to_wit;
 use convert::{
@@ -13,20 +14,24 @@ use convert::{
     wit_span_context_to_otel,
 };
 use ids::{GuestIdGenerator, with_guest_ids};
+use value::attribute;
 
 use anyhow::{Context as _, anyhow, bail};
 use opentelemetry::logs::{Logger, LoggerProvider};
 use opentelemetry::trace::Span as _;
 
-use opentelemetry::KeyValue;
 use opentelemetry::trace::SpanContext;
-use opentelemetry_sdk::logs::{BatchLogProcessor, SdkLoggerProvider};
+use opentelemetry::{Key, KeyValue};
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::logs::{BatchLogProcessor, LogExporter, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::SdkMeterProvider;
-use opentelemetry_sdk::trace::SdkTracerProvider;
+use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
+use opentelemetry_sdk::trace::{SdkTracerProvider, SpanExporter};
+use opentelemetry_semantic_conventions::resource::SERVICE_NAME;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 
@@ -61,15 +66,18 @@ use bindings::wasi::otel::tracing::{SpanContext as WitSpanContext, TraceFlags as
 /// let cfg = WasiOtelConfig::builder()
 ///     .service_name("my-service")
 ///     .build();
-/// assert_eq!(cfg.service_name, "my-service");
+/// assert_eq!(cfg.service_name.as_deref(), Some("my-service"));
 /// ```
 #[derive(Clone, Debug, bon::Builder)]
 #[non_exhaustive]
 pub struct WasiOtelConfig {
     /// `service.name` resource attribute attached to all exported spans,
-    /// metrics, and logs. Defaults to the plugin id (`wasi-otel`).
-    #[builder(default = WASI_OTEL_ID.to_string(), into)]
-    pub service_name: String,
+    /// metrics, and logs. When unset, the environment names the service, as it
+    /// does for the host's own telemetry: `service.name` in
+    /// `OTEL_RESOURCE_ATTRIBUTES`, else `OTEL_SERVICE_NAME`. With neither, it is
+    /// the plugin id (`wasi-otel`).
+    #[builder(into)]
+    pub service_name: Option<String>,
 }
 
 impl Default for WasiOtelConfig {
@@ -139,7 +147,16 @@ impl CumulativeTotals {
         let Some(start) = counter.series_start else {
             return Some(counter.value);
         };
-        let mut attributes = counter.attributes.clone();
+        // Keyed on the decoded values, as the SDK's series are: two encodings
+        // of one value must share a total.
+        let mut attributes: Vec<(String, String)> = counter
+            .attributes
+            .iter()
+            .map(|(key, value)| {
+                let value = attribute(key.clone(), value).value;
+                (key.clone(), format!("{value:?}"))
+            })
+            .collect();
         attributes.sort();
         let series = CumulativeSeries {
             scope: counter.scope.clone(),
@@ -191,6 +208,8 @@ struct LastFlush {
 /// WASI OpenTelemetry Plugin
 pub struct WasiOtel {
     config: WasiOtelConfig,
+    /// What every provider carries, read from the environment once.
+    resource: OnceLock<Resource>,
     tracker: Arc<RwLock<WorkloadTracker<(), ComponentContext>>>,
     /// Meter provider for metrics export
     meter_provider: Arc<RwLock<Option<SdkMeterProvider>>>,
@@ -207,6 +226,7 @@ impl Default for WasiOtel {
     fn default() -> Self {
         Self {
             config: WasiOtelConfig::default(),
+            resource: OnceLock::new(),
             tracker: Arc::new(RwLock::new(WorkloadTracker::default())),
             meter_provider: Arc::new(RwLock::new(None)),
             tracer_provider: Arc::new(RwLock::new(None)),
@@ -290,6 +310,47 @@ impl WasiOtel {
     }
 }
 
+impl WasiOtel {
+    fn resource(&self) -> &Resource {
+        self.resource.get_or_init(|| {
+            crate::observability::otel::workload_resource(
+                self.config.service_name.as_deref(),
+                WASI_OTEL_ID,
+            )
+        })
+    }
+
+    /// The instrumentation scope name of the host's tracer and logger.
+    fn scope_name(&self) -> String {
+        self.config
+            .service_name
+            .clone()
+            .unwrap_or_else(|| WASI_OTEL_ID.to_string())
+    }
+
+    fn build_tracer_provider(&self, exporter: impl SpanExporter + 'static) -> SdkTracerProvider {
+        SdkTracerProvider::builder()
+            .with_batch_exporter(exporter)
+            .with_id_generator(GuestIdGenerator::default())
+            .with_resource(self.resource().clone())
+            .build()
+    }
+
+    fn build_logger_provider(&self, exporter: impl LogExporter + 'static) -> SdkLoggerProvider {
+        SdkLoggerProvider::builder()
+            .with_log_processor(BatchLogProcessor::builder(exporter).build())
+            .with_resource(self.resource().clone())
+            .build()
+    }
+
+    fn build_meter_provider(&self, exporter: impl PushMetricExporter) -> SdkMeterProvider {
+        SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter)
+            .with_resource(self.resource().clone())
+            .build()
+    }
+}
+
 #[async_trait::async_trait]
 impl HostPlugin for WasiOtel {
     fn id(&self) -> &'static str {
@@ -320,47 +381,24 @@ impl HostPlugin for WasiOtel {
         // Built through the shared builders, so a workload's telemetry honors
         // `OTEL_EXPORTER_OTLP_PROTOCOL` and reaches the same collector the
         // host's own does.
-        let resource = opentelemetry_sdk::Resource::builder_empty()
-            .with_attributes([KeyValue::new(
-                "service.name",
-                self.config.service_name.clone(),
-            )])
-            .build();
-
         let tracer_provider = if otel::otel_traces_enabled() {
             let exporter = otel::build_span_exporter()
                 .map_err(|e| anyhow::anyhow!("Failed to create span exporter: {e}"))?;
-            Some(
-                opentelemetry_sdk::trace::TracerProviderBuilder::default()
-                    .with_batch_exporter(exporter)
-                    .with_id_generator(GuestIdGenerator::default())
-                    .with_resource(resource.clone())
-                    .build(),
-            )
+            Some(self.build_tracer_provider(exporter))
         } else {
             None
         };
         let logger_provider = if otel::otel_logs_enabled() {
             let exporter = otel::build_log_exporter()
                 .map_err(|e| anyhow::anyhow!("Failed to create log exporter: {e}"))?;
-            Some(
-                opentelemetry_sdk::logs::LoggerProviderBuilder::default()
-                    .with_log_processor(BatchLogProcessor::builder(exporter).build())
-                    .with_resource(resource.clone())
-                    .build(),
-            )
+            Some(self.build_logger_provider(exporter))
         } else {
             None
         };
         let meter_provider = if otel::otel_metrics_enabled() {
             let exporter = otel::build_metric_exporter()
                 .map_err(|e| anyhow::anyhow!("Failed to create metric exporter: {e}"))?;
-            Some(
-                SdkMeterProvider::builder()
-                    .with_periodic_exporter(exporter)
-                    .with_resource(resource)
-                    .build(),
-            )
+            Some(self.build_meter_provider(exporter))
         } else {
             None
         };
@@ -469,13 +507,17 @@ impl<'a> bindings::wasi::otel::logs::Host for ActiveCtx<'a> {
             _ => tracing::debug!(?data, "emitting log record"),
         }
         if let Ok(plugin) = self.ctx.try_get_plugin::<WasiOtel>(WASI_OTEL_ID) {
-            let service_name = plugin.config.service_name.clone();
             let provider = plugin.logger_provider.read().await;
 
             if let Some(ref provider) = *provider {
-                let logger = provider.logger(service_name.clone());
+                let logger = provider.logger(plugin.scope_name());
                 let mut otel_record = logger.create_log_record();
-                convert_wasi_log_record(data, &mut otel_record, service_name.clone());
+                let service_name = plugin
+                    .resource()
+                    .get(&Key::from_static_str(SERVICE_NAME))
+                    .map(|name| name.to_string())
+                    .unwrap_or_default();
+                convert_wasi_log_record(data, &mut otel_record, service_name);
                 logger.emit(otel_record);
             }
         }
@@ -513,7 +555,7 @@ impl<'a> bindings::wasi::otel::metrics::Host for ActiveCtx<'a> {
                     let gauge = meter.f64_gauge(name).build();
                     let kv_attrs: Vec<KeyValue> = attrs
                         .into_iter()
-                        .map(|(k, v)| KeyValue::new(k, v))
+                        .map(|(key, value)| attribute(key, &value))
                         .collect();
                     gauge.record(value, &kv_attrs);
                 }
@@ -526,7 +568,7 @@ impl<'a> bindings::wasi::otel::metrics::Host for ActiveCtx<'a> {
                     let kv_attrs: Vec<KeyValue> = counter
                         .attributes
                         .into_iter()
-                        .map(|(k, v)| KeyValue::new(k, v))
+                        .map(|(key, value)| attribute(key, &value))
                         .collect();
                     if counter.is_monotonic {
                         let instrument = meter.f64_counter(counter.name).build();
@@ -604,7 +646,7 @@ impl<'a> bindings::wasi::otel::tracing::Host for ActiveCtx<'a> {
             if let Some(ref provider) = *provider_guard {
                 use opentelemetry::trace::{SpanBuilder, Tracer, TracerProvider};
 
-                let tracer = provider.tracer(plugin.config.service_name.clone());
+                let tracer = provider.tracer(plugin.scope_name());
 
                 // Build a span with the data from WASI, preserving the guest's own
                 // trace/span IDs and parent linkage instead of letting the SDK mint
