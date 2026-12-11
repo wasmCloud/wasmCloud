@@ -831,6 +831,10 @@ impl HostPlugin for WasmcloudNats {
         &self,
         policy: Arc<crate::plugin::PluginTlsPolicy>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !policy.has_caller_identity(),
+            "wasmcloud-nats does not support `callerIdentity` TLS grants"
+        );
         self.tls_policy.store(Some(policy));
         Ok(())
     }

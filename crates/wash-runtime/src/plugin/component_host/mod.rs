@@ -462,6 +462,13 @@ impl ComponentHostPlugin {
                 || clients.http_client,
             "host component plugin '{id}' requires TLS but imports neither a host-owned TLS dialer nor an HTTP client"
         );
+        anyhow::ensure!(
+            !tls_policy.as_ref().is_some_and(|p| p.has_caller_identity())
+                || clients.dialer
+                || clients.http_client_p3,
+            "host component plugin '{id}' declares `callerIdentity: true` but imports neither \
+             `wasi:http/client@0.3.x` nor `wasmcloud:tls/dialer@0.1.0`"
+        );
         if tls_policy.is_none() && (clients.tls_client || clients.dialer) {
             warn!(
                 plugin_id = id,
