@@ -57,16 +57,22 @@ impl CliCommand for NewCommand {
             .await
             .context("failed to clone git repository")?;
 
-        if let Some(subfolder) = &self.subfolder {
+        let copied = if let Some(subfolder) = &self.subfolder {
             // Extract subfolder if specified
             extract_subfolder(tempdir.path(), &output_dir, subfolder)
                 .await
-                .context("failed to extract subfolder")?;
+                .context("failed to extract subfolder")
         } else {
             // Copy instead of move as we might be on a different filesystem
             copy_dir_recursive(tempdir.path(), &output_dir)
                 .await
-                .context("failed to copy cloned repository to output directory")?;
+                .context("failed to copy cloned repository to output directory")
+        };
+        if let Err(e) = copied {
+            // The directory did not exist before this command, so a refused
+            // template (one carrying a symlink, say) leaves nothing half-copied.
+            let _ = tokio::fs::remove_dir_all(&output_dir).await;
+            return Err(e);
         }
 
         if let Some(new_cmd) =
