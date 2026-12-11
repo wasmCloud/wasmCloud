@@ -491,16 +491,8 @@ func (r *WorkloadDeploymentReconciler) reconcileScale(ctx context.Context, deplo
 	// reconcile, Scale keeps saying what it said, so a replica change does not
 	// flicker it. A ReplicaSet with no conditions yet has never been
 	// reconciled, and falls through to the gate below.
-	if len(currentReplica.Status.Conditions) > 0 {
-		for _, ct := range []condition.ConditionType{
-			runtimev1alpha1.WorkloadReplicaSetConditionScaleUp,
-			runtimev1alpha1.WorkloadReplicaSetConditionScaleDown,
-			condition.TypeReady,
-		} {
-			if currentReplica.Status.GetCondition(ct).ObservedGeneration != currentReplica.Generation {
-				return condition.ErrNoop()
-			}
-		}
+	if !replicaSetCaughtUp(currentReplica) {
+		return condition.ErrNoop()
 	}
 
 	// Gate Scale on the active ReplicaSet actually being available, so
@@ -511,6 +503,10 @@ func (r *WorkloadDeploymentReconciler) reconcileScale(ctx context.Context, deplo
 		return condition.ErrStatusUnknown(fmt.Errorf(
 			"current ReplicaSet not available yet: ready=%d unavailable=%d expected=%d",
 			replicas.Ready, replicas.Unavailable, replicas.Expected))
+	}
+	// Verified for this spec; an ErrNoop above keeps the generation last verified.
+	if err := r.stampVerifiedScale(ctx, deployment, currentReplica); err != nil {
+		return err
 	}
 
 	if prevSetName != "" {
@@ -569,6 +565,51 @@ func (r *WorkloadDeploymentReconciler) confirmDeploymentForChildWrite(ctx contex
 	return nil
 }
 
+// replicaSetCaughtUp reports whether every condition of a reconciled set holds
+// for its current spec. A set with no conditions has never been reconciled.
+func replicaSetCaughtUp(rs *runtimev1alpha1.WorkloadReplicaSet) bool {
+	if len(rs.Status.Conditions) == 0 {
+		return true
+	}
+	for _, ct := range []condition.ConditionType{
+		runtimev1alpha1.WorkloadReplicaSetConditionScaleUp,
+		runtimev1alpha1.WorkloadReplicaSetConditionScaleDown,
+		condition.TypeReady,
+	} {
+		if rs.Status.GetCondition(ct).ObservedGeneration != rs.Generation {
+			return false
+		}
+	}
+	return true
+}
+
+// stampVerifiedScale stamps Scale with the deployment's generation. A new stamp
+// first reads the set past the cache, where it may be newer, gone or replaced.
+func (r *WorkloadDeploymentReconciler) stampVerifiedScale(
+	ctx context.Context, deployment *runtimev1alpha1.WorkloadDeployment, cached *runtimev1alpha1.WorkloadReplicaSet,
+) error {
+	scale := deployment.Status.GetCondition(runtimev1alpha1.WorkloadDeploymentConditionScale)
+	if scale.ObservedGeneration != deployment.Generation && r.APIReader != nil {
+		current := &runtimev1alpha1.WorkloadReplicaSet{}
+		err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(cached), current)
+		if apierrors.IsNotFound(err) {
+			return condition.ErrStatusUnknown(fmt.Errorf("current ReplicaSet not found"))
+		}
+		if err != nil {
+			return err
+		}
+		if current.UID != cached.UID {
+			return condition.ErrStatusUnknown(fmt.Errorf("current ReplicaSet %s differs from the set this deployment recorded", current.Name))
+		}
+		if current.Generation != cached.Generation {
+			condition.ForceRequeue(ctx)
+			return condition.ErrNoop()
+		}
+	}
+	condition.StampGeneration(ctx, deployment.Generation)
+	return nil
+}
+
 func (r *WorkloadDeploymentReconciler) ownedReplicaSets(ctx context.Context, deployment *runtimev1alpha1.WorkloadDeployment) ([]runtimev1alpha1.WorkloadReplicaSet, error) {
 	replicaSets := &runtimev1alpha1.WorkloadReplicaSetList{}
 	if err := r.List(ctx, replicaSets, client.InNamespace(deployment.Namespace), client.MatchingFields{workloadDeploymentOwnerIndex: string(deployment.UID)}); err != nil {
@@ -607,7 +648,7 @@ func (r *WorkloadDeploymentReconciler) setScaleStatus(
 	return replicas
 }
 
-func (r *WorkloadDeploymentReconciler) reconcileReady(_ context.Context, deployment *runtimev1alpha1.WorkloadDeployment) error {
+func (r *WorkloadDeploymentReconciler) reconcileReady(ctx context.Context, deployment *runtimev1alpha1.WorkloadDeployment) error {
 	if !deployment.DeletionTimestamp.IsZero() {
 		return condition.ErrStatusUnknown(fmt.Errorf("deployment is being deleted"))
 	}
@@ -625,16 +666,16 @@ func (r *WorkloadDeploymentReconciler) reconcileReady(_ context.Context, deploym
 	if !deployment.Status.AllTrue(conditions...) {
 		return condition.ErrStatusUnknown(fmt.Errorf("deployment is not synced, deployed or scaled"))
 	}
+	// Ready holds for the generation Scale last verified, so a replicas-only
+	// edit keeps Ready True without claiming the new generation.
+	scale := deployment.Status.GetCondition(runtimev1alpha1.WorkloadDeploymentConditionScale)
+	condition.StampGeneration(ctx, scale.ObservedGeneration)
 	return nil
 }
 
-// SetupWithManager sets up the controller with the Manager.
-// +kubebuilder:rbac:groups=runtime.wasmcloud.dev,resources=workloaddeployments,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=runtime.wasmcloud.dev,resources=workloaddeployments/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=runtime.wasmcloud.dev,resources=workloaddeployments/finalizers,verbs=update
-
-func (r *WorkloadDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	r.APIReader = mgr.GetAPIReader()
+// newReconciler builds the condition pipeline Reconcile runs on r.Client. Each
+// condition gates the ones after it, so the order is part of the behavior.
+func (r *WorkloadDeploymentReconciler) newReconciler() *condition.ConditionedReconciler[*runtimev1alpha1.WorkloadDeployment] {
 	reconciler := condition.NewConditionedReconciler(
 		r.Client,
 		r.Scheme,
@@ -649,8 +690,17 @@ func (r *WorkloadDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error 
 	reconciler.SetCondition(runtimev1alpha1.WorkloadDeploymentConditionDeploy, r.reconcileDeploy)
 	reconciler.SetCondition(runtimev1alpha1.WorkloadDeploymentConditionScale, r.reconcileScale)
 	reconciler.SetCondition(condition.TypeReady, r.reconcileReady)
+	return reconciler
+}
 
-	r.reconciler = reconciler
+// SetupWithManager sets up the controller with the Manager.
+// +kubebuilder:rbac:groups=runtime.wasmcloud.dev,resources=workloaddeployments,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=runtime.wasmcloud.dev,resources=workloaddeployments/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=runtime.wasmcloud.dev,resources=workloaddeployments/finalizers,verbs=update
+
+func (r *WorkloadDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.APIReader = mgr.GetAPIReader()
+	r.reconciler = r.newReconciler()
 
 	// NOTE(lxf): We only touch Replicas that have been setup via Deployment
 	deploymentGvk, err := gvkForType(&runtimev1alpha1.WorkloadDeployment{}, r.Scheme)
