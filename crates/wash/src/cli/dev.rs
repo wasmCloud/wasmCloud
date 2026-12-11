@@ -1345,10 +1345,7 @@ mod tests {
         WitInterface {
             namespace: namespace.into(),
             package: package.into(),
-            interfaces: HashSet::new(),
-            version: None,
-            config: Default::default(),
-            name: None,
+            ..Default::default()
         }
     }
 

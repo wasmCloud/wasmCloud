@@ -657,8 +657,6 @@ mod named {
             ("beta-prepared", 22),
         ]
         .map(|(name, size)| WitInterface {
-            namespace: "wasmcloud".into(),
-            package: "postgres".into(),
             interfaces: [if name.ends_with("query") {
                 "query"
             } else {
@@ -667,13 +665,13 @@ mod named {
             .into()]
             .into_iter()
             .collect(),
-            version: Some(semver::Version::new(0, 2, 0)),
             name: Some(name.into()),
             config: [(
                 "url",
                 format!("postgres://test:test@127.0.0.1/test-{size}?sslmode=disable"),
             )]
             .into(),
+            ..WitInterface::from("wasmcloud:postgres@0.2.0")
         });
         let registry = WasmcloudPostgres::multiplexer()
             .build_registry(&interfaces)

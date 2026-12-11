@@ -43,7 +43,6 @@ fn s3_blob_iface(name: &str, endpoint: &str) -> WitInterface {
         interfaces: ["blobstore".to_string(), "container".to_string()]
             .into_iter()
             .collect(),
-        version: None,
         config: Config::from([
             ("backend".to_string(), "s3".to_string()),
             ("endpoint".to_string(), endpoint.to_string()),
@@ -53,6 +52,7 @@ fn s3_blob_iface(name: &str, endpoint: &str) -> WitInterface {
             ("secret_access_key".to_string(), SECRET_KEY.to_string()),
         ]),
         name: Some(name.to_string()),
+        ..Default::default()
     }
 }
 
@@ -323,9 +323,9 @@ fn real_s3_iface(name: &str, region: &str, credentials: &[(&str, &str)]) -> WitI
         interfaces: ["blobstore".to_string(), "container".to_string()]
             .into_iter()
             .collect(),
-        version: None,
         config,
         name: Some(name.to_string()),
+        ..Default::default()
     }
 }
 

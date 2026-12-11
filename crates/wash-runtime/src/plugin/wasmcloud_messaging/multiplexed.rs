@@ -213,9 +213,9 @@ mod tests {
             namespace: "wasmcloud".to_string(),
             package: "messaging".to_string(),
             interfaces: ["consumer".to_string()].into_iter().collect(),
-            version: None,
             config,
             name: name.map(String::from),
+            ..Default::default()
         }
     }
 

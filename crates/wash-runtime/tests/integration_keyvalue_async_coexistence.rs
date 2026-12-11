@@ -57,29 +57,24 @@ fn wasi_kv_iface(name: Option<&str>) -> WitInterface {
         config.insert("backend".to_string(), "in-memory".to_string());
     }
     WitInterface {
-        namespace: "wasi".to_string(),
-        package: "keyvalue".to_string(),
         interfaces: ["store".to_string(), "atomics".to_string()]
             .into_iter()
             .collect(),
-        version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
         config,
         name: name.map(String::from),
+        ..WitInterface::from("wasi:keyvalue@0.2.0-draft")
     }
 }
 
 /// The labeled async `wasmcloud:keyvalue/store` import (→ async multiplexed).
 fn wasmcloud_kv_store(name: &str) -> WitInterface {
     WitInterface {
-        namespace: "wasmcloud".to_string(),
-        package: "keyvalue".to_string(),
-        interfaces: ["store".to_string()].into_iter().collect(),
-        version: Some(semver::Version::parse("0.2.0").unwrap()),
         config: wash_runtime::wit::Config::from_iter([(
             "backend".to_string(),
             "in-memory".to_string(),
         )]),
         name: Some(name.to_string()),
+        ..WitInterface::from("wasmcloud:keyvalue/store@0.2.0")
     }
 }
 

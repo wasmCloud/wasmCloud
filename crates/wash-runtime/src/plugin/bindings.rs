@@ -2069,9 +2069,9 @@ mod tests {
             namespace: "wasmcloud".into(),
             package: "nats".into(),
             interfaces: ["core"].into_iter().map(str::to_string).collect(),
-            version: None,
             config: map(config),
             name: name.map(str::to_string),
+            ..Default::default()
         }
     }
 

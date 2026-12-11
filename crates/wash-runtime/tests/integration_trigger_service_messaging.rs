@@ -304,7 +304,7 @@ fn messaging_handler_interface(subscriptions: Option<&str>) -> WitInterface {
         interfaces: ["handler".to_string()].into_iter().collect(),
         version: Some(semver::Version::new(0, 3, 0)),
         config,
-        name: None,
+        ..Default::default()
     }
 }
 

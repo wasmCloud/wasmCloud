@@ -316,8 +316,8 @@ fn broker_import(package: &str, interface: &str, label: &str) -> WitInterface {
         package: package.to_string(),
         interfaces: [interface.to_string()].into_iter().collect(),
         version: Some(semver::Version::new(0, 1, 0)),
-        config: Default::default(),
         name: Some(label.to_string()),
+        ..Default::default()
     }
 }
 

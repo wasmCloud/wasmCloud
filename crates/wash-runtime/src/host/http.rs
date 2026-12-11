@@ -8563,7 +8563,7 @@ mod tests {
             interfaces: ["incoming-handler".to_string()].into_iter().collect(),
             version: Some(semver::Version::parse("0.2.2").unwrap()),
             config,
-            name: None,
+            ..Default::default()
         }
     }
 
@@ -8847,14 +8847,7 @@ mod tests {
 
     #[test]
     fn http_ingress_routes_empty_without_http_interface() {
-        let kv = crate::wit::WitInterface {
-            namespace: "wasi".to_string(),
-            package: "keyvalue".to_string(),
-            interfaces: ["store".to_string()].into_iter().collect(),
-            version: None,
-            config: Default::default(),
-            name: None,
-        };
+        let kv = crate::wit::WitInterface::from("wasi:keyvalue/store");
         assert!(http_ingress_routes(&[kv]).unwrap().is_empty());
     }
 

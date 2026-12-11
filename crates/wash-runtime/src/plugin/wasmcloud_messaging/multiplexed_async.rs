@@ -370,15 +370,13 @@ mod tests {
 
     fn msg_iface(name: Option<&str>, version: Option<&str>) -> WitInterface {
         WitInterface {
-            namespace: "wasmcloud".to_string(),
-            package: "messaging".to_string(),
-            interfaces: ["consumer".to_string()].into_iter().collect(),
             version: version.map(|v| semver::Version::parse(v).unwrap()),
             config: crate::wit::Config::from_iter([(
                 "backend".to_string(),
                 "in-memory".to_string(),
             )]),
             name: name.map(String::from),
+            ..WitInterface::from("wasmcloud:messaging/consumer")
         }
     }
 

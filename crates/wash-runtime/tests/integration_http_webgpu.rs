@@ -102,16 +102,9 @@ async fn test_http_webgpu_integration() -> Result<()> {
                         config.insert("host".to_string(), "foo".to_string());
                         config
                     },
-                    name: None,
+                    ..Default::default()
                 },
-                WitInterface {
-                    namespace: "wasi".to_string(),
-                    package: "webgpu".to_string(),
-                    interfaces: ["webgpu".to_string()].into_iter().collect(),
-                    version: Some(semver::Version::parse("0.3.0-rc.2").unwrap()),
-                    config: Default::default(),
-                    name: None,
-                },
+                WitInterface::from("wasi:webgpu/webgpu@0.3.0-rc.2"),
             ],
             volumes: vec![],
         },

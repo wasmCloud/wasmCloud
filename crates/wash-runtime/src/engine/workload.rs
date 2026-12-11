@@ -9147,34 +9147,11 @@ mod tests {
     /// the two halves in different components.
     #[tokio::test]
     async fn a_component_exporting_half_an_entry_binds_the_plugin() {
-        let messaging_handler = WitInterface {
-            namespace: "wasmcloud".to_string(),
-            package: "messaging".to_string(),
-            interfaces: ["handler".to_string()].into_iter().collect(),
-            version: Some(semver::Version::parse("0.2.0").unwrap()),
-            config: Default::default(),
-            name: None,
-        };
+        let messaging_handler = WitInterface::from("wasmcloud:messaging/handler@0.2.0");
 
-        let messaging_consumer = WitInterface {
-            namespace: "wasmcloud".to_string(),
-            package: "messaging".to_string(),
-            interfaces: ["consumer".to_string(), "types".to_string()]
-                .into_iter()
-                .collect(),
-            version: Some(semver::Version::parse("0.2.0").unwrap()),
-            config: Default::default(),
-            name: None,
-        };
+        let messaging_consumer = WitInterface::from("wasmcloud:messaging/consumer,types@0.2.0");
 
-        let logging = WitInterface {
-            namespace: "wasi".to_string(),
-            package: "logging".to_string(),
-            interfaces: ["logging".to_string()].into_iter().collect(),
-            version: Some(semver::Version::parse("0.1.0-draft").unwrap()),
-            config: Default::default(),
-            name: None,
-        };
+        let logging = WitInterface::from("wasi:logging/logging@0.1.0-draft");
 
         let messaging_plugin = Arc::new(MockPlugin::new(
             "messaging-plugin",
@@ -9208,16 +9185,7 @@ mod tests {
             None,
             components,
             vec![
-                WitInterface {
-                    namespace: "wasmcloud".to_string(),
-                    package: "messaging".to_string(),
-                    interfaces: ["consumer".to_string(), "handler".to_string()]
-                        .into_iter()
-                        .collect(),
-                    version: Some(semver::Version::parse("0.2.0").unwrap()),
-                    config: Default::default(),
-                    name: None,
-                },
+                WitInterface::from("wasmcloud:messaging/consumer,handler@0.2.0"),
                 logging,
             ],
         );
@@ -9242,14 +9210,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_single_plugin_single_service() {
-        let logging_interface = WitInterface {
-            namespace: "wasi".to_string(),
-            package: "logging".to_string(),
-            interfaces: ["logging".to_string()].into_iter().collect(),
-            version: Some(semver::Version::parse("0.1.0-draft").unwrap()),
-            config: Default::default(),
-            name: None,
-        };
+        let logging_interface = WitInterface::from("wasi:logging/logging@0.1.0-draft");
 
         let plugin = Arc::new(MockPlugin::new(
             "logging-plugin",
@@ -9295,8 +9256,8 @@ mod tests {
             package: "keyvalue".to_string(),
             interfaces: ["store".to_string()].into_iter().collect(),
             version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
-            config: Default::default(),
             name: name.map(String::from),
+            ..Default::default()
         }
     }
 
@@ -9689,14 +9650,7 @@ mod tests {
     /// Existing unnamed entries -> no change in behavior
     #[tokio::test]
     async fn test_unnamed_interfaces_backwards_compatible() {
-        let iface = WitInterface {
-            namespace: "wasi".to_string(),
-            package: "blobstore".to_string(),
-            interfaces: ["container".to_string()].into_iter().collect(),
-            version: Some(semver::Version::parse("0.2.0-draft").unwrap()),
-            config: Default::default(),
-            name: None,
-        };
+        let iface = WitInterface::from("wasi:blobstore/container@0.2.0-draft");
 
         let plugin = Arc::new(MockPlugin::new(
             "blobstore-plugin",

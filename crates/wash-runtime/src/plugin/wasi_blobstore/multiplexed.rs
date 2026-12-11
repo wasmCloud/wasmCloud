@@ -734,9 +734,9 @@ mod tests {
             namespace: "wasi".to_string(),
             package: "blobstore".to_string(),
             interfaces: ["blobstore".to_string()].into_iter().collect(),
-            version: None,
             config,
             name: name.map(String::from),
+            ..Default::default()
         }
     }
 

@@ -50,14 +50,13 @@ fn kv_interface(name: Option<&str>, backend: Option<&str>) -> WitInterface {
         config.insert("backend".to_string(), backend.to_string());
     }
     WitInterface {
-        namespace: "wasi".to_string(),
-        package: "keyvalue".to_string(),
         interfaces: ["store".to_string(), "atomics".to_string()]
             .into_iter()
             .collect(),
         version: Some(semver::Version::parse(KV_VERSION).unwrap()),
         config,
         name: name.map(String::from),
+        ..WitInterface::from("wasi:keyvalue")
     }
 }
 
