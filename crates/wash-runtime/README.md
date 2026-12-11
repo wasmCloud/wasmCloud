@@ -339,6 +339,7 @@ async fn main() -> anyhow::Result<()> {
             host_interfaces: vec![],
             volumes: vec![],
             owner: None,
+            plugin_secrets: vec![],
         },
     };
 
