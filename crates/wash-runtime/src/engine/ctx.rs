@@ -235,6 +235,9 @@ impl BindGeneration {
 /// does not exist, and would collide with a genuinely unresolvable caller.
 #[derive(Clone, Debug)]
 pub struct WorkloadCaller {
+    /// Host-captured network authority of the calling component, absent for lifecycle or unattested calls.
+    #[cfg_attr(not(feature = "host-component-plugins"), allow(dead_code))]
+    pub(crate) network: Option<Arc<crate::host::CallerNetwork>>,
     /// Present only for an on-workload-bind call or its replay.
     pub bind_generation: Option<BindGeneration>,
     pub workload_id: Arc<str>,
@@ -542,9 +545,42 @@ pub struct Ctx {
     /// The cumulative metric totals this guest instance has reported.
     #[cfg(feature = "wasi-otel")]
     pub(crate) cumulative_totals: crate::plugin::wasi_otel::CumulativeTotals,
+    /// Invocation registry of this component plugin, absent in workload stores.
+    #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
+    pub(crate) plugin_callers: Option<Arc<crate::plugin::component_host::ComponentHostPluginState>>,
+    /// The TLS trust declared by this plugin's allowedHosts.
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) plugin_tls: Option<Arc<crate::plugin::PluginTlsPolicy>>,
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) plugin_network: Option<Arc<crate::plugin::tls::PluginNetwork>>,
 }
 
 impl Ctx {
+    #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
+    pub(crate) fn delegated_network(&self) -> Option<Arc<crate::host::CallerNetwork>> {
+        Some(Arc::new(crate::host::CallerNetwork::new(
+            Arc::clone(&self.http_hooks.allowed_hosts),
+            self.sockets.socket_addr_check.clone(),
+            self.sockets.http_egress_gate.clone()?,
+            Arc::clone(self.http_hooks.run_released.as_ref()?),
+            crate::host::egress_credential::EgressCaller::new(
+                &self.workload_id,
+                &self.http_hooks.workload_namespace,
+                self.http_hooks.workload_owner.as_ref(),
+                Some(&self.component_id),
+            ),
+            self.sockets.quota.clone().unwrap_or_else(|| {
+                crate::host::quota::default_registry().for_guest(&self.workload_id)
+            }),
+        )))
+    }
+
     /// Get a plugin by its string ID and downcast to the expected type
     ///
     /// **Panics** if the plugin is not found or does not match the expected type.
@@ -923,6 +959,9 @@ pub struct CtxBuilder {
     http_handler: Option<crate::host::HostRef>,
     allowed_hosts: Arc<[AllowedHost]>,
     run_released: Option<Arc<std::sync::atomic::AtomicBool>>,
+    plugin_tls: Option<Arc<crate::plugin::PluginTlsPolicy>>,
+    plugin_network: Option<Arc<crate::plugin::tls::PluginNetwork>>,
+    egress_caller: Option<Arc<str>>,
     /// TLS provider override for `wasi:tls` client connections.
     #[cfg(feature = "wasi-tls")]
     tls_provider: Option<SharedTlsProvider>,
@@ -944,6 +983,9 @@ impl CtxBuilder {
             store_plugins: None,
             allowed_hosts: Default::default(),
             run_released: None,
+            plugin_tls: None,
+            plugin_network: None,
+            egress_caller: None,
             #[cfg(feature = "wasi-tls")]
             tls_provider: None,
         }
@@ -1034,6 +1076,41 @@ impl CtxBuilder {
         self.workload_owner = owner;
         self
     }
+    /// The TLS trust a host component plugin's grant declared.
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) fn with_plugin_tls(
+        mut self,
+        plugin_tls: Option<Arc<crate::plugin::PluginTlsPolicy>>,
+    ) -> Self {
+        self.plugin_tls = plugin_tls;
+        self
+    }
+
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) fn with_plugin_network(
+        mut self,
+        network: crate::plugin::tls::PluginNetwork,
+    ) -> Self {
+        self.plugin_network = Some(Arc::new(network));
+        self
+    }
+
+    /// The id outgoing HTTP from this context is sent as, when it is not the
+    /// workload id — a host component plugin's own caller id.
+    #[cfg_attr(
+        not(all(feature = "host-component-plugins", feature = "oci")),
+        allow(dead_code)
+    )]
+    pub(crate) fn with_egress_caller(mut self, caller: impl Into<Arc<str>>) -> Self {
+        self.egress_caller = Some(caller.into());
+        self
+    }
 
     pub fn build(self) -> Ctx {
         let plugins = match (self.store_plugins, self.plugins.is_empty()) {
@@ -1053,7 +1130,9 @@ impl CtxBuilder {
         let sockets = self.sockets.unwrap_or_default();
         let http_hooks = CtxHttpHooks {
             host: HostLink(self.http_handler),
-            workload_id: self.workload_id.clone(),
+            workload_id: self
+                .egress_caller
+                .unwrap_or_else(|| self.workload_id.clone()),
             component_id: self.component_id.clone(),
             workload_namespace: self.workload_namespace,
             workload_owner: self.workload_owner,
@@ -1098,6 +1177,10 @@ impl CtxBuilder {
             trap_hints: Arc::default(),
             #[cfg(feature = "wasi-otel")]
             cumulative_totals: Default::default(),
+            #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
+            plugin_callers: None,
+            plugin_tls: self.plugin_tls,
+            plugin_network: self.plugin_network,
         }
     }
 }

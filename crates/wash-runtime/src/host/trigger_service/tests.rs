@@ -236,6 +236,7 @@ async fn a_plugin_fault_keeps_its_cause_from_other_workloads() -> anyhow::Result
         workload_id: workload.into(),
         component_id: None,
         binding: None,
+        network: None,
         bind_generation: None,
     };
 

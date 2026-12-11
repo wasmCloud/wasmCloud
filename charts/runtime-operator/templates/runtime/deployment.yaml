@@ -91,6 +91,8 @@
 {{- $configFromNames := $partition.configFromNames }}
 {{- $secretFromNames := $partition.secretFromNames }}
 {{- $pluginVolumes := $partition.pluginVolumes }}
+
+{{- $tlsSecretNames := $partition.tlsSecretNames }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -212,6 +214,14 @@ spec:
             # Matches the Kubernetes Secret volume `defaultMode: 0400` posture
             # `crate::workload`'s own `file:` secret handling documents,
             # written in decimal so YAML 1.1 and 1.2 parsers agree.
+            defaultMode: 256
+        {{- end }}
+        {{- range $tlsSecretNames }}
+        - name: host-plugin-tls-{{ . | sha256sum | trunc 16 }}
+          secret:
+            secretName: {{ . }}
+            # 0400, written in decimal so YAML 1.1 and 1.2 parsers agree;
+            # fsGroup grants the host read access.
             defaultMode: 256
         {{- end }}
         {{- end }}
@@ -546,6 +556,11 @@ spec:
             {{- range $secretFromNames }}
             - name: host-plugin-secret-{{ . }}
               mountPath: /etc/wasmcloud/host-plugin-secrets/{{ . }}
+              readOnly: true
+            {{- end }}
+            {{- range $tlsSecretNames }}
+            - name: host-plugin-tls-{{ . | sha256sum | trunc 16 }}
+              mountPath: /etc/wasmcloud/host-plugin-tls/{{ . }}
               readOnly: true
             {{- end }}
             {{- end }}

@@ -5,6 +5,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
@@ -84,6 +85,20 @@ pub struct Config {
     )]
     pub secret_sources: BTreeMap<String, SecretEntry>,
 
+    /// Named CA bundles an `allowedHosts` entry's `tls.trust` selects.
+    #[serde(
+        default,
+        rename = "trustBundles",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub trust_bundles: BTreeMap<String, wash_runtime::plugin::TrustBundle>,
+
+    /// Named client identities an `allowedHosts` entry's `tls.identity`
+    /// selects. The key material stays here, read by the host; a grant only
+    /// names it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub identities: BTreeMap<String, wash_runtime::plugin::IdentitySource>,
+
     /// WIT dependency management configuration (default: empty/optional)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wit: Option<WitConfig>,
@@ -102,15 +117,18 @@ impl Default for Config {
             workload: None,
             config_sources: BTreeMap::new(),
             secret_sources: BTreeMap::new(),
+            trust_bundles: BTreeMap::new(),
+            identities: BTreeMap::new(),
             wit: None,
         }
     }
 }
 
 impl Config {
-    /// The files and directories the `configs:`/`secrets:` catalogs read, with
-    /// relative paths resolved against `project_dir` — paths a host reserves
-    /// so no workload volume can expose them.
+    /// The files and directories the `configs:`/`secrets:`/`trustBundles:`/
+    /// `identities:` catalogs read, with relative paths resolved against
+    /// `project_dir` — paths a host reserves so no workload volume can expose
+    /// them.
     pub fn reserved_host_paths(&self, project_dir: &Path) -> Vec<PathBuf> {
         let resolve = |path: &PathBuf| {
             if path.is_relative() {
@@ -129,6 +147,12 @@ impl Config {
                     .flat_map(|source| [&source.file, &source.dir]),
             )
             .flatten()
+            .chain(self.trust_bundles.values().map(|bundle| &bundle.ca))
+            .chain(
+                self.identities
+                    .values()
+                    .flat_map(|identity| [&identity.cert, &identity.key]),
+            )
             .map(resolve)
             .collect()
     }
@@ -556,8 +580,24 @@ pub struct HostPluginConfig {
     /// Hosts this plugin may reach. Component plugins are gated at their WASI
     /// sockets and HTTP interfaces. Native plugins must enforce this against
     /// their client endpoints or fail host startup. Empty denies all.
+    ///
+    /// The guarantee differs. A component plugin's connection is checked at
+    /// the address a name resolved to, against the host's address-range
+    /// policy. A native plugin checks the declared endpoint and its resolved
+    /// addresses before connecting, but its networking client can resolve the
+    /// name again. Use literal IP addresses where the checked address must be
+    /// the one the client connects to.
+    ///
+    /// An entry is either a host string or a `{ host, tls }` record whose `tls`
+    /// block selects, by name, the `trustBundles` entry a TLS connection to that
+    /// host verifies the server with and the `identities` entry it presents.
+    /// `tls: {}` is the platform's default roots and no identity. A plugin that
+    /// cannot apply a `tls` block fails to load rather than connecting without
+    /// it: a native plugin must support it, and a component plugin must import
+    /// `wasi:http` or `wasi:tls/client`. Declaring `tls` on an entry implicitly
+    /// requires TLS for that endpoint (plaintext HTTP to it is refused).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_hosts: Vec<AllowedHost>,
+    pub allowed_hosts: Vec<wash_runtime::plugin::PluginAllowedHost>,
     /// Names this plugin may resolve. Empty denies every lookup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_ip_name_lookups: Vec<AllowedIpName>,
@@ -757,20 +797,40 @@ impl HostPluginConfig {
         )
     }
 
+    /// The egress half of `allowedHosts`, without any `tls` blocks.
+    fn egress_hosts(&self) -> Arc<[AllowedHost]> {
+        self.allowed_hosts.iter().map(|e| e.host.clone()).collect()
+    }
+
+    /// The trust the `tls` blocks on `allowedHosts` select from `catalog`.
+    /// `None` when no entry declares `tls`.
+    fn tls_policy(
+        &self,
+        catalog: &Arc<wash_runtime::plugin::TlsCatalog>,
+    ) -> Result<Option<Arc<wash_runtime::plugin::PluginTlsPolicy>>> {
+        Ok(
+            wash_runtime::plugin::PluginTlsPolicy::from_grants(&self.allowed_hosts, catalog)
+                .with_context(|| format!("host.plugins '{}'", self.id))?
+                .map(Arc::new),
+        )
+    }
+
     /// Resolve this entry's operator declaration: base config, every named
     /// binding, the policy, and the extra host-owned keys.
     ///
     /// # Errors
     ///
-    /// An empty `id`, an empty binding name, or a `configFrom`/`secretFrom`
+    /// An empty `id`, an empty binding name, a `configFrom`/`secretFrom`
     /// reference that does not resolve — same failure modes as
-    /// [`crate::workload::resolve_workload`].
+    /// [`crate::workload::resolve_workload`] — or a `tls` block `catalog`
+    /// cannot satisfy.
     pub fn to_binding_set(
         &self,
         config: &Config,
         project_dir: &Path,
         repo_root: Option<&Path>,
         default_policy: WorkloadConfigPolicy,
+        catalog: &Arc<wash_runtime::plugin::TlsCatalog>,
     ) -> Result<wash_runtime::plugin::PluginBindingSet> {
         if self.id.is_empty() {
             bail!("host.plugins entry is missing a non-empty `id`");
@@ -804,10 +864,13 @@ impl HostPluginConfig {
             || !self.allowed_host_loopback_ports.is_empty()
         {
             set = set.with_egress_policy(
-                self.allowed_hosts.clone().into(),
+                self.egress_hosts(),
                 self.allowed_ip_name_lookups.clone().into(),
                 self.allowed_host_loopback_ports.clone().into(),
             );
+        }
+        if let Some(tls) = self.tls_policy(catalog)? {
+            set = set.with_tls_policy(tls);
         }
         for (name, binding) in &self.bindings {
             if name.is_empty() {
@@ -827,8 +890,9 @@ impl HostPluginConfig {
     }
 
     /// Convert to a runtime [`wash_runtime::plugin::ComponentPluginSpec`],
-    /// without resolving `configFrom`/`secretFrom` — used where no [`Config`]
-    /// is available. Prefer [`HostPluginConfig::to_spec`] when one is.
+    /// without resolving `configFrom`/`secretFrom` or reading `tls` files —
+    /// used where no [`Config`] is available, and leaving `tls_policy` unset.
+    /// Prefer [`HostPluginConfig::to_spec`] when one is.
     ///
     /// `expectedDigest` on a file source is caught by the loader, which only
     /// checks a pin against an `Oci` source, so this only has to validate
@@ -875,12 +939,13 @@ impl HostPluginConfig {
             max_restarts: self.max_restarts,
             expected_digest: self.expected_digest.clone(),
             config: self.environment.config.clone(),
-            allowed_hosts: self.allowed_hosts.clone().into(),
+            allowed_hosts: self.egress_hosts(),
             allowed_ip_name_lookups: self.allowed_ip_name_lookups.clone().into(),
             allowed_host_loopback_ports: self.allowed_host_loopback_ports.clone().into(),
             ports: self.ports.clone().into(),
             volumes: volumes.into(),
             volume_mounts: volume_mounts.into(),
+            tls_policy: None,
         })
     }
 
@@ -888,6 +953,11 @@ impl HostPluginConfig {
     /// resolving `configFrom`/`secretFrom` against `config`'s top-level
     /// `configs:`/`secrets:` catalogs the same way a workload's
     /// `environment.configFrom`/`secretFrom` resolve.
+    ///
+    /// The TLS trust is the one `bindings` already resolved for this entry,
+    /// not a second read of its files: the plugin is built with the trust its
+    /// declaration is later checked against, and a file rotated in between
+    /// cannot split the two.
     ///
     /// # Errors
     ///
@@ -898,8 +968,10 @@ impl HostPluginConfig {
         config: &Config,
         project_dir: &Path,
         repo_root: Option<&Path>,
+        bindings: &wash_runtime::plugin::PluginBindings,
     ) -> Result<wash_runtime::plugin::ComponentPluginSpec> {
         let mut spec = self.to_spec_unresolved()?;
+        spec.tls_policy = bindings.for_plugin(&self.id).tls_policy();
         let owner = format!("host.plugins '{}'", self.id);
         spec.config = wash_runtime::config_source::resolve_environment_layer(
             Some(&self.environment),
@@ -996,6 +1068,35 @@ fn merge_plugin_entries<'a>(
     Ok(all)
 }
 
+/// Load `trustBundles:` and `identities:` with relative paths resolved against
+/// `project_dir`. Identities with `refresh` start rotating, which needs the
+/// host's async runtime.
+fn load_tls_catalog(
+    config: &Config,
+    project_dir: &Path,
+) -> Result<Arc<wash_runtime::plugin::TlsCatalog>> {
+    let bundles = config
+        .trust_bundles
+        .iter()
+        .map(|(name, bundle)| {
+            let mut bundle = bundle.clone();
+            bundle.resolve_relative_to(project_dir);
+            (name.clone(), bundle)
+        })
+        .collect();
+    let identities = config
+        .identities
+        .iter()
+        .map(|(name, identity)| {
+            let mut identity = identity.clone();
+            identity.resolve_relative_to(project_dir);
+            (name.clone(), identity)
+        })
+        .collect();
+    wash_runtime::plugin::TlsCatalog::load(&bundles, &identities)
+        .context("failed to load `trustBundles`/`identities`")
+}
+
 /// Resolve every entry's operator declaration into one catalog.
 fn plugin_bindings_from(
     entries: &[&HostPluginConfig],
@@ -1018,12 +1119,16 @@ fn plugin_bindings_from(
                 SecretEntry::Static(_) => None,
             },
         ));
+    // Loaded once for every entry, so plugins selecting one identity share its
+    // one rotating credential.
+    let catalog = load_tls_catalog(config, project_dir)?;
     for entry in entries {
         bindings = bindings.with_plugin(entry.to_binding_set(
             config,
             project_dir,
             repo_root,
             default_policy,
+            &catalog,
         )?);
     }
     Ok(bindings)
@@ -2033,6 +2138,8 @@ pub fn example_config() -> Config {
         workload: None,
         config_sources: BTreeMap::new(),
         secret_sources: BTreeMap::new(),
+        trust_bundles: BTreeMap::new(),
+        identities: BTreeMap::new(),
     }
 }
 
@@ -3539,7 +3646,13 @@ host:
         assert!(!entry.is_component());
 
         let set = entry
-            .to_binding_set(&config, Path::new("."), None, WorkloadConfigPolicy::Deny)
+            .to_binding_set(
+                &config,
+                Path::new("."),
+                None,
+                WorkloadConfigPolicy::Deny,
+                &load_tls_catalog(&config, Path::new(".")).unwrap(),
+            )
             .unwrap();
         assert_eq!(
             set.workload_config(),
@@ -3619,7 +3732,13 @@ host:
 "#;
         let config: Config = serde_saphyr::from_str(yaml).unwrap();
         let set = config.host().plugins[0]
-            .to_binding_set(&config, Path::new("."), None, WorkloadConfigPolicy::Deny)
+            .to_binding_set(
+                &config,
+                Path::new("."),
+                None,
+                WorkloadConfigPolicy::Deny,
+                &load_tls_catalog(&config, Path::new(".")).unwrap(),
+            )
             .unwrap();
         assert!(!set.host_layer("app-db").contains_key("url"));
         let pending: Vec<_> = set.plugin_secrets().collect();
@@ -3636,7 +3755,7 @@ host:
         );
 
         let err = config.host().plugins[1]
-            .to_spec(&config, Path::new("."), None)
+            .to_spec(&config, Path::new("."), None, &Default::default())
             .unwrap_err();
         assert!(format!("{err:#}").contains("billing-db"), "{err:#}");
     }
@@ -3776,6 +3895,78 @@ host:
     }
 
     #[test]
+    fn a_tls_block_selects_from_catalogs_resolved_against_the_project_dir() {
+        wash_runtime::init_crypto();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("tls")).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca_params
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap();
+        std::fs::write(project.path().join("tls/ca.crt"), ca.pem()).unwrap();
+
+        let yaml = r#"
+trustBundles:
+  nats-ca:
+    ca: tls/ca.crt
+    roots: replace
+host:
+  plugins:
+    - id: wasmcloud-nats
+      allowedHosts:
+        - host: "tls://nats.internal:4222"
+          tls:
+            trust: nats-ca
+        - "nats.internal:8222"
+"#;
+        let config: Config = serde_saphyr::from_str(yaml).unwrap();
+        let hp = &config.host().plugins[0];
+        let catalog = load_tls_catalog(&config, project.path()).unwrap();
+        let set = hp
+            .to_binding_set(
+                &config,
+                project.path(),
+                None,
+                WorkloadConfigPolicy::Deny,
+                &catalog,
+            )
+            .unwrap();
+        let trust = set
+            .tls_policy()
+            .expect("a `tls` block declares a policy")
+            .for_endpoint("nats.internal", 4222, &["tls"])
+            .unwrap()
+            .expect("the entry's endpoint is covered");
+        assert_eq!(trust.grant().trust.as_deref(), Some("nats-ca"));
+        assert!(
+            config
+                .reserved_host_paths(project.path())
+                .contains(&project.path().join("tls/ca.crt"))
+        );
+
+        // A bundle that does not load fails with its name.
+        let err = load_tls_catalog(&config, &project.path().join("elsewhere")).unwrap_err();
+        assert!(format!("{err:#}").contains("nats-ca"), "got: {err:#}");
+
+        // A selection naming nothing declared fails with the plugin's id.
+        let empty = wash_runtime::plugin::TlsCatalog::empty().unwrap();
+        let err = hp
+            .to_binding_set(
+                &config,
+                project.path(),
+                None,
+                WorkloadConfigPolicy::Deny,
+                &empty,
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("wasmcloud-nats"),
+            "got: {err:#}"
+        );
+    }
+
+    #[test]
     fn host_plugins_parse_from_yaml_and_resolve_config_from_secret_from() {
         // `host.hostPlugins` mirrors `dev.host_plugins`'s shape but adds
         // `config`/`configFrom`/`secretFrom` (this plugin's own bind-time
@@ -3825,7 +4016,7 @@ host:
         );
 
         let spec = hp
-            .to_spec(&config, Path::new("."), None)
+            .to_spec(&config, Path::new("."), None, &Default::default())
             .expect("host_plugins entry should resolve");
         assert_eq!(spec.id, "etcd-secrets");
         assert_eq!(
@@ -3861,7 +4052,10 @@ host:
 "#;
         let config: Config = serde_saphyr::from_str(yaml).unwrap();
         let hp = &config.host().host_plugins[0];
-        assert!(hp.to_spec(&config, Path::new("."), None).is_err());
+        assert!(
+            hp.to_spec(&config, Path::new("."), None, &Default::default())
+                .is_err()
+        );
     }
 
     #[test]

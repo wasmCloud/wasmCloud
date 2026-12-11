@@ -216,6 +216,14 @@ which callers parse with `fromJson`. `pluginVolumes` is every entry's
 
 Refuses an entry that is not a map, has no `id` or repeats one, a `scratchRoot`
 at a volume mount root, and, when any plugin has volumes, one that overlaps them.
+
+Also renders the host group's `trustBundles` and `identities` catalogs, which
+`allowedHosts[].tls` selects from by name. An entry naming a `secretName`
+becomes paths under /etc/wasmcloud/host-plugin-tls/<secretName>, where
+deployment.yaml mounts that Secret; one naming paths passes through. A Secret
+identity refreshes every 30s unless it says otherwise, since a Secret rotates
+in place.
+
 */}}
 {{- define "runtime-operator.hostPluginPartition" -}}
 {{- /* Removed keys, refused rather than ignored. Helm drops values nothing
@@ -282,6 +290,62 @@ at a volume mount root, and, when any plugin has volumes, one that overlaps them
 {{- end }}
 {{- $configFromNames := list }}
 {{- $secretFromNames := list }}
+{{- $tlsSecretNames := list }}
+{{- $trustSecretNames := list }}
+{{- $trustBundles := dict }}
+{{- range $name, $bundle := (default dict .trustBundles) }}
+{{- $out := omit $bundle "secretName" "caKey" }}
+{{- if $bundle.secretName }}
+{{- if or (gt (len $bundle.secretName) 253) (contains ".." $bundle.secretName) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $bundle.secretName)) }}
+{{- fail (printf "trustBundles.%s: `secretName` %q must be a valid Kubernetes Secret name" $name $bundle.secretName) }}
+{{- end }}
+{{- if $bundle.ca }}
+{{- fail (printf "trustBundles.%s: `secretName` cannot be combined with `ca`; name the Secret's key with `caKey`" $name) }}
+{{- end }}
+{{- if not $bundle.caKey }}
+{{- fail (printf "trustBundles.%s: `secretName` needs `caKey`, the key in that Secret holding the CA bundle" $name) }}
+{{- end }}
+{{- if or (eq $bundle.caKey ".") (eq $bundle.caKey "..") (not (regexMatch "^[-._a-zA-Z0-9]+$" $bundle.caKey)) }}
+{{- fail (printf "trustBundles.%s: `caKey` %q must be a valid Kubernetes Secret key" $name $bundle.caKey) }}
+{{- end }}
+{{- $_ := set $out "ca" (printf "/etc/wasmcloud/host-plugin-tls/%s/%s" $bundle.secretName $bundle.caKey) }}
+{{- $tlsSecretNames = append $tlsSecretNames $bundle.secretName }}
+{{- $trustSecretNames = append $trustSecretNames $bundle.secretName }}
+{{- else if $bundle.caKey }}
+{{- fail (printf "trustBundles.%s: `caKey` requires `secretName`" $name) }}
+{{- end }}
+{{- $_ := set $trustBundles $name $out }}
+{{- end }}
+{{- $identities := dict }}
+{{- range $name, $identity := (default dict .identities) }}
+{{- $out := omit $identity "secretName" "certKey" "keyKey" }}
+{{- if $identity.secretName }}
+{{- if or (gt (len $identity.secretName) 253) (contains ".." $identity.secretName) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $identity.secretName)) }}
+{{- fail (printf "identities.%s: `secretName` %q must be a valid Kubernetes Secret name" $name $identity.secretName) }}
+{{- end }}
+{{- if or $identity.cert $identity.key }}
+{{- fail (printf "identities.%s: `secretName` cannot be combined with `cert` or `key`; name the Secret's keys with `certKey` and `keyKey`" $name) }}
+{{- end }}
+{{- if not (and $identity.certKey $identity.keyKey) }}
+{{- fail (printf "identities.%s: `secretName` needs `certKey` and `keyKey`, the keys in that Secret holding the certificate chain and its key" $name) }}
+{{- end }}
+{{- if or (eq $identity.certKey ".") (eq $identity.certKey "..") (not (regexMatch "^[-._a-zA-Z0-9]+$" $identity.certKey)) }}
+{{- fail (printf "identities.%s: `certKey` %q must be a valid Kubernetes Secret key" $name $identity.certKey) }}
+{{- end }}
+{{- if or (eq $identity.keyKey ".") (eq $identity.keyKey "..") (not (regexMatch "^[-._a-zA-Z0-9]+$" $identity.keyKey)) }}
+{{- fail (printf "identities.%s: `keyKey` %q must be a valid Kubernetes Secret key" $name $identity.keyKey) }}
+{{- end }}
+{{- $_ := set $out "cert" (printf "/etc/wasmcloud/host-plugin-tls/%s/%s" $identity.secretName $identity.certKey) }}
+{{- $_ := set $out "key" (printf "/etc/wasmcloud/host-plugin-tls/%s/%s" $identity.secretName $identity.keyKey) }}
+{{- if not $identity.refresh }}
+{{- $_ := set $out "refresh" "30s" }}
+{{- end }}
+{{- $tlsSecretNames = append $tlsSecretNames $identity.secretName }}
+{{- else if or $identity.certKey $identity.keyKey }}
+{{- fail (printf "identities.%s: `certKey` and `keyKey` require `secretName`" $name) }}
+{{- end }}
+{{- $_ := set $identities $name $out }}
+{{- end }}
 {{- range $fileBacked }}
 {{- range .configFrom }}
 {{- $configFromNames = append $configFromNames . }}
@@ -305,7 +369,7 @@ at a volume mount root, and, when any plugin has volumes, one that overlaps them
 {{- $mountedSecretNames = append $mountedSecretNames . }}
 {{- end }}
 {{- end }}
-{{- dict "fileBacked" $fileBacked "cli" $cli "configFromNames" ($configFromNames | uniq) "secretFromNames" $mountedSecretNames "pluginSecrets" $pluginSecrets "pluginVolumes" $pluginVolumes "needsConfigFile" (or (gt (len $fileBacked) 0) (gt (len $pluginSecrets) 0)) | toJson }}
+{{- dict "fileBacked" $fileBacked "cli" $cli "configFromNames" ($configFromNames | uniq) "secretFromNames" $mountedSecretNames "pluginSecrets" $pluginSecrets "pluginVolumes" $pluginVolumes "trustBundles" $trustBundles "identities" $identities "tlsSecretNames" ($tlsSecretNames | uniq) "trustSecretNames" ($trustSecretNames | uniq) "needsConfigFile" (or (gt (len $fileBacked) 0) (gt (len $pluginSecrets) 0)) | toJson }}
 {{- end }}
 
 {{/*
@@ -551,6 +615,14 @@ secrets:
       {{- required (printf "pluginSecrets.%s needs `workloads`: the namespaces (and optionally workload names) that may use it, or `all`" $name) $source.workloads | toYaml | nindent 6 }}
   {{- end }}
 {{- end }}
+{{- with $partition.trustBundles }}
+trustBundles:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with $partition.identities }}
+identities:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
 {{- if $partition.fileBacked }}
 host:
   plugins:
@@ -655,8 +727,10 @@ Takes the same `hostPluginPartition` result as `runtime-operator.hostPluginConfi
 {{- if $partition.configFromNames }}
 configmap.reloader.stakater.com/reload: {{ join "," $partition.configFromNames | quote }}
 {{- end }}
-{{- if $partition.secretFromNames }}
-secret.reloader.stakater.com/reload: {{ join "," $partition.secretFromNames | quote }}
+{{- /* Identities are left out: the host re-reads them on `refresh`. */}}
+{{- $secretNames := concat (default list $partition.secretFromNames) (default list $partition.trustSecretNames) | uniq }}
+{{- if $secretNames }}
+secret.reloader.stakater.com/reload: {{ join "," $secretNames | quote }}
 {{- end }}
 {{- end }}
 
