@@ -32,6 +32,7 @@
 //! #   host_interfaces: vec![],
 //! #   volumes: vec![],
 //! #   owner: None,
+//! #   plugin_secrets: vec![],
 //! };
 //!
 //! let unresolved = engine.initialize_workload("workload-1", workload).await?;
