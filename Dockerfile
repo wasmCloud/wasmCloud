@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1-labs
 
-FROM cgr.dev/chainguard/rust:latest-dev@sha256:b1a08fdbe182f36f55b8116bd6252c1992e995775af4d9517c9171940af92c07 AS builder
+FROM cgr.dev/chainguard/rust:latest-dev@sha256:fa15bd29c20cc043da7fc6b31f4152e532a7c46e248ee72d0435970fd4baa0bb AS builder
 WORKDIR /src
 ENV RUST_BACKTRACE=1
 
@@ -31,7 +31,7 @@ ARG CARGO_FEATURES=""
 RUN cargo build --release --bin wash ${CARGO_FEATURES:+--features ${CARGO_FEATURES}}
 
 # Release image
-FROM cgr.dev/chainguard/wolfi-base:latest@sha256:2e22ccbdda930c47e6b315a6a41a7480c595fc0a0ddfadda0fad58b1edb86e54
+FROM cgr.dev/chainguard/wolfi-base:latest@sha256:b703df354bf5476e0acc2480d13de2fd91515d2fb817820ccadc7bc5585917d0
 RUN attempt=1; delay=2; \
     until apk update && apk add --no-cache git; do \
         if [ "$attempt" -ge 5 ]; then \

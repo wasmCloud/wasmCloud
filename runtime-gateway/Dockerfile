@@ -2,7 +2,7 @@
 
 # go.mod replaces the operator module with ../runtime-operator, so builds pass
 # it as a named context: docker build --build-context runtime-operator=runtime-operator runtime-gateway
-FROM golang:1.27.4@sha256:205c7636d74e0ffbe3d007162df7d74f859f5a8c8322dfb9f907977686c126cf AS builder
+FROM golang:1.27.4@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS builder
 WORKDIR /workspace/runtime-gateway
 
 # dependencies cache
@@ -15,6 +15,6 @@ COPY --from=runtime-operator . ../runtime-operator/
 COPY . .
 RUN CGO_ENABLED=0 go build -o /go/bin/runtime-gateway ./
 
-FROM cgr.dev/chainguard/static:latest@sha256:218b3cb8fca3cd3a092905bf31228eaa4f1f9e5c3034ebfb3939e2661b2fec44 AS release
+FROM cgr.dev/chainguard/static:latest@sha256:9616212efb30553fb3426d2ce6dc82ff0c0199b209052683a76401331b654b80 AS release
 COPY --from=builder /go/bin/runtime-gateway /usr/local/bin/runtime-gateway
 ENTRYPOINT ["/usr/local/bin/runtime-gateway"]
