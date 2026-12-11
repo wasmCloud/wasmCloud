@@ -944,6 +944,57 @@ pub struct HostCommand {
     #[arg(long = "deny-private-ranges", default_value_t = false)]
     pub deny_private_ranges: bool,
 
+    /// Let declared ports with `publish` bind a real address.
+    ///
+    /// Off by default. Without it, a declaration that sets `publish` fails its
+    /// start instead of running unexposed, so a manifest that expects a
+    /// reachable port never quietly gets an unreachable one. A guest can
+    /// always bind ports inside its own virtual network.
+    #[arg(
+        long = "publish-ports",
+        env = "WASH_PUBLISH_PORTS",
+        default_value_t = false
+    )]
+    pub publish_ports: bool,
+
+    /// Address published ports bind. Defaults to loopback rather than
+    /// `0.0.0.0`, so exposing a port to the network means naming the
+    /// interface.
+    #[arg(
+        long = "publish-bind-address",
+        env = "WASH_PUBLISH_BIND_ADDRESS",
+        default_value = "127.0.0.1"
+    )]
+    pub publish_bind_address: std::net::IpAddr,
+
+    /// Range a published port must fall in, such as `31000-32767`. Unset
+    /// allows any port the OS grants.
+    #[arg(
+        long = "publish-port-range",
+        env = "WASH_PUBLISH_PORT_RANGE",
+        value_parser = parse_port_range
+    )]
+    pub publish_port_range: Option<(u16, u16)>,
+
+    /// How long an accepted connection on a published port waits for the
+    /// guest's listener before it is reset. Covers cold start and a
+    /// supervised restart.
+    #[arg(
+        long = "publish-readiness-timeout",
+        env = "WASH_PUBLISH_READINESS_TIMEOUT",
+        value_parser = parse_publish_readiness_timeout,
+        default_value = "5s"
+    )]
+    pub publish_readiness_timeout: Duration,
+
+    /// Connections one published port serves at once.
+    #[arg(
+        long = "publish-max-connections",
+        env = "WASH_PUBLISH_MAX_CONNECTIONS",
+        default_value_t = 256
+    )]
+    pub publish_max_connections: usize,
+
     /// NATS the `wasmcloud:nats` plugin's bindings dial when the host's own
     /// declaration for a binding names no `servers`.
     ///
@@ -1195,6 +1246,18 @@ fn nats_auth(
 }
 
 impl HostCommand {
+    /// The publishing settings the `--publish-*` flags describe.
+    #[cfg(feature = "host-component-plugins")]
+    fn publish_config(&self) -> wash_runtime::host::ports::PublishConfig {
+        wash_runtime::host::ports::PublishConfig {
+            enabled: self.publish_ports,
+            bind_address: self.publish_bind_address,
+            port_range: self.publish_port_range,
+            max_connections_per_port: self.publish_max_connections,
+            readiness_timeout: self.publish_readiness_timeout,
+        }
+    }
+
     fn cluster_host_builder(&self) -> anyhow::Result<wash_runtime::washlet::ClusterHostBuilder> {
         let builder = wash_runtime::washlet::ClusterHostBuilder::default();
         match &self.host_id {
@@ -1672,6 +1735,10 @@ impl CliCommand for HostCommand {
             ..Default::default()
         });
         engine_builder = engine_builder.with_socket_policy(Arc::clone(&socket_policy));
+        // Published ports reserve from the socket policy's port table, so a
+        // collision with the ingress or another owner names both holders.
+        #[cfg(feature = "host-component-plugins")]
+        let publish_config = Arc::new(self.publish_config());
         engine_builder = engine_builder.with_host_memory(host_memory);
         if let Some(layout) = memory_layout {
             engine_builder = engine_builder.with_memory_layout(layout);
@@ -1929,6 +1996,7 @@ impl CliCommand for HostCommand {
                     &native_plugins,
                     Some(host_ref.clone()),
                     Some(Arc::clone(&socket_policy)),
+                    Some(Arc::clone(&publish_config)),
                 )
                 .await
                 .with_context(|| format!("failed to load host component plugin '{}'", spec.id))?;
@@ -3028,6 +3096,32 @@ mod tests {
         assert_eq!(host_plugin_registry_credentials(Some("user"), None), None);
         assert_eq!(host_plugin_registry_credentials(None, Some("pass")), None);
     }
+}
+
+/// `--publish-port-range`: `<low>-<high>`, inclusive.
+fn parse_port_range(s: &str) -> Result<(u16, u16), String> {
+    let (low, high) = s
+        .split_once('-')
+        .ok_or_else(|| format!("expected a range like 31000-32767, got {s:?}"))?;
+    let low: u16 = low
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid low port in {s:?}: {e}"))?;
+    let high: u16 = high
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid high port in {s:?}: {e}"))?;
+    if low == 0 {
+        return Err(format!("port range {s:?} must not start at 0"));
+    }
+    if low > high {
+        return Err(format!("port range {s:?} is inverted"));
+    }
+    Ok((low, high))
+}
+
+fn parse_publish_readiness_timeout(raw: &str) -> Result<Duration, String> {
+    wash_runtime::duration::parse_duration(raw).map_err(|e| format!("{e:#}"))
 }
 
 fn parse_tls_reload_interval(raw: &str) -> Result<Duration, String> {

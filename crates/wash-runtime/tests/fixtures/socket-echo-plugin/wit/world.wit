@@ -1,0 +1,24 @@
+package acme:socketecho@0.1.0;
+
+/// A capability for the plugin to serve. A host component plugin has to
+/// participate somehow to load, and this test is about the plugin's socket, so
+/// the capability stays as small as an interface can be.
+interface control {
+    /// The virtual port the echo listener is bound to. Lets a test confirm
+    /// the plugin bound, independently of whether the published port works.
+    listening-port: async func() -> u16;
+}
+
+/// A host component plugin that listens. It binds a TCP port inside its own
+/// private virtual loopback from `wasi:cli/run` and echoes every byte back,
+/// which is what the host's published-port splice connects clients to.
+///
+/// The accept loop is awaited from `cli/run`, not spawned: a guest-spawned
+/// accept loop never delivers.
+world socket-echo-plugin {
+    import wasi:sockets/types@0.3.2;
+    import wasi:clocks/monotonic-clock@0.3.2;
+
+    export control;
+    export wasi:cli/run@0.3.2;
+}

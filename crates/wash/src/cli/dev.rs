@@ -65,6 +65,20 @@ fn dev_socket_policy(
     })
 }
 
+/// Publishing settings for a dev session.
+///
+/// On, unlike `wash host`: a developer running `wash dev` already trusts this
+/// code, and needing a flag to reach a port on their own machine adds friction
+/// and no safety. The default bind address is loopback, so nothing is exposed
+/// to the network.
+#[cfg(feature = "host-component-plugins")]
+fn dev_publish_config() -> Arc<wash_runtime::host::ports::PublishConfig> {
+    Arc::new(wash_runtime::host::ports::PublishConfig {
+        enabled: true,
+        ..Default::default()
+    })
+}
+
 impl CliCommand for DevCommand {
     async fn handle(&self, ctx: &CliContext) -> anyhow::Result<CommandOutput> {
         wash_runtime::init_crypto();
@@ -435,6 +449,7 @@ impl CliCommand for DevCommand {
         {
             let native_plugins = host_builder.native_plugins();
             let host_ref = host_builder.host_ref();
+            let publish_config = dev_publish_config();
             for hp in dev_config.component_plugins()? {
                 let spec = hp.to_spec(&config, project_dir, Some(project_dir), &plugin_bindings)?;
                 let plugin = wash_runtime::plugin::component_host::load_component_plugin(
@@ -444,6 +459,7 @@ impl CliCommand for DevCommand {
                     &native_plugins,
                     Some(host_ref.clone()),
                     Some(Arc::clone(&socket_policy)),
+                    Some(Arc::clone(&publish_config)),
                 )
                 .await
                 .with_context(|| format!("failed to load host component plugin '{}'", spec.id))?;

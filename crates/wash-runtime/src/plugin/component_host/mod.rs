@@ -332,6 +332,16 @@ pub struct ComponentHostPlugin {
     /// This plugin's claim on the real addresses its `ports` declared, held so
     /// nothing else takes one while the plugin is loaded.
     _port_reservations: Vec<crate::host::ports::PortReservation>,
+    /// Ports this plugin declared, as the operator wrote them.
+    ports: Arc<[crate::host::declared_port::DeclaredPort]>,
+    /// The host's one port table, so a published port colliding with another
+    /// owner fails with both holders named.
+    port_table: Arc<crate::host::ports::PortTable>,
+    /// Host-wide publishing settings. The default has publishing off.
+    publish_config: Arc<crate::host::ports::PublishConfig>,
+    /// Live published listeners. Filled by `start()` and dropped by `stop()`,
+    /// which closes them and releases their port-table reservations.
+    published: Mutex<Vec<crate::host::ports::PublishedPort>>,
 }
 
 #[bon::bon]
@@ -364,6 +374,12 @@ impl ComponentHostPlugin {
     /// omitted, the default keeps host loopback closed; a non-empty loopback
     /// grant then warns and remains denied.
     ///
+    /// `publish_config` governs the `ports` that set `publish`: the host binds
+    /// each one on a real address at `start()` and splices accepted
+    /// connections into the plugin's virtual network. Omitted, publishing is
+    /// off and such a port fails `start()`. Published ports are reserved in
+    /// the `socket_policy`'s port table when it has one.
+    ///
     /// `volumes` are named host directories, and `volume_mounts` preopen them
     /// into the plugin's store, as a workload's volumes and mounts do. A
     /// declaration that cannot work fails here.
@@ -390,6 +406,7 @@ impl ComponentHostPlugin {
         #[builder(default)] volume_mounts: Arc<[crate::types::VolumeMount]>,
         socket_policy: Option<Arc<crate::sockets::policy::SocketPolicy>>,
         tls_policy: Option<Arc<crate::plugin::PluginTlsPolicy>>,
+        publish_config: Option<Arc<crate::host::ports::PublishConfig>>,
     ) -> anyhow::Result<Self> {
         crate::host::declared_port::validate_plugin_ports(&ports, &format!("host plugin '{id}'"))?;
         let ResolvedPluginVolumes {
@@ -397,6 +414,9 @@ impl ComponentHostPlugin {
             registration: volume_registration,
         } = resolve_plugin_volumes(id, &volumes, &volume_mounts, engine.host_paths()).await?;
         let socket_policy = socket_policy.unwrap_or_default();
+        // A host without a shared table still gets the OS's own collision
+        // check at bind; it just cannot name the other holder.
+        let port_table = socket_policy.host_owned_ports.clone().unwrap_or_default();
         let egress_policy = crate::plugin::PluginEgressPolicy::new(
             Arc::clone(&allowed_hosts),
             Arc::clone(&allowed_ip_name_lookups),
@@ -590,6 +610,10 @@ impl ComponentHostPlugin {
             max_restarts: DEFAULT_MAX_RESTARTS,
             state,
             _port_reservations: port_reservations,
+            ports,
+            port_table,
+            publish_config: publish_config.unwrap_or_default(),
+            published: Mutex::new(Vec::new()),
         })
     }
 
@@ -598,6 +622,64 @@ impl ComponentHostPlugin {
     pub fn with_max_restarts(mut self, max_restarts: u32) -> Self {
         self.max_restarts = max_restarts;
         self
+    }
+
+    /// Bind a real listener for every declared port that sets `publish`.
+    ///
+    /// A port without `publish` binds nothing here: the plugin binds it inside
+    /// its own virtual network, where nothing outside the plugin reaches it. A
+    /// port with `bind` is the plugin's own socket and was reserved at load.
+    ///
+    /// # Errors
+    ///
+    /// Fails if publishing is off, a port is outside the host's range, another
+    /// owner holds it, or the OS refuses the bind. Nothing stays published on
+    /// failure: the ports bound so far drop here, closing their listeners and
+    /// releasing their reservations.
+    async fn publish_declared_ports(&self) -> anyhow::Result<()> {
+        let owner = crate::host::ports::PortOwner::Plugin(Arc::from(self.id));
+        let mut published = Vec::new();
+        for port in self.ports.iter() {
+            let crate::host::declared_port::PortMode::Splice { publish } = port.mode() else {
+                continue;
+            };
+            let target = core::net::SocketAddr::new(
+                core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST),
+                port.port,
+            );
+            let request = crate::host::ports::PublishRequest::new(
+                port.protocol,
+                owner.clone(),
+                port.name.as_str(),
+                publish,
+                target,
+                self.runtime.store.network.clone(),
+            )
+            // The allowance the plugin's own sockets draw on, so its exposed
+            // ports cannot outrun it.
+            .with_quota(self.runtime.store.socket_policy.quota_for(self.id));
+            let handle =
+                crate::host::ports::publish(&self.publish_config, &self.port_table, request)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to publish port '{}' for host plugin '{}'",
+                            port.name, self.id
+                        )
+                    })?;
+            debug!(
+                id = self.id,
+                port = %port.name,
+                addr = %handle.local_addr(),
+                "published host plugin port"
+            );
+            published.push(handle);
+        }
+        *self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = published;
+        Ok(())
     }
 
     /// Override the per-call budget for a lifecycle (bind/unbind) delivery
@@ -822,7 +904,9 @@ pub(crate) fn native_only(
 /// registered on the host — typically `HostBuilder::native_plugins()` — so
 /// this plugin's own capability imports can resolve against them.
 ///
-/// `spec.ports` supplies the plugin's declared direct-bind grants.
+/// `spec.ports` supplies the plugin's declared ports. A `bind` entry is a
+/// direct-bind grant; a `publish` entry is bound by the host under
+/// `publish_config`, which defaults to publishing off.
 pub async fn load_component_plugin(
     spec: &ComponentPluginSpec,
     engine: &Engine,
@@ -830,6 +914,7 @@ pub async fn load_component_plugin(
     native_plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
     host_ref: Option<crate::host::HostRef>,
     socket_policy: Option<Arc<crate::sockets::policy::SocketPolicy>>,
+    publish_config: Option<Arc<crate::host::ports::PublishConfig>>,
 ) -> anyhow::Result<Arc<ComponentHostPlugin>> {
     let loaded = spec
         .source
@@ -854,6 +939,7 @@ pub async fn load_component_plugin(
         .maybe_tls_policy(spec.tls_policy.clone())
         .maybe_host_ref(host_ref)
         .socket_policy(socket_policy)
+        .maybe_publish_config(publish_config)
         .build()
         .await
         .with_context(|| format!("failed to build host component plugin '{}'", spec.id))?;
@@ -983,6 +1069,12 @@ impl HostPlugin for ComponentHostPlugin {
                 }
             }
         }
+
+        // Bind real ports before the first incarnation exists, so a conflict
+        // fails the start with both holders named. Connections that arrive
+        // before the guest listens wait out the readiness window.
+        self.publish_declared_ports().await?;
+
         let (tx, rx) = tokio::sync::mpsc::channel(CAPABILITY_CHANNEL_CAPACITY);
         // Publish the sender and snapshot the bound workloads atomically (see
         // [`replay_snapshot`]); leftover binds (a stop()/start() cycle) replay,
@@ -1226,6 +1318,15 @@ impl HostPlugin for ComponentHostPlugin {
     }
 
     async fn stop(&self) -> anyhow::Result<()> {
+        // Close the real listeners first: past this point there is no
+        // incarnation to splice into, so an accepted connection would only wait
+        // out a readiness window that cannot be met. Dropping each
+        // `PublishedPort` also releases its port-table reservation.
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+
         // Clearing the sender closes the current incarnation's channel, ending
         // the TriggerService's serve loop and letting the supervisor exit cleanly; the
         // registry goes with it (the driver's tasks retire their jobs as they end).
@@ -2979,8 +3080,10 @@ mod tests {
         assert_eq!(allowed.plane, Plane::Host);
     }
 
+    /// A plugin may declare a published port, but a host that does not allow
+    /// publishing refuses it at start rather than running it unexposed.
     #[tokio::test]
-    async fn loader_rejects_unimplemented_published_ports() {
+    async fn a_published_port_fails_start_when_publishing_is_off() {
         let engine = Engine::builder().build().unwrap();
         let mut spec = crate::plugin::ComponentPluginSpec::from_plugin_source(
             "published-port-plugin",
@@ -2996,18 +3099,28 @@ mod tests {
             bind: None,
         }]);
 
-        let err = load_component_plugin(
+        // kv-plugin reads its bindings' secrets as `wasmcloud:secrets` handles.
+        let secrets: Arc<dyn HostPlugin> =
+            Arc::new(crate::plugin::wasmcloud_secrets::WasmcloudSecrets::new());
+        let plugin = load_component_plugin(
             &spec,
             &engine,
             crate::oci::OciConfig::default(),
-            &HashMap::new(),
+            &HashMap::from([(secrets.id(), secrets)]),
+            None,
             None,
             None,
         )
         .await
-        .err()
-        .expect("unsupported port splicing must not be silently ignored");
-        assert!(format!("{err:#}").contains("port splicing is not supported"));
+        .expect("a published port is a valid declaration");
+        let err = plugin
+            .start()
+            .await
+            .expect_err("a host with publishing off must refuse the port");
+        assert!(
+            format!("{err:#}").contains("--publish-ports"),
+            "the error should name the flag: {err:#}"
+        );
     }
 
     #[tokio::test]
@@ -3052,6 +3165,7 @@ mod tests {
             &HashMap::from([(secrets.id(), secrets)]),
             None,
             Some(host_policy),
+            None,
         )
         .await
         .unwrap();

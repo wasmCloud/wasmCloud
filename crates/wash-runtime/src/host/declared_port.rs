@@ -154,6 +154,15 @@ impl DeclaredPort {
                     "{owner}: port '{name}' has `publish: 0`; omit `publish` to declare a port \
                      without exposing it"
                 );
+                // A UDP port can still be declared and bound inside the guest's
+                // own virtual network. Exposing one would need a datagram relay,
+                // which the host does not have.
+                ensure!(
+                    self.protocol == Protocol::Tcp,
+                    "{owner}: port '{name}' sets `publish` with `protocol: {}`, but only TCP \
+                     ports can be published. Drop `publish` to declare the port without exposing it",
+                    self.protocol
+                );
             }
             PortMode::Direct { bind } => {
                 if bind.is_unspecified() {
@@ -195,7 +204,8 @@ pub fn validate_workload_ports(ports: &[DeclaredPort], owner: &str) -> Result<()
     for port in ports {
         if port.bind.is_some() {
             bail!(
-                "{owner}: port '{}' sets `bind`, which is only available to host component                  plugins. A workload's ports are published by the host; set `publish` instead",
+                "{owner}: port '{}' sets `bind`, which is only available to host component \
+                 plugins. A workload's ports are published by the host; set `publish` instead",
                 port.name
             );
         }
@@ -205,25 +215,16 @@ pub fn validate_workload_ports(ports: &[DeclaredPort], owner: &str) -> Result<()
 
 /// Check a host component plugin's `ports` list.
 ///
-/// Same as [`validate_ports`], plus: a plugin may not use `publish`. Splicing a
-/// host-held listener into a plugin's private network is not implemented, so an
-/// entry asking for it would load and then expose nothing.
+/// A plugin may use every shape: declared only, `publish` (the host binds the
+/// real port and splices into the plugin), or `bind` (the plugin holds the real
+/// socket itself). Whether this host allows publishing is checked at plugin
+/// start, where the host's settings are known.
 ///
 /// # Errors
 ///
 /// Returns the first problem found, named so an operator can find it in their
 /// config file rather than in a plugin that failed to start.
 pub fn validate_plugin_ports(ports: &[DeclaredPort], owner: &str) -> Result<()> {
-    for port in ports {
-        if let PortMode::Splice { .. } = port.mode() {
-            bail!(
-                "{owner}: port '{}' uses `publish`, but host-component port splicing is not \
-                 supported. Name a concrete non-loopback `bind` address instead, which has the \
-                 plugin hold the real socket itself",
-                port.name
-            );
-        }
-    }
     validate_ports(ports, owner)
 }
 
@@ -377,20 +378,48 @@ mod tests {
         assert!(splice("grpc", 50051, Some(0)).validate("p").is_err());
     }
 
-    /// UDP publishes through the datagram relay, so all three shapes are
-    /// accepted: declared-only, published, and a direct bind.
+    /// A UDP port may be declared or directly bound, but not published:
+    /// exposing one would need a datagram relay, which the host does not have.
     #[test]
-    fn udp_is_accepted_in_every_shape() {
+    fn udp_may_be_declared_but_not_published() {
         let mut port = splice("dns", 5353, Some(31053));
         port.protocol = Protocol::Udp;
-        port.validate("p").unwrap();
-        assert_eq!(port.published_port(), Some(31053));
+        let err = port.validate("p").unwrap_err().to_string();
+        assert!(
+            err.contains("only TCP ports can be published"),
+            "got: {err}"
+        );
+        assert!(err.contains("Drop `publish`"), "got: {err}");
 
         port.publish = None;
         port.validate("p").unwrap();
 
         port.bind = Some("10.0.0.5".parse().unwrap());
         port.validate("p").unwrap();
+    }
+
+    /// The restriction is on publishing UDP; TCP in the same shape is fine.
+    #[test]
+    fn tcp_is_publishable() {
+        let port = splice("grpc", 50051, Some(31051));
+        port.validate("p").unwrap();
+        assert_eq!(port.published_port(), Some(31051));
+    }
+
+    /// A plugin may publish, bind directly, or only declare.
+    #[test]
+    fn a_plugin_may_use_every_shape() {
+        let mut direct = splice("direct", 7000, None);
+        direct.bind = Some("10.0.0.5".parse().unwrap());
+        validate_plugin_ports(
+            &[
+                splice("grpc", 50051, Some(31051)),
+                direct,
+                splice("local", 9000, None),
+            ],
+            "p",
+        )
+        .unwrap();
     }
 
     #[test]
