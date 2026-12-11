@@ -228,7 +228,7 @@ testcontainers = { workspace = true }
 redis = { workspace = true }
 # postgres client for admin setup (create roles/tables) in tests
 tokio-postgres = { workspace = true, features = ["runtime"] }
-criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
+criterion = { version = "0.8", features = ["async_tokio", "html_reports"] }
 # gungraun requires a gungraun-runner of exactly the version resolved in
 # Cargo.lock. The bench host's provision.yml installs it, and
 # scripts/bench/run-bench.sh installs a matching one when the lock moves.
