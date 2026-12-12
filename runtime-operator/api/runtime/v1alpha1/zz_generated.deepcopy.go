@@ -172,6 +172,11 @@ func (in *Host) DeepCopyInto(out *Host) {
 	*out = *in
 	out.TypeMeta = in.TypeMeta
 	in.ObjectMeta.DeepCopyInto(&out.ObjectMeta)
+	if in.ReservedPorts != nil {
+		in, out := &in.ReservedPorts, &out.ReservedPorts
+		*out = make([]uint32, len(*in))
+		copy(*out, *in)
+	}
 	in.Status.DeepCopyInto(&out.Status)
 }
 

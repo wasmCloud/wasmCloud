@@ -355,7 +355,8 @@ func daemonSetWorkloadName(daemonSetName, hostID, templateHash string, slot int)
 // HostID with their last Ready transition, and the matching Hosts that are
 // not schedulable right now but still exist. Instances on a retained Host
 // are left alone. A Host lacking a feature spec uses matches neither: an
-// instance there would start without it.
+// instance there would start without it. Nor does a Host holding one of the
+// template's published ports for its plugins: an instance there is refused.
 func (r *WorkloadDaemonSetReconciler) matchingHosts(ctx context.Context, namespace string, spec *runtimev1alpha1.WorkloadSpec) (map[string]time.Time, map[string]bool, error) {
 	environmentFilter, err := hostEnvironmentFilter(r.AllowSharedHosts, namespace, spec)
 	if err != nil {
@@ -383,6 +384,9 @@ func (r *WorkloadDaemonSetReconciler) matchingHosts(ctx context.Context, namespa
 		switch {
 		case host.HostID == "":
 		case len(missingHostFeatures(host, features)) > 0:
+		// The host holds one of the template's published ports for a plugin
+		// or its own listener, so an instance there would be refused.
+		case hostReservesPublishedPort(host, spec):
 		case isSchedulable(host) && supportsIdentity(host, spec, r.IdentityLeases != nil):
 			desired[host.HostID] = host.Status.GetCondition(condition.TypeReady).LastTransitionTime.Time
 		// A host that would ignore the template's identityRef gets no
@@ -677,6 +681,7 @@ var hostPlacementChanged = predicate.Funcs{
 			oldHost.HostID != newHost.HostID ||
 			oldHost.Environment != newHost.Environment ||
 			oldHost.Status.WorkloadIdentity != newHost.Status.WorkloadIdentity ||
+			!slices.Equal(oldHost.ReservedPorts, newHost.ReservedPorts) ||
 			!maps.Equal(oldHost.Labels, newHost.Labels)
 	},
 }

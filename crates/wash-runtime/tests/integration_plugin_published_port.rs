@@ -105,6 +105,23 @@ async fn a_published_plugin_port_echoes_for_an_external_client() -> Result<()> {
     Ok(())
 }
 
+/// The heartbeat reports a plugin's published port, which is how the operator
+/// learns not to place a workload publishing the same port on this host.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_heartbeat_reports_a_plugin_published_port() -> Result<()> {
+    let port = free_port().await?;
+    let host =
+        start_host_with_echo_plugin(vec![published(port)], enabled_config(), PortTable::new())
+            .await?;
+    let heartbeat = host.heartbeat().await?;
+    assert!(
+        heartbeat.reserved_ports.contains(&port),
+        "heartbeat reported {:?}, missing {port}",
+        heartbeat.reserved_ports
+    );
+    Ok(())
+}
+
 /// A plugin past its restart budget will never listen again, so its published
 /// port closes. Left open, the port would accept each client and reset it
 /// after the readiness window, which a TCP health check reads as healthy.

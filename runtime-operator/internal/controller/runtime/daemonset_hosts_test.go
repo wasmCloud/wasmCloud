@@ -232,3 +232,19 @@ func TestDaemonSetSchedule_PeerTrustDomainPolicySkipsOlderHosts(t *testing.T) {
 	schedule(t, r, ds)
 	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostB: 1})
 }
+
+// A Host holding one of the template's published ports for a plugin gets no
+// instance, since the host would refuse it.
+func TestDaemonSetSchedule_SkipsHostWhosePluginHoldsThePort(t *testing.T) {
+	ds := testDaemonSet(1)
+	ds.Spec.Template.Spec.Service = &runtimev1alpha1.WorkloadService{
+		Image: "example.com/service:1",
+		Ports: []runtimev1alpha1.ServicePort{{Name: "web", Port: 8080, Publish: 31000}},
+	}
+	held := hostInEnvironment(dsHostB, testDaemonSetNamespace)
+	held.ReservedPorts = []uint32{31000}
+	r := isolatedDaemonSetReconciler(t, interceptor.Funcs{}, ds,
+		hostInEnvironment(dsHostA, testDaemonSetNamespace), held)
+	schedule(t, r, ds)
+	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostA: 1})
+}

@@ -55,6 +55,12 @@ type Host struct {
 	// any operator-defined identifier (e.g. a region or data center).
 	// +kubebuilder:validation:Optional
 	Environment string `json:"environment,omitempty"`
+	// ReservedPorts are the real TCP ports the host holds for something other
+	// than a Workload: host component plugins and its own listeners. A
+	// Workload publishing one of them is not placed on this host.
+	// +kubebuilder:validation:Optional
+	// +listType=set
+	ReservedPorts []uint32 `json:"reservedPorts,omitempty"`
 
 	Status HostStatus `json:"status,omitempty"`
 }

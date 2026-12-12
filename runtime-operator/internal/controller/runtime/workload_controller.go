@@ -970,6 +970,14 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 			r.releaseChosenHost(ctx, workload)
 			return condition.ErrStatusUnknown(fmt.Errorf("on host %s %s; choosing another host", hostID, holder))
 		}
+		// A plugin's port can appear after the host was chosen, when the
+		// host restarts with a new plugin configuration.
+		if port, clash := reservedByHost(host, workload); clash {
+			hostID := workload.Status.HostID
+			r.releaseChosenHost(ctx, workload)
+			return condition.ErrStatusUnknown(fmt.Errorf(
+				"host %s holds port %d for itself or one of its plugins; choosing another host", hostID, port))
+		}
 	}
 	spec, err := r.startSpec(ctx, workload, host)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -528,10 +529,11 @@ func (h *hostStatusUpdater) handleHeartbeat(ctx context.Context, log logr.Logger
 			Namespace: h.operatorNamespace,
 			Labels:    req.GetLabels(),
 		},
-		HostID:      req.Id,
-		Hostname:    req.Hostname,
-		HTTPPort:    req.HttpPort,
-		Environment: req.GetEnvironment(),
+		HostID:        req.Id,
+		Hostname:      req.Hostname,
+		HTTPPort:      req.HttpPort,
+		Environment:   req.GetEnvironment(),
+		ReservedPorts: req.GetReservedPorts(),
 	}
 	// Read the current state from the cache to see if the values in the heartbeat changed.
 	existing := &runtimev1alpha1.Host{}
@@ -575,6 +577,7 @@ func (h *hostStatusUpdater) handleHeartbeat(ctx context.Context, log logr.Logger
 		next.Hostname = host.Hostname
 		next.HTTPPort = host.HTTPPort
 		next.Environment = host.Environment
+		next.ReservedPorts = host.ReservedPorts
 		if err := h.client.Patch(ctx, next,
 			client.MergeFromWithOptions(existing, client.MergeFromWithOptimisticLock{}),
 			client.FieldOwner("host-status-updater")); err != nil {
@@ -605,6 +608,7 @@ func hostSpecChanged(existing, next *runtimev1alpha1.Host) bool {
 		existing.Hostname != next.Hostname ||
 		existing.HTTPPort != next.HTTPPort ||
 		existing.Environment != next.Environment ||
+		!slices.Equal(existing.ReservedPorts, next.ReservedPorts) ||
 		!maps.Equal(existing.Labels, next.Labels)
 }
 
