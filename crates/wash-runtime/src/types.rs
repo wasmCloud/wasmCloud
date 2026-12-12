@@ -307,6 +307,10 @@ pub struct HostHeartbeat {
     /// Start-request features this host acts on, which an older host would
     /// ignore; see [`HOST_FEATURES`].
     pub features: Vec<String>,
+    /// Real TCP ports held by host component plugins and the host's own
+    /// listeners, so a scheduler does not place a workload publishing one of
+    /// them here. Workload ports are left out: the scheduler tracks those.
+    pub reserved_ports: Vec<u16>,
 }
 
 /// A start request whose workload names plugin-backed secrets

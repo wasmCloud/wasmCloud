@@ -66,6 +66,16 @@ spec:
             type: string
           metadata:
             type: object
+          reservedPorts:
+            description: |-
+              ReservedPorts are the real TCP ports the host holds for something other
+              than a Workload: host component plugins and its own listeners. A
+              Workload publishing one of them is not placed on this host.
+            items:
+              format: int32
+              type: integer
+            type: array
+            x-kubernetes-list-type: set
           status:
             description: HostStatus defines the observed state of Host.
             properties:

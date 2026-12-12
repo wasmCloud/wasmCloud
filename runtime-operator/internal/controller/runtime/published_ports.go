@@ -98,9 +98,38 @@ func (r *WorkloadReconciler) withoutPublishedPortClashes(ctx context.Context, wo
 			clashes = append(clashes, fmt.Sprintf("host %s: %s", host.HostID, holder))
 			continue
 		}
+		if port, clash := reservedByHost(host, workload); clash {
+			clashes = append(clashes, fmt.Sprintf("host %s: port %d is held by the host or one of its plugins", host.HostID, port))
+			continue
+		}
 		kept = append(kept, host)
 	}
 	return kept, clashes, nil
+}
+
+// reservedByHost reports a port workload publishes that host already holds
+// for one of its plugins or its own listeners, as its heartbeat reports them.
+func reservedByHost(host *runtimev1alpha1.Host, workload *runtimev1alpha1.Workload) (int32, bool) {
+	return reservedPortIn(host, &workload.Spec)
+}
+
+// hostReservesPublishedPort reports whether host holds one of the ports spec
+// publishes for its plugins or its own listeners.
+func hostReservesPublishedPort(host *runtimev1alpha1.Host, spec *runtimev1alpha1.WorkloadSpec) bool {
+	_, clash := reservedPortIn(host, spec)
+	return clash
+}
+
+func reservedPortIn(host *runtimev1alpha1.Host, spec *runtimev1alpha1.WorkloadSpec) (int32, bool) {
+	if host == nil {
+		return 0, false
+	}
+	for _, port := range publishedPorts(spec) {
+		if slices.Contains(host.ReservedPorts, uint32(port)) {
+			return port, true
+		}
+	}
+	return 0, false
 }
 
 // templatesSharePublishedPort reports whether two templates publish a port in

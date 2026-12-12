@@ -232,6 +232,27 @@ impl PortTable {
         on_every_interface && is_own_address(addr.ip())
     }
 
+    /// The TCP port numbers held by anything other than a workload: host
+    /// component plugins and the host's own listeners. A scheduler places
+    /// workloads, so it tracks their ports itself; these are the ones it
+    /// cannot see. Sorted and deduplicated.
+    pub fn tcp_ports_held_outside_workloads(&self) -> Vec<u16> {
+        let Ok(reserved) = self.reserved.lock() else {
+            return Vec::new();
+        };
+        let mut ports: Vec<u16> = reserved
+            .iter()
+            .filter(|((protocol, _), owner)| {
+                *protocol == Protocol::Tcp && !matches!(owner, PortOwner::Workload(_))
+            })
+            .map(|((_, addr), _)| addr.port())
+            .collect();
+        drop(reserved);
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
     fn release(&self, key: &PortKey) {
         if let Ok(mut reserved) = self.reserved.lock() {
             reserved.remove(key);
@@ -448,6 +469,49 @@ mod tests {
                 assert!(err.contains("host plugin 'gateway'"), "got: {err}");
             }
         }
+    }
+
+    /// Only ports a scheduler cannot already see are reported: a workload's
+    /// are left out, and each port appears once.
+    #[test]
+    fn ports_held_outside_workloads_leave_workloads_out() {
+        let table = PortTable::new();
+        let _plugin = table
+            .reserve(
+                Protocol::Tcp,
+                addr("127.0.0.1:31001"),
+                PortOwner::Plugin("gateway".into()),
+            )
+            .unwrap();
+        let _ingress_v4 = table
+            .reserve(
+                Protocol::Tcp,
+                addr("0.0.0.0:8000"),
+                PortOwner::Host("HTTP ingress".into()),
+            )
+            .unwrap();
+        let _ingress_v6 = table
+            .reserve(
+                Protocol::Tcp,
+                addr("[::]:8000"),
+                PortOwner::Host("HTTP ingress".into()),
+            )
+            .unwrap();
+        let _workload = table
+            .reserve(
+                Protocol::Tcp,
+                addr("127.0.0.1:31002"),
+                PortOwner::Workload("w-1".into()),
+            )
+            .unwrap();
+        let _udp = table
+            .reserve(
+                Protocol::Udp,
+                addr("127.0.0.1:31003"),
+                PortOwner::Plugin("dns".into()),
+            )
+            .unwrap();
+        assert_eq!(table.tcp_ports_held_outside_workloads(), vec![8000, 31001]);
     }
 
     /// Overlap is about addresses that would share traffic, not about ports

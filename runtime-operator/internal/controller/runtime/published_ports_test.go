@@ -3,9 +3,12 @@ package runtime
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/go-logr/logr"
+	"google.golang.org/protobuf/encoding/protojson"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -13,6 +16,7 @@ import (
 
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
+	runtimev2 "go.wasmcloud.dev/runtime-operator/v2/pkg/rpc/wasmcloud/runtime/v2"
 )
 
 func publishingSpec(ports ...int32) runtimev1alpha1.WorkloadSpec {
@@ -230,5 +234,79 @@ func TestPreviousHoldsPublishedPorts(t *testing.T) {
 				t.Fatalf("previousHoldsPublishedPorts = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// The heartbeat's reserved ports land on the Host, follow the host when they
+// change, and clear when the host stops holding any.
+func TestHeartbeatRecordsReservedPorts(t *testing.T) {
+	c := hostPodClientBuilder(t).WithStatusSubresource(&runtimev1alpha1.Host{}).Build()
+	updater := &hostStatusUpdater{client: c, operatorNamespace: testNamespace, fleet: &fleetWitness{}}
+	send := func(ports ...uint32) []uint32 {
+		t.Helper()
+		data, err := protojson.Marshal(&runtimev2.HostHeartbeat{
+			FriendlyName: "ports-host", Id: testHeartbeatHostID, Hostname: "10.9.9.9", ReservedPorts: ports,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		updater.handleHeartbeat(context.Background(), logr.Discard(), "runtime.operator.heartbeat."+testHeartbeatHostID, data)
+		host := &runtimev1alpha1.Host{}
+		if err := c.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: "ports-host"}, host); err != nil {
+			t.Fatal(err)
+		}
+		return host.ReservedPorts
+	}
+	if got := send(8000, 31001); !slices.Equal(got, []uint32{8000, 31001}) {
+		t.Fatalf("created with %v", got)
+	}
+	if got := send(8000, 31002); !slices.Equal(got, []uint32{8000, 31002}) {
+		t.Fatalf("updated to %v", got)
+	}
+	if got := send(); len(got) != 0 {
+		t.Fatalf("cleared to %v", got)
+	}
+}
+
+// A host holding the port for one of its plugins is skipped like one where
+// another Workload publishes it.
+func TestFindFreeHostSkipsAHostWhosePluginHoldsThePort(t *testing.T) {
+	plugin, free := readyHost("plugin", otherTenant), readyHost("free", otherTenant)
+	plugin.ReservedPorts = []uint32{8000, 31000}
+	r := &WorkloadReconciler{
+		Client:            portSchedulingClient(t, plugin, free),
+		OperatorNamespace: testNamespace,
+		AllowSharedHosts:  true,
+	}
+	for range 20 {
+		host, err := r.findFreeHost(context.Background(), publishingWorkload(31000))
+		if err != nil {
+			t.Fatalf("findFreeHost: %v", err)
+		}
+		if host.HostID != free.HostID {
+			t.Fatalf("chose %s, whose plugin holds the port", host.HostID)
+		}
+	}
+
+	r.Client = portSchedulingClient(t, plugin)
+	_, err := r.findFreeHost(context.Background(), publishingWorkload(31000))
+	if got := condition.ErrorConditionFor(runtimev1alpha1.WorkloadConditionHostSelection, err).Reason; err == nil || got != reasonPublishedPortsInUse {
+		t.Fatalf("err = %v, reason %q, want %q", err, got, reasonPublishedPortsInUse)
+	}
+	if !strings.Contains(err.Error(), "held by the host or one of its plugins") {
+		t.Fatalf("error does not say who holds the port: %v", err)
+	}
+}
+
+func TestHostReservesPublishedPort(t *testing.T) {
+	host := readyHost("h", otherTenant)
+	host.ReservedPorts = []uint32{31000}
+	spec := publishingSpec(31000)
+	if !hostReservesPublishedPort(host, &spec) {
+		t.Error("a reserved published port must clash")
+	}
+	other := publishingSpec(31001)
+	if hostReservesPublishedPort(host, &other) || hostReservesPublishedPort(nil, &spec) {
+		t.Error("a different port, or an unknown host, must not clash")
 	}
 }

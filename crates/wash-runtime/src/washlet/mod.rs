@@ -2573,6 +2573,7 @@ impl From<crate::types::HostHeartbeat> for types::v2::HostHeartbeat {
             environment: hb.environment,
             // Leave the legacy field out of protobuf JSON for strict older readers.
             workload_identity: false,
+            reserved_ports: hb.reserved_ports.into_iter().map(u32::from).collect(),
         }
     }
 }
