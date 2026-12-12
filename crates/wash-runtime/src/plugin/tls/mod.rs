@@ -197,8 +197,8 @@ impl IdentitySource {
     }
 }
 
-/// A grant's `(trust, identity)` names: what a client configuration is built from.
-type Selection = (Option<String>, Option<String>);
+/// A grant's `(trust, identity)` selection: what a client configuration is built from.
+type Selection = (Option<String>, Option<TlsIdentity>);
 
 /// The trust bundles and identities a host declared, loaded.
 ///
@@ -288,10 +288,7 @@ impl TlsCatalog {
         grant: &TlsGrant,
         host: &AllowedHost,
     ) -> anyhow::Result<Arc<rustls::ClientConfig>> {
-        let key = (
-            grant.trust.clone(),
-            grant.named_identity().map(str::to_owned),
-        );
+        let key = (grant.trust.clone(), grant.identity.clone());
         let mut configs = self
             .configs
             .lock()
@@ -308,8 +305,8 @@ impl TlsCatalog {
             })?,
             None => &self.default_roots,
         };
-        let config = match grant.named_identity() {
-            Some(name) => {
+        let config = match &grant.identity {
+            Some(TlsIdentity::Named(name)) => {
                 let identity = self.identities.get(name).with_context(|| {
                     format!(
                         "allowedHosts entry '{host}' selects identity '{name}', which \
@@ -324,12 +321,22 @@ impl TlsCatalog {
                     .with_custom_certificate_verifier(Arc::new(RequireIdentity {
                         verifier,
                         identity: Arc::clone(identity),
-                        name: name.to_owned(),
+                        name: name.clone(),
                         last_report: std::sync::Mutex::new(None),
                     }))
                     .with_client_cert_resolver(Arc::clone(identity) as _);
                 // A resumed session skips the resolver, so a rotated or expired
                 // credential would keep authenticating resumed connections.
+                config.resumption = rustls::client::Resumption::disabled();
+                config
+            }
+            Some(TlsIdentity::Caller) => {
+                // Fail closed if any caller uses this static ClientConfig directly
+                // instead of routing through invocation-scoped caller delegation.
+                let mut config = rustls::ClientConfig::builder()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(RequireCallerIdentity))
+                    .with_no_client_auth();
                 config.resumption = rustls::client::Resumption::disabled();
                 config
             }
@@ -423,12 +430,62 @@ impl rustls::client::danger::ServerCertVerifier for RequireIdentity {
     }
 }
 
+/// Fail-closed verifier installed on the static [`rustls::ClientConfig`] of a
+/// `TlsIdentity::Caller` grant so no consumer can silently connect with default
+/// roots and no client certificate if it forgets to check `is_caller_identity`.
+#[derive(Debug)]
+struct RequireCallerIdentity;
+
+impl rustls::client::danger::ServerCertVerifier for RequireCallerIdentity {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Err(rustls::Error::General(
+            "this TLS grant requires an attested caller identity and cannot be used via a static client config"
+                .into(),
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(
+            "this TLS grant requires an attested caller identity".into(),
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(
+            "this TLS grant requires an attested caller identity".into(),
+        ))
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::CryptoProvider::get_default()
+            .map(|p| p.signature_verification_algorithms.supported_schemes())
+            .unwrap_or_default()
+    }
+}
+
 /// The client identity a [`TlsGrant`] presents.
 ///
 /// Serializes as a plain string (`"db-client"`) for a named entry from
 /// `identities:`, or `{ "caller": true }` to delegate the active attested
 /// calling workload's X.509-SVID over `wasi:http/client@0.3.x`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum TlsIdentity {
     /// An `identities` catalog entry by name.
