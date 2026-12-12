@@ -505,6 +505,17 @@ pub struct WorkloadIdentity {
     /// Required by hosts with a lease verifier unless legacy leases are enabled.
     #[prost(bytes = "vec", tag = "8")]
     pub signed_lease: ::prost::alloc::vec::Vec<u8>,
+    /// Peer trust domains whose callers the host's HTTPS ingress accepts for
+    /// this workload, besides the host's own. Unset accepts every trust domain
+    /// the host holds a bundle for.
+    #[prost(message, optional, tag = "9")]
+    pub peer_trust_domains: ::core::option::Option<PeerTrustDomains>,
+}
+/// A list of SPIFFE trust domains, set even when empty.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PeerTrustDomains {
+    #[prost(string, repeated, tag = "1")]
+    pub trust_domains: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// An exact HTTPS host and port the X.509-SVID is presented to. The server is
 /// verified against the host's roots, by host name, unless server_spiffe_id is

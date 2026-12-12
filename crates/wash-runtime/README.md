@@ -204,7 +204,8 @@ Names and digests must match the start's grant; `renew_lease` checks the stored 
 `WorkloadCredentials::renew_grant` renews the lease together with a new grant, whose lease is checked against the digests it carries.
 It applies added JWT-SVID audiences, mTLS destinations and ingress hosts at once,
 and closes connections already open to an added mTLS destination.
-It refuses a grant that drops or changes any of them, so the workload's lease lapses instead.
+Peer trust domains can be added to a list, but the list itself cannot be added or removed.
+It refuses a grant that drops or changes any of these, so the workload's lease lapses instead.
 Digest order is immaterial. Changing the approved set requires a new start or a `renew_grant` that still approves every loaded component.
 After release, the highest accepted sequence remains reserved for one hour plus 60 seconds.
 This replay-protection state is in memory and is lost when the credentials store is recreated or the host restarts.
@@ -218,7 +219,7 @@ Retained X.509 keys and TLS client configurations also check the shared lease de
 A previously selected key cannot keep authenticating after its lease expires.
 
 The lease covers identity assignment, not the entire start request.
-Config, secret grants, `allowedHosts`, volumes and identity presentation policy (JWT audiences, ingress hosts and mTLS destinations) remain unsigned.
+Config, secret grants, `allowedHosts`, volumes and identity presentation policy (JWT audiences, ingress hosts, mTLS destinations and peer trust domains) remain unsigned.
 Publishers on the control-plane subjects still control those grants.
 The operator sends no lease for workloads without an `identityRef`; ordinary identity-free starts are not authenticated by this mechanism.
 Native `workload_start` calls likewise retain their existing trust model.
@@ -286,6 +287,13 @@ use an empty `ingress_hosts` list for workloads that only present an outbound id
 The generated `MtlsDestination` also has a `server_spiffe_id` field.
 Leave the string empty to keep DNS-name verification with the host's roots,
 or set it to the SPIFFE identity the remote endpoint must present.
+Set `IdentityGrant::with_peer_trust_domains`, or the generated `WorkloadIdentity.peer_trust_domains` message,
+to accept ingress callers only from the host's own trust domain and the listed peers.
+Leave it unset to accept every trust domain the host holds a bundle for.
+A host that predates the field refuses a start that sets it.
+Hosts that accept it report the heartbeat label `runtime.wasmcloud.dev/feature.identity-peer-trust-domains=true`,
+and the operator places a workload whose identity policy sets the field only on those.
+Generated Rust `WorkloadIdentity` struct literals must initialize `peer_trust_domains` (or use `..Default::default()`).
 
 ### Duration configuration
 

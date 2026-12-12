@@ -1377,7 +1377,8 @@ impl HostApi for Host {
             imports,
             exports,
             features: {
-                let mut features = Vec::new();
+                let mut features =
+                    vec![crate::types::FEATURE_IDENTITY_PEER_TRUST_DOMAINS.to_string()];
                 if self
                     .plugins
                     .values()
@@ -3360,6 +3361,7 @@ mod tests {
             mtls_destinations: Vec::new(),
             jwt_audiences: vec!["aud".into()],
             ingress_hosts: Vec::new(),
+            peer_trust_domains: None,
         };
 
         credentials.bind("unapproved", grant(sha256_digest(b"other code")))?;
@@ -3401,6 +3403,7 @@ mod tests {
             mtls_destinations: Vec::new(),
             jwt_audiences: vec!["aud".into()],
             ingress_hosts: Vec::new(),
+            peer_trust_domains: None,
         }
     }
 
@@ -3528,6 +3531,7 @@ mod tests {
                 mtls_destinations: Vec::new(),
                 jwt_audiences: vec!["aud".into()],
                 ingress_hosts: Vec::new(),
+                peer_trust_domains: None,
             },
         )?;
         host.stop().await?;
@@ -3632,6 +3636,7 @@ mod tests {
             mtls_destinations: Vec::new(),
             jwt_audiences: vec!["aud".into()],
             ingress_hosts: Vec::new(),
+            peer_trust_domains: None,
         };
         credentials.bind("cancelled", grant())?;
         let task = tokio::spawn({

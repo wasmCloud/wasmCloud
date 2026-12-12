@@ -7168,6 +7168,7 @@ mod tests {
                         std::time::SystemTime::now() + Duration::from_secs(60),
                     ),
                     ingress_hosts: Vec::new(),
+                    peer_trust_domains: None,
                     mtls_destinations: vec![MtlsDestination::new("api.example.com", 443).unwrap()],
                     jwt_audiences: Vec::new(),
                 },

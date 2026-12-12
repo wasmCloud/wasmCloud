@@ -18,12 +18,11 @@ import (
 
 // isolatedDaemonSetReconciler is newDaemonSetReconciler with sharing disabled
 // and the Host Environment index the isolated host list needs.
-func isolatedDaemonSetReconciler(t *testing.T, funcs interceptor.Funcs, objs ...client.Object) *WorkloadDaemonSetReconciler {
+func isolatedDaemonSetReconciler(t *testing.T, objs ...client.Object) *WorkloadDaemonSetReconciler {
 	t.Helper()
 	s := newScaleTestScheme(t)
 	c := daemonSetClientBuilder(t, s, objs...).
 		WithIndex(&runtimev1alpha1.Host{}, hostEnvironmentIndex, workloadHostIndexes(t)[hostEnvironmentIndex]).
-		WithInterceptorFuncs(funcs).
 		Build()
 	return &WorkloadDaemonSetReconciler{Client: finalizingTestClient{c}, APIReader: c, Scheme: s, OperatorNamespace: testNamespace}
 }
@@ -37,7 +36,7 @@ func hostInEnvironment(hostID, environment string) *runtimev1alpha1.Host {
 // With sharing disabled, a DaemonSet runs only on its own tenant's hosts.
 func TestDaemonSetSchedule_IsolatedKeepsToOwnEnvironment(t *testing.T) {
 	ds := testDaemonSet(1)
-	r := isolatedDaemonSetReconciler(t, interceptor.Funcs{}, ds,
+	r := isolatedDaemonSetReconciler(t, ds,
 		hostInEnvironment(dsHostA, testDaemonSetNamespace), hostInEnvironment(dsHostB, otherTenant))
 	schedule(t, r, ds)
 	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostA: 1})
@@ -48,7 +47,7 @@ func TestDaemonSetSchedule_IsolatedKeepsToOwnEnvironment(t *testing.T) {
 func TestDaemonSetSchedule_RefusesCrossEnvironmentTarget(t *testing.T) {
 	ds := testDaemonSet(1)
 	ds.Spec.Template.Spec.Environment = otherTenant
-	r := isolatedDaemonSetReconciler(t, interceptor.Funcs{}, ds, hostInEnvironment(dsHostA, otherTenant))
+	r := isolatedDaemonSetReconciler(t, ds, hostInEnvironment(dsHostA, otherTenant))
 	if err := r.reconcileSchedule(context.Background(), ds); !errors.Is(err, errCrossEnvironmentDenied) {
 		t.Fatalf("reconcileSchedule returned %v, want a cross-environment denial", err)
 	}
@@ -210,8 +209,26 @@ func TestDaemonSetSchedule_SignedIdentitySkipsHostsWithoutVerifier(t *testing.T)
 	verified.Status.WorkloadIdentity = true
 	verified.Labels[hostAcceptsOwnerLabel] = strconv.FormatBool(true)
 	verified.Labels[hostVerifiesIdentityLeasesLabel] = strconv.FormatBool(true)
-	r := isolatedDaemonSetReconciler(t, interceptor.Funcs{}, ds, old, verified)
-	r.RequireSignedIdentity = true
+	r := isolatedDaemonSetReconciler(t, ds, old, verified)
+	r.IdentityLeases = identitySigner(t)
+	schedule(t, r, ds)
+	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostB: 1})
+}
+
+func TestDaemonSetSchedule_PeerTrustDomainPolicySkipsOlderHosts(t *testing.T) {
+	ds := testDaemonSet(1)
+	ds.Spec.Template.Spec.IdentityRef = &corev1.LocalObjectReference{Name: testIdentityRef}
+	newHost := func(id string) *runtimev1alpha1.Host {
+		host := hostInEnvironment(id, testDaemonSetNamespace)
+		host.Status.WorkloadIdentity = true
+		host.Labels[hostAcceptsOwnerLabel] = strconv.FormatBool(true)
+		host.Labels[hostVerifiesIdentityLeasesLabel] = strconv.FormatBool(true)
+		return host
+	}
+	old, current := newHost(dsHostA), newHost(dsHostB)
+	advertiseFeature(current, runtimev1alpha1.HostFeatureIdentityPeerTrustDomains)
+	r := isolatedDaemonSetReconciler(t, ds, old, current)
+	r.IdentityLeases = peerLimitingSigner(t)
 	schedule(t, r, ds)
 	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostB: 1})
 }

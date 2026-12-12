@@ -22,16 +22,25 @@
 //! JWT-SVID is accepted for a workload that holds an X.509-SVID, since its
 //! audience is that SVID's ID. Only request headers carry the peer; a guest
 //! reading trailers must not trust them.
+//!
+//! A grant that lists peer trust domains narrows all of this to callers from
+//! the host's own trust domain and those peers, even when the host holds
+//! another domain's bundle for another workload. A caller from any other
+//! domain reaches the guest with no peer. Its client certificate also fails
+//! the handshake, unless the listener requires a client CA, which then alone
+//! decides the handshake, or a replica of the same identity accepts it.
 
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use hyper::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
-use rustls::ServerConfig;
+use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use rustls::{DistinguishedName, ServerConfig};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 use tracing::debug;
@@ -84,6 +93,82 @@ impl ResolvesServerCert for FixedCert {
     }
 }
 
+/// Verifies a client SPIFFE ID against the trust bundles, from a trust domain
+/// some workload serving this name under this SPIFFE ID accepts.
+struct PeerScoped {
+    inner: Arc<dyn ClientCertVerifier>,
+    credentials: WorkloadCredentials,
+    server_name: String,
+    served_as: String,
+}
+
+impl std::fmt::Debug for PeerScoped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerScoped")
+            .field("server_name", &self.server_name)
+            .field("served_as", &self.served_as)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClientCertVerifier for PeerScoped {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let accepted = crate::host::trust_bundle::svid_id(end_entity).is_ok_and(|id| {
+            self.credentials.ingress_accepts_peer(
+                &self.server_name,
+                &self.served_as,
+                id.trust_domain(),
+            )
+        });
+        if !accepted {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        self.inner
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 /// The configuration for a workload's SVID: its certificate, SPIFFE client
 /// authentication, and no session resumption, so every connection is
 /// verified against the bundles as they are now.
@@ -91,6 +176,8 @@ fn served_config(
     default: &ServerConfig,
     require_listener_ca: bool,
     credentials: &WorkloadCredentials,
+    server_name: String,
+    served_as: String,
     key: Arc<CertifiedKey>,
 ) -> Arc<ServerConfig> {
     let resolver = Arc::new(FixedCert(key));
@@ -101,8 +188,14 @@ fn served_config(
         config.cert_resolver = resolver;
         config
     } else {
+        let verifier = PeerScoped {
+            inner: credentials.trust_bundles().client_verifier(),
+            credentials: credentials.clone(),
+            server_name,
+            served_as,
+        };
         ServerConfig::builder()
-            .with_client_cert_verifier(credentials.trust_bundles().client_verifier())
+            .with_client_cert_verifier(Arc::new(verifier))
             .with_cert_resolver(resolver)
     };
     config.alpn_protocols = default.alpn_protocols.clone();
@@ -127,10 +220,17 @@ pub(crate) async fn accept(
     let served = start
         .client_hello()
         .server_name()
-        .and_then(|name| credentials.ingress_svid(name));
+        .and_then(|name| Some((name.to_string(), credentials.ingress_svid(name)?)));
     let (config, served_as) = match served {
-        Some((id, key)) => (
-            served_config(default.config(), require_listener_ca, credentials, key),
+        Some((server_name, (id, key))) => (
+            served_config(
+                default.config(),
+                require_listener_ca,
+                credentials,
+                server_name,
+                id.clone(),
+                key,
+            ),
             Some(id),
         ),
         None => (Arc::clone(default.config()), None),
@@ -196,6 +296,24 @@ pub(super) fn x509_peer(
     workload_id: &str,
     now: SystemTime,
 ) -> Option<SpiffeId> {
+    // Checked per request: the handshake accepts what any replica accepts,
+    // and the routed one's grant may accept fewer trust domains.
+    verified_x509_peer(connection, workload_id, now).filter(|id| {
+        let accepted = connection
+            .credentials
+            .accepts_peer(workload_id, id.trust_domain());
+        if !accepted {
+            debug!(workload_id, peer = %id, "the workload does not accept callers from this trust domain");
+        }
+        accepted
+    })
+}
+
+fn verified_x509_peer(
+    connection: &IngressConnection,
+    workload_id: &str,
+    now: SystemTime,
+) -> Option<SpiffeId> {
     let chain = connection.peer.as_ref()?;
     let bundles = connection.credentials.trust_bundles();
     let mut verified = connection
@@ -254,6 +372,14 @@ fn jwt_peer(
         .trust_bundles()
         .verify_jwt_svid(token, &audience)
     {
+        Ok(claims)
+            if !connection
+                .credentials
+                .accepts_peer(workload_id, claims.spiffe_id.trust_domain()) =>
+        {
+            debug!(workload_id, peer = %claims.spiffe_id, "the workload does not accept callers from this trust domain");
+            None
+        }
         Ok(claims) => Some(claims.spiffe_id),
         Err(err) => {
             debug!(workload_id, %err, "a bearer token did not verify as a JWT-SVID");

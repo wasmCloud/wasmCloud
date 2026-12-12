@@ -268,6 +268,10 @@
                 </li>
               
                 <li>
+                  <a href="#wasmcloud.runtime.v2.PeerTrustDomains"><span class="badge">M</span>PeerTrustDomains</a>
+                </li>
+              
+                <li>
                   <a href="#wasmcloud.runtime.v2.PluginSecretRef"><span class="badge">M</span>PluginSecretRef</a>
                 </li>
               
@@ -1143,6 +1147,30 @@ an ID with a path admits that ID alone. The host name is not checked. </p></td>
 
         
       
+        <h3 id="wasmcloud.runtime.v2.PeerTrustDomains">PeerTrustDomains</h3>
+        <p>A list of SPIFFE trust domains, set even when empty.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>trust_domains</td>
+                  <td><a href="#string">string</a></td>
+                  <td>repeated</td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
         <h3 id="wasmcloud.runtime.v2.PluginSecretRef">PluginSecretRef</h3>
         <p>A workload's reference to an entry of the host's plugin-backed `secrets:`</p><p>catalog.</p>
 
@@ -1558,6 +1586,15 @@ picked by SNI. Requests on such a connection must route to this workload. </p></
                   <td><p>Compact Ed25519 JWS authenticating the host, workload, namespace,
 identity and owner, approved digests, iat, exp and increasing seq.
 Required by hosts with a lease verifier unless legacy leases are enabled. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>peer_trust_domains</td>
+                  <td><a href="#wasmcloud.runtime.v2.PeerTrustDomains">PeerTrustDomains</a></td>
+                  <td></td>
+                  <td><p>Peer trust domains whose callers the host&#39;s HTTPS ingress accepts for
+this workload, besides the host&#39;s own. Unset accepts every trust domain
+the host holds a bundle for. </p></td>
                 </tr>
               
             </tbody>

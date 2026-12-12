@@ -210,6 +210,7 @@ fn grant(destinations: Vec<MtlsDestination>, audiences: &[&str]) -> IdentityGran
         mtls_destinations: destinations,
         jwt_audiences: audiences.iter().map(|a| a.to_string()).collect(),
         ingress_hosts: Vec::new(),
+        peer_trust_domains: None,
     }
 }
 
@@ -1247,7 +1248,7 @@ mod federation {
     use crate::host::trust_bundle::{SpiffePeer, TrustBundle, TrustDomain};
 
     const PEER_SERVER: &str = "spiffe://peer.test/wi/server";
-    const CALLER: &str = "spiffe://acme.test/wi/caller";
+    pub(super) const CALLER: &str = "spiffe://acme.test/wi/caller";
 
     pub(super) fn ca() -> (Issuer<'static, KeyPair>, CertificateDer<'static>) {
         let key = KeyPair::generate().unwrap();
@@ -1257,7 +1258,7 @@ mod federation {
         (Issuer::new(params, key), der)
     }
 
-    fn svid(
+    pub(super) fn svid(
         ca: &Issuer<'static, KeyPair>,
         id: &str,
     ) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
@@ -2244,3 +2245,6 @@ mod rotation_tests;
 
 #[path = "grant_renewal_tests.rs"]
 mod grant_renewal_tests;
+
+#[path = "peer_scope_tests.rs"]
+mod peer_scope_tests;

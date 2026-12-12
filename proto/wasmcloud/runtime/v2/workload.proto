@@ -85,6 +85,15 @@ message WorkloadIdentity {
   // identity and owner, approved digests, iat, exp and increasing seq.
   // Required by hosts with a lease verifier unless legacy leases are enabled.
   bytes signed_lease = 8;
+  // Peer trust domains whose callers the host's HTTPS ingress accepts for
+  // this workload, besides the host's own. Unset accepts every trust domain
+  // the host holds a bundle for.
+  PeerTrustDomains peer_trust_domains = 9;
+}
+
+// A list of SPIFFE trust domains, set even when empty.
+message PeerTrustDomains {
+  repeated string trust_domains = 1;
 }
 
 // An exact HTTPS host and port the X.509-SVID is presented to. The server is

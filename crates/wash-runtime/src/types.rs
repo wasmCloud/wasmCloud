@@ -305,8 +305,15 @@ pub struct HostHeartbeat {
 /// ([`crate::plugin::PluginSecretFrom`]).
 pub const FEATURE_PLUGIN_SECRET_REFS: &str = "plugin-secret-refs";
 
-/// The features every host of this build advertises in its heartbeat labels.
-pub const HOST_FEATURES: &[&str] = &[FEATURE_PLUGIN_SECRET_REFS];
+/// A start request whose identity limits the peer trust domains its ingress
+/// accepts. An older host refuses the start for an unknown field.
+pub const FEATURE_IDENTITY_PEER_TRUST_DOMAINS: &str = "identity-peer-trust-domains";
+
+/// The features a host of this build may advertise in its heartbeat labels.
+pub const HOST_FEATURES: &[&str] = &[
+    FEATURE_PLUGIN_SECRET_REFS,
+    FEATURE_IDENTITY_PEER_TRUST_DOMAINS,
+];
 
 /// Status information about a workload including its ID, state, and any messages.
 #[derive(Debug, Clone, PartialEq)]
