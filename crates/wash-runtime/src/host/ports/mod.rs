@@ -311,7 +311,10 @@ impl PublishConfig {
         if let Some((lo, hi)) = self.port_range
             && !(lo..=hi).contains(&port)
         {
-            bail!("published port {port} is outside the host's --publish-port-range {lo}-{hi}");
+            bail!(
+                "published port {port} is outside the host's publish port range {lo}-{hi} \
+                 (wash --publish-port-range, chart networking.publishPortRange)"
+            );
         }
         Ok(())
     }
@@ -320,7 +323,7 @@ impl PublishConfig {
 mod publish;
 mod serve;
 
-pub use publish::{PublishRequest, PublishedPort, publish};
+pub use publish::{PublishRequest, PublishedPort, close_all, publish};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

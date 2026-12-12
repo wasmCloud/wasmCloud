@@ -153,6 +153,37 @@ async fn stopping_the_workload_revokes_the_exposure() -> Result<()> {
     Ok(())
 }
 
+/// A service that has exited for good, here by trapping with no restarts
+/// left, closes its published port. Left open, the port would accept each
+/// client and reset it after the readiness window, which a TCP health check
+/// reads as healthy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_that_exits_for_good_closes_its_port() -> Result<()> {
+    let host_port = free_port().await?;
+    let table = PortTable::new();
+    let h = start_host(Arc::clone(&table), enabled_config()).await?;
+    h.workload_start(service_workload(vec![published(host_port)]))
+        .await?;
+
+    let mut client = TcpStream::connect(local(host_port)).await?;
+    client.write_all(b"trap").await?;
+    drop(client);
+
+    // The reservation is released as the listener's task is told to stop,
+    // so wait for the socket to close as well.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while table.is_published(Protocol::Tcp, local(host_port))
+        || TcpStream::connect(local(host_port)).await.is_ok()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a dead service must release its published port, and close its real listener"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
 /// A port declared without `publish` binds only inside the workload, and
 /// starts on a host that forbids publishing.
 #[tokio::test(flavor = "multi_thread")]

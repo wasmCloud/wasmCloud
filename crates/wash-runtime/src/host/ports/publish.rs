@@ -69,12 +69,12 @@ impl PublishRequest {
 
 /// A real listener, bound and serving, spliced into a virtual endpoint.
 ///
-/// Dropping this revokes the exposure: the port-table reservation is released
-/// synchronously and the accept loop is aborted, so no further connection is
-/// served. The listening socket itself closes once the aborted task is reaped,
-/// which is a scheduler pass away rather than immediate — `Drop` cannot await.
-/// The gap is observable only as a same-port re-publish failing its OS bind
-/// with `AddressInUse` after passing the table check.
+/// [`Self::close`] revokes the exposure and returns once the listening socket
+/// is closed, so the port can be bound again at once. Dropping this revokes it
+/// too, but `Drop` cannot await: the reservation is released synchronously and
+/// the accept loop is aborted, while the socket closes once the aborted task is
+/// reaped, a scheduler pass later. Until then a same-port re-publish passes
+/// the table check and fails its OS bind with `AddressInUse`.
 ///
 /// Its lifetime is deliberately the *owner's* lifetime, not one guest
 /// incarnation's: a supervised plugin that restarts re-registers its virtual
@@ -113,6 +113,26 @@ impl PublishedPort {
     pub fn protocol(&self) -> Protocol {
         self.protocol
     }
+
+    /// Stop serving new connections without waiting for the socket to close.
+    pub(crate) fn abort(&self) {
+        self.task.abort();
+    }
+
+    /// Revoke the exposure, returning once the listening socket is closed.
+    /// The port-table reservation is released after the socket, so the table
+    /// never reports free a port the OS still holds.
+    pub async fn close(mut self) {
+        self.task.abort();
+        // A cancelled task drops its future, and with it the listener, before
+        // its handle resolves.
+        let _ = (&mut self.task).await;
+    }
+}
+
+/// [`PublishedPort::close`] each of `ports`, concurrently.
+pub async fn close_all(ports: Vec<PublishedPort>) {
+    futures::future::join_all(ports.into_iter().map(PublishedPort::close)).await;
 }
 
 impl Drop for PublishedPort {
@@ -161,7 +181,8 @@ async fn publish_tcp(
     if !config.enabled {
         bail!(
             "{owner} declares published port '{name}', but this host does not allow publishing. \
-             Start it with --publish-ports to honor the declaration"
+             Enable it to honor the declaration (wash --publish-ports, chart \
+             networking.publishPorts)"
         );
     }
     config.check_in_range(host_port)?;
@@ -408,5 +429,36 @@ mod tests {
             freed.is_ok(),
             "port should be free shortly after the publisher is dropped"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_a_published_port_frees_it_at_once() {
+        let table = PortTable::new();
+        let published = publish_tcp(
+            &test_config(),
+            &table,
+            PublishRequest::new(
+                Protocol::Tcp,
+                PortOwner::Plugin("gateway".into()),
+                "grpc",
+                0,
+                addr("127.0.0.1:50051"),
+                NetworkHandle::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        let real_addr = published.local_addr();
+        let _pending = TcpStream::connect(real_addr).await.unwrap();
+
+        published.close().await;
+        assert!(!table.is_published(Protocol::Tcp, real_addr));
+        assert!(
+            TcpStream::connect(real_addr).await.is_err(),
+            "the listener must be closed when close returns"
+        );
+        TcpListener::bind(real_addr)
+            .await
+            .expect("the port must be free when close returns");
     }
 }

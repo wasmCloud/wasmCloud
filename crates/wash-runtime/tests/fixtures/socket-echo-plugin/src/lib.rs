@@ -8,6 +8,9 @@
 //! The accept loop is **awaited from `cli/run`**, not spawned. A loopback accept
 //! stream only delivers when it is driven from the run task, so spawning it
 //! produces a plugin that binds successfully and then silently never accepts.
+//!
+//! A connection that sends exactly `trap` traps the plugin, so a test can
+//! exhaust its restart budget.
 
 mod bindings {
     wit_bindgen::generate!({
@@ -44,6 +47,9 @@ async fn echo_one(sock: TcpSocket) {
                 let (result, data) = incoming.read(Vec::with_capacity(8192)).await;
                 match result {
                     StreamResult::Complete(n) if n > 0 => {
+                        if data == b"trap" {
+                            panic!("socket-echo-plugin: deliberate trap for the restart test");
+                        }
                         outgoing_tx.write_all(data).await;
                     }
                     // Peer half-closed or the connection ended.

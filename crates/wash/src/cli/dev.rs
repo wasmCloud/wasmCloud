@@ -110,10 +110,7 @@ impl CliCommand for DevCommand {
         let dev_config = config.dev();
         // Checked before the session starts, so a bad declaration names the
         // config entry the author wrote.
-        wash_runtime::host::declared_port::validate_workload_ports(
-            &dev_config.service_ports,
-            "dev.service_ports",
-        )?;
+        dev_config.validate_service_ports()?;
         let ingress_tls = dev_config.ingress_tls()?;
 
         // Before opening listeners or running the build.

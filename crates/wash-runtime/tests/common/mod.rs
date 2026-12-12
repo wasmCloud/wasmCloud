@@ -317,6 +317,28 @@ pub async fn start_bare_host_with_plugin_ports(
     publish_config: wash_runtime::host::ports::PublishConfig,
     port_table: Arc<wash_runtime::host::ports::PortTable>,
 ) -> Result<impl HostApi> {
+    start_bare_host_with_plugin_ports_and_restarts(
+        plugin_id,
+        plugin_wasm,
+        ports,
+        publish_config,
+        port_table,
+        None,
+    )
+    .await
+}
+
+/// [`start_bare_host_with_plugin_ports`] with the plugin's restart budget set.
+#[cfg(feature = "host-component-plugins")]
+#[allow(dead_code)]
+pub async fn start_bare_host_with_plugin_ports_and_restarts(
+    plugin_id: &'static str,
+    plugin_wasm: &'static [u8],
+    ports: Vec<wash_runtime::host::declared_port::DeclaredPort>,
+    publish_config: wash_runtime::host::ports::PublishConfig,
+    port_table: Arc<wash_runtime::host::ports::PortTable>,
+    max_restarts: Option<u32>,
+) -> Result<impl HostApi> {
     let socket_policy = Arc::new(wash_runtime::sockets::policy::SocketPolicy {
         host_owned_ports: Some(port_table),
         ..Default::default()
@@ -339,6 +361,10 @@ pub async fn start_bare_host_with_plugin_ports(
         .build()
         .await
         .with_context(|| format!("failed to build host component plugin '{plugin_id}'"))?;
+    let plugin = match max_restarts {
+        Some(max_restarts) => plugin.with_max_restarts(max_restarts),
+        None => plugin,
+    };
     let host = builder.with_plugin(Arc::new(plugin))?.build()?;
     host.start().await.context("failed to start host")
 }
