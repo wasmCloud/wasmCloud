@@ -164,7 +164,8 @@ A handler with no outbound HTTP can return the `HostEgress` implementation of `N
 When implementing `ClientTlsConfigResolver`, return `None` from
 `destination_tls` if the resolver has no per-destination credentials.
 A wrapper must forward the complete `DestinationTls` value from the inner
-resolver so that credential expiry and revocation also close the connection.
+resolver so that credential expiry and revocation also close the connection,
+and `destination_tls_added`, so that a credential granted later does too.
 
 When constructing the generated `Workload` message directly, use
 `identity: None` for a workload without an identity grant.
@@ -199,8 +200,12 @@ The owner is an object with `kind`, `name`, and `uid`; it must match the actual 
 For a native start with no owner, the claim may be absent or null.
 Custom verifiers can construct this binding with `LeaseRequest::with_owner`.
 Renewals must match the owner stored at start, including its UID.
-Names and digests must match the start's grant; renewal checks the stored binding and requires a higher sequence.
-Digest order is immaterial; changing the approved set requires a new start.
+Names and digests must match the start's grant; `renew_lease` checks the stored binding, and every renewal requires a higher sequence.
+`WorkloadCredentials::renew_grant` renews the lease together with a new grant, whose lease is checked against the digests it carries.
+It applies added JWT-SVID audiences, mTLS destinations and ingress hosts at once,
+and closes connections already open to an added mTLS destination.
+It refuses a grant that drops or changes any of them, so the workload's lease lapses instead.
+Digest order is immaterial. Changing the approved set requires a new start or a `renew_grant` that still approves every loaded component.
 After release, the highest accepted sequence remains reserved for one hour plus 60 seconds.
 This replay-protection state is in memory and is lost when the credentials store is recreated or the host restarts.
 A new start with the same workload ID must use a higher sequence, including after failed startup cleanup and `release_all`.

@@ -1028,6 +1028,21 @@ pub trait ClientTlsConfigResolver: Send + Sync + 'static {
         None
     }
 
+    /// Resolves once [`Self::destination_tls`] has an override for a
+    /// destination that has none now, so a connection made without it closes
+    /// and the next one uses it. `None` when overrides are never added.
+    ///
+    /// Asked when a new connection has no override. One added in between must
+    /// still resolve it. A resolver that wraps another must forward this.
+    fn destination_tls_added(
+        &self,
+        _workload_id: &str,
+        _host: &str,
+        _port: u16,
+    ) -> Option<ConnectionCloses> {
+        None
+    }
+
     /// Whether every per-destination override uses trust roots approved for
     /// host credentials. A resolver with workload-selected roots must leave
     /// this false, even when its default configuration matches the host's.
@@ -1047,6 +1062,9 @@ pub trait ClientTlsConfigResolver: Send + Sync + 'static {
     }
 }
 
+/// Resolves when a connection must close.
+pub type ConnectionCloses = std::pin::Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
+
 /// A destination's own TLS configuration, and when connections made with
 /// it must close.
 #[non_exhaustive]
@@ -1055,7 +1073,7 @@ pub struct DestinationTls {
     /// Resolves when a connection made with `config` must close, for example
     /// when the credential it presents expires or is revoked. The pool closes
     /// the connection then, idle or not.
-    pub(crate) closes: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
+    pub(crate) closes: Option<ConnectionCloses>,
 }
 
 impl DestinationTls {
@@ -1163,6 +1181,20 @@ impl ClientTlsConfigResolver for DeferredIdentityTls {
                 .get_or_init(|| credentials.tls_resolver(Arc::clone(&self.inner)))
                 .destination_tls(workload_id, host, port),
             None => self.inner.destination_tls(workload_id, host, port),
+        }
+    }
+    fn destination_tls_added(
+        &self,
+        workload_id: &str,
+        host: &str,
+        port: u16,
+    ) -> Option<ConnectionCloses> {
+        match self.identity.get() {
+            Some(credentials) => self
+                .identified
+                .get_or_init(|| credentials.tls_resolver(Arc::clone(&self.inner)))
+                .destination_tls_added(workload_id, host, port),
+            None => self.inner.destination_tls_added(workload_id, host, port),
         }
     }
 }
@@ -1541,27 +1573,31 @@ struct ConnectPolicy {
 impl BoundedConnector {
     /// The TLS configuration for a new connection to `uri`, and when the
     /// connection must close.
-    fn tls_for(&self, uri: &hyper::Uri, port: u16) -> (Arc<rustls::ClientConfig>, Option<Closes>) {
-        let chosen = match (&self.policy.destination_tls, self.workload.as_deref()) {
-            (Some(resolver), Some(workload))
-                if uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS) =>
-            {
-                uri.host()
-                    .and_then(|host| resolver.destination_tls(workload, host, port))
-            }
-            _ => None,
+    fn tls_for(
+        &self,
+        uri: &hyper::Uri,
+        port: u16,
+    ) -> (Arc<rustls::ClientConfig>, Option<ConnectionCloses>) {
+        let (Some(resolver), Some(workload), Some(host)) = (
+            &self.policy.destination_tls,
+            self.workload.as_deref(),
+            uri.host()
+                .filter(|_| uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS)),
+        ) else {
+            return (Arc::clone(&self.tls), None);
         };
-        match chosen {
+        match resolver.destination_tls(workload, host, port) {
             Some(tls) => (
                 with_alpn(&without_resumption(&tls.config), self.alpn),
                 tls.closes,
             ),
-            None => (Arc::clone(&self.tls), None),
+            None => (
+                Arc::clone(&self.tls),
+                resolver.destination_tls_added(workload, host, port),
+            ),
         }
     }
 }
-
-type Closes = std::pin::Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 
 impl tower_service::Service<hyper::Uri> for BoundedConnector {
     type Response = PermittedStream;
@@ -1821,7 +1857,7 @@ struct PermittedStream {
     /// When the credential the handshake presented stops being valid.
     /// Polling it from the I/O paths wakes an idle pooled connection so hyper
     /// drops it.
-    closes: Option<futures::future::Fuse<Closes>>,
+    closes: Option<futures::future::Fuse<ConnectionCloses>>,
     _slot: crate::host::quota::ConnectionSlot,
 }
 
