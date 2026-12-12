@@ -347,9 +347,18 @@ func (r *WorkloadReconciler) findFreeHost(ctx context.Context, workload *runtime
 		}
 		candidates = append(candidates, host)
 	}
+	candidates, clashes, err := r.withoutPublishedPortClashes(ctx, workload, candidates)
+	if err != nil {
+		return nil, err
+	}
 	if len(candidates) == 0 {
 		if lacking > 0 {
 			return nil, fmt.Errorf("no suitable host found: %d matching host(s) do not advertise %s", lacking, strings.Join(missingFeatures, ", "))
+		}
+		if len(clashes) > 0 {
+			return nil, condition.ErrWithReason(reasonPublishedPortsInUse, fmt.Errorf(
+				"no suitable host found: every matching host already publishes a port this Workload publishes (%s)",
+				strings.Join(clashes, "; ")))
 		}
 		return nil, fmt.Errorf("no suitable host found")
 	}
@@ -947,6 +956,20 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	defer releaseStopLock()
 	if err := r.waitForPendingStop(ctx, workload); err != nil {
 		return err
+	}
+	// Two Workloads can choose one host before either records it. Once the
+	// host has accepted one, the other gives the host up instead of retrying
+	// a start the host keeps refusing.
+	if workload.Spec.HostID == "" && len(publishedPorts(&workload.Spec)) > 0 {
+		holders, err := r.publishedPortHolders(ctx, workload, true)
+		if err != nil {
+			return err
+		}
+		if holder, clash := holders[workload.Status.HostID]; clash {
+			hostID := workload.Status.HostID
+			r.releaseChosenHost(ctx, workload)
+			return condition.ErrStatusUnknown(fmt.Errorf("on host %s %s; choosing another host", hostID, holder))
+		}
 	}
 	spec, err := r.startSpec(ctx, workload, host)
 	if err != nil {
@@ -1694,6 +1717,15 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		&runtimev1alpha1.Workload{},
 		workloadUnplacedIndex,
 		unplacedWorkloadIndexValue,
+	); err != nil {
+		return err
+	}
+
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(),
+		&runtimev1alpha1.Workload{},
+		workloadPublishedPortIndex,
+		publishedPortIndexValue,
 	); err != nil {
 		return err
 	}

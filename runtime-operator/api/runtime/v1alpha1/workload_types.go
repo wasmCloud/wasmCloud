@@ -222,6 +222,7 @@ type WorkloadComponent struct {
 
 // ServicePort is a port a workload's service listens on inside the workload's
 // virtual network, and whether the host exposes it on a real address.
+// +kubebuilder:validation:XValidation:rule="!(has(self.publish) && has(self.protocol) && self.protocol == 'UDP')",message="a UDP port cannot be published"
 type ServicePort struct {
 	// Name identifies this port within the workload. It appears in logs and in
 	// the error when two declarations claim the same real port.
@@ -241,8 +242,8 @@ type ServicePort struct {
 	Protocol string `json:"protocol,omitempty"`
 	// Publish is the real port the host binds, splicing accepted connections
 	// into the service's listener. The service keeps binding 127.0.0.1:Port.
-	// Absent declares the port without exposing it. Needs a host started with
-	// --publish-ports and a TCP port.
+	// Absent declares the port without exposing it. Needs a TCP port and a
+	// host with publishing enabled (the chart's networking.publishPorts).
 	//
 	// A published service is reachable by every co-tenant on the machine
 	// unless the host enforces socket egress.
