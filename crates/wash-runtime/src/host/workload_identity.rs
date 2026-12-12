@@ -687,7 +687,9 @@ struct Inner {
     bundles: TrustBundles,
     entries: Mutex<HashMap<String, Arc<Entry>>>,
     retry: Duration,
-    x509_trust: Option<X509Trust>,
+    x509_trust: ArcSwapOption<X509Trust>,
+    /// Wakes X.509 renewals waiting out a failure when the bundle is replaced.
+    x509_trust_changed: Arc<tokio::sync::Notify>,
     released_sequences: moka::sync::Cache<String, u64>,
     lease_verifier: Option<Arc<dyn LeaseVerifier>>,
     allow_legacy_leases: bool,
@@ -719,7 +721,8 @@ impl WorkloadCredentials {
                 bundles: TrustBundles::new(),
                 entries: Mutex::default(),
                 retry: RETRY,
-                x509_trust: None,
+                x509_trust: ArcSwapOption::empty(),
+                x509_trust_changed: Arc::default(),
                 // No capacity eviction: a stopped workload's replay protection
                 // must last the full lease lifetime, regardless of churn.
                 released_sequences: moka::sync::Cache::builder()
@@ -805,30 +808,48 @@ impl WorkloadCredentials {
 
     /// Verify issued X.509-SVIDs against this trust domain and CA bundle.
     /// Configure before cloning the store. Issuance fails closed without it.
-    /// Trust is fixed for the store's lifetime; rotating this bundle requires
-    /// a new store and host restart. Preload overlapping CAs before a rollover.
+    /// The trust domain is fixed for the store's lifetime; the bundle can be
+    /// replaced with [`Self::replace_x509_trust_bundle`].
     pub fn with_x509_trust(
         mut self,
         trust_domain: &str,
         trust_bundle: Vec<CertificateDer<'static>>,
     ) -> anyhow::Result<Self> {
-        crate::init_crypto();
         anyhow::ensure!(
             valid_trust_domain(trust_domain),
             "invalid SPIFFE trust domain"
         );
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in trust_bundle {
-            roots.add(cert)?;
-        }
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+        let trust = X509Trust::new(trust_domain.to_owned(), trust_bundle)?;
         let inner = Arc::get_mut(&mut self.inner)
             .ok_or_else(|| anyhow::anyhow!("configure X.509 trust before cloning the store"))?;
-        inner.x509_trust = Some(X509Trust {
-            domain: trust_domain.to_owned(),
-            verifier,
-        });
+        inner.x509_trust = ArcSwapOption::from_pointee(trust);
         Ok(self)
+    }
+
+    /// Replace the CA bundle issued X.509-SVIDs are verified against, keeping
+    /// the trust domain set by [`Self::with_x509_trust`]. Takes effect at the
+    /// next issuance of every workload; SVIDs already held stay presented
+    /// until renewed. An issuance that failed is retried at once.
+    ///
+    /// To rotate the CA, install a bundle holding the old and new CAs before
+    /// the issuer signs with the new one, and drop the old CA only once every
+    /// SVID it signed has been renewed. Refused, keeping the current bundle,
+    /// for an empty or unparseable bundle or a store with no X.509 trust.
+    pub fn replace_x509_trust_bundle(
+        &self,
+        trust_bundle: Vec<CertificateDer<'static>>,
+    ) -> anyhow::Result<()> {
+        let domain = self
+            .inner
+            .x509_trust
+            .load()
+            .as_ref()
+            .map(|trust| trust.domain.clone())
+            .ok_or_else(|| anyhow::anyhow!("this store has no X.509 trust domain to update"))?;
+        let trust = X509Trust::new(domain, trust_bundle)?;
+        self.inner.x509_trust.store(Some(Arc::new(trust)));
+        self.inner.x509_trust_changed.notify_waiters();
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1502,6 +1523,16 @@ fn validate_lease_expiry(lease: &SchedulingLease, now: SystemTime) -> anyhow::Re
 }
 
 impl X509Trust {
+    fn new(domain: String, trust_bundle: Vec<CertificateDer<'static>>) -> anyhow::Result<Self> {
+        crate::init_crypto();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in trust_bundle {
+            roots.add(cert)?;
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+        Ok(Self { domain, verifier })
+    }
+
     fn verify(&self, chain: &[CertificateDer<'_>]) -> anyhow::Result<String> {
         let Some((leaf, intermediates)) = chain.split_first() else {
             anyhow::bail!("the issued X.509-SVID chain is empty");
