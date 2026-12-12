@@ -800,12 +800,20 @@ impl Host {
         // Before anything else stops, and under the lock `workload_reserve`
         // takes, so no start can be admitted from here on.
         {
-            let _workloads = self
+            let workloads = self
                 .workloads
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.stopped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Close workload published ports with the other ingress, so a
+            // client is refused during shutdown instead of being accepted
+            // and then reset once its workload is gone.
+            for workload in workloads.values() {
+                if let HostWorkload::Running(resolved) = workload {
+                    resolved.close_published_ports();
+                }
+            }
             if let Some(credentials) = &self.workload_credentials {
                 // A failed or cancelled shutdown can leave handlers running. Keep
                 // their destination policies denying mTLS until teardown completes.

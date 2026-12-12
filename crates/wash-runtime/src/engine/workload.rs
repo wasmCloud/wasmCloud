@@ -1050,6 +1050,20 @@ impl DerefMut for WorkloadService {
     }
 }
 
+/// Closes a workload's published ports when dropped. Moved into the task that
+/// runs the service, so the ports close once the service has exited for good,
+/// whether it finished, ran out of restarts, or was aborted by teardown.
+struct ClosePublishedPortsOnExit(Arc<std::sync::Mutex<Vec<crate::host::ports::PublishedPort>>>);
+
+impl Drop for ClosePublishedPortsOnExit {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
 /// A fully resolved workload ready for execution.
 ///
 /// A `ResolvedWorkload` contains all components that have been validated,
@@ -1380,7 +1394,11 @@ impl ResolvedWorkload {
             .instantiate_async(&mut store)
             .await
             .map_err(|e| crate::engine::pool_usage::explain_instantiate_failure(store.data(), e))?;
+        // Closes the published ports when the service is done for good,
+        // so a client is refused rather than accepted and then reset.
+        let close_ports = ClosePublishedPortsOnExit(Arc::clone(&self.published_ports));
         let handle = tokio::spawn(async move {
+            let _close_ports = close_ports;
             loop {
                 match instance.wasi_cli_run().call_run(&mut store).await {
                     Ok(Ok(())) => {
@@ -1461,7 +1479,11 @@ impl ResolvedWorkload {
                     crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
                 })
                 .context("failed to instantiate P3 service")?;
+            // Closes the published ports when the service is done for good,
+            // so a client is refused rather than accepted and then reset.
+            let close_ports = ClosePublishedPortsOnExit(Arc::clone(&self.published_ports));
             let handle = tokio::spawn(async move {
+                let _close_ports = close_ports;
                 loop {
                     let result = store
                         .run_concurrent(async move |accessor| {
@@ -1605,7 +1627,11 @@ impl ResolvedWorkload {
 
         // Each restart gets a fresh store and replaces the ingress senders.
         let needs_handler = serves_http || serves_messaging;
+        // Closes the published ports when the service is done for good,
+        // so a client is refused rather than accepted and then reset.
+        let close_ports = ClosePublishedPortsOnExit(Arc::clone(&self.published_ports));
         let handle = tokio::spawn(async move {
+            let _close_ports = close_ports;
             let mut first = Some(first);
             let mut restarts = max_restarts;
             // Consecutive restarts the host refused to re-register, which
@@ -1768,14 +1794,25 @@ impl ResolvedWorkload {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = ports;
     }
 
-    /// The real addresses this workload's ports are published on, by port name.
-    pub fn published_addresses(&self) -> Vec<(String, std::net::SocketAddr)> {
+    /// Close the real listeners published for this workload without waiting
+    /// for their sockets to close. Idempotent.
+    pub(crate) fn close_published_ports(&self) {
         self.published_ports
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|p| (p.name().to_string(), p.local_addr()))
-            .collect()
+            .clear();
+    }
+
+    /// Close the real listeners published for this workload, returning once
+    /// their sockets are closed so a replacement can bind the same ports.
+    pub(crate) async fn close_published_ports_and_wait(&self) {
+        let ports = std::mem::take(
+            &mut *self
+                .published_ports
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        crate::host::ports::close_all(ports).await;
     }
 
     pub(crate) async fn remove_scratch(&self) {
@@ -1794,13 +1831,18 @@ impl ResolvedWorkload {
     pub(crate) fn begin_teardown(&self) {
         self.released
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        // Close the published listeners before the service stops, so a client
-        // is refused at once instead of waiting out a readiness window the
-        // stopping service can never meet.
-        self.published_ports
+        // Stop the published listeners accepting before the service stops, so
+        // a client is refused instead of waiting out a readiness window the
+        // stopping service can never meet. The async teardown paths then wait
+        // for the sockets to close.
+        for port in self
+            .published_ports
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+            .iter()
+        {
+            port.abort();
+        }
         // Close the dispatch ingress too, so a plugin mid-delivery to the
         // service is told now rather than waiting on a reply from a driver that
         // is about to be aborted.
@@ -1812,6 +1854,7 @@ impl ResolvedWorkload {
     /// Keep the workload id reserved over the call; see [`crate::host::HostApi::workload_stop`].
     pub(crate) async fn release_unjournaled(&self) {
         self.begin_teardown();
+        self.close_published_ports_and_wait().await;
         if let Err(e) = self.unbind_all_plugins().await {
             warn!(
                 workload_id = %self.id,
@@ -3427,6 +3470,7 @@ impl WorkloadResources {
         // workload holds its volumes open, and Windows cannot remove them.
         if let Some(resolved) = state.resolved.take() {
             resolved.begin_teardown();
+            resolved.close_published_ports_and_wait().await;
             for component in resolved.components.read().await.values() {
                 component.instances.close();
             }

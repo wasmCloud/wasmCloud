@@ -31,7 +31,7 @@ use wash_runtime::host::declared_port::{DeclaredPort, Protocol};
 use wash_runtime::host::ports::{PortTable, PublishConfig};
 
 mod common;
-use common::start_bare_host_with_plugin_ports;
+use common::{start_bare_host_with_plugin_ports, start_bare_host_with_plugin_ports_and_restarts};
 
 const SOCKET_ECHO_PLUGIN_WASM: &[u8] = include_bytes!("wasm/socket_echo_plugin.wasm");
 
@@ -102,6 +102,44 @@ async fn a_published_plugin_port_echoes_for_an_external_client() -> Result<()> {
         .context("waiting for the plugin's echo timed out")??;
     assert_eq!(&buf, b"hello splice");
 
+    Ok(())
+}
+
+/// A plugin past its restart budget will never listen again, so its published
+/// port closes. Left open, the port would accept each client and reset it
+/// after the readiness window, which a TCP health check reads as healthy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_past_its_restart_budget_closes_its_port() -> Result<()> {
+    let port = free_port().await?;
+    let table = PortTable::new();
+    let _host = start_bare_host_with_plugin_ports_and_restarts(
+        "socket-echo-plugin",
+        SOCKET_ECHO_PLUGIN_WASM,
+        vec![published(port)],
+        enabled_config(),
+        Arc::clone(&table),
+        Some(0),
+    )
+    .await?;
+    let real_addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse()?;
+    assert!(table.is_published(Protocol::Tcp, real_addr));
+
+    let mut client = TcpStream::connect(real_addr).await?;
+    client.write_all(b"trap").await?;
+    drop(client);
+
+    // The reservation is released as the listener's task is told to stop,
+    // so wait for the socket to close as well.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while table.is_published(Protocol::Tcp, real_addr)
+        || TcpStream::connect(real_addr).await.is_ok()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a plugin past its restart budget must release its published port, and close its real listener"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     Ok(())
 }
 

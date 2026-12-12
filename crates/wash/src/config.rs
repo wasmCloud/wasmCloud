@@ -1759,6 +1759,24 @@ impl DevConfig {
         )
     }
 
+    /// Check `service_ports` against the shape rules, and that the session
+    /// has a service to own them: without one a `publish` entry would run
+    /// unexposed with no error.
+    pub fn validate_service_ports(&self) -> Result<()> {
+        wash_runtime::host::declared_port::validate_workload_ports(
+            &self.service_ports,
+            "dev.service_ports",
+        )?;
+        if !self.service_ports.is_empty() && !self.service && self.service_source()?.is_none() {
+            bail!(
+                "dev.service_ports declares ports, but this session has no service to own \
+                 them. Set dev.service = true, or configure dev.service_file or \
+                 dev.service_image"
+            );
+        }
+        Ok(())
+    }
+
     /// Where the separately-configured service component comes from, or `None`
     /// when none is configured.
     ///
@@ -2213,6 +2231,43 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    fn published_service_port() -> wash_runtime::host::declared_port::DeclaredPort {
+        wash_runtime::host::declared_port::DeclaredPort {
+            name: "web".into(),
+            port: 8080,
+            protocol: Default::default(),
+            publish: Some(31000),
+            bind: None,
+        }
+    }
+
+    #[test]
+    fn service_ports_without_a_service_are_refused() {
+        let config = DevConfig {
+            service_ports: vec![published_service_port()],
+            ..Default::default()
+        };
+        let err = config.validate_service_ports().unwrap_err().to_string();
+        assert!(err.contains("no service to own them"), "got: {err}");
+    }
+
+    #[test]
+    fn service_ports_with_a_service_are_accepted() {
+        let dev_service = DevConfig {
+            service: true,
+            service_ports: vec![published_service_port()],
+            ..Default::default()
+        };
+        dev_service.validate_service_ports().unwrap();
+        let configured_service = DevConfig {
+            service_file: Some(PathBuf::from("service.wasm")),
+            service_ports: vec![published_service_port()],
+            ..Default::default()
+        };
+        configured_service.validate_service_ports().unwrap();
+        DevConfig::default().validate_service_ports().unwrap();
+    }
 
     #[test]
     fn build_no_command_is_ok() {
