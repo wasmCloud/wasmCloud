@@ -406,3 +406,63 @@ func TestIdentityFailedStartDoesNotRemintOnStatusEvents(t *testing.T) {
 		t.Fatal("failed start did not retry after its deadline")
 	}
 }
+
+func peerLimitingSigner(t *testing.T) *workloadidentity.Signer {
+	t.Helper()
+	signer, err := workloadidentity.NewSigner("operator-1", ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32)),
+		[]workloadidentity.Policy{{Namespace: metav1.NamespaceDefault, Identity: &runtimev2.WorkloadIdentity{
+			IdentityRef: testIdentityRef, ApprovedDigests: []string{"sha256:" + strings.Repeat("a", 64)},
+			PeerTrustDomains: &runtimev2.PeerTrustDomains{},
+		}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signer
+}
+
+// A host that predates peer_trust_domains refuses a start that carries it, so
+// a policy that sets it, even to an empty list, needs the host's label.
+func TestPeerTrustDomainPolicyRequiresTheHostFeature(t *testing.T) {
+	newHost := func(feature bool) *runtimev1alpha1.Host {
+		host := &runtimev1alpha1.Host{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+			hostAcceptsOwnerLabel: strconv.FormatBool(true), hostVerifiesIdentityLeasesLabel: strconv.FormatBool(true)}},
+			Status: runtimev1alpha1.HostStatus{WorkloadIdentity: true}}
+		if feature {
+			advertiseFeature(host, runtimev1alpha1.HostFeatureIdentityPeerTrustDomains)
+		}
+		return host
+	}
+	for _, tc := range []struct {
+		name    string
+		signer  *workloadidentity.Signer
+		feature bool
+		starts  bool
+	}{
+		{"limiting policy, older host", peerLimitingSigner(t), false, false},
+		{"limiting policy, current host", peerLimitingSigner(t), true, true},
+		{"open policy, older host", identitySigner(t), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workload := identityLeaseWorkload()
+			workload.Spec.HostID = testHeartbeatHostID
+			kube := newWorkloadClient(t, workload)
+			if err := kube.Get(t.Context(), client.ObjectKeyFromObject(workload), workload); err != nil {
+				t.Fatal(err)
+			}
+			r := &WorkloadReconciler{Client: kube, IdentityLeases: tc.signer}
+			spec, err := r.startSpec(t.Context(), workload, newHost(tc.feature))
+			if !tc.starts {
+				if err == nil || !strings.Contains(err.Error(), runtimev1alpha1.HostFeatureIdentityPeerTrustDomains) {
+					t.Fatalf("startSpec = %v, want a refusal naming the missing feature", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sent := spec.GetIdentity().GetPeerTrustDomains() != nil; sent != tc.feature {
+				t.Fatalf("peer trust domains sent = %v, want %v", sent, tc.feature)
+			}
+		})
+	}
+}

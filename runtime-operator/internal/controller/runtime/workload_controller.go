@@ -327,7 +327,7 @@ func (r *WorkloadReconciler) findFreeHost(ctx context.Context, workload *runtime
 	rand.Shuffle(len(hostList.Items), func(i, j int) {
 		hostList.Items[i], hostList.Items[j] = hostList.Items[j], hostList.Items[i]
 	})
-	features := requiredHostFeatures(&workload.Spec)
+	features := requiredHostFeatures(r.IdentityLeases, workload.Namespace, &workload.Spec)
 	lacking := 0
 	var missingFeatures []string
 	candidates := make([]*runtimev1alpha1.Host, 0, len(hostList.Items))
@@ -576,13 +576,18 @@ func hostEnvironmentFilter(allowSharedHosts bool, namespace string, spec *runtim
 	return "", nil
 }
 
-// requiredHostFeatures lists the host features a start request for spec
-// uses, which a host that does not advertise them would ignore.
-func requiredHostFeatures(spec *runtimev1alpha1.WorkloadSpec) []string {
+// requiredHostFeatures lists the host features a start request for spec in
+// namespace uses, which a host that does not advertise them would ignore or
+// refuse. leases is nil when the operator signs none.
+func requiredHostFeatures(leases *workloadidentity.Signer, namespace string, spec *runtimev1alpha1.WorkloadSpec) []string {
+	var features []string
 	if len(spec.PluginSecretFrom) > 0 {
-		return []string{runtimev1alpha1.HostFeaturePluginSecretRefs}
+		features = append(features, runtimev1alpha1.HostFeaturePluginSecretRefs)
 	}
-	return nil
+	if spec.IdentityRef != nil && leases.LimitsPeerTrustDomains(namespace, spec.IdentityRef.Name) {
+		features = append(features, runtimev1alpha1.HostFeatureIdentityPeerTrustDomains)
+	}
+	return features
 }
 
 // missingHostFeatures returns the features host does not advertise.
@@ -690,7 +695,7 @@ func (r *WorkloadReconciler) workloadsForHost(ctx context.Context, obj client.Ob
 		// uses. A Workload already assigned to this host is still woken, so
 		// placement can give the host up.
 		if workload.Status.HostID == "" &&
-			len(missingHostFeatures(host, requiredHostFeatures(&workload.Spec))) > 0 {
+			len(missingHostFeatures(host, requiredHostFeatures(r.IdentityLeases, workload.Namespace, &workload.Spec))) > 0 {
 			continue
 		}
 		requests = append(requests, reconcile.Request{
@@ -836,7 +841,7 @@ func (r *WorkloadReconciler) releaseChosenHost(ctx context.Context, workload *ru
 // it. A pinned host not registered yet is waited for; a chosen host is
 // stopped and given up so another can be selected.
 func (r *WorkloadReconciler) checkHostFeatures(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) error {
-	features := requiredHostFeatures(&workload.Spec)
+	features := requiredHostFeatures(r.IdentityLeases, workload.Namespace, &workload.Spec)
 	if len(features) == 0 {
 		return nil
 	}

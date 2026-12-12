@@ -2209,14 +2209,23 @@ fn bind_identity(
     reservation: crate::host::Reservation,
     namespace: &str,
     owner: Option<&crate::types::WorkloadOwner>,
-    mut identity: types::v2::WorkloadIdentity,
+    identity: types::v2::WorkloadIdentity,
 ) -> Result<(), String> {
-    use crate::host::trust_bundle::SpiffePeer;
-    use crate::host::workload_identity::{IdentityGrant, MtlsDestination, SchedulingLease};
-    let lease = zeroize::Zeroizing::new(std::mem::take(&mut identity.scheduling_lease));
     if host.workload_credentials().is_none() {
         return Err(crate::host::NO_IDENTITY_ISSUER.into());
     }
+    let grant = identity_grant_from_wire(namespace, identity)?;
+    host.bind_reserved_identity(workload_id, reservation, owner, grant)
+        .map_err(|e| format!("{e:#}"))
+}
+
+fn identity_grant_from_wire(
+    namespace: &str,
+    mut identity: types::v2::WorkloadIdentity,
+) -> Result<crate::host::workload_identity::IdentityGrant, String> {
+    use crate::host::trust_bundle::{SpiffePeer, TrustDomain};
+    use crate::host::workload_identity::{IdentityGrant, MtlsDestination, SchedulingLease};
+    let lease = zeroize::Zeroizing::new(std::mem::take(&mut identity.scheduling_lease));
     let expires_at = lease_expiry(identity.scheduling_lease_expires_at)?;
     let mut scheduling_lease = SchedulingLease::new(lease.to_vec(), expires_at);
     if !identity.signed_lease.is_empty() {
@@ -2238,7 +2247,20 @@ fn bind_identity(
             Ok(destination.with_server(server))
         })
         .collect::<Result<_, String>>()?;
-    let grant = IdentityGrant {
+    let peer_trust_domains = identity
+        .peer_trust_domains
+        .map(|peers| {
+            peers
+                .trust_domains
+                .iter()
+                .map(|domain| {
+                    TrustDomain::new(domain)
+                        .map_err(|e| format!("peer trust domain {domain:?}: {e:#}"))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .transpose()?;
+    Ok(IdentityGrant {
         namespace: Some(namespace.to_string()).filter(|n| !n.is_empty()),
         identity_ref: Some(identity.identity_ref).filter(|r| !r.is_empty()),
         approved_digests: identity.approved_digests,
@@ -2246,9 +2268,8 @@ fn bind_identity(
         mtls_destinations,
         jwt_audiences: identity.jwt_audiences,
         ingress_hosts: identity.ingress_hosts,
-    };
-    host.bind_reserved_identity(workload_id, reservation, owner, grant)
-        .map_err(|e| format!("{e:#}"))
+        peer_trust_domains,
+    })
 }
 
 fn lease_expiry(seconds: i64) -> Result<std::time::SystemTime, String> {
@@ -2605,6 +2626,11 @@ mod tests {
         let wire = serde_json::to_value(heartbeat)?;
         assert_eq!(wire["labels"][ACCEPTS_WORKLOAD_IDENTITY_LABEL], "true");
         assert!(wire.get("workloadIdentity").is_none());
+        let peers_label = format!(
+            "{HOST_FEATURE_LABEL_PREFIX}{}",
+            crate::types::FEATURE_IDENTITY_PEER_TRUST_DOMAINS
+        );
+        assert_eq!(wire["labels"][peers_label.as_str()], "true");
         let feature_label = format!(
             "{HOST_FEATURE_LABEL_PREFIX}{}",
             crate::types::FEATURE_PLUGIN_SECRET_REFS
@@ -2728,6 +2754,38 @@ mod tests {
             assert!(!debug.contains("secret-lease-token"), "{debug}");
             assert!(!debug.contains(&format!("{token:?}")), "{debug}");
         }
+    }
+
+    #[test]
+    fn peer_trust_domains_cross_the_wire_with_unset_kept_apart_from_empty() {
+        let grant = |peers: Option<&[&str]>| {
+            identity_grant_from_wire(
+                "tenant-a",
+                types::v2::WorkloadIdentity {
+                    identity_ref: "i1".into(),
+                    scheduling_lease_expires_at: 4_000_000_000,
+                    peer_trust_domains: peers.map(|names| types::v2::PeerTrustDomains {
+                        trust_domains: names.iter().map(|n| n.to_string()).collect(),
+                    }),
+                    ..Default::default()
+                },
+            )
+        };
+        let peers = |names: Option<&[&str]>| {
+            grant(names).map(|g| {
+                g.peer_trust_domains()
+                    .map(|d| d.iter().map(|d| d.as_str().to_string()).collect::<Vec<_>>())
+            })
+        };
+        assert_eq!(peers(None), Ok(None));
+        assert_eq!(peers(Some(&[])), Ok(Some(vec![])));
+        assert_eq!(
+            peers(Some(&["peer.test", "b.test"])),
+            Ok(Some(vec!["peer.test".into(), "b.test".into()]))
+        );
+        assert!(
+            peers(Some(&["spiffe://peer.test/x"])).is_err_and(|e| e.contains("peer trust domain"))
+        );
     }
 
     #[test]

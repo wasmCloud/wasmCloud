@@ -139,6 +139,15 @@ func Load(path string) (*Signer, error) {
 	return NewSigner(config.KeyID, key, config.Identities)
 }
 
+// LimitsPeerTrustDomains is whether the policy for identityRef sets the peer
+// trust domains its workloads accept. A nil Signer has no policies.
+func (s *Signer) LimitsPeerTrustDomains(namespace, identityRef string) bool {
+	if s == nil {
+		return false
+	}
+	return s.policies[namespace+"/"+identityRef].GetPeerTrustDomains() != nil
+}
+
 type claims struct {
 	Owner           *runtimev2.WorkloadOwner `json:"owner,omitempty"`
 	HostID          string                   `json:"host_id"`

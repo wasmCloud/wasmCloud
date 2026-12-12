@@ -1485,6 +1485,98 @@ impl<'de> serde::Deserialize<'de> for MtlsDestination {
         deserializer.deserialize_struct("wasmcloud.runtime.v2.MtlsDestination", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for PeerTrustDomains {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.trust_domains.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.PeerTrustDomains", len)?;
+        if !self.trust_domains.is_empty() {
+            struct_ser.serialize_field("trustDomains", &self.trust_domains)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for PeerTrustDomains {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "trust_domains",
+            "trustDomains",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            TrustDomains,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "trustDomains" | "trust_domains" => Ok(GeneratedField::TrustDomains),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = PeerTrustDomains;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct wasmcloud.runtime.v2.PeerTrustDomains")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<PeerTrustDomains, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut trust_domains__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::TrustDomains => {
+                            if trust_domains__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("trustDomains"));
+                            }
+                            trust_domains__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(PeerTrustDomains {
+                    trust_domains: trust_domains__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("wasmcloud.runtime.v2.PeerTrustDomains", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for PluginSecretRef {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -2569,6 +2661,9 @@ impl serde::Serialize for WorkloadIdentity {
         if !self.signed_lease.is_empty() {
             len += 1;
         }
+        if self.peer_trust_domains.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.WorkloadIdentity", len)?;
         if !self.identity_ref.is_empty() {
             struct_ser.serialize_field("identityRef", &self.identity_ref)?;
@@ -2600,6 +2695,9 @@ impl serde::Serialize for WorkloadIdentity {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("signedLease", pbjson::private::base64::encode(&self.signed_lease).as_str())?;
         }
+        if let Some(v) = self.peer_trust_domains.as_ref() {
+            struct_ser.serialize_field("peerTrustDomains", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -2626,6 +2724,8 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
             "ingressHosts",
             "signed_lease",
             "signedLease",
+            "peer_trust_domains",
+            "peerTrustDomains",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -2638,6 +2738,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
             MtlsDestinations,
             IngressHosts,
             SignedLease,
+            PeerTrustDomains,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -2667,6 +2768,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
                             "mtlsDestinations" | "mtls_destinations" => Ok(GeneratedField::MtlsDestinations),
                             "ingressHosts" | "ingress_hosts" => Ok(GeneratedField::IngressHosts),
                             "signedLease" | "signed_lease" => Ok(GeneratedField::SignedLease),
+                            "peerTrustDomains" | "peer_trust_domains" => Ok(GeneratedField::PeerTrustDomains),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -2694,6 +2796,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
                 let mut mtls_destinations__ = None;
                 let mut ingress_hosts__ = None;
                 let mut signed_lease__ = None;
+                let mut peer_trust_domains__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::IdentityRef => {
@@ -2750,6 +2853,12 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
+                        GeneratedField::PeerTrustDomains => {
+                            if peer_trust_domains__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("peerTrustDomains"));
+                            }
+                            peer_trust_domains__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(WorkloadIdentity {
@@ -2761,6 +2870,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
                     mtls_destinations: mtls_destinations__.unwrap_or_default(),
                     ingress_hosts: ingress_hosts__.unwrap_or_default(),
                     signed_lease: signed_lease__.unwrap_or_default(),
+                    peer_trust_domains: peer_trust_domains__,
                 })
             }
         }

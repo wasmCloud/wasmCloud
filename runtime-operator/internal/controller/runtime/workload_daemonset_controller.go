@@ -25,6 +25,7 @@ import (
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
+	"go.wasmcloud.dev/runtime-operator/v2/pkg/workloadidentity"
 )
 
 const (
@@ -50,9 +51,10 @@ type WorkloadDaemonSetReconciler struct {
 	OperatorNamespace string
 	// AllowSharedHosts has the same meaning as on WorkloadReconciler.
 	AllowSharedHosts bool
-	// RequireSignedIdentity limits identity-bearing instances to verifier-capable hosts.
-	RequireSignedIdentity bool
-	reconciler            condition.AnyConditionedReconciler
+	// IdentityLeases limits identity-bearing instances to hosts that verify
+	// its leases and act on its policies.
+	IdentityLeases *workloadidentity.Signer
+	reconciler     condition.AnyConditionedReconciler
 }
 
 func (r *WorkloadDaemonSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -373,7 +375,7 @@ func (r *WorkloadDaemonSetReconciler) matchingHosts(ctx context.Context, namespa
 		return nil, nil, err
 	}
 
-	features := requiredHostFeatures(spec)
+	features := requiredHostFeatures(r.IdentityLeases, namespace, spec)
 	desired := make(map[string]time.Time)
 	retained := make(map[string]bool)
 	for i := range hostList.Items {
@@ -381,7 +383,7 @@ func (r *WorkloadDaemonSetReconciler) matchingHosts(ctx context.Context, namespa
 		switch {
 		case host.HostID == "":
 		case len(missingHostFeatures(host, features)) > 0:
-		case isSchedulable(host) && supportsIdentity(host, spec, r.RequireSignedIdentity):
+		case isSchedulable(host) && supportsIdentity(host, spec, r.IdentityLeases != nil):
 			desired[host.HostID] = host.Status.GetCondition(condition.TypeReady).LastTransitionTime.Time
 		// A host that would ignore the template's identityRef gets no
 		// instances, and loses any it has.
