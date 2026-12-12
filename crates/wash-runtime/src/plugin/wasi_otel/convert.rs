@@ -5,6 +5,7 @@ use opentelemetry::trace::{
     Link, SpanContext, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId, TraceState,
 };
 use opentelemetry::{Context, Key, KeyValue};
+use opentelemetry_semantic_conventions::resource::SERVICE_NAME;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::bindings::wasi::otel::logs::LogRecord as WasiLogRecord;
@@ -13,6 +14,19 @@ use super::bindings::wasi::otel::tracing as wasi_tracing;
 use super::bindings::wasi::otel::tracing::{
     SpanContext as WitSpanContext, TraceFlags as WitTraceFlags,
 };
+use super::value::{LogDecoder, attribute};
+
+/// The severity texts the host forwards. The SDK takes only `&'static str`, so
+/// a guest's text is matched against these rather than leaked to make one.
+const SEVERITY_TEXTS: &[&str] = &[
+    "TRACE", "TRACE2", "TRACE3", "TRACE4", "DEBUG", "DEBUG2", "DEBUG3", "DEBUG4", "INFO", "INFO2",
+    "INFO3", "INFO4", "WARN", "WARN2", "WARN3", "WARN4", "ERROR", "ERROR2", "ERROR3", "ERROR4",
+    "FATAL", "FATAL2", "FATAL3", "FATAL4", "WARNING", "CRITICAL", "Trace", "Debug", "Info", "Warn",
+    "Error", "Fatal", "Warning", "Critical", "trace", "debug", "info", "warn", "error", "fatal",
+    "warning", "critical",
+];
+
+const RESOURCE_SERVICE_NAME: &str = "resource.service.name";
 
 /// Convert OTel span context to WIT
 pub fn otel_span_context_to_wit(ctx: &SpanContext) -> WitSpanContext {
@@ -55,8 +69,10 @@ pub fn convert_wasi_log_record<R: OtelLogRecord>(
 ) {
     use opentelemetry::logs::Severity;
 
+    // Names the exported resource's service. Nothing the guest sends is added
+    // under this key, so the record cannot contradict its resource.
     otel_record.add_attribute(
-        Key::new("resource.service.name"),
+        Key::new(RESOURCE_SERVICE_NAME),
         AnyValue::String(service_name.into().into()),
     );
 
@@ -88,19 +104,24 @@ pub fn convert_wasi_log_record<R: OtelLogRecord>(
         otel_record.set_severity_number(severity);
     }
 
-    // Set body (value is a JSON-encoded string in WASI OTEL)
+    if let Some(ref text) = wasi_record.severity_text
+        && let Some(known) = SEVERITY_TEXTS.iter().find(|known| **known == text.as_str())
+    {
+        otel_record.set_severity_text(known);
+    }
+
+    let mut decoder = LogDecoder::default();
     if let Some(ref body) = wasi_record.body {
-        otel_record.set_body(AnyValue::String(body.clone().into()));
+        otel_record.set_body(decoder.decode(body));
     }
 
     // Set attributes
     if let Some(ref attributes) = wasi_record.attributes {
-        for kv in attributes {
-            // The value in WASI OTEL is a JSON-encoded string
-            otel_record.add_attribute(
-                Key::new(kv.key.clone()),
-                AnyValue::String(kv.value.clone().into()),
-            );
+        for kv in attributes
+            .iter()
+            .filter(|kv| kv.key != RESOURCE_SERVICE_NAME)
+        {
+            otel_record.add_attribute(Key::new(kv.key.clone()), decoder.decode(&kv.value));
         }
     }
 
@@ -136,7 +157,11 @@ pub fn convert_wasi_log_record<R: OtelLogRecord>(
     // handled at the Logger/LoggerProvider level in OpenTelemetry, not on individual records.
     // If needed, they can be added as attributes:
     if let Some(ref resource) = wasi_record.resource {
-        for kv in &resource.attributes {
+        for kv in resource
+            .attributes
+            .iter()
+            .filter(|kv| kv.key != SERVICE_NAME)
+        {
             otel_record.add_attribute(
                 Key::new(format!("resource.{}", kv.key)),
                 AnyValue::String(kv.value.clone().into()),
@@ -348,7 +373,7 @@ fn time_since_epoch(seconds: u64, nanoseconds: u32) -> Option<SystemTime> {
 fn convert_key_values(attrs: &[super::bindings::wasi::otel::types::KeyValue]) -> Vec<KeyValue> {
     attrs
         .iter()
-        .map(|kv| KeyValue::new(kv.key.clone(), kv.value.clone()))
+        .map(|kv| attribute(kv.key.clone(), &kv.value))
         .collect()
 }
 
@@ -601,7 +626,7 @@ mod tests {
         );
         assert_eq!(
             extract_span_attributes(&span),
-            vec![KeyValue::new("route", "\"/hello\"")]
+            vec![KeyValue::new("route", "/hello")]
         );
         let events = extract_span_events(&span);
         assert_eq!(
@@ -609,7 +634,7 @@ mod tests {
             vec![(
                 "ready".into(),
                 UNIX_EPOCH + Duration::new(10, 20),
-                vec![KeyValue::new("route", "\"/hello\"")]
+                vec![KeyValue::new("route", "/hello")]
             )]
         );
         let links = extract_span_links(&span);
@@ -620,7 +645,7 @@ mod tests {
         );
         assert_eq!(
             links.first().map(|l| l.attributes.clone()),
-            Some(vec![KeyValue::new("route", "\"/hello\"")])
+            Some(vec![KeyValue::new("route", "/hello")])
         );
         for (kind, expected, label) in [
             (t::SpanKind::Client, SpanKind::Client, "client"),
@@ -800,9 +825,9 @@ mod tests {
             let record = WasiLogRecord {
                 timestamp: Some(time()),
                 observed_timestamp: Some(time()),
-                severity_text: None,
+                severity_text: Some("WARN".into()),
                 severity_number: Some(number),
-                body: Some("message".into()),
+                body: Some("\"message\"".into()),
                 attributes: Some(attrs()),
                 event_name: None,
                 resource: Some(types::Resource {
@@ -816,6 +841,7 @@ mod tests {
             };
             convert_wasi_log_record(record, &mut output, "service");
             assert_eq!(output.severity_number(), Some(expected));
+            assert_eq!(output.severity_text(), Some("WARN"));
             assert_eq!(output.timestamp(), Some(UNIX_EPOCH + Duration::new(10, 20)));
             assert_eq!(output.observed_timestamp(), output.timestamp());
             assert_eq!(output.body(), Some(&AnyValue::String("message".into())));
@@ -830,7 +856,7 @@ mod tests {
             WasiLogRecord {
                 timestamp: None,
                 observed_timestamp: None,
-                severity_text: None,
+                severity_text: Some("a text the host does not know".into()),
                 severity_number: None,
                 body: None,
                 attributes: None,
@@ -844,6 +870,7 @@ mod tests {
             &mut output,
             "service",
         );
+        assert_eq!(output.severity_text(), None);
         assert_eq!(output.body(), None);
         assert_eq!(output.timestamp(), None);
         assert_eq!(
