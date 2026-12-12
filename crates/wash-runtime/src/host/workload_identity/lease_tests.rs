@@ -599,3 +599,42 @@ async fn heartbeat_reports_configured_lease_verification() -> anyhow::Result<()>
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_signed_grant_renewal_authenticates_the_grant_it_carries() -> anyhow::Result<()> {
+    let credentials = signed_store()?;
+    credentials.bind("w1", signed_grant(&claims(1, 600)?)?)?;
+    credentials.admit("w1", &app())?;
+    let renewed = |claims: &Value| -> anyhow::Result<IdentityGrant> {
+        Ok(signed_grant(claims)?.with_jwt_audiences(vec!["sts".into()]))
+    };
+
+    assert!(
+        credentials
+            .renew_grant("w1", renewed(&claims(1, 900)?)?)
+            .is_err()
+    );
+    let mut other_digests = claims(2, 900)?;
+    other_digests["approved_digests"] = json!([digest(1), digest(2)]);
+    assert!(
+        credentials
+            .renew_grant("w1", renewed(&other_digests)?)
+            .is_err(),
+        "the lease must vouch for the digests the grant carries"
+    );
+    assert!(credentials.jwt_source("w1", "sts").is_none());
+
+    let mut approved = renewed(&other_digests)?;
+    approved.approved_digests = vec![digest(1), digest(2)];
+    credentials.renew_grant("w1", approved)?;
+    assert!(credentials.jwt_source("w1", "sts").is_some());
+    let entry = credentials
+        .entry("w1")
+        .ok_or_else(|| anyhow::anyhow!("missing entry"))?;
+    let grant = entry
+        .grant
+        .lock()
+        .map_err(|_| anyhow::anyhow!("poisoned grant"))?;
+    assert_eq!(grant.scheduling_lease.sequence, Some(2));
+    Ok(())
+}

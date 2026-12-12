@@ -1249,7 +1249,7 @@ mod federation {
     const PEER_SERVER: &str = "spiffe://peer.test/wi/server";
     const CALLER: &str = "spiffe://acme.test/wi/caller";
 
-    fn ca() -> (Issuer<'static, KeyPair>, CertificateDer<'static>) {
+    pub(super) fn ca() -> (Issuer<'static, KeyPair>, CertificateDer<'static>) {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -1277,7 +1277,11 @@ mod federation {
         )
     }
 
-    fn bundle(domain: &str, ca: &CertificateDer<'_>, jwt: Option<&EcdsaKeyPair>) -> TrustBundle {
+    pub(super) fn bundle(
+        domain: &str,
+        ca: &CertificateDer<'_>,
+        jwt: Option<&EcdsaKeyPair>,
+    ) -> TrustBundle {
         let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let mut keys = vec![serde_json::json!({
             "kty": "EC", "use": "x509-svid",
@@ -1294,7 +1298,7 @@ mod federation {
         TrustBundle::from_spiffe_json(TrustDomain::new(domain).unwrap(), json.as_bytes()).unwrap()
     }
 
-    fn later() -> SystemTime {
+    pub(super) fn later() -> SystemTime {
         SystemTime::now() + Duration::from_secs(60)
     }
 
@@ -1973,7 +1977,7 @@ fn jwt_audience_fan_out_is_bounded() {
         .collect();
     credentials.bind("w1", allowed).unwrap();
     assert_eq!(
-        credentials.entry("w1").unwrap().jwts.len(),
+        credentials.entry("w1").unwrap().jwts.lock().unwrap().len(),
         MAX_JWT_AUDIENCES
     );
     let mut excessive = grant(vec![], &[]);
@@ -2237,3 +2241,6 @@ async fn an_id_outside_the_trust_domain_or_not_an_id_is_never_requested() {
 
 #[path = "rotation_tests.rs"]
 mod rotation_tests;
+
+#[path = "grant_renewal_tests.rs"]
+mod grant_renewal_tests;

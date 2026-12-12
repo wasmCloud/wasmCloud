@@ -1,5 +1,3 @@
-use anyhow::Context as _;
-
 use super::*;
 use crate::host::trust_bundle::SpiffeId;
 
@@ -202,7 +200,10 @@ async fn issue_jwt(
 ) -> anyhow::Result<SystemTime> {
     let source = entry
         .jwts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .get(audience)
+        .cloned()
         .ok_or_else(|| anyhow::anyhow!("audience {audience} is not granted"))?;
     let svid = inner.issuer.issue_jwt(request, audience).await?;
     let claims = jwt_claims(&svid.token)?;

@@ -12,7 +12,8 @@ use super::{LEASE_CLOCK_SKEW, MAX_LEASE_TTL};
 use crate::types::WorkloadOwner;
 
 /// The binding a signed lease must authorize. All values come from the host
-/// and the start's grant, including on renewal, where the grant stays fixed.
+/// and the grant the lease comes with, or the one held when only the lease
+/// is renewed.
 pub struct LeaseRequest<'a> {
     pub(super) host_id: &'a str,
     pub(super) workload_id: &'a str,
