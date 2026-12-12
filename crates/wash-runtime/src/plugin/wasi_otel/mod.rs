@@ -14,14 +14,13 @@ use convert::{
     wit_span_context_to_otel,
 };
 use ids::{GuestIdGenerator, with_guest_ids};
-use value::attribute;
 
 use anyhow::{Context as _, anyhow, bail};
 use opentelemetry::logs::{Logger, LoggerProvider};
 use opentelemetry::trace::Span as _;
 
+use opentelemetry::Key;
 use opentelemetry::trace::SpanContext;
-use opentelemetry::{Key, KeyValue};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::logs::{BatchLogProcessor, LogExporter, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::SdkMeterProvider;
@@ -152,10 +151,7 @@ impl CumulativeTotals {
         let mut attributes: Vec<(String, String)> = counter
             .attributes
             .iter()
-            .map(|(key, value)| {
-                let value = attribute(key.clone(), value).value;
-                (key.clone(), format!("{value:?}"))
-            })
+            .map(|kv| (kv.key.to_string(), format!("{:?}", kv.value)))
             .collect();
         attributes.sort();
         let series = CumulativeSeries {
@@ -553,11 +549,7 @@ impl<'a> bindings::wasi::otel::metrics::Host for ActiveCtx<'a> {
                 // Record gauge values
                 for (name, value, attrs) in extract_gauge_values(&resource_metrics) {
                     let gauge = meter.f64_gauge(name).build();
-                    let kv_attrs: Vec<KeyValue> = attrs
-                        .into_iter()
-                        .map(|(key, value)| attribute(key, &value))
-                        .collect();
-                    gauge.record(value, &kv_attrs);
+                    gauge.record(value, &attrs);
                 }
 
                 // Record counter values
@@ -565,17 +557,12 @@ impl<'a> bindings::wasi::otel::metrics::Host for ActiveCtx<'a> {
                     let Some(increment) = self.ctx.cumulative_totals.increment(&counter) else {
                         continue;
                     };
-                    let kv_attrs: Vec<KeyValue> = counter
-                        .attributes
-                        .into_iter()
-                        .map(|(key, value)| attribute(key, &value))
-                        .collect();
                     if counter.is_monotonic {
                         let instrument = meter.f64_counter(counter.name).build();
-                        instrument.add(increment, &kv_attrs);
+                        instrument.add(increment, &counter.attributes);
                     } else {
                         let instrument = meter.f64_up_down_counter(counter.name).build();
-                        instrument.add(increment, &kv_attrs);
+                        instrument.add(increment, &counter.attributes);
                     }
                 }
 

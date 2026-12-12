@@ -437,16 +437,18 @@ fn names_a_service(detected: &Resource) -> bool {
 /// `fallback`.
 #[cfg(feature = "wasi-otel")]
 pub(crate) fn workload_resource(configured: Option<&str>, fallback: &'static str) -> Resource {
-    let builder = Resource::builder();
-    let service_name = match configured {
-        Some(name) => Some(name.to_owned()),
-        None => (!names_a_service(&Resource::builder().build())).then(|| fallback.to_owned()),
-    };
-
-    match service_name {
-        Some(name) => builder.with_service_name(name).build(),
-        None => builder.build(),
+    if let Some(name) = configured {
+        return Resource::builder()
+            .with_service_name(name.to_owned())
+            .build();
     }
+
+    let detected = Resource::builder().build();
+    if names_a_service(&detected) {
+        return detected;
+    }
+
+    Resource::builder().with_service_name(fallback).build()
 }
 
 /// The resource every provider this process builds carries.

@@ -9,6 +9,7 @@ use bindings::wasi::{
     clocks::wall_clock::Datetime,
     otel::{logs as l, metrics as m, tracing as t, types},
 };
+use opentelemetry::KeyValue;
 use opentelemetry::logs::{AnyValue, Severity};
 use opentelemetry::trace::{SpanId, SpanKind, Status};
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
@@ -455,6 +456,10 @@ async fn exported_records_carry_typed_values() {
     let mut log = record(Some(9));
     log.body = Some(r#"{"status":200}"#.into());
     log.attributes = Some(typed());
+    log.resource = Some(types::Resource {
+        attributes: typed(),
+        schema_url: None,
+    });
     l::Host::on_emit(&mut ctx, log).await.unwrap();
 
     let expected = vec![KeyValue::new("status", 200_i64)];
@@ -475,6 +480,12 @@ async fn exported_records_carry_typed_values() {
             .record
             .attributes_iter()
             .any(|(key, value)| key.as_str() == "status" && *value == AnyValue::Int(200))
+    );
+    assert!(
+        emitted[0]
+            .record
+            .attributes_iter()
+            .any(|(key, value)| key.as_str() == "resource.status" && *value == AnyValue::Int(200))
     );
 }
 
@@ -949,7 +960,7 @@ fn encodings_of_one_attribute_value_share_a_total() {
         name: "requests".into(),
         value,
         is_monotonic: true,
-        attributes: vec![("ratio".into(), encoded.into())],
+        attributes: vec![value::attribute("ratio".into(), encoded)],
         series_start: Some((1, 0)),
     };
     let mut totals = CumulativeTotals::default();
@@ -1122,11 +1133,7 @@ fn exported_resources(plugin: Arc<WasiOtel>, vars: [(&str, Option<&str>); 2]) ->
                 "resource.service.name".to_string(),
                 AnyValue::String(service_name.into())
             ),
-            // A workload's other resource attributes are forwarded as sent.
-            (
-                "resource.region".to_string(),
-                AnyValue::String(r#""eu""#.into())
-            ),
+            ("resource.region".to_string(), AnyValue::String("eu".into())),
         ]
     );
 

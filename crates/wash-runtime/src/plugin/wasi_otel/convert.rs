@@ -164,7 +164,7 @@ pub fn convert_wasi_log_record<R: OtelLogRecord>(
         {
             otel_record.add_attribute(
                 Key::new(format!("resource.{}", kv.key)),
-                AnyValue::String(kv.value.clone().into()),
+                decoder.decode(&kv.value),
             );
         }
     }
@@ -259,7 +259,7 @@ pub fn summarize_resource_metrics(metrics: &wasi_metrics::ResourceMetrics) -> Me
 }
 
 /// Gauge value: (metric_name, value, attributes)
-type GaugeValue = (String, f64, Vec<(String, String)>);
+type GaugeValue = (String, f64, Vec<KeyValue>);
 
 /// Extract gauge values from ResourceMetrics for recording via SDK instruments
 pub fn extract_gauge_values(metrics: &wasi_metrics::ResourceMetrics) -> Vec<GaugeValue> {
@@ -272,15 +272,10 @@ pub fn extract_gauge_values(metrics: &wasi_metrics::ResourceMetrics) -> Vec<Gaug
                 | wasi_metrics::MetricData::U64Gauge(g)
                 | wasi_metrics::MetricData::S64Gauge(g) => {
                     for point in &g.data_points {
-                        let attrs: Vec<(String, String)> = point
-                            .attributes
-                            .iter()
-                            .map(|kv| (kv.key.clone(), kv.value.clone()))
-                            .collect();
                         values.push((
                             metric.name.clone(),
                             metric_number_to_f64(&point.value),
-                            attrs,
+                            convert_key_values(&point.attributes),
                         ));
                     }
                 }
@@ -299,7 +294,7 @@ pub struct CounterValue {
     pub name: String,
     pub value: f64,
     pub is_monotonic: bool,
-    pub attributes: Vec<(String, String)>,
+    pub attributes: Vec<KeyValue>,
     /// When the guest started this running total, in seconds and nanoseconds.
     /// `None` when the value is an increment rather than a total.
     pub series_start: Option<(u64, u32)>,
@@ -326,17 +321,12 @@ pub fn extract_counter_values(metrics: &wasi_metrics::ResourceMetrics) -> Vec<Co
                         | (wasi_metrics::Temporality::LowMemory, true) => None,
                     };
                     for point in &s.data_points {
-                        let attributes: Vec<(String, String)> = point
-                            .attributes
-                            .iter()
-                            .map(|kv| (kv.key.clone(), kv.value.clone()))
-                            .collect();
                         values.push(CounterValue {
                             scope: scope.scope.name.clone(),
                             name: metric.name.clone(),
                             value: metric_number_to_f64(&point.value),
                             is_monotonic: s.is_monotonic,
-                            attributes,
+                            attributes: convert_key_values(&point.attributes),
                             series_start,
                         });
                     }
@@ -779,7 +769,7 @@ mod tests {
                 .metric_names
                 .contains(&"metric-9[exp_histogram(0 points)]".to_string())
         );
-        let attributes = vec![("route".into(), "\"/hello\"".into())];
+        let attributes = vec![KeyValue::new("route", "/hello")];
         assert_eq!(
             extract_gauge_values(&metrics),
             vec![
