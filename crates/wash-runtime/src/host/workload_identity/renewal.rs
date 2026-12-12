@@ -37,6 +37,10 @@ pub(super) async fn renew(
         let changed = lease_changed.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
+        let trust_changed = Arc::clone(&inner.x509_trust_changed);
+        let retrusted = trust_changed.notified();
+        tokio::pin!(retrusted);
+        retrusted.as_mut().enable();
         let Some(parts) = held.request_parts() else {
             if !lease_warned {
                 warn!(
@@ -72,7 +76,17 @@ pub(super) async fn renew(
                 warn!(workload_id, %credential, %err, "failed to renew the workload's credential");
                 let wait = backoff.mul_f64(0.5 + fastrand::f64() / 2.0);
                 backoff = (backoff * 2).min(MAX_BACKOFF);
-                wait
+                if matches!(credential, Credential::X509) {
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => continue,
+                        () = &mut retrusted => {}
+                    }
+                    backoff = retry;
+                    // Spread, since every workload in backoff wakes together.
+                    retry.min(RETRY).mul_f64(fastrand::f64())
+                } else {
+                    wait
+                }
             }
         };
         // Lease updates wake an expired lease above, but must not bypass the
@@ -111,7 +125,7 @@ async fn issue_x509(
 ) -> anyhow::Result<SystemTime> {
     let trust = inner
         .x509_trust
-        .as_ref()
+        .load_full()
         .ok_or_else(|| anyhow::anyhow!("no X.509-SVID trust domain and bundle configured"))?;
     let requested = match inner.issuer.x509_spiffe_id(request).await? {
         Some(id) => {
@@ -141,6 +155,9 @@ async fn issue_x509(
         (csr?, der)
     };
     let svid = inner.issuer.issue_x509(request, csr.der()).await?;
+    // Verified against the bundle current when the issuer answers, which a
+    // CA rotation may have replaced during the call.
+    let trust = inner.x509_trust.load_full().unwrap_or(trust);
     let spiffe_id = trust.verify(&svid.chain)?;
     if let Some(requested) = &requested {
         anyhow::ensure!(

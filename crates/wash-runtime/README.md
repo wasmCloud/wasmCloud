@@ -173,9 +173,11 @@ when serving workload identities.
 Servers without issuer support can return an unimplemented RPC status.
 Before cloning a `WorkloadCredentials` store, configure its X.509 trust domain and CA bundle with `with_x509_trust`.
 X.509 issuance fails closed without this configuration.
-The bundle used to validate issued SVIDs is fixed after setup: changing it requires a new store and host restart.
+The trust domain is fixed after setup.
+Replace the bundle used to validate issued SVIDs with `replace_x509_trust_bundle`; it applies from each workload's next issuance, and retries at once any that failed.
 It is separate from `trust_bundles()`, which refreshes peer-verification trust.
-Preload overlapping old and new CAs before a SPIFFE CA rollover; a new issuer CA absent from the configured bundle will fail renewal until restart.
+To roll over the SPIFFE CA, install a bundle with the old and new CAs before the issuer signs with the new one,
+and remove the old CA only after every SVID it signed has been renewed.
 Issued certificates must chain to that bundle, name the configured trust domain,
 declare `CA=false`, and carry critical digital signature key usage without CA signing permissions.
 When extended key usage is present on an issued certificate, it must allow both client and server authentication.
@@ -231,6 +233,7 @@ The skew allowance only affects validation and does not extend a lease's expiry.
 Grants may request at most 16 JWT audiences, and successful issuance is renewed no sooner than 30 seconds later.
 Issuers should grant lifetimes comfortably above 30 seconds; shorter-lived credentials can expire before renewal.
 Lease updates wake a loop waiting for an expired lease, but do not interrupt issuance error backoff, which can delay retry by up to five minutes.
+Replacing the X.509 trust bundle does interrupt it for X.509-SVIDs.
 
 Secret-buffer zeroization is best-effort hardening.
 It does not erase copies discarded during allocation growth, security tokens retained in HTTP request headers, or original serialized protobuf buffers.

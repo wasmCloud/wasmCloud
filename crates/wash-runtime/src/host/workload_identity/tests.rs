@@ -1986,7 +1986,7 @@ fn jwt_audience_fan_out_is_bounded() {
 fn issued_svids_require_trusted_chains_and_leaf_constraints() {
     let issuer = FakeIssuer::new(Duration::from_secs(60));
     let credentials = store(issuer.clone());
-    let trust = credentials.inner.x509_trust.as_ref().unwrap();
+    let trust = credentials.inner.x509_trust.load_full().unwrap();
     let key = KeyPair::generate().unwrap();
     let params = || {
         let mut params = CertificateParams::default();
@@ -2234,3 +2234,6 @@ async fn an_id_outside_the_trust_domain_or_not_an_id_is_never_requested() {
         credentials.release_all();
     }
 }
+
+#[path = "rotation_tests.rs"]
+mod rotation_tests;
