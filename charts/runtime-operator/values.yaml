@@ -999,8 +999,9 @@ runtime:
       # identity every `refresh` (default 30s), so rotating the Secret reaches
       # new connections without a restart. While a certificate has expired,
       # new connections that would offer it are refused rather than made
-      # without it. Expiry and rotation reach new handshakes only: a
-      # connection authenticated earlier stays authenticated while it is open.
+      # without it. Rotation reaches new handshakes only; expiry refuses new
+      # HTTP requests immediately (even over pooled connections) and refuses
+      # new handshakes for NATS and `wasi:tls`.
       #   identities:
       #     couchbase: { secretName: couchbase-client, certKey: tls.crt, keyKey: tls.key }
       identities: {}

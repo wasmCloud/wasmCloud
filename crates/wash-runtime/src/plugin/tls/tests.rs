@@ -1347,3 +1347,21 @@ fn caller_identity_requires_exact_host_and_rejects_static_material() {
         TlsSelection::Refused(_)
     ));
 }
+
+#[tokio::test]
+async fn caller_identity_static_client_config_fails_closed() {
+    let pki = Pki::new();
+    let catalog = pki.catalog();
+    let caller = TlsGrant::default().with_caller_identity();
+    let policy = policy(&catalog, &[("cluster.internal", Some(caller))])
+        .unwrap()
+        .unwrap();
+    let trust = policy.for_server_name("cluster.internal").unwrap();
+    let err = handshake(trust.client_config(), pki.server_config(false))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("attested caller identity"),
+        "unexpected error: {err}"
+    );
+}
