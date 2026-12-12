@@ -110,9 +110,7 @@ func TestWorkloadReconcilerReadinessTransitions(t *testing.T) {
 			}
 			key := client.ObjectKeyFromObject(workload)
 			registry := newRecordingRegistry()
-			if state != "unplaced" {
-				registry.workloads[key] = testRoute()
-			}
+			registry.workloads[key] = testRoute()
 			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(workload).Build()
 			r := &WorkloadReconciler{Client: c, Registry: registry}
 			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {

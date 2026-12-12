@@ -62,13 +62,8 @@ func (a *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 
-	if workload.DeletionTimestamp != nil {
+	if workload.DeletionTimestamp != nil || !workload.Status.AllTrue(runtimev1alpha1.WorkloadConditionPlacement) {
 		return ctrl.Result{}, a.Registry.DeregisterWorkload(ctx, req.NamespacedName)
-	}
-
-	// workload hasn't been placed, do nothing
-	if !workload.Status.AllTrue(runtimev1alpha1.WorkloadConditionPlacement) {
-		return ctrl.Result{}, nil
 	}
 
 	hostname := workloadHostname(workload)
