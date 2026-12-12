@@ -791,8 +791,8 @@ spec:
                           description: |-
                             Publish is the real port the host binds, splicing accepted connections
                             into the service's listener. The service keeps binding 127.0.0.1:Port.
-                            Absent declares the port without exposing it. Needs a host started with
-                            --publish-ports and a TCP port.
+                            Absent declares the port without exposing it. Needs a TCP port and a
+                            host with publishing enabled (the chart's networking.publishPorts).
 
                             A published service is reachable by every co-tenant on the machine
                             unless the host enforces socket egress.
@@ -804,6 +804,10 @@ spec:
                       - name
                       - port
                       type: object
+                      x-kubernetes-validations:
+                      - message: a UDP port cannot be published
+                        rule: '!(has(self.publish) && has(self.protocol) && self.protocol
+                          == ''UDP'')'
                     type: array
                     x-kubernetes-list-map-keys:
                     - name
