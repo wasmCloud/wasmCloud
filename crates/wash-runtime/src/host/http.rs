@@ -2938,8 +2938,9 @@ impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
             // The slot is held until the body drains, and
             // `between_bytes_timeout` is applied here because the body goes
             // straight back to the guest.
-            let response = attach_slot(response, local)
-                .map(|body| TimedBody::new(body, between_bytes_timeout).boxed_unsync());
+            let response = response.map(|body| {
+                TimedBody::new(hold_slot(body, local), between_bytes_timeout).boxed_unsync()
+            });
             Ok((response, crate::host::http_client::upload_io(upload)))
         })
     }
@@ -2953,18 +2954,18 @@ fn h2_client_config(base: &rustls::ClientConfig) -> Arc<rustls::ClientConfig> {
     Arc::new(config)
 }
 
-/// Response body that holds a quota slot until the response is fully drained.
+/// HTTP body that holds a quota slot until it is fully drained or dropped.
 ///
 /// A network request occupies its connection until the body is done, so a
 /// locally routed one has to hold its slot just as long — releasing at the
 /// response head would let a workload keep unbounded bodies streaming while the
 /// quota read as idle.
-struct SlotBody {
+struct SlotBody<T> {
     inner: WasiBody,
-    _request: LocalRequest,
+    _slot: T,
 }
 
-impl hyper::body::Body for SlotBody {
+impl<T: Unpin> hyper::body::Body for SlotBody<T> {
     type Data = bytes::Bytes;
     type Error = wasmtime_wasi_http::Error;
 
@@ -2984,17 +2985,9 @@ impl hyper::body::Body for SlotBody {
     }
 }
 
-/// Hold the local request's slot until the response body is drained.
-fn attach_slot(
-    resp: hyper::Response<WasiBody>,
-    request: LocalRequest,
-) -> hyper::Response<WasiBody> {
-    resp.map(|inner| {
-        WasiBody::new(SlotBody {
-            inner,
-            _request: request,
-        })
-    })
+/// Keep the local request or its shared slot alive with this body.
+pub(super) fn hold_slot(inner: WasiBody, slot: impl Send + Unpin + 'static) -> WasiBody {
+    WasiBody::new(SlotBody { inner, _slot: slot })
 }
 
 /// Share a local upload and its quota slot with the response and upload drain.
@@ -5107,7 +5100,7 @@ pub(crate) fn deny_request(request: hyper::Request<WasiBody>) -> SendFuture {
     refuse_request(request, wasmtime_wasi_http::Error::HttpRequestDenied)
 }
 
-fn refuse_request(
+pub(crate) fn refuse_request(
     request: hyper::Request<WasiBody>,
     reason: wasmtime_wasi_http::Error,
 ) -> SendFuture {

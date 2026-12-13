@@ -48,6 +48,8 @@ pub struct WasiSocketsCtx {
     pub(crate) socket_addr_check: SocketAddrCheck,
     /// HTTP loopback uses the host's gate without the raw socket port grant.
     pub(crate) http_egress_gate: Option<crate::host::egress_policy::EgressAddressGate>,
+    /// Shared with in-process HTTP calls that bypass the host's client pool.
+    pub(crate) http_quota: Option<crate::host::quota::GuestConnectionQuota>,
     pub(crate) allowed_network_uses: AllowedNetworkUses,
     /// Which names this component may resolve through
     /// `wasi:sockets/ip-name-lookup`, beyond those `allowed_hosts` names.
@@ -76,6 +78,7 @@ impl WasiSocketsCtx {
         let names = Arc::clone(&resolved_names);
         let allowed_hosts = Arc::clone(&policy.allowed_hosts);
         Self {
+            http_quota: policy.quota.clone(),
             http_egress_gate: Some(
                 crate::host::egress_policy::EgressAddressGate::from_socket_policy(&policy),
             ),

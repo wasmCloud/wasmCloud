@@ -148,6 +148,27 @@ pub enum AllowedHost {
 }
 
 impl AllowedHost {
+    /// A virtual service must be named explicitly. A bare name grants all
+    /// ports, while a URL always pins the scheme and effective port.
+    pub(crate) fn grants_service(&self, request: &Uri) -> bool {
+        match self {
+            Self::Authority(authority) => {
+                let Some(host) = request.host() else {
+                    return false;
+                };
+                same_name(authority.host(), host.strip_suffix('.').unwrap_or(host))
+                    && authority.port_u16().is_none_or(|port| {
+                        Some(port)
+                            == request
+                                .port_u16()
+                                .or_else(|| request.scheme_str().and_then(default_port))
+                    })
+            }
+            Self::Url(_) => self.matches_http_url(request),
+            Self::Any | Self::SuffixWildcard { .. } => false,
+        }
+    }
+
     /// An exact HTTP URL grants only its loopback host, scheme and effective
     /// port. Wildcards and port-less authorities cannot open host loopback.
     pub(crate) fn grants_http_loopback(&self, request: &Uri) -> bool {
