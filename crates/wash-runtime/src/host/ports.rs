@@ -227,8 +227,7 @@ impl Drop for PortReservation {
 /// Host-wide publishing settings.
 #[derive(Debug, Clone)]
 pub struct PublishConfig {
-    /// Whether publishing is permitted at all. Off unless the operator says
-    /// otherwise; a declared port on a host with this off is inert and logged.
+    /// Whether publishing is permitted. A publish request fails when disabled.
     pub enabled: bool,
     /// Address real listeners bind. Deliberately not the unspecified address:
     /// an operator opting into publishing still says which interface.
@@ -243,8 +242,8 @@ pub struct PublishConfig {
     /// host.
     pub max_connections_per_port: usize,
     /// How long an accepted connection waits for the guest's virtual listener
-    /// to appear before being reset. Covers both cold start and the gap while a
-    /// supervised guest restarts.
+    /// to appear and have room in its accept queue. Covers both cold start
+    /// and the gap while a supervised guest restarts.
     pub readiness_timeout: Duration,
 }
 
@@ -271,41 +270,6 @@ impl PublishConfig {
     }
 }
 
-/// What an owner needs in order to publish its declared ports: the host's one
-/// port table plus that host's publishing settings.
-///
-/// Bundled because the two are only ever meaningful together — a table without
-/// settings cannot publish, and settings without the shared table would let two
-/// owners each believe they hold the same address.
-#[derive(Debug, Clone)]
-pub struct PublishContext {
-    pub table: Arc<PortTable>,
-    pub config: Arc<PublishConfig>,
-    /// The host-level half of the owner's socket policy: enforcement mode,
-    /// address ranges, whether host-loopback access is open. `None` leaves the
-    /// owner on the permissive default.
-    pub socket_policy: Option<Arc<crate::sockets::policy::SocketPolicy>>,
-}
-
-impl PublishContext {
-    /// A context sharing `table`, with publishing enabled under `config`.
-    pub fn new(table: Arc<PortTable>, config: PublishConfig) -> Self {
-        Self {
-            table,
-            config: Arc::new(config),
-            socket_policy: None,
-        }
-    }
-
-    /// Attach the host-level socket policy every guest under this context
-    /// inherits.
-    #[must_use]
-    pub fn with_socket_policy(mut self, policy: Arc<crate::sockets::policy::SocketPolicy>) -> Self {
-        self.socket_policy = Some(policy);
-        self
-    }
-}
-
 /// One port to publish: everything about it that is not host-wide.
 ///
 /// Bundled rather than passed as eight positional arguments, most of them
@@ -322,8 +286,8 @@ pub struct PublishRequest {
     pub network: NetworkHandle,
     /// The owner's connection allowance.
     ///
-    /// Each served connection — or, for UDP, each peer flow — holds an
-    /// `inbound` slot for its lifetime, so an owner's exposed ports draw on the
+    /// Each served TCP connection holds an `inbound` slot for its lifetime,
+    /// so an owner's exposed ports draw on the
     /// same ceiling as its outbound sockets and its pooled HTTP rather than
     /// being bounded only per port. `None` leaves it bounded only per port,
     /// which is what a host with no quota registry configures.
@@ -532,19 +496,12 @@ async fn publish_tcp(
     })
 }
 
-/// Bind and serve a published port of either protocol.
-///
-/// TCP splices connections, UDP relays datagrams, and both end up as a
-/// [`PublishedPort`] whose drop revokes the exposure.
-///
-/// The one way to publish a port: dispatching on
-/// [`PublishRequest::protocol`] here is what keeps a request from reaching a
-/// binder for the other protocol.
+/// Bind and serve a TCP port until the returned [`PublishedPort`] is dropped.
 ///
 /// # Errors
 ///
-/// Fails if publishing is disabled, the port is outside the configured range,
-/// the port is already reserved by another owner, or the OS refuses the bind.
+/// Fails for other protocols, disabled publishing, ports outside the configured
+/// range, reservation conflicts, or OS bind errors.
 pub async fn publish(
     config: &PublishConfig,
     table: &Arc<PortTable>,
@@ -572,8 +529,20 @@ async fn accept_loop(
     owner: PortOwner,
     name: Arc<str>,
 ) {
+    // Dropping the accept loop cancels all connections, including peers
+    // still waiting for the guest to start.
+    let mut connections = tokio::task::JoinSet::new();
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            result = connections.join_next(), if !connections.is_empty() => {
+                if let Some(Err(err)) = result {
+                    warn!(%err, "published connection task failed");
+                }
+                continue;
+            }
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, peer) = match accepted {
             Ok(accepted) => accepted,
             Err(err) => {
                 // A per-connection accept error (EMFILE, a peer that reset
@@ -617,7 +586,7 @@ async fn accept_loop(
         let network = network.clone();
         let owner = owner.clone();
         let name = Arc::clone(&name);
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let _permit = permit;
             let _inbound = inbound;
             if let Err(err) = serve_one(stream, peer, target, network, readiness_timeout).await {
@@ -643,21 +612,18 @@ async fn serve_one(
         trace!(%err, "failed to set TCP_NODELAY on published connection");
     }
 
-    let accept_tx = wait_for_listener(&network, target, readiness_timeout).await?;
+    let admission = wait_for_listener(&network, target, readiness_timeout).await?;
 
     // `pair(peer, target)` puts `target` on the accepted half's local address —
     // which `loopback::TcpSocket::accept` requires to match the listener — and
     // `peer` on its remote address, so the guest sees the real client.
     let (host_side, guest_side) = loopback::TcpConn::pair(peer, target);
-    accept_tx
-        .send(guest_side)
-        .await
-        .map_err(|_| anyhow::anyhow!("guest stopped listening on {target} before accept"))?;
+    admission.send(guest_side);
 
     splice(stream, host_side).await
 }
 
-/// Wait for the guest to register a listener at `target`, up to `timeout`.
+/// Reserve space on the guest listener at `target` within one readiness window.
 ///
 /// A guest's virtual listener is registered from inside its run loop, so there
 /// is a real interval after the real port is bound during which nothing is
@@ -669,45 +635,48 @@ async fn wait_for_listener(
     network: &NetworkHandle,
     target: SocketAddr,
     timeout: Duration,
-) -> Result<mpsc::Sender<loopback::TcpConn>> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut waited = false;
-    loop {
-        // Re-read the handle every pass, not once: if the owner restarted while
-        // this connection was waiting, the listener it is waiting for lives in
-        // the *new* incarnation's network.
-        //
-        // Scoped so the lock is not held across the sleep.
-        let found = {
-            match network.current() {
-                Some(net) => {
-                    let mut net = net
-                        .lock()
-                        .map_err(|e| anyhow::anyhow!("loopback network lock poisoned: {e}"))?;
-                    net.connect_tcp(&target).ok().cloned()
+) -> Result<mpsc::OwnedPermit<loopback::TcpConn>> {
+    tokio::time::timeout(timeout, async {
+        let mut waited = false;
+        loop {
+            // Re-read the handle every pass, not once: if the owner restarted while
+            // this connection was waiting, the listener it is waiting for lives in
+            // the *new* incarnation's network.
+            //
+            // Scoped so the lock is not held across the sleep.
+            let found = {
+                match network.current() {
+                    Some(net) => {
+                        let mut net = net
+                            .lock()
+                            .map_err(|e| anyhow::anyhow!("loopback network lock poisoned: {e}"))?;
+                        net.connect_tcp(&target).ok().cloned()
+                    }
+                    // No incarnation is running: keep waiting, it may be restarting.
+                    None => None,
                 }
-                // No incarnation is running: keep waiting, it may be restarting.
-                None => None,
+            };
+            if let Some(tx) = found
+                && let Ok(permit) = tx.reserve_owned().await
+            {
+                if waited {
+                    trace!(%target, "guest listener appeared during the readiness window");
+                }
+                return Ok(permit);
             }
-        };
-        if let Some(tx) = found {
-            if waited {
-                trace!(%target, "guest listener appeared during the readiness window");
-            }
-            return Ok(tx);
+            waited = true;
+            tokio::time::sleep(READINESS_POLL_INTERVAL).await;
         }
-        if tokio::time::Instant::now() >= deadline {
-            bail!(
-                "no guest listener appeared on {target} within the readiness window ({timeout:?})"
-            );
-        }
-        waited = true;
-        tokio::time::sleep(READINESS_POLL_INTERVAL).await;
-    }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "guest listener on {target} was not ready within the readiness window ({timeout:?})"
+        )
+    })?
 }
 
-/// Pump bytes between the real socket and the virtual connection until either
-/// direction ends.
+/// Pump bytes until both directions close or either fails.
 ///
 /// Both directions are bounded, and it matters that they are bounded
 /// differently:
@@ -743,9 +712,12 @@ async fn splice(stream: TcpStream, conn: loopback::TcpConn) -> Result<()> {
             // capped: `MAX_INFLIGHT_CHUNKS * CHUNK_SIZE` is only a real memory
             // bound while no chunk exceeds `CHUNK_SIZE`. `reserve` may hand
             // back more spare capacity than asked for.
-            let n = read_half
-                .read_buf(&mut (&mut buf).limit(CHUNK_SIZE))
-                .await?;
+            // The peer may be idle when the guest stops reading.
+            let mut limited = (&mut buf).limit(CHUNK_SIZE);
+            let n = tokio::select! {
+                _ = to_guest.closed() => return Ok(()),
+                n = read_half.read_buf(&mut limited) => n?,
+            };
             if n == 0 {
                 // The peer half-closed. Dropping `to_guest` is what the guest
                 // observes as end-of-input; its reply is still on the way, so
@@ -777,12 +749,12 @@ async fn splice(stream: TcpStream, conn: loopback::TcpConn) -> Result<()> {
         Ok::<(), anyhow::Error>(())
     };
 
-    // Both directions run to completion. Ending the pair on whichever finishes
+    // On clean EOF both directions run to completion. Ending on whichever finishes
     // first would discard the guest's reply whenever a peer half-closes its
     // write side and waits for an answer — the ordinary shape of a
     // FIN-delimited request.
-    let (inbound, outbound) = tokio::join!(inbound, outbound);
-    inbound.and(outbound)
+    tokio::try_join!(inbound, outbound)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1009,8 +981,12 @@ mod tests {
     #[tokio::test]
     async fn dropping_a_published_port_closes_the_listener() {
         let table = PortTable::new();
+        let quota = quota(1);
         let published = publish_tcp(
-            &test_config(),
+            &PublishConfig {
+                readiness_timeout: Duration::from_secs(60),
+                ..test_config()
+            },
             &table,
             PublishRequest::new(
                 Protocol::Tcp,
@@ -1019,16 +995,20 @@ mod tests {
                 0,
                 addr("127.0.0.1:50051"),
                 NetworkHandle::new(),
-            ),
+            )
+            .with_quota(Some(quota.clone())),
         )
         .await
         .unwrap();
         let real_addr = published.local_addr();
         assert!(table.is_published(Protocol::Tcp, real_addr));
 
+        let _pending = TcpStream::connect(real_addr).await.unwrap();
+        wait_for_available_slots(&quota, 0).await;
         drop(published);
         // The reservation goes synchronously.
         assert!(!table.is_published(Protocol::Tcp, real_addr));
+        wait_for_available_slots(&quota, 1).await;
 
         // The socket closes when the aborted accept task is reaped, which is a
         // scheduler pass away rather than immediate.
@@ -1074,6 +1054,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_full_accept_queue_is_bounded_by_the_readiness_window() {
+        let network = NetworkHandle::new();
+        let target = addr("127.0.0.1:50051");
+        let rx = register_listener(&network.replace(), target);
+        let mut permits = Vec::new();
+        for _ in 0..rx.max_capacity() {
+            permits.push(
+                wait_for_listener(&network, target, Duration::ZERO)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_listener(&network, target, Duration::from_millis(50)),
+        )
+        .await
+        .expect("a full queue must time out")
+        .unwrap_err();
+        assert!(err.to_string().contains("readiness window"));
+    }
+
+    #[tokio::test]
     async fn the_readiness_window_succeeds_once_the_listener_appears() {
         let network = NetworkHandle::new();
         let current = network.replace();
@@ -1099,6 +1102,16 @@ mod tests {
             },
             None,
         )
+    }
+
+    async fn wait_for_available_slots(quota: &GuestConnectionQuota, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while quota.inbound_sockets_available() != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("inbound quota did not reach the expected value");
     }
 
     /// The per-port cap bounds one port; the owner's inbound quota is what
@@ -1131,7 +1144,7 @@ mod tests {
 
         // The first connection is served, and holds the owner's only slot.
         let _first = TcpStream::connect(published.local_addr()).await.unwrap();
-        let _served = tokio::time::timeout(Duration::from_secs(5), accepts.recv())
+        let served = tokio::time::timeout(Duration::from_secs(5), accepts.recv())
             .await
             .expect("the first connection should reach the guest")
             .expect("the listener channel should be open");
@@ -1155,6 +1168,10 @@ mod tests {
                 .is_err(),
             "a connection over the owner's quota must never reach the guest"
         );
+
+        // The client is still idle when the guest closes both halves.
+        drop(served);
+        wait_for_available_slots(&quota, 1).await;
     }
 
     /// The whole point of routing through [`NetworkHandle`]: a restart swaps the
@@ -1224,9 +1241,11 @@ mod tests {
         let guest_tx = guest.tx.expect("accepted conn has a sender");
 
         client.write_all(b"ping").await.unwrap();
+        client.shutdown().await.unwrap();
         let (chunk, permit) = guest_rx.recv().await.expect("guest should receive");
         assert_eq!(&chunk[..], b"ping");
         drop(permit);
+        assert!(guest_rx.recv().await.is_none());
 
         let permits = Arc::new(Semaphore::new(1));
         let permit = permits.acquire_owned().await.unwrap();
