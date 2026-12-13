@@ -879,19 +879,7 @@ impl PooledClient {
         request: hyper::Request<WasiBody>,
         options: Option<RequestOptions>,
     ) -> SendResult {
-        let (parts, body) = request.into_parts();
-        let (body, upload_rx) = UploadProbe::for_network(&parts, body, true);
-        let body = if http1_sends_no_body(&parts, &body) {
-            // hyper would drop the body unwritten, closing it under a guest
-            // that has yet to finish it.
-            drain_unsent(body);
-            http_body_util::Empty::new()
-                .map_err(|never| match never {})
-                .boxed_unsync()
-        } else {
-            client_body(body)
-        };
-        let request = hyper::Request::from_parts(parts, body);
+        let (request, upload_rx) = prepare_http1(request);
         self.send(&self.inner.client, request, upload_rx, options)
             .await
     }
@@ -2039,6 +2027,24 @@ impl hyper::body::Body for UploadProbe {
     fn size_hint(&self) -> hyper::body::SizeHint {
         self.inner.size_hint()
     }
+}
+
+/// Both pooled and virtual HTTP/1.1 connections must keep the guest's
+/// writer open even when Hyper sends no body on the wire.
+pub(super) fn prepare_http1(
+    request: hyper::Request<WasiBody>,
+) -> (hyper::Request<ClientBody>, UploadOutcome) {
+    let (parts, body) = request.into_parts();
+    let (body, upload) = UploadProbe::for_network(&parts, body, true);
+    let body = if http1_sends_no_body(&parts, &body) {
+        drain_unsent(body);
+        http_body_util::Empty::new()
+            .map_err(|never| match never {})
+            .boxed_unsync()
+    } else {
+        client_body(body)
+    };
+    (hyper::Request::from_parts(parts, body), upload)
 }
 
 /// Whether hyper's HTTP/1.1 client would frame `parts` with no body, though

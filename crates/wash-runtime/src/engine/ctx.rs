@@ -709,6 +709,7 @@ struct CtxHttpHooks {
     run_released: Option<Arc<std::sync::atomic::AtomicBool>>,
     socket_addr_check: crate::sockets::SocketAddrCheck,
     http_egress_gate: Option<crate::host::egress_policy::EgressAddressGate>,
+    http_quota: Option<crate::host::quota::GuestConnectionQuota>,
     /// Set once this store has reported that its egress cannot be served, so a
     /// guest that keeps calling out does not repeat the warning per call.
     warned_unserved: bool,
@@ -761,7 +762,11 @@ impl WasiHttpHooks for CtxHttpHooks {
         // network, and never reaches the outgoing handler. It needs an
         // `allowedHosts` entry that names it; `*` grants the internet only.
         if let Some(target) = crate::host::loopback_http::service_target(request.uri()) {
-            if !crate::host::loopback_http::service_granted(request.uri(), &self.allowed_hosts) {
+            if !self
+                .allowed_hosts
+                .iter()
+                .any(|entry| entry.grants_service(request.uri()))
+            {
                 tracing::debug!(
                     workload_id = %self.workload_id,
                     "refused an HTTP request to service.wasmcloud.internal: list it in \
@@ -769,12 +774,37 @@ impl WasiHttpHooks for CtxHttpHooks {
                 );
                 return crate::host::http::deny_request(request);
             }
+            // A service name must never fall through to DNS, even when the
+            // virtual transport cannot speak the requested protocol.
+            if request.uri().scheme() != Some(&http::uri::Scheme::HTTP) {
+                return crate::host::http::refuse_request(
+                    request,
+                    wasmtime_wasi_http::Error::HttpProtocolError,
+                );
+            }
+            let allowed = self
+                .socket_addr_check
+                .check(target, crate::sockets::SocketAddrUse::TcpConnect);
+            if !matches!(allowed, Ok(route) if route.plane == crate::sockets::Plane::Virtual && route.addr == target)
+            {
+                return crate::host::http::deny_request(request);
+            }
+            let quota = self.http_quota.get_or_insert_with(|| {
+                crate::host::quota::default_registry().for_guest(&self.workload_id)
+            });
+            let Some(slot) = quota.try_acquire_outbound_http() else {
+                return crate::host::http::refuse_request(
+                    request,
+                    wasmtime_wasi_http::Error::ConnectionLimitReached,
+                );
+            };
             return until_released(
                 Box::new(crate::host::loopback_http::send(
                     Arc::clone(&self.loopback),
                     target,
                     request,
                     options,
+                    slot,
                 )),
                 self.run_released.clone(),
             );
@@ -1075,7 +1105,7 @@ impl CtxBuilder {
             }
         };
 
-        let sockets = self.sockets.unwrap_or_default();
+        let mut sockets = self.sockets.unwrap_or_default();
         let http_hooks = CtxHttpHooks {
             host: HostLink(self.http_handler),
             workload_id: self.workload_id.clone(),
@@ -1087,6 +1117,7 @@ impl CtxBuilder {
             run_released: self.run_released,
             socket_addr_check: sockets.socket_addr_check.clone(),
             http_egress_gate: sockets.http_egress_gate.clone(),
+            http_quota: sockets.http_quota.take(),
             warned_unserved: false,
             warned_host_loopback: false,
             loopback: Arc::clone(&sockets.loopback),
@@ -1132,6 +1163,53 @@ impl CtxBuilder {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn service_http_checks_policy_protocol_and_quota() -> anyhow::Result<()> {
+        use crate::host::quota::{GuestConnectionQuota, QuotaLimits};
+        use crate::sockets::{WasiSocketsCtx, policy::SocketPolicy};
+        use wasmtime_wasi_http::Error;
+
+        setup();
+        let quota = GuestConnectionQuota::new(
+            QuotaLimits {
+                outbound_http: 1,
+                ..Default::default()
+            },
+            None,
+        );
+        let _held = quota.try_acquire_outbound_http().unwrap();
+        for (sealed, scheme) in [(true, "http"), (false, "https"), (false, "http")] {
+            let policy = Arc::new(SocketPolicy {
+                no_virtual_connect: sealed,
+                quota: Some(quota.clone()),
+                ..Default::default()
+            });
+            let sockets = WasiSocketsCtx::for_store(policy, Arc::default(), Arc::default());
+            let mut ctx = Ctx::builder("workload", "component")
+                .with_sockets(sockets)
+                .with_allowed_hosts(Arc::from(["api.svc.wasmcloud.internal".parse()?]))
+                .build();
+            let request = hyper::Request::get(format!("{scheme}://api.svc.wasmcloud.internal/"))
+                .body(wasmtime_wasi_http::WasiBody::default())?;
+            let result = Box::into_pin(ctx.http_hooks.send_request(
+                request,
+                None,
+                Box::new(async { Ok(()) }),
+            ))
+            .await;
+            assert!(
+                matches!(
+                    (sealed, scheme, result),
+                    (true, _, Err(Error::HttpRequestDenied))
+                        | (_, "https", Err(Error::HttpProtocolError))
+                        | (false, "http", Err(Error::ConnectionLimitReached))
+                ),
+                "sealed={sealed}, scheme={scheme}"
+            );
+        }
+        Ok(())
+    }
 
     /// Components in one workload share an HTTP pool, but never port grants.
     /// A permitted request reaches the missing-handler error in this test;

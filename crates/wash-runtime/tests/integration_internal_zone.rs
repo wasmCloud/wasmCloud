@@ -6,13 +6,12 @@
 //!     the workload's own service
 //!   - a granted request with no service listening is a transport failure, not
 //!     a policy refusal, and does not fall through to the machine's loopback
-//!
-//! The success path is covered by `send_reaches_a_service_in_the_virtual_network`
-//! in `wash_runtime::host::loopback_http`.
+//!   - a granted request reaches the workload's listening service
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use tokio::net::TcpListener;
@@ -20,7 +19,7 @@ use tokio::net::TcpListener;
 use wash_runtime::engine::Engine;
 use wash_runtime::host::{HostApi, HostBuilder};
 use wash_runtime::sockets::policy::{EgressMode, SocketPolicy};
-use wash_runtime::types::LocalResources;
+use wash_runtime::types::{LocalResources, Service};
 
 mod common;
 use common::{component_workload_request, http_only_host_interfaces, req};
@@ -60,6 +59,38 @@ fn fetch_workload(allowed_hosts: &[&str]) -> wash_runtime::types::WorkloadStartR
         },
         http_only_host_interfaces("fetch"),
     )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_granted_request_reaches_the_workloads_service() -> Result<()> {
+    let (addr, h) = start_host(SocketPolicy::default()).await?;
+    let mut request = fetch_workload(&["service.wasmcloud.internal:9099"]);
+    request.workload.service = Some(Service {
+        digest: None,
+        bytes: bytes::Bytes::from_static(include_bytes!("wasm/svc_tcp_echo_p2.wasm")),
+        local_resources: LocalResources::default(),
+        max_restarts: 0,
+    });
+    h.workload_start(request).await?;
+
+    let client = reqwest::Client::new();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let (status, body) =
+                req(&client, &addr, "fetch", "/service.wasmcloud.internal:9099").await?;
+            // The service starts asynchronously. Retry only until it binds.
+            if status.as_u16() == 502
+                && (body.contains("ConnectionRefused") || body.contains("refused"))
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            assert_eq!(status.as_u16(), 200, "{body}");
+            assert!(body.contains("upstream 204"), "{body}");
+            return Ok(());
+        }
+    })
+    .await?
 }
 
 /// `*` grants the internet, not the workload's own service.

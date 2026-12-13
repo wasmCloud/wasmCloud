@@ -8,8 +8,8 @@
 //!
 //! The request is answered inside the store's HTTP hooks and never reaches the
 //! outgoing handler, which is host-scoped and cannot see the workload's virtual
-//! network. It still needs an `allowedHosts` entry that names it: `*` grants the
-//! internet, not the workload's insides. See [`service_granted`].
+//! network. It requires an exact service name in `allowedHosts`, permission
+//! to connect virtually and an outbound HTTP slot. HTTPS is unsupported.
 //!
 //! `host.wasmcloud.internal` is not handled here. It has its own gate (the host
 //! loopback port grant plus `allowedHosts`) in the store's HTTP hooks.
@@ -40,12 +40,10 @@ use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, mpsc};
 
 use wasmtime_wasi_http::{Error as HttpError, RequestOptions, WasiBody};
 
-use crate::host::allowed_hosts::AllowedHost;
-use crate::host::http::SendResult;
-use crate::host::http_client::{UploadProbe, upload_io};
+use crate::host::http::{SendResult, TimedBody, hold_slot};
+use crate::host::http_client::{connection_error, prepare_http1, to_origin_form, upload_io};
+use crate::host::quota::ConnectionSlot;
 use crate::sockets::loopback;
-
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// How many chunks may be queued toward the peer before a write waits.
 ///
@@ -235,15 +233,6 @@ pub(crate) fn service_target(uri: &http::Uri) -> Option<SocketAddr> {
     ))
 }
 
-/// Whether `allowed_hosts` names the service request `uri`. `*` does not: it
-/// grants the internet, and a workload has to ask for its own service by name
-/// the same way it has to ask for the machine.
-pub(crate) fn service_granted(uri: &http::Uri, allowed_hosts: &[AllowedHost]) -> bool {
-    allowed_hosts
-        .iter()
-        .any(|entry| !matches!(entry, AllowedHost::Any) && entry.matches(uri))
-}
-
 /// Send `request` to the workload's own service at `target`.
 ///
 /// HTTP/1.1 only: the virtual transport has no ALPN and no TLS to negotiate h2
@@ -255,6 +244,7 @@ pub(crate) async fn send(
     target: SocketAddr,
     request: hyper::Request<WasiBody>,
     options: Option<RequestOptions>,
+    slot: ConnectionSlot,
 ) -> SendResult {
     use http_body_util::BodyExt as _;
 
@@ -289,19 +279,24 @@ pub(crate) async fn send(
         let _ = conn.await;
     });
 
-    let (parts, body) = request.into_parts();
-    let (body, upload) = UploadProbe::new(body);
-    let body = body.map_err(|e| Box::new(e) as BoxError).boxed_unsync();
-    let response = tokio::time::timeout(
-        first_byte_timeout,
-        sender.send_request(hyper::Request::from_parts(parts, body)),
-    )
-    .await
-    .map_err(|_| HttpError::ConnectionReadTimeout)?
-    .map_err(|e| HttpError::InternalError(Some(e.to_string())))?;
+    // An early response can arrive while the upload is still in progress.
+    // Charge the call until both halves have finished.
+    let slot = Arc::new(slot);
+    let request = request.map(|body| hold_slot(body, Arc::clone(&slot)));
+    let (mut request, mut upload) = prepare_http1(request);
+    to_origin_form(&mut request);
+    let response = tokio::time::timeout(first_byte_timeout, sender.send_request(request))
+        .await
+        .map_err(|_| HttpError::ConnectionReadTimeout)?
+        .map_err(|err| match upload.try_recv() {
+            Ok(Err(body_error)) => body_error,
+            _ => connection_error(err),
+        })?;
 
-    let response = response
-        .map(|body| crate::host::http::TimedBody::new(body, between_bytes_timeout).boxed_unsync());
+    let response = response.map(|body| {
+        let body = hold_slot(body.map_err(connection_error).boxed_unsync(), slot);
+        TimedBody::new(body, between_bytes_timeout).boxed_unsync()
+    });
     Ok((response, upload_io(upload)))
 }
 
@@ -309,6 +304,7 @@ pub(crate) async fn send(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::host::quota::{GuestConnectionQuota, QuotaLimits};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     fn addr(s: &str) -> SocketAddr {
@@ -560,6 +556,7 @@ mod tests {
             let server_stream = LoopbackStream::new(accepts.recv().await.unwrap()).unwrap();
             let service = hyper::service::service_fn(
                 |req: hyper::Request<hyper::body::Incoming>| async move {
+                    assert_eq!(req.uri(), "/check?ready=1");
                     let host = req.headers()["host"].to_str().unwrap().to_string();
                     let body = req.into_body().collect().await.unwrap().to_bytes();
                     Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(Bytes::from(
@@ -577,17 +574,25 @@ mod tests {
             .boxed_unsync();
         let request = hyper::Request::builder()
             .method("POST")
-            .uri("http://service.wasmcloud.internal:8083/")
+            .uri("http://service.wasmcloud.internal:8083/check?ready=1")
             .header("host", "service.wasmcloud.internal:8083")
             .body(body)
             .unwrap();
-        let (response, io) = send(Arc::clone(&network), target, request, None)
-            .await
-            .unwrap();
+        let quota = GuestConnectionQuota::new(
+            QuotaLimits {
+                outbound_http: 1,
+                ..Default::default()
+            },
+            None,
+        );
+        let slot = quota.try_acquire_outbound_http().unwrap();
+        let (response, io) = send(network, target, request, None, slot).await.unwrap();
         assert_eq!(response.status(), 200);
+        assert_eq!(quota.outbound_http_available(), 0);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"service.wasmcloud.internal:8083 sent 5 bytes");
         Box::into_pin(io).await.unwrap();
+        assert_eq!(quota.outbound_http_available(), 1);
     }
 
     #[tokio::test]
@@ -597,7 +602,9 @@ mod tests {
             .uri("http://service.wasmcloud.internal:8084/")
             .body(WasiBody::default())
             .unwrap();
-        let err = send(network, addr("127.0.0.1:8084"), request, None)
+        let quota = GuestConnectionQuota::new(QuotaLimits::default(), None);
+        let slot = quota.try_acquire_outbound_http().unwrap();
+        let err = send(network, addr("127.0.0.1:8084"), request, None, slot)
             .await
             .map(|_| ())
             .unwrap_err();
@@ -628,24 +635,23 @@ mod tests {
 
     #[test]
     fn the_service_must_be_named_in_allowed_hosts() {
-        let uri: http::Uri = "http://service.wasmcloud.internal:8080/".parse().unwrap();
-        let hosts = |entries: &[&str]| -> Vec<AllowedHost> {
-            entries.iter().map(|e| e.parse().unwrap()).collect()
-        };
-        assert!(!service_granted(&uri, &hosts(&["*"])));
-        assert!(!service_granted(&uri, &[]));
-        assert!(service_granted(
-            &uri,
-            &hosts(&["service.wasmcloud.internal"])
-        ));
-        assert!(service_granted(
-            &uri,
-            &hosts(&["service.wasmcloud.internal:8080"])
-        ));
-        assert!(!service_granted(
-            &uri,
-            &hosts(&["service.wasmcloud.internal:9090"])
-        ));
+        use crate::host::allowed_hosts::AllowedHost;
+        let explicit = "http://service.wasmcloud.internal:8080/".parse().unwrap();
+        let default = "http://SERVICE.wasmcloud.internal./".parse().unwrap();
+        for (entry, allows_explicit, allows_default) in [
+            ("*", false, false),
+            ("*.wasmcloud.internal", false, false),
+            ("http://*.internal", false, false),
+            ("service.wasmcloud.internal", true, true),
+            ("service.wasmcloud.internal:8080", true, false),
+            ("service.wasmcloud.internal:80", false, true),
+            ("http://service.wasmcloud.internal:80", false, true),
+            ("https://service.wasmcloud.internal", false, false),
+        ] {
+            let grant = entry.parse::<AllowedHost>().unwrap();
+            assert_eq!(grant.grants_service(&explicit), allows_explicit, "{entry}");
+            assert_eq!(grant.grants_service(&default), allows_default, "{entry}");
+        }
     }
 
     #[tokio::test]
