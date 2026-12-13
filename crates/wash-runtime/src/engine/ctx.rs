@@ -718,6 +718,11 @@ struct CtxHttpHooks {
     warned_host_loopback: bool,
     /// The workload's virtual network, which `service.wasmcloud.internal`
     /// dials. The outgoing handler is host-scoped and cannot reach it.
+    ///
+    /// This is how a component in the workload makes a `wasi:http` request to
+    /// its own workload's service, which listens only on this network. Nothing
+    /// outside the workload reaches the service this way: other workloads have
+    /// their own networks, and the host's real interfaces never route here.
     loopback: Arc<std::sync::Mutex<crate::sockets::loopback::Network>>,
 }
 

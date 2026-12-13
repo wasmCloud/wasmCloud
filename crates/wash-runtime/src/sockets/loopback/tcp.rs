@@ -16,6 +16,16 @@ use wasmtime::error::Context as _;
 
 type LoopbackChannel = (Bytes, OwnedSemaphorePermit);
 
+/// How many chunks a host-side adapter lets queue toward a guest before its
+/// next write waits.
+///
+/// The channels are unbounded, so a host-side writer owns a semaphore of this
+/// many permits and sends one with each chunk; the guest releases it when it
+/// consumes the chunk. A guest's own sockets size theirs from the socket's send
+/// buffer instead. Shared by the published-port splice and the `wasi:http`
+/// adapter to a workload's own service, so both bound a connection alike.
+pub(crate) const HOST_SIDE_INFLIGHT_CHUNKS: usize = 16;
+
 /// wash-runtime always runs within a tokio context, so just call the closure.
 fn with_ambient_tokio_runtime<R>(f: impl FnOnce() -> R) -> R {
     f()
@@ -44,6 +54,26 @@ pub struct TcpConn {
 }
 
 impl TcpConn {
+    /// Take both halves of a connection a host-side adapter is about to drive.
+    ///
+    /// # Errors
+    ///
+    /// Fails if either half was already taken.
+    pub(crate) fn into_channels(
+        self,
+    ) -> anyhow::Result<(
+        mpsc::UnboundedReceiver<LoopbackChannel>,
+        mpsc::UnboundedSender<LoopbackChannel>,
+    )> {
+        let rx = self
+            .rx
+            .ok_or_else(|| anyhow::anyhow!("virtual connection was created without a receiver"))?;
+        let tx = self
+            .tx
+            .ok_or_else(|| anyhow::anyhow!("virtual connection was created without a sender"))?;
+        Ok((rx, tx))
+    }
+
     /// Returns a tuple of local side of the connection and the remote side of
     /// the connection.
     ///

@@ -45,11 +45,9 @@ use crate::host::http_client::{connection_error, prepare_http1, to_origin_form, 
 use crate::host::quota::ConnectionSlot;
 use crate::sockets::loopback;
 
-/// How many chunks may be queued toward the peer before a write waits.
-///
-/// The channels underneath are unbounded; this semaphore is the only thing
-/// bounding them, exactly as it is for a guest-to-guest connection.
-const MAX_INFLIGHT_CHUNKS: usize = 16;
+/// How many chunks may be queued toward the peer before a write waits: the
+/// same ceiling the published-port splice uses.
+const MAX_INFLIGHT_CHUNKS: usize = loopback::HOST_SIDE_INFLIGHT_CHUNKS;
 
 /// An in-progress permit acquisition, polled in place rather than spawned.
 type Acquiring = Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send>>;
@@ -67,13 +65,7 @@ pub struct LoopbackStream {
 
 impl LoopbackStream {
     fn new(conn: loopback::TcpConn) -> Result<Self> {
-        let loopback::TcpConn { rx, tx, .. } = conn;
-        let Some(rx) = rx else {
-            bail!("virtual connection was created without a receiver");
-        };
-        let Some(tx) = tx else {
-            bail!("virtual connection was created without a sender");
-        };
+        let (rx, tx) = conn.into_channels()?;
         Ok(Self {
             rx,
             tx: Some(tx),
