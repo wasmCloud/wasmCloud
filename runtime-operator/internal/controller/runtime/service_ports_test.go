@@ -12,13 +12,13 @@ func TestTranslateServicePortsDefaultsProtocolAndKeepsPublishZeroWhenAbsent(t *t
 	}
 
 	got := translateServicePorts([]runtimev1alpha1.ServicePort{
-		{Name: "echo", Port: 7000, Publish: 31000},
+		{Name: testServicePortName, Port: 7000, Publish: 31000},
 		{Name: "dns", Port: 5353, Protocol: "UDP"},
 	})
 	if len(got) != 2 {
 		t.Fatalf("expected 2 ports, got %d", len(got))
 	}
-	if got[0].Name != "echo" || got[0].Port != 7000 || got[0].Protocol != "TCP" || got[0].Publish != 31000 {
+	if got[0].Name != testServicePortName || got[0].Port != 7000 || got[0].Protocol != "TCP" || got[0].Publish != 31000 {
 		t.Errorf("published TCP port translated wrong: %+v", got[0])
 	}
 	if got[1].Protocol != "UDP" || got[1].Publish != 0 {

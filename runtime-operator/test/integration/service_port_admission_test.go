@@ -37,7 +37,9 @@ var _ = Describe("Workload service port admission", func() {
 			Expect(create(port)).To(Succeed())
 		},
 		Entry("a declared UDP port", runtimev1alpha1.ServicePort{Name: "dns", Port: 5353, Protocol: "UDP"}),
-		Entry("a published TCP port", runtimev1alpha1.ServicePort{Name: "web", Port: 8080, Protocol: "TCP", Publish: 31080}),
-		Entry("a published port with the default protocol", runtimev1alpha1.ServicePort{Name: "web", Port: 8080, Publish: 31081}),
+		Entry("a published TCP port",
+			runtimev1alpha1.ServicePort{Name: "web", Port: 8080, Protocol: "TCP", Publish: 31080}),
+		Entry("a published port with the default protocol",
+			runtimev1alpha1.ServicePort{Name: "web", Port: 8080, Publish: 31081}),
 	)
 })

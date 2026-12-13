@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 
+	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
@@ -142,4 +143,65 @@ func templatesSharePublishedPort(a, b *runtimev1alpha1.WorkloadSpec) bool {
 		}
 	}
 	return false
+}
+
+// releaseHostOnPublishedPortClash gives up a chosen host that can no longer
+// take workload because one of its published ports is now held there, and
+// reports why. Two Workloads can choose one host before either records it;
+// once the host has accepted one, the other moves on instead of retrying a
+// start the host keeps refusing. A plugin's port can also appear after the
+// host was chosen, when the host restarts with a new plugin configuration.
+// A pinned host is kept: the Workload asked for it.
+func (r *WorkloadReconciler) releaseHostOnPublishedPortClash(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) error {
+	if workload.Spec.HostID != "" || len(publishedPorts(&workload.Spec)) == 0 {
+		return nil
+	}
+	hostID := workload.Status.HostID
+	holders, err := r.publishedPortHolders(ctx, workload, true)
+	if err != nil {
+		return err
+	}
+	reason := ""
+	if holder, clash := holders[hostID]; clash {
+		reason = "on host " + hostID + " " + holder
+	} else if port, clash := reservedByHost(host, workload); clash {
+		reason = fmt.Sprintf("host %s holds port %d for itself or one of its plugins", hostID, port)
+	}
+	if reason == "" {
+		return nil
+	}
+	r.releaseChosenHost(ctx, workload)
+	return condition.ErrStatusUnknown(fmt.Errorf("%s; choosing another host", reason))
+}
+
+// releasePreviousForPublishedPorts deletes a rollout's previous ReplicaSet
+// ahead of the new one becoming available when the previous replicas hold
+// published ports the new replicas need. A host publishes a port for one
+// Workload at a time, so waiting would wait forever; this is what a
+// Kubernetes Deployment using hostPort on one node needs too. Reports
+// whether it deleted anything.
+func (r *WorkloadDeploymentReconciler) releasePreviousForPublishedPorts(
+	ctx context.Context,
+	deployment *runtimev1alpha1.WorkloadDeployment,
+	current *runtimev1alpha1.WorkloadReplicaSet,
+	replicaSets []runtimev1alpha1.WorkloadReplicaSet,
+	prevSetName string,
+) (bool, error) {
+	if prevSetName == "" || prevSetName == current.Name {
+		return false, nil
+	}
+	blocked, err := r.previousHoldsPublishedPorts(ctx, current, replicaSets, prevSetName)
+	if err != nil || !blocked {
+		return false, err
+	}
+	if err := r.deletePreviousReplicaSet(ctx, deployment, prevSetName); err != nil {
+		return false, err
+	}
+	if r.Recorder != nil {
+		r.Recorder.Eventf(deployment, nil, corev1.EventTypeNormal, "PublishedPortsReleased", "Rollout",
+			"Deleted previous WorkloadReplicaSet %s before the new one is available, because its replicas publish ports the new replicas need",
+			prevSetName)
+	}
+	deployment.Status.PreviousReplicaSet = nil
+	return true, nil
 }

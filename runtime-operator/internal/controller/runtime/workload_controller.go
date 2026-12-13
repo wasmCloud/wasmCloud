@@ -957,27 +957,8 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 	if err := r.waitForPendingStop(ctx, workload); err != nil {
 		return err
 	}
-	// Two Workloads can choose one host before either records it. Once the
-	// host has accepted one, the other gives the host up instead of retrying
-	// a start the host keeps refusing.
-	if workload.Spec.HostID == "" && len(publishedPorts(&workload.Spec)) > 0 {
-		holders, err := r.publishedPortHolders(ctx, workload, true)
-		if err != nil {
-			return err
-		}
-		if holder, clash := holders[workload.Status.HostID]; clash {
-			hostID := workload.Status.HostID
-			r.releaseChosenHost(ctx, workload)
-			return condition.ErrStatusUnknown(fmt.Errorf("on host %s %s; choosing another host", hostID, holder))
-		}
-		// A plugin's port can appear after the host was chosen, when the
-		// host restarts with a new plugin configuration.
-		if port, clash := reservedByHost(host, workload); clash {
-			hostID := workload.Status.HostID
-			r.releaseChosenHost(ctx, workload)
-			return condition.ErrStatusUnknown(fmt.Errorf(
-				"host %s holds port %d for itself or one of its plugins; choosing another host", hostID, port))
-		}
+	if err := r.releaseHostOnPublishedPortClash(ctx, workload, host); err != nil {
+		return err
 	}
 	spec, err := r.startSpec(ctx, workload, host)
 	if err != nil {
