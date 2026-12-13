@@ -3955,6 +3955,7 @@ impl UnresolvedWorkload {
         // Resolve plain-import routes before any plugin binds, keeping
         // compatible entries together: see [`plain_default_routes`].
         let plain_routes = plain_default_routes(plugins, plugin_bindings, &host_interfaces);
+        let workload_id = self.id().to_string();
         for (plugin_id, p) in plugins_in_order {
             let plugin_interfaces = p.world();
             trace!(plugin_id = plugin_id, plugin_interfaces = ?plugin_interfaces, "checking plugin interfaces");
@@ -4384,6 +4385,7 @@ impl UnresolvedWorkload {
                             .collect();
                             if !ignored.is_empty() {
                                 warn!(
+                                    workload_id = %workload_id,
                                     component_id = workload_item.id(),
                                     interface = %interface,
                                     selected = plugin_id,
