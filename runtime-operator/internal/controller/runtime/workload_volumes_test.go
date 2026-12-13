@@ -31,7 +31,7 @@ func volumeWorkload(volumes []runtimev1alpha1.Volume, component, service []runti
 	}
 	if service != nil {
 		w.Spec.Service = &runtimev1alpha1.WorkloadService{
-			Image:          "example.com/service:1",
+			Image:          testServiceImage,
 			LocalResources: &runtimev1alpha1.LocalResources{VolumeMounts: service},
 		}
 	}

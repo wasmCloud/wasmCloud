@@ -238,12 +238,12 @@ func TestDaemonSetSchedule_PeerTrustDomainPolicySkipsOlderHosts(t *testing.T) {
 func TestDaemonSetSchedule_SkipsHostWhosePluginHoldsThePort(t *testing.T) {
 	ds := testDaemonSet(1)
 	ds.Spec.Template.Spec.Service = &runtimev1alpha1.WorkloadService{
-		Image: "example.com/service:1",
-		Ports: []runtimev1alpha1.ServicePort{{Name: "web", Port: 8080, Publish: 31000}},
+		Image: testServiceImage,
+		Ports: []runtimev1alpha1.ServicePort{{Name: testServicePortName, Port: 8080, Publish: 31000}},
 	}
 	held := hostInEnvironment(dsHostB, testDaemonSetNamespace)
 	held.ReservedPorts = []uint32{31000}
-	r := isolatedDaemonSetReconciler(t, interceptor.Funcs{}, ds,
+	r := isolatedDaemonSetReconciler(t, ds,
 		hostInEnvironment(dsHostA, testDaemonSetNamespace), held)
 	schedule(t, r, ds)
 	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostA: 1})

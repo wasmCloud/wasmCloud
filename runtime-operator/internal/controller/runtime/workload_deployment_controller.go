@@ -9,7 +9,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 
-	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -501,31 +500,14 @@ func (r *WorkloadDeploymentReconciler) reconcileScale(ctx context.Context, deplo
 	// running on a host. Without this, fresh deploys flip Ready=True the
 	// moment the RS exists, before any workload has been placed.
 	if !currentReplica.Status.IsAvailable() {
-		// A host publishes a port for one Workload at a time. When the new
-		// revision's replicas can be placed nowhere because the previous
-		// revision's replicas hold their published ports, waiting for the
-		// new revision to become available would wait forever, so the
-		// previous one goes first, as a Kubernetes Deployment using
-		// hostPort on one node needs.
-		if prevSetName != "" && prevSetName != curSetName {
-			blocked, err := r.previousHoldsPublishedPorts(ctx, currentReplica, replicaSets, prevSetName)
-			if err != nil {
-				return err
-			}
-			if blocked {
-				if err := r.deletePreviousReplicaSet(ctx, deployment, prevSetName); err != nil {
-					return err
-				}
-				if r.Recorder != nil {
-					r.Recorder.Eventf(deployment, nil, corev1.EventTypeNormal, "PublishedPortsReleased", "Rollout",
-						"Deleted previous WorkloadReplicaSet %s before the new one is available, because its replicas publish ports the new replicas need",
-						prevSetName)
-				}
-				deployment.Status.PreviousReplicaSet = nil
-				// As below: ErrSkipReconciliation skips reconcileReady, so requeue.
-				condition.ForceRequeue(ctx)
-				return condition.ErrSkipReconciliation()
-			}
+		released, err := r.releasePreviousForPublishedPorts(ctx, deployment, currentReplica, replicaSets, prevSetName)
+		if err != nil {
+			return err
+		}
+		if released {
+			// As below: ErrSkipReconciliation skips reconcileReady, so requeue.
+			condition.ForceRequeue(ctx)
+			return condition.ErrSkipReconciliation()
 		}
 		return condition.ErrStatusUnknown(fmt.Errorf(
 			"current ReplicaSet not available yet: ready=%d unavailable=%d expected=%d",

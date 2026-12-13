@@ -19,8 +19,14 @@ import (
 	runtimev2 "go.wasmcloud.dev/runtime-operator/v2/pkg/rpc/wasmcloud/runtime/v2"
 )
 
+// testServiceImage is the image the service fixtures name; nothing pulls it.
+const testServiceImage = "example.com/service:1"
+
+// testServicePortName names the one port the service fixtures declare.
+const testServicePortName = "web"
+
 func publishingSpec(ports ...int32) runtimev1alpha1.WorkloadSpec {
-	service := &runtimev1alpha1.WorkloadService{Image: "example.com/service:1"}
+	service := &runtimev1alpha1.WorkloadService{Image: testServiceImage}
 	for i, port := range ports {
 		service.Ports = append(service.Ports, runtimev1alpha1.ServicePort{
 			Name: "p" + string(rune('a'+i)), Port: 8080 + int32(i), Publish: port,
