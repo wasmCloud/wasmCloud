@@ -909,6 +909,15 @@ async fn invoke_ephemeral_relocated(
                 {
                     trace!("relocated ephemeral store drain timed out; dropping store");
                 }
+                drop(_drain_timer);
+                // Then whatever else the callee left running, under its own
+                // bound.
+                crate::engine::background_tasks::finish_background_tasks(
+                    accessor,
+                    &drain_flag,
+                    "linked (relocated ephemeral store)",
+                )
+                .await;
                 Ok(())
             })
             .await;
@@ -1079,13 +1088,23 @@ async fn invoke_ephemeral_plain(
         "linked (ephemeral store)",
         crate::timeouts::ephemeral_call(),
     );
+    let background_flag = call.flag();
     let watch_guard = store.data().abandoned.watch(call.flag());
 
+    let (reply_tx, reply_rx) = futures::channel::oneshot::channel::<wasmtime::Result<Vec<Val>>>();
+
     // The store travels into the task, so a caller cancelled mid-call drops it
-    // with the task rather than leaving it running.
-    let mut task = AbortOnDropHandle::new(tokio::task::spawn(async move {
+    // with the task rather than leaving it running. Once the results are handed
+    // back the task must outlive this call, to finish whatever the callee left
+    // running (see `finish_background_tasks`), so the guard is detached then.
+    let task = AbortOnDropHandle::new(tokio::task::spawn(async move {
         let _abandoned = watch_guard;
-        store
+        // Lent to the call rather than moved into it: a trap ends
+        // `run_concurrent` before the call can report it, so a failure before
+        // the results are handed over is answered below.
+        let mut pending = Some(reply_tx);
+        let reply = &mut pending;
+        let ran = store
             .run_concurrent(async move |accessor| {
                 let func = accessor.with(|mut access| -> wasmtime::Result<_> {
                     instance.get_func(&mut access, func_idx).with_context(|| {
@@ -1109,7 +1128,20 @@ async fn invoke_ephemeral_plain(
                 .map_err(|e| {
                     wasmtime::format_err!("function call timed out after {call_timeout:?}: {e}")
                 })??;
-                Ok::<Vec<Val>, wasmtime::Error>(results_buf)
+                drop(_sample);
+                if let Some(tx) = reply.take() {
+                    let _ = tx.send(Ok(results_buf));
+                }
+                // Answered. The callee may still have work running that it
+                // started during the call; dropping its store now would end that
+                // work at its next await.
+                crate::engine::background_tasks::finish_background_tasks(
+                    accessor,
+                    &background_flag,
+                    "linked (ephemeral store)",
+                )
+                .await;
+                Ok::<(), wasmtime::Error>(())
             })
             .await
             .inspect_err(|e| crate::engine::trap_remediation::note_guest_fault(store.data(), e))
@@ -1125,13 +1157,21 @@ async fn invoke_ephemeral_plain(
                     None => wasmtime::format_err!("{e:#}"),
                 }
             })
-            .and_then(|inner| inner)
+            .and_then(|inner| inner);
+        if let (Err(e), Some(tx)) = (ran, pending.take()) {
+            let _ = tx.send(Err(e));
+        }
     }));
     let vals = call
-        .await_reply(&mut task)
+        .await_reply(reply_rx)
         .await
         .ok_or_else(|| wasmtime::format_err!("ephemeral linked call produced no result in time"))?
-        .map_err(|e| wasmtime::format_err!("ephemeral linked call task failed: {e}"))??;
+        .map_err(|_| {
+            wasmtime::format_err!("ephemeral linked call task ended without a result")
+        })??;
+    // The task finishes the callee's background work after the reply, without
+    // a join handle held for it.
+    detach_after_reply(task);
     write_results(vals, results)?;
 
     trace!(

@@ -83,6 +83,10 @@ declare_timeouts! {
     shared_store_call = ("WASH_SHARED_STORE_CALL_TIMEOUT_SECS", 30);
     /// Max wall-clock for a trigger service to produce an HTTP response.
     http_response = ("WASH_HTTP_RESPONSE_TIMEOUT_SECS", 600);
+    /// How long a store built for one call keeps running after the call is
+    /// answered, for work its guest left running (a goroutine or spawned task
+    /// that outlives the response). See [`crate::engine::background_tasks`].
+    background_task = ("WASH_BACKGROUND_TASK_TIMEOUT_SECS", 60);
     /// Max wall-clock for a trigger service to acknowledge a delivered message.
     messaging_deliver = ("WASH_MESSAGING_DELIVER_TIMEOUT_SECS", 600);
     /// How long an inbound request body may stall between frames before the

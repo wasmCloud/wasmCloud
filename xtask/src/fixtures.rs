@@ -67,6 +67,7 @@ pub(crate) const P3_FIXTURES: &[&str] = &[
     "borrow-caller-p3",
     "ephemeral-callee-p3",
     "ephemeral-caller-p3",
+    "background-caller-p3",
     "blobstore-implements-p3",
     "blobstore-default-p3",
     "keyvalue-implements-p3",

@@ -207,6 +207,7 @@ pub fn targets_wasip3_http(component: &Component) -> bool {
 }
 
 pub mod abandon;
+pub(crate) mod background_tasks;
 pub mod command;
 pub mod ctx;
 pub mod dispatch;

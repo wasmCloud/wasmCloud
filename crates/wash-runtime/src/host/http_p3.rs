@@ -260,6 +260,8 @@ pub(crate) async fn handle_component_request_p3(
             } = warm;
             // Watched for the life of the store's run: the dispatcher enforces
             // the deadline out where a non-yielding guest cannot block it.
+            // The same flag bounds the guest's background work below.
+            let background_flag = std::sync::Arc::clone(&abandoned);
             let _abandoned = store.data().abandoned.watch(abandoned);
             // A binding view over the instance, rebuilt per request. Cheap
             // (export lookups); the expensive part -- the store and the
@@ -362,13 +364,30 @@ pub(crate) async fn handle_component_request_p3(
                             tracing::error!(err = ?e, "P3 request I/O error");
                         }
                     };
-                    join_bounding_io(handler_fut, io_fut, crate::timeouts::http_response()).await
+                    let served =
+                        join_bounding_io(handler_fut, io_fut, crate::timeouts::http_response())
+                            .await;
+                    drop(_sample);
+                    // The response is out. A guest may still have work running
+                    // that it started while handling the request (a goroutine
+                    // calling another component, say); dropping the store now
+                    // would end that work at its next await. A response cut
+                    // short never gets here: its body's drop aborts this task.
+                    if served.is_ok() {
+                        crate::engine::background_tasks::finish_background_tasks(
+                            store,
+                            &background_flag,
+                            "HTTP (cold store)",
+                        )
+                        .await;
+                    }
+                    served
                 })
                 .await;
             // This store served exactly this request: a component that keeps
             // instances warm is served by a driver instead (see
-            // `engine::instance_driver`), and only reaches here when every warm
-            // instance was busy.
+            // `engine::instance_driver`). It reaches here when it keeps none,
+            // or when every warm instance was busy.
             match run {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => tracing::error!(err = ?e, "P3 response streaming failed"),
