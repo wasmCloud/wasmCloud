@@ -371,9 +371,11 @@ pub(crate) async fn handle_component_request_p3(
             // instance was busy.
             match run {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::error!(err = ?e, "P3 response streaming failed"),
+                Ok(Err(e)) => {
+                    tracing::error!(err = %format_args!("{e:#}"), "P3 response streaming failed")
+                }
                 Err(e) => {
-                    tracing::error!(err = ?e, "P3 run_concurrent failed");
+                    tracing::error!(err = %format_args!("{e:#}"), "P3 run_concurrent failed");
                     crate::engine::trap_remediation::note_guest_fault(store.data(), &e);
                 }
             }

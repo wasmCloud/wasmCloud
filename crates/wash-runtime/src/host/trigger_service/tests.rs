@@ -26,14 +26,15 @@ async fn a_trigger_service_without_cli_run_is_valid() -> anyhow::Result<()> {
 /// The workload supervision fixture with its HTTP and messaging handlers
 /// exported, both of which trap, and its `cli/run` returning at once.
 fn trapping_service(engine: &wasmtime::Engine) -> anyhow::Result<InstancePre<SharedCtx>> {
-    supervision_service(engine, false)
+    supervision_service(engine, None)
 }
 
 /// The supervision fixture, whose `cli/run` awaits the host's `probe`. With
-/// `stall_probe` the probe never answers, so a call to `run` stays in flight.
+/// `stall_probe` the probe signals it was reached and never answers, so a call
+/// to `run` stays in flight.
 fn supervision_service(
     engine: &wasmtime::Engine,
-    stall_probe: bool,
+    stall_probe: Option<Arc<tokio::sync::Notify>>,
 ) -> anyhow::Result<InstancePre<SharedCtx>> {
     let wat = include_str!("../../engine/workload_supervision_fixture.wat")
         .replace(
@@ -54,8 +55,10 @@ fn supervision_service(
     linker
         .instance("test:supervision/probe@0.1.0")?
         .func_wrap_concurrent("probe", move |_, _: (u32, u32)| {
+            let stall_probe = stall_probe.clone();
             Box::pin(async move {
-                if stall_probe {
+                if let Some(parked) = stall_probe {
+                    parked.notify_one();
                     std::future::pending::<()>().await;
                 }
                 Ok((0_u32,))
@@ -307,15 +310,17 @@ async fn a_plugin_fault_keeps_its_cause_from_other_workloads() -> anyhow::Result
 }
 
 /// A pooled instance whose handle the pool drops stops serving with a call
-/// still on its store. The call is answered with the stop rather than its
-/// reply dropping with the store.
+/// still running on its store, parked on a host function that never returns.
+/// The call is answered with the stop rather than its reply dropping with the
+/// store.
 #[tokio::test]
 async fn a_stopped_pooled_instance_answers_its_in_flight_call() -> anyhow::Result<()> {
     let runtime = crate::engine::Engine::builder()
         .with_pooling_allocator(false)
         .build()?;
     let engine = runtime.inner();
-    let pre = supervision_service(engine, true)?;
+    let parked = Arc::new(tokio::sync::Notify::new());
+    let pre = supervision_service(engine, Some(Arc::clone(&parked)))?;
     let data = SharedCtx::new(crate::engine::ctx::Ctx::builder("pooled", "pooled").build());
     let mut store = Store::new(engine, data);
     let instance = pre.instantiate_async(&mut store).await?;
@@ -348,6 +353,12 @@ async fn a_stopped_pooled_instance_answers_its_in_flight_call() -> anyhow::Resul
     driver
         .try_send(job)
         .map_err(|_| anyhow::anyhow!("the instance must admit the job"))?;
+    // Drop the handle only once the call is running on the store, parked on
+    // `probe`, so the stop has a call in flight to answer rather than one
+    // still queued.
+    tokio::time::timeout(std::time::Duration::from_secs(10), parked.notified())
+        .await
+        .context("the linked call must reach probe")?;
     drop(driver);
 
     let error = tokio::time::timeout(std::time::Duration::from_secs(10), answer)

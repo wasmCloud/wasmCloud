@@ -232,6 +232,16 @@ pub(super) fn plugin_ended(end: StoreEnd<'_>) -> wasmtime::Error {
     wasmtime::format_err!("{}", end.summarize("host component plugin"))
 }
 
+/// Whether starting a call on the plugin failed in the guest rather than on the
+/// host. Starting lowers the arguments into guest memory through the plugin's
+/// own allocator and enters the instance, so a trap there (the allocator
+/// trapping, or an instance that can no longer be entered) means the plugin
+/// may not serve again. Any other start error, such as an argument of the
+/// wrong type, is about this call alone.
+fn start_trapped(err: &wasmtime::Error) -> bool {
+    err.downcast_ref::<wasmtime::Trap>().is_some()
+}
+
 /// Take one in-flight slot under [`MAX_INFLIGHT_CAPABILITY_CALLS`], without
 /// blocking.
 fn admit(in_flight: &Arc<AtomicUsize>) -> wasmtime::Result<InFlightGuard> {
@@ -318,6 +328,13 @@ impl AccessorTask<SharedCtx> for SecretSourceTask {
                 reply.send(Ok(answer));
                 Ok(())
             }
+            // See [`start_trapped`]: a trap starting the resolve is answered
+            // and faulted as a trap running it is, so the plugin is rebuilt
+            // rather than failing every later resolve the same way.
+            Err(ResolveFailed::Start(e)) if start_trapped(&e) => {
+                reply.send(Err(plugin_ended(StoreEnd::Faulted(&e))));
+                Err(e.context("secret-source resolve failed to start"))
+            }
             Err(ResolveFailed::Start(e)) => {
                 reply.send(Err(e));
                 Ok(())
@@ -340,8 +357,9 @@ impl AccessorTask<SharedCtx> for SecretSourceTask {
 /// exclusively), and returns the results — or the trap — to the host-side shim.
 ///
 /// A *routing* or host-side error is reported on that call's `reply` only and
-/// leaves the store serving other calls. A *guest trap* (panic/unreachable/OOM),
-/// however, poisons the wasm store: `call_concurrent` faults the driver, and the
+/// leaves the store serving other calls. A *guest trap* (panic/unreachable/OOM,
+/// or the plugin's allocator trapping as the call starts), however, poisons the
+/// wasm store: the call faults the driver, and the
 /// plugin is rebuilt under supervision (see [`crate::plugin::component_host`]).
 /// Because the plugin is a host-scoped singleton, that restart drops every
 /// tenant's in-memory state — the blast radius of the shared-singleton model.
@@ -457,6 +475,14 @@ impl AccessorTask<SharedCtx> for CapabilityTask {
         });
         let (call, task_id) = match started {
             Ok(started) => started,
+            // See [`start_trapped`]: the plugin is rebuilt rather than failing
+            // every later call the same way.
+            Err(e) if start_trapped(&e) => {
+                reply.send(Err(plugin_ended(StoreEnd::Faulted(&e))));
+                return Err(e.context(format!(
+                    "capability call {interface}/{func} failed to start"
+                )));
+            }
             Err(e) => {
                 reply.send(Err(e));
                 return Ok(());

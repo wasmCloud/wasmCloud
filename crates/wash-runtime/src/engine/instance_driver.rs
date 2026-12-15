@@ -113,10 +113,8 @@ pub(crate) enum InstanceJob {
 }
 
 impl InstanceJob {
-    /// Answer this job, which never ran, with the fault that ended its
-    /// instance.
-    fn fail(self, err: &wasmtime::Error) {
-        let end = StoreEnd::Faulted(err);
+    /// Answer this job, which never ran, with what ended its instance.
+    fn fail(self, end: StoreEnd<'_>) {
         match self {
             InstanceJob::Http(job) => {
                 let _ = job.resp_tx.send(Err(request_ended(POOLED, end)));
@@ -524,14 +522,25 @@ impl InstanceDriver {
                 .run_concurrent(async |accessor| {
                     loop {
                         let (job, guard) = tokio::select! {
+                            // A job already admitted comes first, so a stale
+                            // drained signal cannot end the loop under it.
+                            biased;
                             received = rx.recv() => match received {
                                 Some(received) => received,
                                 None => break,
                             },
                             // Retired and drained: stopping here drops the
                             // store, which is what ends guest work a
-                            // timed-out call left running.
-                            _ = task_state.drained.notified() => break,
+                            // timed-out call left running. The signal can be
+                            // stale: `retire` from the idle sweep can store a
+                            // permit just before a racing dispatcher admits a
+                            // call, so stop only if nothing is in flight now.
+                            _ = task_state.drained.notified() => {
+                                if task_state.in_flight.load(Ordering::SeqCst) == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
                         };
                         // One slot for whichever arm runs: it holds this call's
                         // in-flight guard, so it is moved exactly once and the
@@ -561,6 +570,7 @@ impl InstanceDriver {
                                         .lend(resp_tx, |end| Err(request_ended(POOLED, end))),
                                     abandoned,
                                     pool_slot: Some(slot),
+                                    store: POOLED,
                                 })
                             }
                             InstanceJob::Messaging(job) => {
@@ -589,6 +599,7 @@ impl InstanceDriver {
                                     abandoned,
                                     attributes,
                                     pool_slot: Some(slot),
+                                    store: POOLED,
                                 })
                             }
                             InstanceJob::Linked(job) => {
@@ -619,11 +630,15 @@ impl InstanceDriver {
             rx.close();
             match outcome {
                 // The pool dropped the handle, or a retired instance drained.
-                // Draining leaves nothing in flight, but a dropped handle can
-                // leave calls on the store, whose replies would drop with it.
+                // Either can leave calls on the store, whose replies would
+                // drop with it, or admitted calls still in the channel.
                 Ok(()) => {
                     replies.stop();
                     drop(store);
+                    // Sends reserved before close can still arrive.
+                    while let Some((job, _guard)) = rx.recv().await {
+                        job.fail(StoreEnd::Stopped);
+                    }
                 }
                 Err(e) => {
                     task_state.retire();
@@ -656,7 +671,7 @@ impl InstanceDriver {
                     drop(store);
                     // Sends reserved before close can still arrive.
                     while let Some((job, _guard)) = rx.recv().await {
-                        job.fail(&e);
+                        job.fail(StoreEnd::Faulted(&e));
                     }
                 }
             }

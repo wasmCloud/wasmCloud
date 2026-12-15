@@ -159,6 +159,9 @@ pub(crate) struct MessagingTask {
     /// and can retire the instance. `None` for a service, whose singleton is
     /// not the pool's to retire.
     pub(crate) pool_slot: Option<crate::engine::instance_driver::PoolSlot>,
+    /// What the caller hears this delivery's store named as if it ends under
+    /// the delivery: the workload's service, or a pooled instance.
+    pub(crate) store: &'static str,
 }
 
 impl AccessorTask<SharedCtx> for MessagingTask {
@@ -170,6 +173,7 @@ impl AccessorTask<SharedCtx> for MessagingTask {
             abandoned,
             attributes,
             pool_slot,
+            store,
         } = self;
         let (reply, outcome) = deliver_message(
             accessor,
@@ -178,6 +182,7 @@ impl AccessorTask<SharedCtx> for MessagingTask {
             abandoned,
             attributes,
             pool_slot.as_ref(),
+            store,
         )
         .await;
         result_tx.send(reply);
@@ -198,7 +203,8 @@ pub(crate) fn delivery_ended(store: &str, end: StoreEnd<'_>) -> String {
 /// serving one delivery owns its own.
 ///
 /// `pool_slot` is `None` where there is no instance to retire: a service, and
-/// a cold store serving one delivery and being dropped.
+/// a cold store serving one delivery and being dropped. `store` names the store
+/// in the disposition a trap answers with, as [`delivery_ended`] does.
 pub(crate) async fn deliver_message(
     accessor: &Accessor<SharedCtx>,
     handler: &AsyncMessaging,
@@ -206,6 +212,7 @@ pub(crate) async fn deliver_message(
     abandoned: Arc<AbandonFlag>,
     attributes: Arc<[opentelemetry::KeyValue]>,
     pool_slot: Option<&crate::engine::instance_driver::PoolSlot>,
+    store: &str,
 ) -> (Result<(), String>, wasmtime::Result<()>) {
     // The epoch deadline measures this call's own execution, so re-arm it
     // here. `watch_until_abandoned` below owns the registration.
@@ -276,7 +283,7 @@ pub(crate) async fn deliver_message(
     match outcome {
         Ok(result) => (result.map_err(render_handle_error), Ok(())),
         Err(e) => (
-            Err(format!("handle-message trapped: {e:#}")),
+            Err(delivery_ended(store, StoreEnd::Faulted(&e))),
             Err(e.context("messaging handler trapped; discarding its instance")),
         ),
     }
