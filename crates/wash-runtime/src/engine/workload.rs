@@ -1598,18 +1598,28 @@ impl ResolvedWorkload {
                         break;
                     }
                     Err(e) if restarts == 0 => {
-                        error!(err = ?e, "trigger service faulted; max restarts reached");
+                        error!(
+                            err = %format_args!("{e:#}"),
+                            "trigger service faulted; max restarts reached"
+                        );
                         break;
                     }
                     Err(e) => {
-                        warn!(err = ?e, retries = restarts, "trigger service faulted; restarting");
+                        warn!(
+                            err = %format_args!("{e:#}"),
+                            retries = restarts,
+                            "trigger service faulted; restarting"
+                        );
                         restarts = restarts.saturating_sub(1);
                         // The faulted store cannot re-enter any component
                         // instance; the next incarnation needs a fresh one.
                         match recipe.build().await {
                             Ok(fresh) => store = fresh,
                             Err(e) => {
-                                error!(err = %e, "failed to rebuild trigger service store; giving up");
+                                error!(
+                                    err = %format_args!("{e:#}"),
+                                    "failed to rebuild trigger service store; giving up"
+                                );
                                 break;
                             }
                         }

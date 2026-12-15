@@ -15,10 +15,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::Context as _;
+use anyhow::bail;
 use deadpool_postgres::Pool;
 use tokio::sync::RwLock;
-use url::Url;
 
 use crate::engine::ctx::ActiveCtx;
 use crate::plugin::PluginEgressPolicy;
@@ -26,9 +25,10 @@ use crate::plugin::multiplex::{BackendProvider, Multiplexer};
 use crate::wit::WitInterface;
 
 use super::{
-    DEFAULT_MAX_RESULT_BYTES, DEFAULT_POOL_SIZE, PLUGIN_POSTGRES_ID, PgValue, PreparedEntry,
-    PreparedStatementExecError, QueryError, ResultRow, StatementPrepareError, WasmcloudPostgres,
-    bindings, build_pool, execute_query, parse_pg_url, pg_error_string, wrong_type_message,
+    DEFAULT_MAX_RESULT_BYTES, DEFAULT_POOL_SIZE, PLUGIN_POSTGRES_ID, ParsedPgUrl, PgValue,
+    PreparedEntry, PreparedStatementExecError, QueryError, ResultRow, StatementPrepareError,
+    WasmcloudPostgres, bindings, build_pool, execute_query, parse_pg_url, pg_error_string,
+    wrong_type_message,
 };
 
 /// The single `wasmcloud:postgres` backend type. Unlike `wasi:keyvalue` (which
@@ -48,18 +48,59 @@ const POSTGRES_BACKEND: &str = "postgres";
 #[derive(Clone)]
 pub struct PgId {
     pool: Pool,
-    /// Most bytes one sync `query` result may hold, from the URL's
-    /// `max_result_bytes` (default 64 MiB).
+    /// Most bytes one sync `query` result, or one async row, may hold, from the
+    /// URL's `max_result_bytes` (default 64 MiB).
     max_result_bytes: usize,
 }
 
+/// Parse a named interface's `url` for both the egress checks and
+/// [`build_pool`]. Each of them calls this, so they read the host from the same
+/// parse of the same string and cannot disagree about where the pool connects.
+///
+/// Only the scheme is normalized (`POSTGRES://` becomes `postgres://`), because
+/// `tokio_postgres` and [`parse_pg_url`] only recognize the lowercase spelling.
+/// The rest goes to `tokio_postgres` unchanged. A full [`url::Url`] round trip
+/// would reject multi-host failover URLs (`h1:5432,h2:5433`) and would resolve
+/// dot segments by rules `tokio_postgres` does not share.
+fn parse_named_url(url: &str) -> anyhow::Result<ParsedPgUrl> {
+    // Surrounding whitespace is common in a URL read from a secret file
+    // (`echo` adds a trailing newline). Interior control characters are never
+    // meaningful in a URL, so refuse them rather than guess.
+    let url = url.trim();
+    if url.chars().any(char::is_control) {
+        bail!("named wasmcloud:postgres url must not contain control characters");
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        bail!("named wasmcloud:postgres url must be a postgres:// or postgresql:// URL");
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "postgres" && scheme != "postgresql" {
+        bail!("named wasmcloud:postgres url must be a postgres:// or postgresql:// URL");
+    }
+    let parsed = parse_pg_url(&format!("{scheme}://{rest}"))?;
+    // `tokio_postgres` ends the user info at the first '@', so a raw '@' in the
+    // password leaves the rest in the host. Say so instead of dialing it.
+    if parsed
+        .config
+        .get_hosts()
+        .iter()
+        .any(|host| matches!(host, tokio_postgres::config::Host::Tcp(host) if host.contains('@')))
+    {
+        bail!(
+            "named wasmcloud:postgres url has an '@' in its host; percent-encode '@' in the \
+             user name or password as %40"
+        );
+    }
+    Ok(parsed)
+}
+
 fn check_url_egress(url: &str, policy: &PluginEgressPolicy) -> anyhow::Result<()> {
-    let parsed = parse_pg_url(url)?;
+    let parsed = parse_named_url(url)?;
     super::check_egress(&parsed.config, policy)
 }
 
 async fn check_resolved_url_egress(url: &str, policy: &PluginEgressPolicy) -> anyhow::Result<()> {
-    let parsed = parse_pg_url(url)?;
+    let parsed = parse_named_url(url)?;
     super::check_resolved_egress(&parsed.config, policy).await
 }
 
@@ -67,8 +108,7 @@ async fn check_resolved_url_egress(url: &str, policy: &PluginEgressPolicy) -> an
 /// URL (credentials + database). Unlike the legacy bouncer config, the URL here
 /// is complete: the named interface owns its role and target database.
 fn pg_id_from_url(url: &str) -> anyhow::Result<PgId> {
-    let normalized = Url::parse(url).context("failed to parse postgres URL")?;
-    let parsed = parse_pg_url(normalized.as_str())?;
+    let parsed = parse_named_url(url)?;
     Ok(PgId {
         pool: build_pool(parsed.config, parsed.pool_size, parsed.tls)?,
         max_result_bytes: parsed.max_result_bytes,
@@ -88,6 +128,11 @@ impl PgId {
             .get()
             .await
             .map_err(|e| format!("failed to get connection: {e}"))
+    }
+
+    /// The `max_result_bytes` limit, which the async binding applies per row.
+    pub(super) fn max_result_bytes(&self) -> usize {
+        self.max_result_bytes
     }
 
     /// Run a parameterized query on this named import's connection.
@@ -408,6 +453,123 @@ mod url_option_tests {
             assert!(
                 format!("{err:#}").contains("max_result_bytes must be a positive integer"),
                 "{url}: {err:#}"
+            );
+        }
+    }
+
+    /// The egress checks and the pool read the host from the same parse, so a
+    /// URL that hides one host behind another's path is checked against the
+    /// host it actually connects to.
+    #[test]
+    fn egress_checks_see_the_host_the_pool_connects_to() {
+        let policy = PluginEgressPolicy::allowing(&["allowed.com:5432"]);
+
+        for (url, host) in [
+            (
+                "postgres://evil.com:5432/@allowed.com/../app",
+                "allowed.com",
+            ),
+            (
+                "postgres://evil.com:5432/x/@allowed.com/../../app",
+                "allowed.com",
+            ),
+            (
+                "postgres://u:p@evil.com:5432/@allowed.com/../app",
+                "evil.com",
+            ),
+            (
+                "postgres://u:p@evil.com:5432/app?application_name=@allowed.com",
+                "evil.com",
+            ),
+        ] {
+            let parsed = parse_named_url(url).unwrap();
+            assert_eq!(
+                parsed.config.get_hosts(),
+                &[tokio_postgres::config::Host::Tcp(host.into())],
+                "{url}"
+            );
+            assert_eq!(
+                check_url_egress(url, &policy).is_ok(),
+                host == "allowed.com",
+                "{url}"
+            );
+        }
+
+        check_url_egress("postgres://u:p@allowed.com:5432/app", &policy).unwrap();
+    }
+
+    #[test]
+    fn a_named_interface_url_may_list_failover_hosts() {
+        let url = "postgres://u:p@h1.internal:5432,h2.internal:5433/app?pool_size=2";
+        let pg = pg_id_from_url(url).unwrap();
+        assert_eq!(pg.pool.status().max_size, 2);
+
+        let parsed = parse_named_url(url).unwrap();
+        assert_eq!(parsed.config.get_ports(), &[5432, 5433]);
+
+        check_url_egress(
+            url,
+            &PluginEgressPolicy::allowing(&["h1.internal:5432", "h2.internal:5433"]),
+        )
+        .unwrap();
+        // Every host is checked, not only the first.
+        assert!(
+            check_url_egress(url, &PluginEgressPolicy::allowing(&["h1.internal:5432"])).is_err()
+        );
+    }
+
+    #[test]
+    fn a_named_interface_url_is_trimmed_and_refuses_control_characters() {
+        for url in [
+            "postgres://u:p@db.internal/app\n",
+            "  postgres://u:p@db.internal/app?sslmode=require\r\n",
+        ] {
+            let parsed = parse_named_url(url).unwrap();
+            assert_eq!(parsed.config.get_dbname(), Some("app"), "{url:?}");
+            check_url_egress(url, &PluginEgressPolicy::allowing(&["db.internal:5432"])).unwrap();
+        }
+        for url in [
+            "postgres://u:p@db.internal/a\npp",
+            "postgres://u:p@db.inter\tnal/app",
+        ] {
+            let err = parse_named_url(url).err().unwrap();
+            assert!(format!("{err:#}").contains("control characters"), "{url:?}");
+        }
+    }
+
+    #[test]
+    fn a_raw_at_sign_in_the_password_is_refused_with_a_hint() {
+        let err = parse_named_url("postgres://u:p@ss@db.internal/app")
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("%40"), "{err:#}");
+
+        let parsed = parse_named_url("postgres://u:p%40ss@db.internal/app").unwrap();
+        assert_eq!(parsed.config.get_password(), Some(&b"p@ss"[..]));
+        assert_eq!(
+            parsed.config.get_hosts(),
+            &[tokio_postgres::config::Host::Tcp("db.internal".into())]
+        );
+    }
+
+    #[test]
+    fn a_named_interface_url_needs_a_postgres_scheme() {
+        for url in [
+            "PostgreSQL://u:p@db.internal/app",
+            "POSTGRES://u:p@db.internal/app",
+        ] {
+            pg_id_from_url(url).unwrap();
+        }
+        for url in [
+            "host=db.internal user=u dbname=app",
+            "mysql://u:p@db.internal/app",
+            "db.internal:5432",
+        ] {
+            assert!(pg_id_from_url(url).is_err(), "{url}");
+            assert!(
+                check_url_egress(url, &PluginEgressPolicy::allowing(&["db.internal:5432"]))
+                    .is_err(),
+                "{url}"
             );
         }
     }

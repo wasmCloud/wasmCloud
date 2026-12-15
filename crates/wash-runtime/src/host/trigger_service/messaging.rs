@@ -30,7 +30,7 @@ use wasmtime::component::{Accessor, AccessorTask, Instance, StreamReader};
 
 use crate::engine::abandon::AbandonFlag;
 use crate::engine::ctx::SharedCtx;
-use crate::engine::lent_reply::LentReply;
+use crate::engine::lent_reply::{LentReply, StoreEnd};
 
 mod bindings {
     crate::wasmtime::component::bindgen!({
@@ -142,6 +142,10 @@ pub(super) fn bind_handler(
 /// a fresh instance; a pooled instance's handle is reaped by the next `offer`,
 /// and the delivery after it starts a new one. The task never runs again, so
 /// the driver answers the delivery with the fault through its lent reply.
+///
+/// Should the handler's error reach this task before the store faults, the
+/// task answers the delivery through its lent reply, as the driver would, and
+/// returns the error so the store faults all the same.
 pub(crate) struct MessagingTask {
     pub(crate) handler: std::sync::Arc<AsyncMessaging>,
     pub(crate) msg: BrokerMessage,
@@ -175,16 +179,19 @@ impl AccessorTask<SharedCtx> for MessagingTask {
             pool_slot.as_ref(),
         )
         .await;
-        result_tx.send(reply);
+        match &outcome {
+            Err(e) => result_tx.end(StoreEnd::Faulted(e)),
+            Ok(()) => result_tx.send(reply),
+        }
         outcome
     }
 }
 
-/// What a delivery hears when the store serving it faults, in flight or still
+/// What a delivery hears when the store serving it ends, in flight or still
 /// queued. The answer carries the cause: a delivery's outcome stays on the
 /// host, which only logs it.
-pub(crate) fn delivery_faulted(store: &str, err: &wasmtime::Error) -> String {
-    format!("{store}: {err:#}")
+pub(crate) fn delivery_ended(store: &str, end: StoreEnd<'_>) -> String {
+    end.describe(store)
 }
 
 /// Run one delivery, and return its disposition for the caller with what the

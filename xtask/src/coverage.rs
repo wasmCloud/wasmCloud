@@ -12,7 +12,7 @@ use clap::Subcommand;
 
 const TOOLCHAIN: &str = include_str!("../coverage-toolchain");
 
-const FEATURES: &str = "wash-runtime/wasi-tls,wash/host-component-plugins";
+const FEATURES: &str = "wash-runtime/wasi-tls";
 // Build tooling and generated protobuf bindings are outside the coverage scope.
 const REPORT_ARGS: &[&str] = &[
     "--ignore-filename-regex",
@@ -552,9 +552,9 @@ mod tests {
             .context("missing fixture build")?;
         let tests = calls.find("--no-report").context("missing test command")?;
         assert!(build < tests);
-        assert!(calls.contains(
-            "--branch\t--locked\t--workspace\t--features\twash-runtime/wasi-tls,wash/host-component-plugins"
-        ));
+        assert!(
+            calls.contains("--branch\t--locked\t--workspace\t--features\twash-runtime/wasi-tls")
+        );
         assert!(calls.contains("--no-report\t--no-fail-fast\t--\t--include-ignored"));
         assert!(calls.contains("--fail-under-lines\t80"));
         assert!(!calls.contains("--fail-under-regions"));

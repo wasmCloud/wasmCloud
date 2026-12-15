@@ -690,6 +690,14 @@ struct Entry {
     loaded_digests: Mutex<Vec<String>>,
     /// The identity, key and expiry of the same issuance.
     presenting: ArcSwapOption<Presenting>,
+    /// The stamp of the latest SVID installed, from `presenting_stamps`, so
+    /// pooled connections that presented a replaced SVID are closed rather
+    /// than reused. Shared with `Inner::presenting_rotations`, where requests
+    /// read it without a lock.
+    presenting_rotation: Arc<std::sync::atomic::AtomicU64>,
+    /// The host-wide stamp source: a workload id bound again stamps above
+    /// every SVID its earlier binding installed.
+    presenting_stamps: Arc<std::sync::atomic::AtomicU64>,
     /// Cancelled by revoke, closing every connection that presented an SVID.
     revoked: tokio_util::sync::CancellationToken,
     /// Only grows, as a renewed grant adds audiences.
@@ -743,6 +751,14 @@ impl Entry {
         read_expiry(&self.lease_expiry)
     }
 
+    /// Install a newly issued SVID, stamping it after it is published.
+    fn set_presenting(&self, presenting: Arc<Presenting>) {
+        use std::sync::atomic::Ordering;
+        self.presenting.store(Some(presenting));
+        let stamp = self.presenting_stamps.fetch_add(1, Ordering::Relaxed) + 1;
+        self.presenting_rotation.fetch_max(stamp, Ordering::Release);
+    }
+
     fn admitted(&self) -> bool {
         self.renewal
             .lock()
@@ -761,6 +777,9 @@ impl Entry {
                 .scheduling_lease
                 .token
                 .zeroize();
+            // No new stamp: cancelling `revoked` below already closes every
+            // connection that presented the SVID, and a stamp would replace
+            // the workload's other pooled connections for nothing.
             self.presenting.store(None);
             for jwt in self.jwts.lock().unwrap_or_else(|e| e.into_inner()).values() {
                 jwt.current.store(None);
@@ -830,6 +849,10 @@ struct Inner {
     host_tls: Arc<rustls::ClientConfig>,
     bundles: TrustBundles,
     entries: Mutex<HashMap<String, Arc<Entry>>>,
+    /// Each bound workload's [`Entry::presenting_rotation`], read on every
+    /// outbound request without taking `entries`. Written only under it.
+    presenting_rotations: ArcSwap<HashMap<String, Arc<std::sync::atomic::AtomicU64>>>,
+    presenting_stamps: Arc<std::sync::atomic::AtomicU64>,
     retry: Duration,
     x509_trust: ArcSwapOption<X509Trust>,
     /// Wakes X.509 renewals waiting out a failure when the bundle is replaced.
@@ -878,6 +901,8 @@ impl WorkloadCredentials {
                 host_tls,
                 bundles: TrustBundles::new(),
                 entries: Mutex::default(),
+                presenting_rotations: ArcSwap::default(),
+                presenting_stamps: Arc::default(),
                 retry: RETRY,
                 x509_trust: ArcSwapOption::empty(),
                 x509_trust_changed: Arc::default(),
@@ -1121,6 +1146,12 @@ impl WorkloadCredentials {
             })
             .collect();
         let ingress_hosts = ArcSwap::from_pointee(grant.ingress_hosts.clone());
+        let presenting_rotation = Arc::<std::sync::atomic::AtomicU64>::default();
+        self.inner.presenting_rotations.rcu(|rotations| {
+            let mut rotations = (**rotations).clone();
+            rotations.insert(workload_id.to_string(), Arc::clone(&presenting_rotation));
+            rotations
+        });
         entries.insert(
             workload_id.to_string(),
             Arc::new(Entry {
@@ -1131,6 +1162,8 @@ impl WorkloadCredentials {
                 grant: Mutex::new(grant),
                 loaded_digests: Mutex::default(),
                 presenting: ArcSwapOption::empty(),
+                presenting_rotation,
+                presenting_stamps: Arc::clone(&self.inner.presenting_stamps),
                 revoked: tokio_util::sync::CancellationToken::new(),
                 jwts: Mutex::new(jwts),
                 released: Mutex::new(false),
@@ -1472,6 +1505,16 @@ impl WorkloadCredentials {
     // old entry and retaining its final authenticated sequence.
     fn stop_released_entry(&self, workload_id: &str, entry: &Entry) {
         entry.stop();
+        self.inner.presenting_rotations.rcu(|rotations| {
+            let mut rotations = (**rotations).clone();
+            if rotations
+                .get(workload_id)
+                .is_some_and(|slot| Arc::ptr_eq(slot, &entry.presenting_rotation))
+            {
+                rotations.remove(workload_id);
+            }
+            rotations
+        });
         if let Some(sequence) = entry
             .grant
             .lock()
@@ -1642,6 +1685,18 @@ impl ClientTlsConfigResolver for IdentityTls {
 
     fn host_config(&self) -> Arc<rustls::ClientConfig> {
         self.inner.host_config()
+    }
+
+    fn rotation(&self, workload_id: &str) -> u64 {
+        // Lock-free: asked on every outbound request.
+        let presenting = self
+            .credentials
+            .inner
+            .presenting_rotations
+            .load()
+            .get(workload_id)
+            .map_or(0, |slot| slot.load(std::sync::atomic::Ordering::Acquire));
+        self.inner.rotation(workload_id) + presenting
     }
 
     fn host_trusts_destination_overrides(&self) -> bool {

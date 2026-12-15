@@ -203,18 +203,226 @@ fn check_count(
     Ok(())
 }
 
+/// `numeric` sign words: positive, negative, not-a-number, and the infinities.
+const NUMERIC_POS: u16 = 0x0000;
+const NUMERIC_NEG: u16 = 0x4000;
+const NUMERIC_NAN: u16 = 0xC000;
+const NUMERIC_PINF: u16 = 0xD000;
+const NUMERIC_NINF: u16 = 0xF000;
+/// The largest display scale PostgreSQL stores.
+const NUMERIC_MAX_DSCALE: u16 = 0x3FFF;
+
+/// A binary `numeric`'s header and its base-10000 digits.
+///
+/// The value is an `i16` digit count, an `i16` weight (the power of 10000 of
+/// the first digit), a `u16` sign and a `u16` display scale, then each digit as
+/// an `i16` from 0 to 9999.
+pub(super) struct NumericParts<'a> {
+    weight: i16,
+    sign: u16,
+    dscale: u16,
+    digits: &'a [u8],
+}
+
+impl<'a> NumericParts<'a> {
+    pub(super) fn parse(ty: &PgType, raw: &'a [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        let (header, digits) = raw
+            .split_first_chunk::<8>()
+            .ok_or_else(|| format!("invalid {ty}, no numeric header"))?;
+        let ndigits = i16::from_be_bytes([header[0], header[1]]);
+        let weight = i16::from_be_bytes([header[2], header[3]]);
+        let sign = u16::from_be_bytes([header[4], header[5]]);
+        let dscale = u16::from_be_bytes([header[6], header[7]]);
+        let ndigits = usize::try_from(ndigits)
+            .map_err(|_| format!("invalid {ty}, negative digit count"))?;
+        if digits.len() != ndigits * 2 {
+            return Err(format!("invalid {ty}, digit count does not match its length").into());
+        }
+        if !matches!(
+            sign,
+            NUMERIC_POS | NUMERIC_NEG | NUMERIC_NAN | NUMERIC_PINF | NUMERIC_NINF
+        ) {
+            return Err(format!("invalid {ty}, unknown sign {sign:#06x}").into());
+        }
+        if dscale > NUMERIC_MAX_DSCALE {
+            return Err(format!("invalid {ty}, display scale {dscale} out of range").into());
+        }
+        Ok(Self {
+            weight,
+            sign,
+            dscale,
+            digits,
+        })
+    }
+
+    /// The longest text [`Self::to_text`] can produce for this value.
+    pub(super) fn text_len(&self) -> usize {
+        match self.sign {
+            NUMERIC_NAN | NUMERIC_PINF | NUMERIC_NINF => "-Infinity".len(),
+            _ => {
+                let groups = usize::try_from(i32::from(self.weight) + 1).map_or(1, |g| g.max(1));
+                let fraction = match self.dscale {
+                    0 => 0,
+                    scale => 1 + usize::from(scale),
+                };
+                1 + groups * 4 + fraction
+            }
+        }
+    }
+
+    /// The value as PostgreSQL's `numeric_out` prints it.
+    fn to_text(&self, ty: &PgType) -> Result<String, Box<dyn Error + Sync + Send>> {
+        match self.sign {
+            NUMERIC_NAN => return Ok("NaN".into()),
+            NUMERIC_PINF => return Ok("Infinity".into()),
+            NUMERIC_NINF => return Ok("-Infinity".into()),
+            _ => {}
+        }
+        let mut digits = Vec::with_capacity(self.digits.len() / 2);
+        let (pairs, _) = self.digits.as_chunks::<2>();
+        for pair in pairs {
+            let digit = i16::from_be_bytes(*pair);
+            match u16::try_from(digit) {
+                Ok(digit @ 0..=9999) => digits.push(digit),
+                _ => return Err(format!("invalid {ty}, digit {digit} out of range").into()),
+            }
+        }
+        // Digit `i` is worth 10000^(weight - i); a position past the stored
+        // digits is zero.
+        let digit = |i: i32| {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| digits.get(i).copied())
+                .unwrap_or(0)
+        };
+        let mut out = String::with_capacity(self.text_len());
+        if self.sign == NUMERIC_NEG {
+            out.push('-');
+        }
+        let weight = i32::from(self.weight);
+        if weight < 0 {
+            out.push('0');
+        }
+        for i in 0..=weight {
+            let group = digit(i);
+            if i == 0 {
+                out.push_str(&group.to_string());
+            } else {
+                out.push_str(&format!("{group:04}"));
+            }
+        }
+        if self.dscale > 0 {
+            out.push('.');
+            // Whole groups through the display scale, then cut to it.
+            let end = out.len() + usize::from(self.dscale);
+            let mut i = weight + 1;
+            while out.len() < end {
+                out.push_str(&format!("{:04}", digit(i)));
+                i += 1;
+            }
+            out.truncate(end);
+        }
+        Ok(out)
+    }
+}
+
+/// A `numeric`, as the text PostgreSQL prints for it.
+///
+/// Formatted straight from the base-10000 digits, so the text is never longer
+/// than [`NumericParts::text_len`] says.
+struct NumericText(String);
+
+impl FromSql<'_> for NumericText {
+    fn from_sql(ty: &PgType, raw: &[u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        NumericParts::parse(ty, raw)?.to_text(ty).map(Self)
+    }
+
+    fn accepts(_: &PgType) -> bool {
+        true
+    }
+}
+
+/// The longest text [`MoneyText`] produces: an `i64` of cents, a sign and a
+/// decimal point.
+pub(super) const MONEY_TEXT_LEN: usize = 22;
+
+/// A `money` value as decimal text.
+///
+/// The wire value is an `i64` count of the currency's smallest unit. This
+/// assumes two fractional digits, as `lc_monetary=C` and most locales use.
+struct MoneyText(String);
+
+impl FromSql<'_> for MoneyText {
+    fn from_sql(ty: &PgType, raw: &[u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        let cents = i64::from_sql(ty, raw)?;
+        let sign = if cents < 0 { "-" } else { "" };
+        let abs = cents.unsigned_abs();
+        let text = format!("{sign}{}.{:02}", abs / 100, abs % 100);
+        debug_assert!(text.len() <= MONEY_TEXT_LEN, "{text}");
+        Ok(Self(text))
+    }
+
+    fn accepts(_: &PgType) -> bool {
+        true
+    }
+}
+
+/// A `json` or `jsonb` value as the text the server sent.
+///
+/// Kept as sent rather than parsed and serialized again, so the text is
+/// exactly as long as its wire bytes and no parse tree is built for it.
+struct JsonText(String);
+
+impl FromSql<'_> for JsonText {
+    fn from_sql(ty: &PgType, raw: &[u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        let text = if *ty == PgType::JSONB {
+            match raw.split_first() {
+                Some((1, text)) => text,
+                Some((version, _)) => {
+                    return Err(format!("unsupported jsonb version {version}").into());
+                }
+                None => return Err("invalid jsonb, no version byte".into()),
+            }
+        } else {
+            raw
+        };
+        // No JSON document is empty; the server never sends one.
+        if text.is_empty() {
+            return Err(format!("invalid {ty}, empty value").into());
+        }
+        Ok(Self(std::str::from_utf8(text)?.to_owned()))
+    }
+
+    fn accepts(_: &PgType) -> bool {
+        true
+    }
+}
+
 /// Checks an `hstore` value's entry count before postgres-types decodes it.
 ///
 /// The value is an `i32` count, then for each entry an `i32` key length, the
 /// key, and an `i32` value length (`-1` for a null value) and the value. Each
-/// entry therefore takes at least 8 bytes.
-fn check_hstore_count(ty: &PgType, raw: &[u8]) -> Result<(), Box<dyn Error + Sync + Send>> {
+/// entry therefore takes at least 8 bytes. Returns the checked count.
+pub(super) fn check_hstore_count(
+    ty: &PgType,
+    raw: &[u8],
+) -> Result<usize, Box<dyn Error + Sync + Send>> {
+    let (count, entries) = hstore_count(ty, raw)?;
+    check_count(ty, "entries", count, entries.len(), 8)?;
+    Ok(count)
+}
+
+/// An `hstore` value's stated entry count, and the bytes after it.
+fn hstore_count<'a>(
+    ty: &PgType,
+    raw: &'a [u8],
+) -> Result<(usize, &'a [u8]), Box<dyn Error + Sync + Send>> {
     let (count, entries) = raw
         .split_first_chunk::<4>()
         .ok_or_else(|| format!("invalid {ty}, no entry count"))?;
     let count = usize::try_from(i32::from_be_bytes(*count))
         .map_err(|_| format!("invalid {ty}, negative entry count"))?;
-    check_count(ty, "entries", count, entries.len(), 8)
+    Ok((count, entries))
 }
 
 /// Checks an array value's element count before postgres-types decodes it.
@@ -223,8 +431,22 @@ fn check_hstore_count(ty: &PgType, raw: &[u8]) -> Result<(), Box<dyn Error + Syn
 /// type's `u32` oid, then each dimension's `i32` length and `i32` lower bound,
 /// then for each element an `i32` length (`-1` for null) and its bytes. Each
 /// element therefore takes at least 4 bytes, and the element count is the
-/// product of the dimension lengths.
-fn check_array_count(ty: &PgType, raw: &[u8]) -> Result<(), Box<dyn Error + Sync + Send>> {
+/// product of the dimension lengths. Returns the checked count and the
+/// elements' bytes.
+pub(super) fn check_array_count<'a>(
+    ty: &PgType,
+    raw: &'a [u8],
+) -> Result<(usize, &'a [u8]), Box<dyn Error + Sync + Send>> {
+    let (elements, rest) = array_count(ty, raw)?;
+    check_count(ty, "elements", elements, rest.len(), 4)?;
+    Ok((elements, rest))
+}
+
+/// An array value's stated element count, and the bytes after its header.
+fn array_count<'a>(
+    ty: &PgType,
+    raw: &'a [u8],
+) -> Result<(usize, &'a [u8]), Box<dyn Error + Sync + Send>> {
     let (header, mut rest) = raw
         .split_first_chunk::<12>()
         .ok_or_else(|| format!("invalid {ty}, no array header"))?;
@@ -244,7 +466,7 @@ fn check_array_count(ty: &PgType, raw: &[u8]) -> Result<(), Box<dyn Error + Sync
             .ok_or_else(|| format!("invalid {ty}, too many array elements"))?;
         rest = after;
     }
-    check_count(ty, "elements", elements, rest.len(), 4)
+    Ok((elements, rest))
 }
 
 /// An `int2vector` inside an `int2vector[]`.
@@ -1360,16 +1582,24 @@ impl FromSql<'_> for PgValue {
                 Err("int8 ranges are not yet supported".into())
             }
 
-            &tokio_postgres::types::Type::MONEY => Ok(PgValue::Money(Numeric::from_sql(ty, raw)?)),
-            &tokio_postgres::types::Type::MONEY_ARRAY => {
-                Ok(PgValue::MoneyArray(Vec::<Numeric>::from_sql(ty, raw)?))
+            &tokio_postgres::types::Type::MONEY => {
+                Ok(PgValue::Money(MoneyText::from_sql(ty, raw)?.0))
             }
+            &tokio_postgres::types::Type::MONEY_ARRAY => Ok(PgValue::MoneyArray(
+                Vec::<MoneyText>::from_sql(ty, raw)?
+                    .into_iter()
+                    .map(|m| m.0)
+                    .collect(),
+            )),
             &tokio_postgres::types::Type::NUMERIC => {
-                Ok(PgValue::Numeric(Numeric::from_sql(ty, raw)?))
+                Ok(PgValue::Numeric(NumericText::from_sql(ty, raw)?.0))
             }
-            &tokio_postgres::types::Type::NUMERIC_ARRAY => {
-                Ok(PgValue::NumericArray(Vec::<Numeric>::from_sql(ty, raw)?))
-            }
+            &tokio_postgres::types::Type::NUMERIC_ARRAY => Ok(PgValue::NumericArray(
+                Vec::<NumericText>::from_sql(ty, raw)?
+                    .into_iter()
+                    .map(|n| n.0)
+                    .collect(),
+            )),
             &tokio_postgres::types::Type::NUMMULTI_RANGE
             | &tokio_postgres::types::Type::NUMMULTI_RANGE_ARRAY
             | &tokio_postgres::types::Type::NUM_RANGE
@@ -1378,23 +1608,21 @@ impl FromSql<'_> for PgValue {
             }
 
             // JSON
-            &tokio_postgres::types::Type::JSON => Ok(PgValue::Json(
-                serde_json::Value::from_sql(ty, raw)?.to_string(),
-            )),
+            &tokio_postgres::types::Type::JSON => Ok(PgValue::Json(JsonText::from_sql(ty, raw)?.0)),
             &tokio_postgres::types::Type::JSON_ARRAY => Ok(PgValue::JsonArray(
-                Vec::<serde_json::Value>::from_sql(ty, raw)?
+                Vec::<JsonText>::from_sql(ty, raw)?
                     .into_iter()
-                    .map(|v| v.to_string())
-                    .collect::<Vec<_>>(),
+                    .map(|j| j.0)
+                    .collect(),
             )),
-            &tokio_postgres::types::Type::JSONB => Ok(PgValue::Jsonb(
-                serde_json::Value::from_sql(ty, raw)?.to_string(),
-            )),
+            &tokio_postgres::types::Type::JSONB => {
+                Ok(PgValue::Jsonb(JsonText::from_sql(ty, raw)?.0))
+            }
             &tokio_postgres::types::Type::JSONB_ARRAY => Ok(PgValue::JsonbArray(
-                Vec::<serde_json::Value>::from_sql(ty, raw)?
+                Vec::<JsonText>::from_sql(ty, raw)?
                     .into_iter()
-                    .map(|v| v.to_string())
-                    .collect::<Vec<_>>(),
+                    .map(|j| j.0)
+                    .collect(),
             )),
             &tokio_postgres::types::Type::VARCHAR => Ok(PgValue::Varchar(
                 Vec::<u8>::from_sql(ty, raw).map(|v| (None, v))?,
@@ -2836,6 +3064,105 @@ mod tests {
         ] {
             assert!(offset_to_utc_offset(offset).is_err());
         }
+    }
+
+    /// A `numeric` decodes to the text PostgreSQL prints for it, not to its
+    /// binary wire bytes read as UTF-8.
+    #[test]
+    fn numeric_decodes_to_its_printed_text() -> TestResult {
+        for text in [
+            "0", "1", "1.5", "-2.50", "12345.6789", "0.0001", "-0.000123", "10000", "99999999",
+            "1e20",
+        ] {
+            let mut wire = BytesMut::new();
+            parse_numeric(text)?.to_sql(&PgType::NUMERIC, &mut wire)?;
+            let PgValue::Numeric(decoded) = PgValue::from_sql(&PgType::NUMERIC, &wire)? else {
+                panic!("{text}")
+            };
+            let expected = pg_bigdecimal::BigDecimal::from_str(text)?;
+            let got = pg_bigdecimal::BigDecimal::from_str(&decoded)?;
+            assert_eq!(got, expected, "{text} decoded as {decoded}");
+            assert!(
+                decoded.len() <= NumericParts::parse(&PgType::NUMERIC, &wire)?.text_len(),
+                "{decoded}"
+            );
+        }
+        // ndigits, weight, sign, dscale, then digits: 1.50 with display scale 2.
+        let wire = [0, 2, 0, 0, 0, 0, 0, 2, 0, 1, 0x13, 0x88];
+        assert!(matches!(
+            PgValue::from_sql(&PgType::NUMERIC, &wire)?,
+            PgValue::Numeric(t) if t == "1.50"
+        ));
+        for (sign, text) in [(0xC000u16, "NaN"), (0xD000, "Infinity"), (0xF000, "-Infinity")] {
+            let [hi, lo] = sign.to_be_bytes();
+            let wire = [0, 0, 0, 0, hi, lo, 0, 0];
+            assert!(matches!(
+                PgValue::from_sql(&PgType::NUMERIC, &wire)?,
+                PgValue::Numeric(t) if t == text
+            ));
+        }
+        // A digit past 9999, an unknown sign, and a digit count past the value.
+        for wire in [
+            &[0, 1, 0, 0, 0, 0, 0, 0, 0x27, 0x10][..],
+            &[0, 0, 0, 0, 0x12, 0x34, 0, 0][..],
+            &[0, 2, 0, 0, 0, 0, 0, 0, 0, 1][..],
+        ] {
+            assert!(PgValue::from_sql(&PgType::NUMERIC, wire).is_err(), "{wire:?}");
+        }
+        let mut wire = BytesMut::new();
+        vec![parse_numeric("1.25")?, parse_numeric("-3")?].to_sql(&PgType::NUMERIC_ARRAY, &mut wire)?;
+        assert!(matches!(
+            PgValue::from_sql(&PgType::NUMERIC_ARRAY, &wire)?,
+            PgValue::NumericArray(v) if v == ["1.25", "-3"]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn money_decodes_to_decimal_text() -> TestResult {
+        for (cents, text) in [
+            (12345i64, "123.45"),
+            (-5, "-0.05"),
+            (0, "0.00"),
+            (i64::MIN, "-92233720368547758.08"),
+            (i64::MAX, "92233720368547758.07"),
+        ] {
+            let mut wire = BytesMut::new();
+            cents.to_sql(&PgType::INT8, &mut wire)?;
+            assert!(matches!(
+                PgValue::from_sql(&PgType::MONEY, &wire)?,
+                PgValue::Money(t) if t == text
+            ));
+            assert!(text.len() <= MONEY_TEXT_LEN);
+        }
+        Ok(())
+    }
+
+    /// JSON comes back as the text the server sent, not parsed and serialized
+    /// again, so key order, spacing and number precision are kept.
+    #[test]
+    fn json_decodes_to_the_server_text() -> TestResult {
+        let text = r#"{"b": 1, "a": 12345678901234567890.5}"#;
+        assert!(matches!(
+            PgValue::from_sql(&PgType::JSON, text.as_bytes())?,
+            PgValue::Json(t) if t == text
+        ));
+        let jsonb = [&[1u8][..], text.as_bytes()].concat();
+        assert!(matches!(
+            PgValue::from_sql(&PgType::JSONB, &jsonb)?,
+            PgValue::Jsonb(t) if t == text
+        ));
+        assert!(PgValue::from_sql(&PgType::JSONB, &[2, b'1']).is_err());
+        assert!(PgValue::from_sql(&PgType::JSONB, &[]).is_err());
+        assert!(PgValue::from_sql(&PgType::JSON, &[0xff]).is_err());
+        let mut wire = BytesMut::new();
+        vec![serde_json::json!({"k": [1, 2]}), serde_json::json!(null)]
+            .to_sql(&PgType::JSONB_ARRAY, &mut wire)?;
+        assert!(matches!(
+            PgValue::from_sql(&PgType::JSONB_ARRAY, &wire)?,
+            PgValue::JsonbArray(v) if v == [r#"{"k":[1,2]}"#, "null"]
+        ));
+        Ok(())
     }
 
     #[test]

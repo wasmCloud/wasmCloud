@@ -5,7 +5,7 @@ go 1.27.0
 toolchain go1.27.5
 
 require (
-	go.wasmcloud.dev/runtime-operator/v2 v2.11.0
+	go.wasmcloud.dev/runtime-operator/v2 v2.13.1
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.4
@@ -72,6 +72,3 @@ require (
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
-
-// Build against the operator in this repository, including its shared logging package.
-replace go.wasmcloud.dev/runtime-operator/v2 => ../runtime-operator

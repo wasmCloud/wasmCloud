@@ -166,6 +166,14 @@ When implementing `ClientTlsConfigResolver`, return `None` from
 A wrapper must forward the complete `DestinationTls` value from the inner
 resolver so that credential expiry and revocation also close the connection,
 and `destination_tls_added`, so that a credential granted later does too.
+A resolver whose client certificate can be replaced reports a rising
+`rotation` for the workloads that present it; the workload's pooled clients
+are then replaced, closing idle connections that presented the old certificate.
+A wrapper must add the inner resolver's `rotation` to its own.
+`RotatingIdentityTls` does this for one `RotatingClientIdentity` shared by every
+workload, as `wash host --http-client-identity-refresh` installs it.
+Workload X.509-SVID renewals are reported the same way.
+A rotation replaces all of the workload's idle connections, including those that presented no certificate.
 
 When constructing the generated `Workload` message directly, use
 `identity: None` for a workload without an identity grant.
@@ -794,14 +802,19 @@ an endpoint without a TLS grant
 verifies the server as the host does and presents no certificate, whether or
 not the plugin declared `tls` anywhere.
 
-What an identity's expiry reaches depends on the path:
+What an identity's expiry and rotation reach depends on the path:
 
 - `wasi:http`: every request is checked when it is dispatched, so while a
   granted identity has expired its requests are refused, even on a pooled
-  connection opened earlier. A request already sent completes.
+  connection opened earlier. Connections are pooled per rotation of the
+  identity: once it rotates, no request reuses a connection that presented
+  the replaced certificate, and the first request under the new one closes
+  those left idle. A request already sent completes.
 - `wasi:tls/client`: expiry and rotation reach the
   plugin's next handshake. A session already established stays authenticated
   until the plugin or the peer closes it.
+- Native plugins such as `wasmcloud:nats`: a connection keeps the identity
+  it authenticated with until it reconnects.
 
 None of these is revocation: a credential that must stop working now needs the
 server to stop accepting it.

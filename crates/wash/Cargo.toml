@@ -12,7 +12,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [features]
-default = ["wasi-webgpu", "wasm_component_model_implements"]
+default = ["wasi-webgpu", "wasm_component_model_implements", "host-component-plugins"]
 wasi-tls = ["wash-runtime/wasi-tls"]
 # Route component-model `(implements ..)` named imports to per-import backends.
 # On by default: `wash host`/`wash dev` register the multiplexed keyvalue plugin
@@ -22,6 +22,9 @@ wasi-tls = ["wash-runtime/wasi-tls"]
 wasm_component_model_implements = ["wash-runtime/wasm_component_model_implements"]
 # Host component plugins: host capabilities provided by wasm components running
 # in their own supervised stores (wash-runtime's `plugin::component_host`).
+# On by default: `wash host`/`wash dev` load `--host-plugin` and `file`/`image`
+# plugin entries. Disable with `--no-default-features` for a build that rejects
+# them.
 host-component-plugins = ["wash-runtime/host-component-plugins"]
 # On by default: the `wasi:webgpu` host from wasi-gfx and wgpu. Disable with
 # `--no-default-features` for a build without the GPU stack.

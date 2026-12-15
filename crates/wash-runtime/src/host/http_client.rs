@@ -1097,6 +1097,25 @@ pub trait ClientTlsConfigResolver: Send + Sync + 'static {
         false
     }
 
+    /// Changes whenever a client certificate `workload_id`'s connections
+    /// present is replaced, such as a renewed host identity or workload SVID;
+    /// `0` when none is ever replaced.
+    ///
+    /// When it rises, [`WorkloadClients`] replaces the workload's pooled
+    /// clients, so no later request reuses a connection that presented the
+    /// replaced certificate. Dropping the replaced clients closes their idle
+    /// connections; requests already sent complete first. That is every pooled
+    /// connection the workload holds, including ones that presented no
+    /// certificate, so a rotation costs a reconnect per idle connection.
+    ///
+    /// Asked on every request, so it must be as cheap as
+    /// [`Self::config_for`] and must not block. Only a rise matters: a
+    /// resolver that wraps another must add the inner one's rotation to its
+    /// own, or the inner one's renewals stop closing connections.
+    fn rotation(&self, _workload_id: &str) -> u64 {
+        0
+    }
+
     /// The configuration part of [`Self::destination_tls`].
     fn config_for_destination(
         &self,
@@ -1170,12 +1189,22 @@ pub enum TlsSelection {
     /// certificate even when its usual configuration holds one. For a caller
     /// whose policy grants it no identity toward this destination.
     WithoutIdentity,
-    /// Connect with `config`. Connections are pooled apart per caller and
-    /// `key`, so two selections never share a connection or a session — and a
-    /// replaced policy, carrying new keys, never reuses one its predecessor
-    /// authenticated.
+    /// Connect with `config`. Connections are pooled apart per caller, `key`
+    /// and `rotation`, so two selections never share a connection or a
+    /// session. A replaced policy carries new keys, so it never reuses a
+    /// connection its predecessor authenticated.
     Selected {
         key: Arc<str>,
+        /// The credential `config` presents now, such as
+        /// [`RotatingClientIdentity::rotation`]; `0` for one that never
+        /// rotates. When a caller's first request under a higher rotation of
+        /// `key` builds its pool, the caller's pools for lower rotations of
+        /// `key` are dropped: no later request reuses a connection that
+        /// presented the replaced credential, idle ones close, and requests
+        /// already sent on them complete first.
+        ///
+        /// [`RotatingClientIdentity::rotation`]: crate::host::client_identity::RotatingClientIdentity::rotation
+        rotation: u64,
         config: Arc<rustls::ClientConfig>,
     },
     /// Refuse the request, for the reason given.
@@ -1245,6 +1274,10 @@ impl ClientTlsConfigResolver for WithoutIdentityResolver {
         without_identity(&self.0.config_for(workload_id))
     }
 
+    fn rotation(&self, workload_id: &str) -> u64 {
+        self.0.rotation(workload_id)
+    }
+
     fn host_config(&self) -> Arc<rustls::ClientConfig> {
         without_identity(&self.0.host_config())
     }
@@ -1285,8 +1318,11 @@ const MAX_SELECTED_CLIENTS: u64 = 1024;
 enum SelectedPoolKey {
     WithoutIdentity,
     WithoutIdentitySecret,
-    Selected(Arc<str>),
+    Selected(Arc<str>, u64),
 }
+
+/// The latest rotation selected, by caller and then by selection key.
+type SelectedRotations = BTreeMap<String, BTreeMap<Arc<str>, u64>>;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct SelectedCacheKey {
@@ -1333,6 +1369,11 @@ pub struct WorkloadClients {
     selected_generations: Arc<std::sync::RwLock<BTreeMap<String, u64>>>,
     next_selected_generation: Arc<std::sync::atomic::AtomicU64>,
     selected_clients: moka::sync::Cache<SelectedCacheKey, PooledClient>,
+    /// The latest [`TlsSelection::Selected`] rotation each caller has
+    /// selected, by key. A request that read an earlier rotation uses the
+    /// latest one's pool, so a retired pool is not rebuilt. Removed with the
+    /// caller on `invalidate`.
+    selected_rotations: Arc<std::sync::Mutex<SelectedRotations>>,
     /// The address check every client's new connections pass; see
     /// [`Self::install_egress_gate`].
     egress: Arc<OnceLock<EgressAddressGate>>,
@@ -1355,6 +1396,17 @@ struct DeferredIdentityTls {
 impl ClientTlsConfigResolver for DeferredIdentityTls {
     fn config_for(&self, workload_id: &str) -> Arc<rustls::ClientConfig> {
         self.inner.config_for(workload_id)
+    }
+    fn rotation(&self, workload_id: &str) -> u64 {
+        // Once credentials are installed, the identified resolver wraps
+        // `inner` and adds its rotation, so it is not counted twice.
+        match self.identity.get() {
+            Some(credentials) => self
+                .identified
+                .get_or_init(|| credentials.tls_resolver(Arc::clone(&self.inner)))
+                .rotation(workload_id),
+            None => self.inner.rotation(workload_id),
+        }
     }
     fn host_config(&self) -> Arc<rustls::ClientConfig> {
         self.inner.host_config()
@@ -1390,6 +1442,9 @@ impl ClientTlsConfigResolver for DeferredIdentityTls {
 struct WorkloadClient {
     regular: PooledClient,
     secret: PooledClient,
+    /// The resolver's [`ClientTlsConfigResolver::rotation`] when this was
+    /// built.
+    rotation: u64,
 }
 
 impl WorkloadClient {
@@ -1399,12 +1454,14 @@ impl WorkloadClient {
         mut bounds: ClientBounds,
         host_trusts_overrides: bool,
         identity: &Arc<OnceLock<crate::host::workload_identity::WorkloadCredentials>>,
+        rotation: u64,
     ) -> Self {
         if host_trusts_overrides && Arc::ptr_eq(&workload_tls, &host_tls) {
             let regular = PooledClient::bounded(workload_tls, bounds);
             return Self {
                 secret: regular.clone(),
                 regular,
+                rotation,
             };
         }
 
@@ -1424,6 +1481,7 @@ impl WorkloadClient {
         Self {
             regular,
             secret: PooledClient::bounded(host_tls, bounds),
+            rotation,
         }
     }
 }
@@ -1515,6 +1573,7 @@ impl WorkloadClients {
             release_pending: Arc::default(),
             selected_generations: Arc::default(),
             next_selected_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            selected_rotations: Arc::default(),
             selected_clients: moka::sync::Cache::builder()
                 .max_capacity(MAX_SELECTED_CLIENTS)
                 .time_to_idle(WORKLOAD_CLIENT_IDLE)
@@ -1622,7 +1681,15 @@ impl WorkloadClients {
     }
 
     fn cached(&self, workload_id: &str) -> Arc<WorkloadClient> {
-        self.clients.get_with_by_ref(workload_id, || {
+        // Read before the client is looked up, so a client built for an
+        // earlier rotation is never mistaken for a current one.
+        let rotation = self.resolver().rotation(workload_id);
+        if let Some(client) = self.clients.get(workload_id)
+            && client.rotation >= rotation
+        {
+            return client;
+        }
+        let build = || {
             let quota = self.quotas.for_guest(workload_id);
             let calls = self
                 .call_concurrency
@@ -1649,8 +1716,37 @@ impl WorkloadClients {
                 },
                 self.tls.host_trusts_destination_overrides(),
                 &self.identity,
+                rotation,
             ))
-        })
+        };
+        // A client built before a credential was replaced holds connections
+        // that presented it: replace the client, which closes its idle
+        // connections once dropped. Requests already sent hold their own.
+        let replaced = std::cell::Cell::new(false);
+        let result =
+            self.clients
+                .entry_by_ref(workload_id)
+                .and_compute_with(|current| match current {
+                    Some(current) if current.value().rotation >= rotation => {
+                        moka::ops::compute::Op::Nop
+                    }
+                    current => {
+                        replaced.set(current.is_some());
+                        moka::ops::compute::Op::Put(build())
+                    }
+                });
+        if replaced.get() {
+            drop(self.release_invalidated());
+        }
+        match result {
+            moka::ops::compute::CompResult::Inserted(entry)
+            | moka::ops::compute::CompResult::ReplacedWith(entry)
+            | moka::ops::compute::CompResult::Unchanged(entry) => entry.into_value(),
+            moka::ops::compute::CompResult::StillNone(_)
+            | moka::ops::compute::CompResult::Removed(_) => {
+                unreachable!("the computation always leaves a client")
+            }
+        }
     }
 
     /// The pooled client for `workload_id`'s request to `uri`: [`Self::client`],
@@ -1703,9 +1799,15 @@ impl WorkloadClients {
                 SelectedPoolKey::WithoutIdentity,
                 || without_identity(&self.tls.config_for(workload_id)),
             )),
-            TlsSelection::Selected { key, config } => {
-                Ok(self.selected_pool(workload_id, SelectedPoolKey::Selected(key), || config))
-            }
+            TlsSelection::Selected {
+                key,
+                rotation,
+                config,
+            } => Ok(self.selected_pool(
+                workload_id,
+                SelectedPoolKey::Selected(key, rotation),
+                || config,
+            )),
             TlsSelection::Refused(reason) => Err(reason),
         }
     }
@@ -1733,9 +1835,15 @@ impl WorkloadClients {
                 SelectedPoolKey::WithoutIdentitySecret,
                 || without_identity(&self.tls.host_config()),
             )),
-            TlsSelection::Selected { key, config } => {
-                Ok(self.selected_pool(workload_id, SelectedPoolKey::Selected(key), || config))
-            }
+            TlsSelection::Selected {
+                key,
+                rotation,
+                config,
+            } => Ok(self.selected_pool(
+                workload_id,
+                SelectedPoolKey::Selected(key, rotation),
+                || config,
+            )),
             TlsSelection::Refused(reason) => Err(reason),
         }
     }
@@ -1746,6 +1854,7 @@ impl WorkloadClients {
         selection: SelectedPoolKey,
         config: impl FnOnce() -> Arc<rustls::ClientConfig>,
     ) -> PooledClient {
+        let (selection, rotated) = self.latest_rotation(workload_id, selection);
         let existing_gen = self
             .selected_generations
             .read()
@@ -1785,7 +1894,7 @@ impl WorkloadClients {
                 Some(Arc::new(WithoutIdentityResolver(Arc::clone(&self.tls)))
                     as Arc<dyn ClientTlsConfigResolver>)
             }
-            SelectedPoolKey::WithoutIdentitySecret | SelectedPoolKey::Selected(_) => None,
+            SelectedPoolKey::WithoutIdentitySecret | SelectedPoolKey::Selected(..) => None,
         };
         let cache_key = SelectedCacheKey {
             caller: Arc::from(workload_id),
@@ -1801,7 +1910,8 @@ impl WorkloadClients {
             .copied()
             .unwrap_or(1);
         let idle = idle_per_authority(calls, self.quotas.limits().outbound_http);
-        self.selected_clients.get_with(cache_key, || {
+        let built = cache_key.clone();
+        let entry = self.selected_clients.entry(cache_key).or_insert_with(|| {
             PooledClient::bounded(
                 config(),
                 ClientBounds {
@@ -1815,7 +1925,85 @@ impl WorkloadClients {
                     },
                 },
             )
-        })
+        });
+        if let SelectedPoolKey::Selected(key, rotation) = &built.selection {
+            // A higher rotation's first request retires the lower rotations'
+            // pools, so connections that presented a replaced credential are
+            // not kept idle until they time out. Dropping a pool closes its
+            // idle connections; a request already sent holds its own and
+            // completes.
+            if rotated {
+                let caller = Arc::clone(&built.caller);
+                let (key, rotation) = (Arc::clone(key), *rotation);
+                // Only fails when the cache was built without closure
+                // support, which this one never is.
+                let _ = self
+                    .selected_clients
+                    .invalidate_entries_if(move |cached, _| {
+                        cached.caller == caller
+                            && matches!(
+                                &cached.selection,
+                                SelectedPoolKey::Selected(other, earlier)
+                                    if *other == key && *earlier < rotation
+                            )
+                    });
+                drop(self.release_invalidated());
+            } else if entry.is_fresh() && self.latest_rotation_of(workload_id, key) > *rotation {
+                // A higher rotation was recorded after this request read the
+                // latest, and its retirement may have run before this pool
+                // was cached. This request still uses it; no later one will.
+                self.selected_clients.invalidate(&built);
+                drop(self.release_invalidated());
+            }
+        }
+        entry.into_value()
+    }
+
+    /// `selection` raised to the latest rotation `workload_id` has selected
+    /// for its key, recording it, and whether it is a new latest.
+    fn latest_rotation(
+        &self,
+        workload_id: &str,
+        selection: SelectedPoolKey,
+    ) -> (SelectedPoolKey, bool) {
+        let SelectedPoolKey::Selected(key, rotation) = selection else {
+            return (selection, false);
+        };
+        let mut rotations = self
+            .selected_rotations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let latest = match rotations.get_mut(workload_id) {
+            Some(keys) => keys.get_mut(&*key),
+            None => None,
+        };
+        match latest {
+            Some(latest) if rotation > *latest => {
+                *latest = rotation;
+                (SelectedPoolKey::Selected(key, rotation), true)
+            }
+            Some(latest) => {
+                let latest = *latest;
+                (SelectedPoolKey::Selected(key, latest), false)
+            }
+            None => {
+                rotations
+                    .entry(workload_id.to_string())
+                    .or_default()
+                    .insert(Arc::clone(&key), rotation);
+                (SelectedPoolKey::Selected(key, rotation), false)
+            }
+        }
+    }
+
+    fn latest_rotation_of(&self, workload_id: &str, key: &str) -> u64 {
+        self.selected_rotations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(workload_id)
+            .and_then(|keys| keys.get(key))
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Drop `workload_id`'s pooled client — call when the workload stops.
@@ -1848,6 +2036,10 @@ impl WorkloadClients {
         self.call_concurrency
             .write()
             .unwrap_or_else(|e| e.into_inner())
+            .remove(workload_id);
+        self.selected_rotations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(workload_id);
         drop(self.release_invalidated());
     }
@@ -2681,6 +2873,7 @@ pub(crate) mod tests {
             Arc::new(WorkloadClient {
                 secret: regular.clone(),
                 regular,
+                rotation: 0,
             }),
         );
         queued.abort();
@@ -4327,6 +4520,7 @@ pub(crate) mod tests {
             TlsSelection::WithoutIdentity,
             TlsSelection::Selected {
                 key: "plugin-grant".into(),
+                rotation: 0,
                 config: plain,
             },
         ] {
@@ -4568,16 +4762,40 @@ pub(crate) mod tests {
         let opened = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicUsize::new(0));
         let (server_opened, server_closed) = (Arc::clone(&opened), Arc::clone(&closed));
+        // Each response body stays open until the test releases it, so both
+        // RPCs are in flight when the second one starts. A body that had
+        // already ended would release the origin pool early and let the
+        // second RPC open a new connection.
+        let (release, released) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 server_opened.fetch_add(1, Ordering::SeqCst);
                 let closed = Arc::clone(&server_closed);
+                let released = released.clone();
                 tokio::spawn(async move {
                     let service = hyper::service::service_fn(
-                        |_req: hyper::Request<hyper::body::Incoming>| async {
-                            Ok::<_, std::convert::Infallible>(hyper::Response::new(
-                                http_body_util::Full::new(Bytes::from_static(b"ok")),
-                            ))
+                        move |_req: hyper::Request<hyper::body::Incoming>| {
+                            let released = released.clone();
+                            async move {
+                                let frames = futures::stream::unfold(
+                                    (false, released),
+                                    |(sent, mut released)| async move {
+                                        if sent {
+                                            let _ = released.wait_for(|&r| r).await;
+                                            return None;
+                                        }
+                                        let frame =
+                                            hyper::body::Frame::data(Bytes::from_static(b"ok"));
+                                        Some((
+                                            Ok::<_, std::convert::Infallible>(frame),
+                                            (true, released),
+                                        ))
+                                    },
+                                );
+                                Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                    http_body_util::StreamBody::new(frames),
+                                ))
+                            }
                         },
                     );
                     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
@@ -4609,6 +4827,7 @@ pub(crate) mod tests {
         );
         assert_eq!(closed.load(Ordering::SeqCst), 0);
 
+        release.send(true).unwrap();
         assert_eq!(first.into_body().collect().await.unwrap().to_bytes(), "ok");
         assert_eq!(second.into_body().collect().await.unwrap().to_bytes(), "ok");
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -4922,6 +5141,7 @@ pub(crate) mod tests {
             TlsSelection::WithoutIdentity,
             TlsSelection::Selected {
                 key: "grant".into(),
+                rotation: 0,
                 config: default_client_tls_config(),
             },
         ] {
@@ -5335,6 +5555,205 @@ pub(crate) mod tests {
             accepts.load(Ordering::SeqCst),
             1,
             "sequential HTTP/1.1 requests through selected_pool should reuse the idle connection"
+        );
+        server.abort();
+    }
+
+    /// A rotated credential's first request pools apart from the replaced
+    /// one's connections and closes those left idle, rather than leaving them
+    /// open, still authenticated by the earlier certificate, until they time out.
+    #[tokio::test]
+    async fn a_new_rotation_closes_idle_connections_of_the_previous_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+        let (closed_tx, mut closed) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let id = accepts_server.fetch_add(1, Ordering::SeqCst);
+                let closed_tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if stream
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let _ = closed_tx.send(id);
+                });
+            }
+        });
+
+        let clients = WorkloadClients::new(default_client_tls_config());
+        clients.install_egress_gate(host_loopback_gate());
+        let send = |rotation| {
+            let client = clients
+                .client_with(
+                    "plugin",
+                    TlsSelection::Selected {
+                        key: "tls-0".into(),
+                        rotation,
+                        config: default_client_tls_config(),
+                    },
+                )
+                .unwrap();
+            async move {
+                let (response, _io) = client
+                    .send_request(request(&format!("http://{addr}/")), test_options())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                let _ = http_body_util::BodyExt::collect(response.into_body())
+                    .await
+                    .unwrap();
+            }
+        };
+
+        send(0).await;
+        send(0).await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "one rotation reuses its idle connection"
+        );
+
+        send(1).await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "a new rotation never reuses a connection the previous one opened"
+        );
+        let first_closed = tokio::time::timeout(Duration::from_secs(5), closed.recv())
+            .await
+            .expect("the previous rotation's idle connection closes");
+        assert_eq!(first_closed, Some(0));
+
+        send(1).await;
+        // Read before the rotation, dispatched after it: served by the latest
+        // rotation's pool rather than rebuilding the retired one.
+        send(0).await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "the current rotation keeps its pool, and an earlier one is not rebuilt"
+        );
+        server.abort();
+    }
+
+    /// A renewed credential in the workload's own TLS replaces its pooled
+    /// clients: the next request opens a new connection, and the idle one
+    /// that presented the replaced certificate closes.
+    #[tokio::test]
+    async fn a_rotated_resolver_closes_the_workloads_idle_connections() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        struct Renewing {
+            config: Arc<rustls::ClientConfig>,
+            rotation: Arc<AtomicU64>,
+        }
+        impl ClientTlsConfigResolver for Renewing {
+            fn config_for(&self, _: &str) -> Arc<rustls::ClientConfig> {
+                Arc::clone(&self.config)
+            }
+            fn host_config(&self) -> Arc<rustls::ClientConfig> {
+                Arc::clone(&self.config)
+            }
+            fn host_trusts_destination_overrides(&self) -> bool {
+                true
+            }
+            fn rotation(&self, _: &str) -> u64 {
+                self.rotation.load(Ordering::SeqCst)
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+        let (closed_tx, mut closed) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let id = accepts_server.fetch_add(1, Ordering::SeqCst);
+                let closed_tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if stream
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let _ = closed_tx.send(id);
+                });
+            }
+        });
+
+        let rotation = Arc::new(AtomicU64::new(0));
+        let clients = WorkloadClients::with_tls_config_resolver(
+            Arc::new(Renewing {
+                config: default_client_tls_config(),
+                rotation: Arc::clone(&rotation),
+            }),
+            crate::host::quota::QuotaRegistry::new(Default::default(), None),
+        );
+        clients.install_egress_gate(host_loopback_gate());
+        let send = || {
+            let client = clients.client("workload");
+            async move {
+                let (response, _io) = client
+                    .send_request(request(&format!("http://{addr}/")), test_options())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                let _ = http_body_util::BodyExt::collect(response.into_body())
+                    .await
+                    .unwrap();
+            }
+        };
+
+        send().await;
+        send().await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "the idle connection is reused"
+        );
+
+        rotation.fetch_add(1, Ordering::SeqCst);
+        send().await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "a renewal never reuses a connection opened before it"
+        );
+        let first_closed = tokio::time::timeout(Duration::from_secs(5), closed.recv())
+            .await
+            .expect("the replaced client's idle connection closes");
+        assert_eq!(first_closed, Some(0));
+
+        send().await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "the renewed client keeps its pool"
         );
         server.abort();
     }

@@ -26,7 +26,7 @@ env:
   # The non-default features every `cargo test` and `cargo clippy` here runs
   # with. Spelled per-package: bare names apply to every selected package, so
   # the two would drift apart.
-  OPTIONAL_FEATURES: wash-runtime/wasi-tls,wash/host-component-plugins
+  OPTIONAL_FEATURES: wash-runtime/wasi-tls
   # Drop most DWARF; keep enough for usable backtraces. Shrinks target/ by
   # several GB on this workspace (wasmtime, OTel, oci-client).
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -143,6 +143,7 @@ jobs:
         run: |
           cargo check --locked -p wash-runtime --no-default-features
           cargo check --locked -p wash-runtime --no-default-features --features washlet
+          cargo check --locked -p wash --no-default-features
       # The private release campaign stages these harnesses against the
       # release; catch API drift here instead. The libFuzzer archive is only
       # linked, so `cargo check` accepts a placeholder. `--cfg fuzzing` changes
@@ -690,7 +691,7 @@ jobs:
         working-directory: runtime-gateway
         run: |
           for attempt in 1 2 3; do
-            if docker build --build-context runtime-operator=../runtime-operator -t localhost/runtime-gateway:e2e .; then
+            if docker build -t localhost/runtime-gateway:e2e .; then
               exit 0
             fi
             if [ "${attempt}" -eq 3 ]; then

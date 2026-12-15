@@ -31,7 +31,7 @@ path = "src/lib.rs"
 workspace = true
 
 [features]
-default = ["wasi-config", "wasi-logging", "wasi-blobstore", "wasi-keyvalue", "wasmcloud-postgres", "washlet", "wasi-otel", "wasi-webgpu", "wasm_component_model_implements", "wasmcloud-nats"]
+default = ["wasi-config", "wasi-logging", "wasi-blobstore", "wasi-keyvalue", "wasmcloud-postgres", "washlet", "wasi-otel", "wasi-webgpu", "wasm_component_model_implements", "wasmcloud-nats", "host-component-plugins"]
 oci = ["dep:oci-client", "dep:oci-wasm", "dep:docker_credential", "dep:wit-component"]
 wasi-otel = []
 washlet = ["oci", "dep:nkeys", "dep:pbjson", "dep:pbjson-types", "dep:prost", "dep:tonic-prost"]
@@ -45,8 +45,11 @@ wasi-keyvalue = ["dep:redis"]
 wasm_component_model_implements = []
 # Host component plugins: a component providing a host capability from its own
 # long-lived, supervised store, serving cross-store capability calls.
-# See `plugin::component_host` for the adapter and how it wires up.
-host-component-plugins = ["oci", "wasi-tls"]
+# See `plugin::component_host` for the adapter and how it wires up. On by
+# default; it brings in `oci`. A plugin importing `wasi:tls` also needs the
+# `wasi-tls` feature. Disable with
+# `--no-default-features` for a build that rejects component plugins.
+host-component-plugins = ["oci"]
 # NATS-native capability: core pub/sub, JetStream, and KV.
 wasmcloud-nats = ["dep:nkeys"]
 wasi-webgpu = ["dep:wasi-webgpu-wasmtime"]
@@ -424,7 +427,7 @@ harness = false
 name = "memory_pressure"
 harness = false
 
-# Requires `--features host-component-plugins`, plus valgrind and a
+# Requires the default `host-component-plugins` feature, plus valgrind and a
 # version-matched gungraun-runner on PATH.
 [[bench]]
 name = "gungraun_plugin"

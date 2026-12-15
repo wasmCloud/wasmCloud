@@ -9,7 +9,7 @@ mod async_p3;
 mod conversions {
     use super::bindings::wasmcloud::postgres0_1_1_draft::query::{PgValue, ResultRow};
     use super::bindings::wasmcloud::postgres0_1_1_draft::types::{
-        Date, HashableF64, MacAddressEui48, MacAddressEui64, Numeric, Offset, ResultRowEntry, Time,
+        Date, HashableF64, MacAddressEui48, MacAddressEui64, Offset, ResultRowEntry, Time,
         Timestamp, TimestampTz,
     };
 
@@ -17,20 +17,22 @@ mod conversions {
     ///
     /// A column that does not decode is an error for the guest, not a panic:
     /// `Row::get` panics on any decode failure.
+    ///
+    /// The row is sized to its column count up front: collecting through a
+    /// fallible iterator starts at a capacity of four, which would hold
+    /// several entries per row more than the result ceiling charges for.
     pub(super) fn into_result_row(r: Row) -> Result<ResultRow, String> {
-        r.columns()
-            .iter()
-            .enumerate()
-            .map(|(idx, col)| {
-                let value = r
-                    .try_get(idx)
-                    .map_err(|e| format!("column {idx} ({}): {e}", col.name()))?;
-                Ok(ResultRowEntry {
-                    column_name: col.name().into(),
-                    value,
-                })
-            })
-            .collect()
+        let mut entries = Vec::with_capacity(r.columns().len());
+        for (idx, col) in r.columns().iter().enumerate() {
+            let value = r
+                .try_get(idx)
+                .map_err(|e| format!("column {idx} ({}): {e}", col.name()))?;
+            entries.push(ResultRowEntry {
+                column_name: col.name().into(),
+                value,
+            });
+        }
+        Ok(entries)
     }
 
     include!("conversions.rs");
@@ -72,7 +74,8 @@ const DEFAULT_POOL_SIZE: usize = 10;
 /// `Semaphore::new` cannot panic on an oversized value.
 const MAX_POOL_SIZE: usize = 4096;
 /// Default ceiling on the bytes one `query` call may return through the sync
-/// (`0.1.1-draft`) surface, which hands the guest the whole result at once.
+/// (`0.1.1-draft`) surface, which hands the guest the whole result at once, and
+/// on the bytes of any one row the async (`0.2.0`) surface streams.
 /// Operators can change it with the `max_result_bytes` URL parameter.
 const DEFAULT_MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -142,7 +145,8 @@ pub struct WasmcloudPostgres {
     base_config: tokio_postgres::Config,
     /// Max pool size per database
     pool_size: usize,
-    /// Most bytes one sync `query` result may hold, see [`execute_query`]
+    /// Most bytes one sync `query` result, or one async row, may hold, see
+    /// [`execute_query`]
     max_result_bytes: usize,
     /// Whether TLS should be used for connections
     tls: bool,
@@ -170,7 +174,8 @@ impl WasmcloudPostgres {
     ///
     /// `max_result_bytes` (default 64 MiB) caps the rows one sync `query` call may
     /// return, counted as the host row and entry structs plus each column's name
-    /// and wire value. The async interface streams rows and is not limited by it.
+    /// and decoded value. The async interface streams rows and applies it to each
+    /// row instead.
     /// A named import's `url` accepts the same parameter.
     ///
     /// `sslmode=require`, `verify-ca`, and `verify-full` all enable TLS and verify both
@@ -772,34 +777,162 @@ fn wrong_type_message(e: &tokio_postgres::Error) -> Option<String> {
         .then(|| format!("{e}: {cause}"))
 }
 
-/// The wire size of one column value, read without copying it.
+/// What decoding one column value will hold in host memory, measured from the
+/// raw bytes the server sent without decoding them.
 ///
-/// Accepts every type and decodes nothing: `from_sql` sees the raw bytes the
-/// server sent, so a row can be measured before it is converted into owned
-/// guest values.
-struct RawLen(usize);
+/// Accepts every type, so a row can be measured before it is converted into
+/// owned guest values. See [`decoded_len`].
+struct DecodedLen(usize);
 
-impl<'a> postgres_types::FromSql<'a> for RawLen {
+impl<'a> postgres_types::FromSql<'a> for DecodedLen {
     fn from_sql(
-        _: &postgres_types::Type,
+        ty: &PgType,
         raw: &'a [u8],
     ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        Ok(Self(raw.len()))
+        Ok(Self(decoded_len(ty, raw)))
     }
 
-    fn from_sql_null(
-        _: &postgres_types::Type,
-    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+    fn from_sql_null(_: &PgType) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
         Ok(Self(0))
     }
 
-    fn accepts(_: &postgres_types::Type) -> bool {
+    fn accepts(_: &PgType) -> bool {
         true
     }
 }
 
+/// How one decoded value of a type is laid out in host memory.
+enum Layout {
+    /// Only its fixed-size struct, of this many bytes.
+    Inline(usize),
+    /// Its struct plus a heap copy of its wire bytes.
+    Copied(usize),
+    /// Its struct plus a heap list of points. A point is two `float8`s, 16
+    /// bytes on the wire, and two `hashable-f64`s in memory.
+    Points(usize),
+    /// Its struct plus text formatted from a binary value, at most this long.
+    Formatted(usize, usize),
+    /// Its struct plus the text of a `numeric`, whose length its header bounds:
+    /// a handful of wire bytes can state a weight of thousands of digits.
+    Numeric(usize),
+}
+
+impl Layout {
+    /// How a value of `ty` (or each element of an array of `ty`) decodes.
+    ///
+    /// Each arm names the type `PgValue::from_sql` builds for that Postgres
+    /// type. A type it does not decode fails conversion and is kept nowhere, so
+    /// the fallback only needs to be generous.
+    fn of(ty: &PgType) -> Self {
+        use std::mem::size_of;
+        match *ty {
+            PgType::BOOL => Self::Inline(size_of::<bool>()),
+            PgType::INT2 => Self::Inline(size_of::<i16>()),
+            PgType::INT4 => Self::Inline(size_of::<i32>()),
+            PgType::INT8 | PgType::PG_LSN => Self::Inline(size_of::<i64>()),
+            PgType::FLOAT4 | PgType::FLOAT8 => Self::Inline(size_of::<types::HashableF64>()),
+            PgType::POINT => Self::Inline(size_of::<types::Point>()),
+            PgType::BOX | PgType::LSEG => Self::Inline(size_of::<(types::Point, types::Point)>()),
+            PgType::MACADDR => Self::Inline(size_of::<types::MacAddressEui48>()),
+            PgType::MACADDR8 => Self::Inline(size_of::<types::MacAddressEui64>()),
+            PgType::DATE => Self::Inline(size_of::<types::Date>()),
+            PgType::TIME => Self::Inline(size_of::<types::Time>()),
+            PgType::TIMESTAMP => Self::Inline(size_of::<types::Timestamp>()),
+            PgType::TIMESTAMPTZ => Self::Inline(size_of::<types::TimestampTz>()),
+            PgType::PATH | PgType::POLYGON => Self::Points(size_of::<Vec<types::Point>>()),
+            // "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+            PgType::UUID => Self::Formatted(size_of::<String>(), 36),
+            // "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128"
+            PgType::INET | PgType::CIDR => Self::Formatted(size_of::<String>(), 49),
+            PgType::BIT | PgType::CHAR => Self::Copied(size_of::<(u32, Vec<u8>)>()),
+            PgType::VARBIT | PgType::VARCHAR => Self::Copied(size_of::<(Option<u32>, Vec<u8>)>()),
+            PgType::BYTEA | PgType::INT2_VECTOR => Self::Copied(size_of::<Vec<u8>>()),
+            PgType::TEXT | PgType::NAME | PgType::XML | PgType::JSON | PgType::JSONB => {
+                Self::Copied(size_of::<String>())
+            }
+            PgType::NUMERIC => Self::Numeric(size_of::<String>()),
+            PgType::MONEY => Self::Formatted(size_of::<String>(), conversions::MONEY_TEXT_LEN),
+            _ => Self::Copied(size_of::<PgValue>()),
+        }
+    }
+}
+
+/// The host memory decoding `raw`, a value of `ty`, will hold beyond the
+/// `ResultRowEntry` it sits in, and never less than `raw.len()`.
+///
+/// Arrays and `hstore` values count a struct for each element or entry they
+/// state they hold. Those structs are where a result outgrows its wire size:
+/// an empty `text` element is 4 bytes on the wire and a 24-byte `String` once
+/// decoded. A count that does not parse, or that states more elements or
+/// entries than the value's bytes could hold, is not charged: the value fails
+/// conversion instead of being reported as an oversized result.
+fn decoded_len(ty: &PgType, raw: &[u8]) -> usize {
+    let heap = |layout: &Layout, count: usize| match *layout {
+        Layout::Inline(_) => 0,
+        Layout::Copied(_) => raw.len(),
+        Layout::Points(_) => raw.len().saturating_mul(2),
+        Layout::Formatted(_, text) => text.saturating_mul(count),
+        Layout::Numeric(_) => numeric_text_len(ty, raw),
+    };
+    let decoded = match ty.kind() {
+        postgres_types::Kind::Array(element) => {
+            let Ok((count, elements)) = conversions::check_array_count(ty, raw) else {
+                return raw.len();
+            };
+            let layout = Layout::of(element);
+            let (each, heap) = match layout {
+                Layout::Numeric(size) => (size, numeric_elements_len(element, elements, count)),
+                Layout::Inline(size)
+                | Layout::Copied(size)
+                | Layout::Points(size)
+                | Layout::Formatted(size, _) => (size, heap(&layout, count)),
+            };
+            count.saturating_mul(each).saturating_add(heap)
+        }
+        postgres_types::Kind::Simple if ty.name() == "hstore" => {
+            let count = conversions::check_hstore_count(ty, raw).unwrap_or(0);
+            count
+                .saturating_mul(std::mem::size_of::<(String, Option<String>)>())
+                .saturating_add(raw.len())
+        }
+        _ => heap(&Layout::of(ty), 1),
+    };
+    decoded.max(raw.len())
+}
+
+/// The longest text a binary `numeric` formats to, or 0 if it is malformed
+/// (it then fails conversion).
+fn numeric_text_len(ty: &PgType, raw: &[u8]) -> usize {
+    conversions::NumericParts::parse(ty, raw).map_or(0, |parts| parts.text_len())
+}
+
+/// The summed text length of up to `count` `numeric` elements laid out in
+/// `elements`, each an `i32` length (`-1` for null) and its bytes.
+///
+/// Stops at the first element that runs past the value; such an array fails
+/// conversion.
+fn numeric_elements_len(element: &PgType, mut elements: &[u8], count: usize) -> usize {
+    let mut total = 0usize;
+    for _ in 0..count {
+        let Some((len, rest)) = elements.split_first_chunk::<4>() else {
+            break;
+        };
+        let Ok(len) = usize::try_from(i32::from_be_bytes(*len)) else {
+            // A null element.
+            elements = rest;
+            continue;
+        };
+        let Some((value, rest)) = rest.split_at_checked(len) else {
+            break;
+        };
+        total = total.saturating_add(numeric_text_len(element, value));
+        elements = rest;
+    }
+    total
+}
+
 /// The bytes `row` contributes to a result: the host row and entry structs plus
-/// each column's name and wire value.
+/// each column's name and decoded value.
 ///
 /// Counting the struct sizes keeps zero-column rows (`SELECT FROM ...`) and
 /// rows full of `NULL` or one-byte values from bypassing the ceiling.
@@ -808,7 +941,7 @@ fn row_size(row: &tokio_postgres::Row) -> usize {
         .iter()
         .enumerate()
         .map(|(idx, col)| {
-            let value = row.try_get::<_, RawLen>(idx).map_or(0, |len| len.0);
+            let value = row.try_get::<_, DecodedLen>(idx).map_or(0, |len| len.0);
             std::mem::size_of::<types::ResultRowEntry>()
                 .saturating_add(col.name().len())
                 .saturating_add(value)
@@ -823,8 +956,8 @@ fn row_size(row: &tokio_postgres::Row) -> usize {
 /// at a time and the running size is checked before each row is converted.
 /// A result over `max_result_bytes` fails with [`QueryError::Unexpected`]
 /// instead of buffering it and discards the connection rather than returning a
-/// still-draining session to the pool; the async surface streams and has no
-/// such limit.
+/// still-draining session to the pool. The async surface streams, so it
+/// applies the limit to each row rather than to the result.
 async fn execute_query(
     client: deadpool_postgres::Client,
     q: &str,
@@ -1309,11 +1442,140 @@ mod tests {
         assert!(plugin("postgres://u:p@bouncer/?max_result_bytes=10&max_result_bytes=20").is_err());
     }
 
+    fn wire<T: postgres_types::ToSql>(value: &T, ty: &PgType) -> Vec<u8> {
+        let mut buf = bytes::BytesMut::new();
+        value.to_sql(ty, &mut buf).unwrap();
+        buf.to_vec()
+    }
+
+    /// An array of empty elements is a few bytes on the wire per element but a
+    /// whole struct per element once decoded. The cap must count the struct,
+    /// or one query could hold several times `max_result_bytes`.
+    #[test]
+    fn array_elements_count_their_decoded_struct_not_their_wire_bytes() {
+        const N: usize = 100_000;
+        let ty = PgType::TEXT_ARRAY;
+        let raw = wire(&vec![String::new(); N], &ty);
+        assert!(raw.len() < N * 5, "4 bytes per empty element on the wire");
+        let decoded = <PgValue as postgres_types::FromSql>::from_sql(&ty, &raw).unwrap();
+        let PgValue::TextArray(texts) = decoded else {
+            panic!("decoded {decoded:?}")
+        };
+        let held = texts.capacity() * std::mem::size_of::<String>();
+        assert!(
+            decoded_len(&ty, &raw) >= held,
+            "{} < {held}",
+            decoded_len(&ty, &raw)
+        );
+
+        let ty = PgType::BYTEA_ARRAY;
+        let raw = wire(&vec![Vec::<u8>::new(); N], &ty);
+        assert!(decoded_len(&ty, &raw) >= N * std::mem::size_of::<Vec<u8>>());
+
+        let ty = PgType::UUID_ARRAY;
+        let raw = wire(&vec![uuid::Uuid::nil(); N], &ty);
+        assert!(decoded_len(&ty, &raw) >= N * (std::mem::size_of::<String>() + 36));
+
+        let ty = PgType::TIMESTAMPTZ_ARRAY;
+        let raw = wire(&vec![time::OffsetDateTime::UNIX_EPOCH; N], &ty);
+        assert!(decoded_len(&ty, &raw) >= N * std::mem::size_of::<types::TimestampTz>());
+    }
+
+    /// An array whose elements decode no larger than they travel keeps the
+    /// wire size it was charged before, so results that fit still fit.
+    #[test]
+    fn compact_arrays_and_scalars_are_charged_their_wire_size() {
+        let ty = PgType::INT4_ARRAY;
+        let raw = wire(&vec![7i32; 1000], &ty);
+        assert_eq!(decoded_len(&ty, &raw), raw.len());
+
+        let ty = PgType::TEXT;
+        let raw = wire(&"hello", &ty);
+        assert_eq!(decoded_len(&ty, &raw), raw.len());
+
+        let ty = PgType::INT8;
+        let raw = wire(&7i64, &ty);
+        assert_eq!(decoded_len(&ty, &raw), raw.len());
+    }
+
+    /// A path's points are 16 bytes each on the wire and twice that decoded.
+    #[test]
+    fn points_count_their_decoded_size() {
+        let ty = PgType::PATH;
+        let points = vec![geo_types::coord! { x: 0.0, y: 0.0 }; 1000];
+        let raw = wire(&geo_types::LineString::new(points), &ty);
+        assert!(decoded_len(&ty, &raw) >= 1000 * std::mem::size_of::<types::Point>());
+    }
+
+    /// Each `hstore` entry decodes to a key and an optional value, however
+    /// short they are on the wire.
+    #[test]
+    fn hstore_entries_count_their_decoded_struct() {
+        let ty = PgType::new(
+            "hstore".into(),
+            16384,
+            postgres_types::Kind::Simple,
+            "public".into(),
+        );
+        let map: HashMap<String, Option<String>> =
+            (0..1000).map(|i| (i.to_string(), None)).collect();
+        let raw = wire(&map, &ty);
+        assert!(decoded_len(&ty, &raw) >= 1000 * std::mem::size_of::<(String, Option<String>)>());
+    }
+
+    /// A `numeric` of a few wire bytes can state a weight that prints as
+    /// 131072 digits. The cap charges the printed text, element by element.
+    #[test]
+    fn numeric_is_charged_its_printed_text() {
+        // ndigits 0, weight 32767, positive, scale 0: prints as "0" padded
+        // through 32768 base-10000 groups.
+        let huge = [0, 0, 0x7f, 0xff, 0, 0, 0, 0];
+        let ty = PgType::NUMERIC;
+        let charged = decoded_len(&ty, &huge);
+        let PgValue::Numeric(text) =
+            <PgValue as postgres_types::FromSql>::from_sql(&ty, &huge).unwrap()
+        else {
+            panic!()
+        };
+        assert!(text.len() >= 131_000, "{}", text.len());
+        assert!(charged >= text.len(), "{charged} < {}", text.len());
+
+        // The same value, 1000 times in an array, with a null among them.
+        let mut raw = vec![
+            0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0x06, 0xa4, 0, 0, 0x03, 0xe9, 0, 0, 0, 1,
+        ];
+        raw.extend_from_slice(&[0xff; 4]);
+        for _ in 0..1000 {
+            raw.extend_from_slice(&8i32.to_be_bytes());
+            raw.extend_from_slice(&huge);
+        }
+        let ty = PgType::NUMERIC_ARRAY;
+        assert!(decoded_len(&ty, &raw) >= 1000 * text.len());
+    }
+
+    /// A malformed array header, or one stating more elements than it holds,
+    /// does not panic or inflate the estimate; the value is left to fail
+    /// conversion.
+    #[test]
+    fn malformed_array_is_charged_its_wire_size() {
+        let ty = PgType::TEXT_ARRAY;
+        // The last states i32::MAX elements in a single dimension and holds none.
+        let overstated = [
+            0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 25, 0x7f, 0xff, 0xff, 0xff, 0, 0, 0, 1,
+        ];
+        for raw in [&[][..], &[0, 0, 0, 1][..], &[0xff; 12][..], &overstated[..]] {
+            assert_eq!(decoded_len(&ty, raw), raw.len());
+        }
+    }
+
     /// A sync `query` whose rows add up past the ceiling fails before the rest
     /// of the result is read or converted, and one under it is returned whole.
-    #[tokio::test]
-    #[ignore = "requires Docker (postgres)"]
-    async fn a_sync_query_result_over_the_ceiling_is_refused() -> anyhow::Result<()> {
+    /// A Postgres 16 container and a pool of one connection to it, once it
+    /// accepts connections. Keep the container alive while the pool is used.
+    pub(super) async fn postgres_pool() -> anyhow::Result<(
+        testcontainers::ContainerAsync<testcontainers::GenericImage>,
+        Pool,
+    )> {
         use testcontainers::{
             GenericImage, ImageExt,
             core::{IntoContainerPort, WaitFor},
@@ -1332,17 +1594,20 @@ mod tests {
         let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
         let parsed = parse_pg_url(&url)?;
         let pool = build_pool(parsed.config, 1, false)?;
-        let mut client = None;
         for _ in 0..40 {
             match pool.get().await {
-                Ok(c) => {
-                    client = Some(c);
-                    break;
-                }
+                Ok(_) => return Ok((container, pool)),
                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
             }
         }
-        let client = client.ok_or_else(|| anyhow::anyhow!("postgres did not become ready"))?;
+        anyhow::bail!("postgres did not become ready")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker (postgres)"]
+    async fn a_sync_query_result_over_the_ceiling_is_refused() -> anyhow::Result<()> {
+        let (_container, pool) = postgres_pool().await?;
+        let client = pool.get().await?;
 
         // Ten rows of one 1000-byte column named `v`.
         let per_row = std::mem::size_of::<ResultRow>()
@@ -1382,6 +1647,44 @@ mod tests {
             }
             other => panic!("expected zero-column result to be refused, got {other:?}"),
         }
+
+        // 100000 empty text elements are about 400 KB on the wire and 2.4 MB
+        // of `String`s decoded, so a 1 MiB ceiling refuses them.
+        let empty_texts = "SELECT array_fill(''::text, ARRAY[100000]) AS v";
+        match execute_query(pool.get().await?, empty_texts, &[], 1 << 20).await {
+            Err(QueryError::Unexpected(msg)) => {
+                assert!(msg.contains("exceeds the host limit"), "{msg}")
+            }
+            other => panic!("expected the empty-text array to be refused, got {other:?}"),
+        }
+
+        // numeric, money and jsonb decode to the text PostgreSQL prints.
+        let sql = "SELECT 1.50::numeric AS n, '-12345.6789'::numeric AS m, \
+                   ARRAY[0.001, 1e20]::numeric[] AS na, 'NaN'::numeric AS nan, \
+                   '12.34'::money AS cash, '{\"b\": 1, \"a\": 2}'::jsonb AS j";
+        let rows = execute_query(pool.get().await?, sql, &[], 1 << 20)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let values: Vec<_> = rows[0].iter().map(|e| e.value.clone()).collect();
+        assert!(
+            matches!(
+                values.as_slice(),
+                [
+                    PgValue::Numeric(n),
+                    PgValue::Numeric(m),
+                    PgValue::NumericArray(na),
+                    PgValue::Numeric(nan),
+                    PgValue::Money(cash),
+                    PgValue::Jsonb(j),
+                ] if n == "1.50"
+                    && m == "-12345.6789"
+                    && na == &["0.001", "100000000000000000000"]
+                    && nan == "NaN"
+                    && cash == "12.34"
+                    && j == r#"{"a": 2, "b": 1}"#
+            ),
+            "{values:?}"
+        );
         Ok(())
     }
 

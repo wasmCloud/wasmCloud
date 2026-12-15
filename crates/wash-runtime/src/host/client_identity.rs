@@ -3,6 +3,7 @@
 //! New connections use the latest valid credential. Existing connections keep
 //! their negotiated identity. Expired credentials are not presented.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -66,6 +67,9 @@ impl Loaded {
 #[derive(Debug)]
 pub struct RotatingClientIdentity {
     current: ArcSwapOption<Loaded>,
+    /// Bumped each time the held credential is replaced or dropped; see
+    /// [`Self::rotation`].
+    rotation: AtomicU64,
     /// Throttles the refresh loop's expiry reports.
     last_report: Mutex<Option<Instant>>,
     /// Throttles handshake refusal reports.
@@ -80,6 +84,7 @@ impl RotatingClientIdentity {
         let loaded = Self::read(identity)?;
         Ok(Arc::new(Self {
             current: ArcSwapOption::from(Some(Arc::new(loaded))),
+            rotation: AtomicU64::new(0),
             last_report: Mutex::new(None),
             last_refusal: Mutex::new(None),
         }))
@@ -89,6 +94,7 @@ impl RotatingClientIdentity {
     pub fn empty() -> Arc<Self> {
         Arc::new(Self {
             current: ArcSwapOption::empty(),
+            rotation: AtomicU64::new(0),
             last_report: Mutex::new(None),
             last_refusal: Mutex::new(None),
         })
@@ -107,7 +113,7 @@ impl RotatingClientIdentity {
     ) -> Result<SystemTime> {
         let loaded = Self::issued(certs, key)?;
         let not_after = loaded.not_after;
-        self.current.store(Some(Arc::new(loaded)));
+        self.replace(Some(Arc::new(loaded)));
         Ok(not_after)
     }
 
@@ -136,7 +142,23 @@ impl RotatingClientIdentity {
 
     /// Drop the held credential, so none is presented.
     pub fn clear(&self) {
-        self.current.store(None);
+        self.replace(None);
+    }
+
+    /// Counts replacements of the held credential: [`Self::install`], a
+    /// [`Self::reload`] that changed it, and [`Self::clear`].
+    ///
+    /// A pool keyed on this stops handing out connections whose handshake
+    /// presented an earlier credential. It is read after the swap is
+    /// published, so a caller that sees a new value also sees the new
+    /// credential.
+    pub fn rotation(&self) -> u64 {
+        self.rotation.load(Ordering::Acquire)
+    }
+
+    fn replace(&self, loaded: Option<Arc<Loaded>>) {
+        self.current.store(loaded);
+        self.rotation.fetch_add(1, Ordering::Release);
     }
 
     fn read(identity: &ClientIdentity) -> Result<Loaded> {
@@ -193,7 +215,7 @@ impl RotatingClientIdentity {
             .as_ref()
             .is_none_or(|current| current.key.cert != loaded.key.cert);
         if changed {
-            self.current.store(Some(Arc::new(loaded)));
+            self.replace(Some(Arc::new(loaded)));
         }
         Ok(changed)
     }
@@ -292,6 +314,45 @@ pub(super) fn chain_validity(certs: &[CertificateDer<'_>]) -> Result<(SystemTime
         not_after = not_after.min(cert_not_after);
     }
     Ok((not_before, not_after))
+}
+
+/// One configuration for every workload, presenting `identity`, that reports
+/// its rotations so pooled connections that presented a replaced certificate
+/// are closed rather than reused.
+///
+/// Build `config` with
+/// [`ClientTlsOptions::build_with_resolver`](crate::host::http_client::ClientTlsOptions::build_with_resolver)
+/// from the same `identity`, and install this with
+/// [`DefaultOutgoingHandler::with_tls_config_resolver`](crate::host::http::DefaultOutgoingHandler::with_tls_config_resolver).
+#[derive(Debug)]
+pub struct RotatingIdentityTls {
+    config: Arc<rustls::ClientConfig>,
+    identity: Arc<RotatingClientIdentity>,
+}
+
+impl RotatingIdentityTls {
+    #[must_use]
+    pub fn new(config: Arc<rustls::ClientConfig>, identity: Arc<RotatingClientIdentity>) -> Self {
+        Self { config, identity }
+    }
+}
+
+impl crate::host::http_client::ClientTlsConfigResolver for RotatingIdentityTls {
+    fn config_for(&self, _workload_id: &str) -> Arc<rustls::ClientConfig> {
+        Arc::clone(&self.config)
+    }
+
+    fn host_config(&self) -> Arc<rustls::ClientConfig> {
+        Arc::clone(&self.config)
+    }
+
+    fn host_trusts_destination_overrides(&self) -> bool {
+        true
+    }
+
+    fn rotation(&self, _workload_id: &str) -> u64 {
+        self.identity.rotation()
+    }
 }
 
 /// Re-read `source` on an interval, replacing `identity` when it changes.
@@ -547,6 +608,7 @@ mod tests {
                 not_before: SystemTime::now() - Duration::from_secs(3_600),
                 not_after: SystemTime::now() - Duration::from_secs(1),
             }))),
+            rotation: AtomicU64::new(0),
             last_report: Mutex::new(None),
             last_refusal: Mutex::new(None),
         };
@@ -699,6 +761,7 @@ mod tests {
     fn the_two_expiry_reports_throttle_independently() {
         let identity = RotatingClientIdentity {
             current: ArcSwapOption::empty(),
+            rotation: AtomicU64::new(0),
             last_report: Mutex::new(None),
             last_refusal: Mutex::new(None),
         };

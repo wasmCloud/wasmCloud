@@ -1176,6 +1176,48 @@ fn a_request_is_refused_at_dispatch_while_its_identity_has_expired() {
     assert!(matches!(decide_upper(), TlsSelection::Selected { .. }));
 }
 
+/// A rotated identity selects a new rotation of the same key, which is what
+/// keeps the replaced certificate's pooled connections from serving it; a
+/// reload that changed nothing keeps the rotation, and its pool.
+#[test]
+fn a_rotated_identity_selects_a_new_rotation() {
+    use crate::host::http_client::{CallerTlsPolicy as _, TlsRequest, TlsSelection};
+    let pki = Pki::new();
+    let catalog = pki.catalog();
+    let policy = policy(
+        &catalog,
+        &[(
+            "https://cluster.internal",
+            Some(select(Some("add"), Some("client"))),
+        )],
+    )
+    .unwrap()
+    .unwrap();
+    let uri: http::Uri = "https://cluster.internal/v1".parse().unwrap();
+    let decide = || match policy.select(&TlsRequest::new("plugin", &uri)) {
+        TlsSelection::Selected { key, rotation, .. } => (key, rotation),
+        _ => panic!("a granted identity is selected"),
+    };
+    let identity = Arc::clone(&catalog.identities["client"]);
+    let source = pki.identities()["client"].identity();
+
+    let (key, first) = decide();
+    assert!(!identity.reload(&source).unwrap());
+    assert_eq!(decide(), (Arc::clone(&key), first), "nothing rotated");
+
+    let rotated_key = KeyPair::generate().unwrap();
+    let rotated = CertificateParams::new(vec!["plugin".to_string()])
+        .unwrap()
+        .self_signed(&rotated_key)
+        .unwrap();
+    std::fs::write(pki.path("client.crt"), rotated.pem()).unwrap();
+    std::fs::write(pki.path("client.key"), rotated_key.serialize_pem()).unwrap();
+    assert!(identity.reload(&source).unwrap());
+    let (same_key, second) = decide();
+    assert_eq!(same_key, key, "a rotation keeps the selection's key");
+    assert!(second > first, "a rotation selects a higher rotation");
+}
+
 #[test]
 fn the_policy_selects_per_destination_and_enforces_required() {
     use crate::host::http_client::{CallerTlsPolicy as _, TlsRequest, TlsSelection};

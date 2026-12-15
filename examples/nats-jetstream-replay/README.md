@@ -54,8 +54,8 @@ wash build
 ```
 
 Every `wasmcloud:nats` function is an `async func`, so this is a **WASI P3**
-component: `wash build` compiles it to a `wasm32-wasip1` core module and wraps
-that into a component. The handler is an `async fn` that awaits its imports
+component: `wash build` compiles it for the `wasm32-wasip2` target, which emits
+the component directly. The handler is an `async fn` that awaits its imports
 from inside the delivery, and the host keeps delivering to the same instance
 while it does.
 
@@ -91,9 +91,25 @@ of its own; it defaults to `deny`, under which the grants above are ceilings a
 workload may narrow but never widen.
 
 This component imports `wasmcloud:nats` plainly, so it gets the *unnamed*
-binding — the entry's own `config`. A workload that wants two bindings labels
-its imports (`(implements orders)`) and the host declares each under that
-entry's `bindings.<name>`.
+binding — the entry's own `config`. A workload that wants two bindings imports
+the interface once per label in its WIT world, gives each label its own
+`hostInterfaces` entry with `name: <label>`, and the host declares each under
+that entry's `bindings.<name>`.
+
+That world cannot keep `include wasmcloud:nats/js-processor@0.1.4;`. An
+`include` cannot label what it brings in, and the plain imports it adds would
+have no unnamed binding to link against when the workload binds only named
+instances. Name the interfaces instead:
+
+```wit
+world nats-jetstream-replay {
+  import orders: wasmcloud:nats/jetstream@0.1.4;
+  import audit: wasmcloud:nats/jetstream@0.1.4;
+  import totals: wasmcloud:nats/kv@0.1.4;
+
+  export wasmcloud:nats/jetstream-handler@0.1.4;
+}
+```
 
 The manifest then says only what it wants delivered:
 
@@ -106,7 +122,7 @@ spec:
   replicas: 1
   components:
     - name: processor
-      image: file://./target/wasm32-wasip1/release/nats_jetstream_replay.wasm
+      image: file://./target/wasm32-wasip2/release/nats_jetstream_replay.wasm
   hostInterfaces:
     - namespace: wasmcloud
       package: nats
@@ -152,10 +168,34 @@ so a rotated credential is picked up without redeploying.
 ### Under `wash dev`
 
 `wash dev` leaves the manifest free to describe its own binding, so a project
-stays runnable on its own: put the same keys — `servers` and the grants —
-straight in the interface's `config`, or declare them once under
-`dev.wasmcloud_nats` in `.wash/config.yaml`. `dev.data_nats_url` is the address
-a binding that names no `servers` of its own falls back to.
+stays runnable on its own. Put the same keys (`servers` and the grants)
+straight in the interface's `config`, or declare them once for the project as a
+`wasmcloud-nats` entry under `dev.plugins` in `.wash/config.yaml`. Its `config`
+takes the same keys as the host entry above, but leave out the host entry's
+`allowedHosts`, `allowedIpNameLookups` and `secretFrom`:
+
+- Any `allowedHosts` or `allowedIpNameLookups` on a plugin entry installs an
+  egress policy for that plugin. A list naming the cluster's NATS service would
+  then deny the connection to `127.0.0.1`, which also needs
+  `allowedHostLoopbackPorts` and the host-wide loopback gate.
+- `secretFrom` must name a source in the project's `secrets:` catalog, so
+  copying `nats-credentials` without one fails config resolution. A local
+  `nats-server` started as above needs no credentials.
+
+```yaml
+dev:
+  plugins:
+    - id: wasmcloud-nats
+      config:
+        servers: nats://127.0.0.1:4222
+        subject-allow: orders.processed,orders.received
+        stream-allow: ORDERS,PROCESSED
+        bucket-allow: order-totals
+```
+
+`dev.data_nats_url` is the address a binding that names no `servers` of its own
+falls back to. The older `dev.wasmcloud_nats` key has been removed, and
+`wash dev` refuses a config file that still uses it.
 
 ## Try it
 

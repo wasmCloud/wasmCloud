@@ -12,21 +12,26 @@
 //! the `wasi:blobstore` layer). `get-data`/`list-objects` build a
 //! [`StreamReader`] from a buffered `Vec` (the backend reads whole objects into
 //! memory); `write-data` drains the guest's `stream<u8>` into a `Vec` via
-//! [`collect_stream`](crate::plugin::stream_collect::collect_stream) before
-//! handing it to the backend.
+//! [`collect_stream_charged`], up to the same per-object ceiling as the sync
+//! surface and within the workload's share of a host-wide [`write_budget`] on
+//! the bytes every in-progress `write-data` holds, before handing it to the
+//! backend.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use wasmtime::component::{Accessor, Resource, StreamReader};
 
 use crate::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
 use crate::engine::workload::WorkloadItem;
 use crate::plugin::multiplex::Multiplexer;
+use crate::plugin::stream_collect::{CollectBudget, CollectError, collect_stream_charged};
 use crate::plugin::{HostPlugin, WitInterfaces};
 use crate::wit::{WitInterface, WitWorld};
 
-use super::multiplexed::{BlobBackendError, BlobContainer, BlobId, BlobProvider};
+use super::multiplexed::{
+    BlobBackendError, BlobContainer, BlobId, BlobProvider, DEFAULT_MAX_OBJECT_SIZE,
+};
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -59,6 +64,146 @@ impl From<BlobBackendError> for AsyncError {
             BlobBackendError::Other(s) => AsyncError::Other(s),
         }
     }
+}
+
+/// The write budget's ceiling when the host's memory limit cannot be read.
+const FALLBACK_WRITE_BUDGET: usize = 8 * DEFAULT_MAX_OBJECT_SIZE;
+
+/// The share of the host's memory limit that in-progress `write-data` bodies
+/// may hold together, as a divisor.
+const WRITE_BUDGET_SHARE: u64 = 8;
+
+/// The ceiling on bytes every in-progress `write-data` on this host may hold
+/// at once, given the host's memory limit.
+///
+/// An eighth of the limit, never less than one object at
+/// [`DEFAULT_MAX_OBJECT_SIZE`] so a host with little memory can still take one
+/// full-size write, and [`FALLBACK_WRITE_BUDGET`] when no limit is readable.
+fn write_budget_ceiling(memory_limit: Option<u64>) -> usize {
+    memory_limit
+        .map(|limit| usize::try_from(limit / WRITE_BUDGET_SHARE).unwrap_or(usize::MAX))
+        .unwrap_or(FALLBACK_WRITE_BUDGET)
+        .max(DEFAULT_MAX_OBJECT_SIZE)
+}
+
+/// The process-wide budget every async `write-data` collects its body against.
+///
+/// It is one static shared by every [`MultiplexedAsyncBlobstore`] in the
+/// process, so several hosts embedded in one process share a single ceiling
+/// sized from the one memory limit they also share.
+///
+/// The per-object ceiling bounds one call. Without this, a guest that starts
+/// many writes at once holds up to that ceiling in each, and the sum is what
+/// exhausts the host. Each workload draws on it through its own share (see
+/// [`WorkloadWriteBudgets`]), so no one workload can hold all of it once the
+/// budget is larger than one object.
+fn write_budget() -> &'static Arc<CollectBudget> {
+    static BUDGET: LazyLock<Arc<CollectBudget>> = LazyLock::new(|| {
+        CollectBudget::new(write_budget_ceiling(
+            crate::engine::host_memory::detected_memory_limit(),
+        ))
+    });
+    &BUDGET
+}
+
+/// How many workloads' full shares the host budget holds: each workload may
+/// hold at most this fraction of it.
+const WORKLOAD_SHARE: usize = 4;
+
+/// The ceiling on one workload's share of a host write budget of
+/// `host_ceiling` bytes.
+///
+/// A quarter of the host's, so one workload that opens slow streams and never
+/// finishes them can hold at most a quarter of the budget and the rest stays
+/// available to everyone else. Never less than one object at
+/// [`DEFAULT_MAX_OBJECT_SIZE`], so any workload can make one full-size write,
+/// and never more than the host's own ceiling.
+///
+/// The one-object floor wins over the quarter on a small host: below four
+/// objects of host budget a share is more than a quarter, and at one object
+/// (a host memory limit of 512 MiB or less) one workload's share is the whole
+/// host budget.
+fn workload_share_ceiling(host_ceiling: usize) -> usize {
+    (host_ceiling / WORKLOAD_SHARE)
+        .max(DEFAULT_MAX_OBJECT_SIZE)
+        .min(host_ceiling)
+}
+
+/// Each bound workload's share of the host write budget.
+///
+/// A share is a [`CollectBudget`] whose parent is the host budget, so a write
+/// counts against both and is refused when either is full. A workload that
+/// fills its share gets `quota-exceeded` on its own writes while other
+/// workloads keep writing, unless the host budget is so small that a share
+/// floored at one object covers all of it (see [`workload_share_ceiling`]).
+/// Several workloads together can still fill the host budget; this bounds
+/// what any one of them takes.
+#[derive(Debug)]
+struct WorkloadWriteBudgets {
+    host: Arc<CollectBudget>,
+    shares: Mutex<HashMap<Arc<str>, Arc<CollectBudget>>>,
+}
+
+impl WorkloadWriteBudgets {
+    fn new(host: Arc<CollectBudget>) -> Self {
+        Self {
+            host,
+            shares: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The share for `workload_id`, created the first time it writes.
+    fn for_workload(&self, workload_id: &Arc<str>) -> Arc<CollectBudget> {
+        let mut shares = self.shares.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(shares.entry(Arc::clone(workload_id)).or_insert_with(|| {
+            CollectBudget::with_parent(
+                workload_share_ceiling(self.host.ceiling()),
+                Arc::clone(&self.host),
+            )
+        }))
+    }
+
+    /// Drop the share for an unbound workload. A write still in progress keeps
+    /// its own reference, so its bytes stay counted until it finishes.
+    fn forget(&self, workload_id: &str) {
+        self.shares
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workload_id);
+    }
+}
+
+/// The body of `write-data`, with its per-object `limit` and `budget`
+/// as parameters so tests can exercise both without 64 MiB bodies.
+async fn write_data_bounded<T: 'static + Send>(
+    accessor: &Accessor<T, SharedCtx>,
+    self_: Resource<BlobContainer>,
+    name: ObjectName,
+    data: StreamReader<u8>,
+    limit: usize,
+    budget: &Arc<CollectBudget>,
+) -> wasmtime::Result<Result<(), AsyncError>> {
+    let (backend, container) = accessor.with(|mut a| container_ref(&mut a, &self_))?;
+    // Drain the guest's stream into memory, then hand the whole object to the
+    // backend. The stream is collected before any backend sees it, so a
+    // backend's own size limit cannot stop a guest that streams without end
+    // from exhausting host memory first: `limit` bounds this body, `budget`
+    // (the workload's share of the host's) the sum across writes in progress.
+    let (bytes, _charge) = match collect_stream_charged(accessor, data, limit, budget).await? {
+        Ok(collected) => collected,
+        Err(e @ (CollectError::LimitExceeded { .. } | CollectError::BudgetExhausted { .. })) => {
+            // `quota-exceeded` carries no message, so the limit goes to the
+            // host log for the operator.
+            tracing::warn!(container, object = name, error = %e, "refused write-data body");
+            return Ok(Err(AsyncError::QuotaExceeded));
+        }
+        Err(e @ CollectError::Abandoned) => return Ok(Err(AsyncError::Other(e.to_string()))),
+    };
+    // `_charge` keeps the body counted until the backend has taken it.
+    Ok(backend
+        .write_data(&container, &name, bytes)
+        .await
+        .map_err(Into::into))
 }
 
 /// Read `(backend, container-name)` out of a container resource. Kept tiny so it
@@ -305,20 +450,20 @@ impl<T: 'static + Send> bindings::wasmcloud::blobstore::container::HostContainer
         name: ObjectName,
         data: StreamReader<u8>,
     ) -> wasmtime::Result<Result<(), AsyncError>> {
-        let (backend, container) = accessor.with(|mut a| container_ref(&mut a, &self_))?;
-        // Drain the guest's stream into memory, then hand the whole object to
-        // the backend. Unbounded: an object body has no size the blobstore API
-        // declares too large, so the backend's own limits are the only ones.
-        let bytes = match crate::plugin::stream_collect::collect_stream(accessor, data, usize::MAX)
-            .await?
-        {
-            Ok(bytes) => bytes,
-            Err(e) => return Ok(Err(AsyncError::Other(e.to_string()))),
-        };
-        Ok(backend
-            .write_data(&container, &name, bytes)
-            .await
-            .map_err(Into::into))
+        let budget = accessor.with(|mut a| {
+            let ctx = a.get();
+            ctx.try_get_plugin::<MultiplexedAsyncBlobstore>(MULTIPLEXED_ASYNC_BLOBSTORE_ID)
+                .map(|plugin| plugin.write_budgets.for_workload(&ctx.workload_id))
+        })?;
+        write_data_bounded(
+            accessor,
+            self_,
+            name,
+            data,
+            DEFAULT_MAX_OBJECT_SIZE,
+            &budget,
+        )
+        .await
     }
 
     async fn list_objects(
@@ -413,6 +558,7 @@ impl bindings::wasmcloud::blobstore::container::Host for ActiveCtx<'_> {}
 /// [`BlobBackend`] providers with [`super::multiplexed::MultiplexedBlobstore`].
 pub struct MultiplexedAsyncBlobstore {
     mux: Multiplexer<BlobId>,
+    write_budgets: WorkloadWriteBudgets,
 }
 
 impl Default for MultiplexedAsyncBlobstore {
@@ -425,7 +571,16 @@ impl MultiplexedAsyncBlobstore {
     pub fn new() -> Self {
         Self {
             mux: Multiplexer::new("wasmcloud", "blobstore", DEFAULT_BACKEND),
+            write_budgets: WorkloadWriteBudgets::new(Arc::clone(write_budget())),
         }
+    }
+
+    /// Collect writes against `host` instead of the process-wide
+    /// [`write_budget`], so a test can fill a budget it owns.
+    #[cfg(test)]
+    fn with_host_write_budget(mut self, host: Arc<CollectBudget>) -> Self {
+        self.write_budgets = WorkloadWriteBudgets::new(host);
+        self
     }
 
     /// Register a backend provider keyed by its `backend_type()`.
@@ -548,6 +703,7 @@ impl HostPlugin for MultiplexedAsyncBlobstore {
         _interfaces: WitInterfaces<'_>,
     ) -> anyhow::Result<()> {
         self.mux.forget_default(workload_id);
+        self.write_budgets.forget(workload_id);
         Ok(())
     }
 }

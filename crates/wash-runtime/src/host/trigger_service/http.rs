@@ -8,17 +8,63 @@ use std::sync::Arc;
 use http_body_util::BodyExt;
 use wasmtime::component::{Accessor, AccessorTask};
 use wasmtime_wasi_http::p3::bindings::Service;
-use wasmtime_wasi_http::{Error, WasiBody};
+use wasmtime_wasi_http::p3::bindings::http::types::ErrorCode;
+use wasmtime_wasi_http::{Error, WasiBody, WasiHttpView};
 
 use crate::engine::ctx::SharedCtx;
-use crate::engine::lent_reply::LentReply;
+use crate::engine::lent_reply::{LentReply, StoreEnd};
 use crate::host::http::ResponseBodyCompletion;
 use crate::host::http_p3::DeliveredBody;
 
-/// What a request hears when the store serving it faults, in flight or still
-/// queued. The answer carries the cause.
-pub(crate) fn request_faulted(store: &str, err: &wasmtime::Error) -> anyhow::Error {
-    anyhow::anyhow!("{store}: {err:#}")
+/// What a request hears when the store serving it ends, in flight or still
+/// queued. The answer never carries the cause: with local HTTP routing the
+/// caller can be another workload, and the cause is a trap in a store that
+/// caller does not own. The host log has it.
+pub(crate) fn request_ended(store: &str, end: StoreEnd<'_>) -> anyhow::Error {
+    anyhow::anyhow!(end.summarize(store))
+}
+
+/// How one exchange with the guest's `wasi:http/handler#handle` failed.
+enum ExchangeError {
+    /// The host could not move the request into the store's resource table or
+    /// the response out of it. That happens outside the guest, so the
+    /// instance is untouched and can keep serving.
+    Host(wasmtime::Error),
+    /// The call into the guest failed: a trap, or a host import failing while
+    /// the guest ran. The store may not be enterable again.
+    Guest(wasmtime::Error),
+}
+
+/// [`Service::handle`], with the host's own table steps told apart from the
+/// call into the guest. Classifying the error after the fact cannot do this:
+/// a host import can fail with a resource table error while the guest runs,
+/// and an async import's failure carries no wasm backtrace to show it.
+async fn exchange(
+    service: &Service,
+    accessor: &Accessor<SharedCtx>,
+    req: wasmtime_wasi_http::p3::Request,
+) -> Result<Result<wasmtime_wasi_http::p3::Response, ErrorCode>, ExchangeError> {
+    let req = accessor
+        .with(|mut access| access.data_mut().http().table.push(req))
+        .map_err(|e| {
+            ExchangeError::Host(wasmtime::Error::from(e).context("failed to push request to table"))
+        })?;
+    match service
+        .wasi_http_handler()
+        .call_handle(accessor, req)
+        .await
+        .map_err(ExchangeError::Guest)?
+    {
+        Ok(res) => accessor
+            .with(|mut access| access.data_mut().http().table.delete(res))
+            .map(Ok)
+            .map_err(|e| {
+                ExchangeError::Host(
+                    wasmtime::Error::from(e).context("failed to delete response from table"),
+                )
+            }),
+        Err(code) => Ok(Err(code)),
+    }
 }
 
 /// Handles one inbound HTTP request on a shared instance: the workload's
@@ -31,6 +77,12 @@ pub(crate) fn request_faulted(store: &str, err: &wasmtime::Error) -> anyhow::Err
 /// restarts (and re-registers) a fresh instance. The task never runs again, so
 /// the driver answers the request with the fault through its lent reply. See
 /// `test_trigger_service_http_restarts_on_fault`.
+///
+/// Should the handler's error reach this task instead, the task answers the
+/// request through its lent reply, as the driver would, and returns the error so the store faults all the same rather than serving
+/// on an instance that may not be enterable. The one exception is the host
+/// failing to move the request or response through the resource table, which
+/// never enters the guest: that request alone fails.
 pub(crate) struct HttpTask {
     pub(crate) service: Arc<Service>,
     pub(crate) req: hyper::Request<WasiBody>,
@@ -80,7 +132,7 @@ impl AccessorTask<SharedCtx> for HttpTask {
         let mut resp_tx = Some(resp_tx);
 
         let handler_fut = async move {
-            let response = match service.handle(accessor, wasi_req).await {
+            let response = match exchange(&service, accessor, wasi_req).await {
                 Ok(Ok(response)) => response,
                 Ok(Err(error_code)) => {
                     tracing::error!(?error_code, "service HTTP handler returned error");
@@ -93,14 +145,29 @@ impl AccessorTask<SharedCtx> for HttpTask {
                     }
                     return Ok(());
                 }
-                Err(e) => {
+                // The host could not hand the request to the guest, or take
+                // its response back: the instance is untouched, so only this
+                // request fails and the store keeps serving.
+                Err(ExchangeError::Host(e)) => {
+                    tracing::error!(
+                        err = %format_args!("{e:#}"),
+                        "failed to exchange an HTTP request with the handler"
+                    );
+                    if let Some(tx) = resp_tx.take() {
+                        tx.send(Err(anyhow::anyhow!(
+                            "the handler could not take the request; the host log has the cause"
+                        )));
+                    }
+                    return Ok(());
+                }
+                Err(ExchangeError::Guest(e)) => {
                     accessor.with(|mut access| {
                         crate::engine::trap_remediation::note_guest_fault(access.data_mut(), &e)
                     });
                     if let Some(tx) = resp_tx.take() {
-                        tx.send(Err(anyhow::anyhow!(e).context("service HTTP handler trap")));
+                        tx.end(StoreEnd::Faulted(&e));
                     }
-                    return Ok(());
+                    return Err(e.context("service HTTP handler trapped"));
                 }
             };
 
@@ -129,7 +196,7 @@ impl AccessorTask<SharedCtx> for HttpTask {
                 tx.send(Ok(hyper::Response::from_parts(head, body.boxed_unsync())));
             }
             let _ = finish_tx.send(delivery.ended().await);
-            Ok::<(), anyhow::Error>(())
+            Ok::<(), wasmtime::Error>(())
         };
         let io_fut = async move {
             let _ = req_io.await;
@@ -153,11 +220,8 @@ impl AccessorTask<SharedCtx> for HttpTask {
         )
         .await
         {
-            Ok((handler_result, ())) => {
-                if let Err(e) = handler_result {
-                    tracing::error!(err = ?e, "service HTTP response streaming failed");
-                }
-            }
+            // The handler's error faults the store; see the type's docs.
+            Ok((handler_result, ())) => handler_result?,
             // The guest work behind the timed-out exchange cannot be cancelled
             // from the host. On a pooled instance the remedy is retirement:
             // stop admitting, drain, and let the store's teardown end the

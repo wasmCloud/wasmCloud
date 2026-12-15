@@ -597,6 +597,179 @@ async fn async_list_objects_streams_the_backend_listing() {
     with_host(ctx, async |host| exercise_listing(host).await).await;
 }
 
+async fn write_bounded(
+    host: &HostAccessor,
+    container: &Resource<BlobContainer>,
+    name: &str,
+    body: &[u8],
+    limit: usize,
+    budget: &Arc<CollectBudget>,
+) -> Result<(), AsyncError> {
+    let body = host
+        .with(|mut access| StreamReader::new(&mut access, body.to_vec()))
+        .unwrap();
+    write_data_bounded(host, borrow(container), name.into(), body, limit, budget)
+        .await
+        .unwrap()
+}
+
+async fn exercise_oversized_write(host: &HostAccessor, backend: &BlobId) {
+    const LIMIT: usize = 16;
+    let budget = CollectBudget::new(usize::MAX);
+    let container = Route::Plain.create_container(host, "big").await.unwrap();
+
+    write_bounded(host, &container, "fits", &[7; LIMIT], LIMIT, &budget)
+        .await
+        .expect("a body at the ceiling is accepted");
+    assert_eq!(
+        read_all(host, &container, "fits").await.unwrap(),
+        [7; LIMIT]
+    );
+
+    assert!(
+        matches!(
+            write_bounded(host, &container, "too-big", &[7; LIMIT + 1], LIMIT, &budget).await,
+            Err(AsyncError::QuotaExceeded)
+        ),
+        "an over-limit body is refused as quota-exceeded"
+    );
+    assert!(
+        !backend.has_object("big", "too-big").await.unwrap(),
+        "nothing reaches the backend for a refused body"
+    );
+    assert_eq!(budget.held(), 0, "no write holds budget once it returns");
+    drop_container(host, container);
+}
+
+#[tokio::test]
+async fn async_write_data_refuses_a_body_over_the_object_ceiling() {
+    let backend: BlobId = Arc::new(InMemoryBackend::new());
+    let ctx = ctx_with_default(&backend);
+    with_host(ctx, async |host| {
+        exercise_oversized_write(host, &backend).await
+    })
+    .await;
+}
+
+#[test]
+fn write_budget_is_an_eighth_of_memory_floored_at_one_object() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    assert_eq!(write_budget_ceiling(None), 8 * DEFAULT_MAX_OBJECT_SIZE);
+    assert_eq!(write_budget_ceiling(Some(64 * GIB)), (8 * GIB) as usize);
+    assert_eq!(write_budget_ceiling(Some(GIB / 8)), DEFAULT_MAX_OBJECT_SIZE);
+    assert_eq!(
+        write_budget_ceiling(Some(u64::MAX)),
+        (u64::MAX / 8) as usize
+    );
+}
+
+#[test]
+fn a_workload_share_is_a_quarter_floored_at_one_object_capped_at_the_host() {
+    let object = DEFAULT_MAX_OBJECT_SIZE;
+    assert_eq!(workload_share_ceiling(16 * object), 4 * object);
+    assert_eq!(workload_share_ceiling(2 * object), object, "floored");
+    assert_eq!(workload_share_ceiling(object / 2), object / 2, "capped");
+}
+
+#[test]
+fn each_workload_gets_one_share_until_it_unbinds() {
+    let budgets = WorkloadWriteBudgets::new(CollectBudget::new(16 * DEFAULT_MAX_OBJECT_SIZE));
+    let a: Arc<str> = "workload-a".into();
+    let b: Arc<str> = "workload-b".into();
+    let a_share = budgets.for_workload(&a);
+    assert!(Arc::ptr_eq(&a_share, &budgets.for_workload(&a)));
+    assert!(!Arc::ptr_eq(&a_share, &budgets.for_workload(&b)));
+    assert_eq!(a_share.ceiling(), 4 * DEFAULT_MAX_OBJECT_SIZE);
+
+    budgets.forget(&a);
+    assert!(
+        !Arc::ptr_eq(&a_share, &budgets.for_workload(&a)),
+        "a rebound workload starts a fresh share"
+    );
+}
+
+async fn exercise_workload_shares(host: &HostAccessor, backend: &BlobId) {
+    // Two workloads with 24-byte shares of a 32-byte host budget.
+    let host_budget = CollectBudget::new(32);
+    let greedy = CollectBudget::with_parent(24, Arc::clone(&host_budget));
+    let polite = CollectBudget::with_parent(24, Arc::clone(&host_budget));
+    let container = Route::Plain.create_container(host, "shared").await.unwrap();
+
+    // `greedy` has slow writes in progress holding its whole share.
+    let stalled = greedy.charge(24).unwrap();
+    assert!(
+        matches!(
+            write_bounded(host, &container, "more", &[1; 4], 32, &greedy).await,
+            Err(AsyncError::QuotaExceeded)
+        ),
+        "a workload past its own share is refused"
+    );
+    write_bounded(host, &container, "mine", &[2; 8], 32, &polite)
+        .await
+        .expect("another workload still writes within what the host has left");
+    assert!(
+        matches!(
+            write_bounded(host, &container, "too-much", &[3; 9], 32, &polite).await,
+            Err(AsyncError::QuotaExceeded)
+        ),
+        "the host's total still binds once the shares together reach it"
+    );
+    assert!(!backend.has_object("shared", "more").await.unwrap());
+    assert!(!backend.has_object("shared", "too-much").await.unwrap());
+    assert_eq!(
+        (greedy.held(), polite.held(), host_budget.held()),
+        (24, 0, 24)
+    );
+
+    drop(stalled);
+    write_bounded(host, &container, "more", &[1; 4], 32, &greedy)
+        .await
+        .expect("the share frees once the stalled writes finish");
+    assert_eq!(
+        host_budget.held(),
+        0,
+        "every finished write returns its charge"
+    );
+    drop_container(host, container);
+}
+
+#[tokio::test]
+async fn async_write_data_holds_each_workload_to_its_share() {
+    let backend: BlobId = Arc::new(InMemoryBackend::new());
+    let ctx = ctx_with_default(&backend);
+    with_host(ctx, async |host| {
+        exercise_workload_shares(host, &backend).await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn write_data_charges_the_calling_workloads_share() {
+    let backend: BlobId = Arc::new(InMemoryBackend::new());
+    let plugin = MultiplexedAsyncBlobstore::new()
+        .with_host_write_budget(CollectBudget::new(DEFAULT_MAX_OBJECT_SIZE));
+    plugin
+        .mux
+        .set_default("workload", &HashMap::from([("".into(), backend.clone())]));
+    let share = plugin.write_budgets.for_workload(&"workload".into());
+    let ctx = ctx_with_plugin(plugin);
+    with_host(ctx, async |host| {
+        let container = Route::Plain.create_container(host, "c").await.unwrap();
+        let stalled = share.charge(share.ceiling()).unwrap();
+        assert!(matches!(
+            write_object(host, &container, "x", b"y").await,
+            Err(AsyncError::QuotaExceeded)
+        ));
+        drop(stalled);
+        write_object(host, &container, "x", b"y")
+            .await
+            .expect("the write fits once the share is free");
+        assert_eq!(share.held(), 0);
+        drop_container(host, container);
+    })
+    .await;
+}
+
 async fn exercise_missing_default(host: &HostAccessor) {
     let route = Route::Plain;
     assert!(is_no_default(&route.create_container(host, "data").await));

@@ -431,7 +431,8 @@ fn duplicate_secret_query_parameters_refuse() {
         format!("a=1;key=guest-prefix&key={PLACEHOLDER}"),
         format!("key={PLACEHOLDER}&KEY=guest-suffix"),
         format!("Key=guest-prefix&key={PLACEHOLDER}"),
-        // KELVIN SIGN folds to `k` in Java-style case-insensitive lookups.
+        // KELVIN SIGN folds to `k` in Java-style case-insensitive lookups;
+        // it is refused as a non-ASCII name.
         format!("key={PLACEHOLDER}&%E2%84%AAey=guest-suffix"),
         format!("key={PLACEHOLDER}&key%5B%5D=guest-suffix"),
         format!("key={PLACEHOLDER}&key%5B0%5D=guest-suffix"),
@@ -458,6 +459,18 @@ fn query_names_a_lenient_server_merges_refuse() {
         format!("api_key={PLACEHOLDER}&api.key=guest-suffix"),
         format!("api_key={PLACEHOLDER}&api+key=guest-suffix"),
         format!("api_key={PLACEHOLDER}&API_%E2%84%AAEY=guest-suffix"),
+        // PHP reads an unclosed `[` as `_`.
+        format!("api_key={PLACEHOLDER}&api[key=guest-suffix"),
+        format!("api_key={PLACEHOLDER}&api%5Bkey=guest-suffix"),
+        format!("api[key=guest-prefix&api_key={PLACEHOLDER}"),
+        // Java's per-character `equalsIgnoreCase` reads U+0130 as `i`.
+        format!("api_key={PLACEHOLDER}&AP%C4%B0_KEY=guest-suffix"),
+        // NFKC and Windows best-fit mapping read fullwidth letters as ASCII.
+        format!("api_key={PLACEHOLDER}&api_%EF%BD%8B%EF%BD%85%EF%BD%99=guest-suffix"),
+        format!("api_key={PLACEHOLDER}&%EF%BD%81%EF%BD%90%EF%BD%89_key=guest-suffix"),
+        // Any other non-ASCII name next to a secret is refused.
+        format!("api_key={PLACEHOLDER}&caf%C3%A9=1"),
+        format!("api_key={PLACEHOLDER};%FF=1"),
     ] {
         let mut req = request(&format!("https://api.example.com/?{query}"), &[]);
         assert_eq!(
@@ -478,11 +491,90 @@ fn query_names_a_lenient_server_merges_refuse() {
 }
 
 #[test]
-fn the_lenient_name_folds_unicode_case() {
+fn a_non_ascii_name_passes_without_a_secret() {
+    let secret = secret_in(
+        SecretForm::Query("api_key".into()),
+        Some(b"s-0123456789abcdef"),
+    );
+    let mut req = request(
+        "https://api.example.com/?caf%C3%A9=1&%EF%BD%8B%EF%BD%85%EF%BD%99=2",
+        &[],
+    );
+    assert_eq!(run(&mut req, std::slice::from_ref(&secret)), Ok(0));
+    assert_eq!(
+        req.uri().to_string(),
+        "https://api.example.com/?caf%C3%A9=1&%EF%BD%8B%EF%BD%85%EF%BD%99=2"
+    );
+}
+
+#[test]
+fn a_bracketed_secret_name_compares_in_full() {
+    let secret = secret_in(
+        SecretForm::Query("filter[api_key]".into()),
+        Some(b"s-0123456789abcdef"),
+    );
+    let mut req = request(
+        &format!("https://api.example.com/?filter[api_key]={PLACEHOLDER}&filter[page]=2"),
+        &[],
+    );
+    assert_eq!(
+        run(&mut req, std::slice::from_ref(&secret)),
+        Ok(1),
+        "siblings under the same prefix still pass"
+    );
+    for query in [
+        format!("filter[api_key]={PLACEHOLDER}&FILTER[API_KEY]=guest-suffix"),
+        format!("filter[api_key]={PLACEHOLDER}&filter[api.key]=guest-suffix"),
+        format!("filter[api_key]={PLACEHOLDER}&filter%5Bapi_key%5D=guest-suffix"),
+        format!("filter[api_key]={PLACEHOLDER}&+filter[api_key]=guest-suffix"),
+        // PHP ignores text after the last `]` and nests deeper indices.
+        format!("filter[api_key]={PLACEHOLDER}&filter[api_key]x=guest-suffix"),
+        format!("filter[api_key]={PLACEHOLDER}&filter[api_key][]=guest-suffix"),
+        format!("filter[api_key][0]=guest-prefix&filter[api_key]={PLACEHOLDER}"),
+    ] {
+        let mut req = request(&format!("https://api.example.com/?{query}"), &[]);
+        assert_eq!(
+            run(&mut req, std::slice::from_ref(&secret)),
+            Err(CredentialError::Misplaced),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn an_appending_secret_name_refuses_sibling_indices() {
+    let secret = secret_in(
+        SecretForm::Query("key[]".into()),
+        Some(b"s-0123456789abcdef"),
+    );
+    for query in [
+        format!("key[0]=guest-prefix&key[]={PLACEHOLDER}"),
+        format!("key[]={PLACEHOLDER}&KEY[x]=guest-suffix"),
+        format!("key[]={PLACEHOLDER}&key[]=guest-suffix"),
+    ] {
+        let mut req = request(&format!("https://api.example.com/?{query}"), &[]);
+        assert_eq!(
+            run(&mut req, std::slice::from_ref(&secret)),
+            Err(CredentialError::Misplaced),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn the_lenient_name_folds_what_lenient_servers_merge() {
     use super::substitute::lenient_param_name;
-    assert_eq!(lenient_param_name("\u{17F}ecret"), "secret");
-    assert_eq!(lenient_param_name("\u{212A}EY"), "key");
-    assert_eq!(lenient_param_name(" Api.Key[] "), "api_key");
+    assert_eq!(lenient_param_name(" Api.Key[] ", true), "api_key");
+    assert_eq!(lenient_param_name("Api Key[0]", true), "api_key");
+    assert_eq!(lenient_param_name("api [0]", true), "api");
+    assert_eq!(lenient_param_name("api[key", true), "api_key");
+    assert_eq!(lenient_param_name("api[key", false), "api_key");
+    assert_eq!(lenient_param_name("[key]", true), "[key]");
+    assert_eq!(
+        lenient_param_name("Filter[Api.Key]", false),
+        "filter[api_key]"
+    );
+    assert_eq!(lenient_param_name("Filter[Api.Key]", true), "filter");
 }
 
 #[test]

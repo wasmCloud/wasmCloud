@@ -7,7 +7,7 @@ use anyhow::{Context, bail};
 use clap::Args;
 use serde_json::json;
 use tokio::process::Command;
-use tracing::{info, instrument};
+use tracing::{info, instrument, warn};
 
 use crate::{
     cli::{CliCommand, CliContext, CommandOutput},
@@ -41,8 +41,28 @@ impl CliCommand for NewCommand {
         // Explicitly use project_dir from context instead of relying on working directory
         let output_dir = ctx.project_dir().join(&project_name);
 
-        if output_dir.exists() {
-            bail!("Output directory already exists: {}", output_dir.display());
+        if let Some(parent) = output_dir.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("failed to create directory: {}", parent.display()))?;
+        }
+        // Creating the directory here, rather than checking that it is absent,
+        // claims it before the clone starts: anything that appears at this path
+        // later fails this call instead of being merged into, and cleanup below
+        // only ever removes a directory this command made.
+        match tokio::fs::create_dir(&output_dir).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                bail!("Output directory already exists: {}", output_dir.display());
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to create output directory: {}",
+                        output_dir.display()
+                    )
+                });
+            }
         }
 
         info!(
@@ -50,23 +70,21 @@ impl CliCommand for NewCommand {
             project_name, self.git
         );
 
-        let tempdir = tempfile::tempdir().context("failed to create temp dir")?;
-
-        // Clone the repository
-        clone_template(&self.git, tempdir.path(), self.git_ref.as_deref())
-            .await
-            .context("failed to clone git repository")?;
-
-        if let Some(subfolder) = &self.subfolder {
-            // Extract subfolder if specified
-            extract_subfolder(tempdir.path(), &output_dir, subfolder)
-                .await
-                .context("failed to extract subfolder")?;
-        } else {
-            // Copy instead of move as we might be on a different filesystem
-            copy_dir_recursive(tempdir.path(), &output_dir)
-                .await
-                .context("failed to copy cloned repository to output directory")?;
+        if let Err(e) = self.populate(&output_dir).await {
+            if let Err(cleanup) = tokio::fs::remove_dir_all(&output_dir).await
+                && cleanup.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(
+                    path = %output_dir.display(),
+                    error = %cleanup,
+                    "failed to remove partially created project directory"
+                );
+                return Err(e.context(format!(
+                    "partially created project left at {}",
+                    output_dir.display()
+                )));
+            }
+            return Err(e);
         }
 
         if let Some(new_cmd) =
@@ -94,6 +112,26 @@ impl CliCommand for NewCommand {
 }
 
 impl NewCommand {
+    /// Clone the template and copy it into `output_dir`, which already exists.
+    async fn populate(&self, output_dir: &Path) -> anyhow::Result<()> {
+        let tempdir = tempfile::tempdir().context("failed to create temp dir")?;
+
+        clone_template(&self.git, tempdir.path(), self.git_ref.as_deref())
+            .await
+            .context("failed to clone git repository")?;
+
+        if let Some(subfolder) = &self.subfolder {
+            extract_subfolder(tempdir.path(), output_dir, subfolder)
+                .await
+                .context("failed to extract subfolder")
+        } else {
+            // Copy instead of move as we might be on a different filesystem
+            copy_dir_recursive(tempdir.path(), output_dir)
+                .await
+                .context("failed to copy cloned repository to output directory")
+        }
+    }
+
     /// Get project name from CLI args or derive from repository/subfolder
     fn get_project_name(&self) -> String {
         if let Some(ref name) = self.name {
@@ -101,24 +139,24 @@ impl NewCommand {
         }
 
         // Try to derive name from subfolder first, then from repository URL
-        if let Some(subfolder) = &self.subfolder {
-            last_non_empty_segment(subfolder)
-                .unwrap_or("new-project")
-                .to_string()
-        } else {
-            last_non_empty_segment(&self.git)
-                .unwrap_or("new-project")
-                .trim_end_matches(".git")
-                .to_string()
+        if let Some(name) = self.subfolder.as_deref().and_then(last_name_segment) {
+            return name.to_string();
         }
+        last_name_segment(&self.git)
+            .map(|segment| segment.trim_end_matches(".git"))
+            .filter(|name| !name.is_empty())
+            .unwrap_or("new-project")
+            .to_string()
     }
 }
 
-fn last_non_empty_segment(value: &str) -> Option<&str> {
+/// The last path segment that names something, skipping empty and `.`
+/// segments so `templates/hello/` and `templates/hello/.` both yield `hello`.
+fn last_name_segment(value: &str) -> Option<&str> {
     value
         .split(['/', '\\'])
         .rev()
-        .find(|segment| !segment.is_empty())
+        .find(|segment| !segment.is_empty() && *segment != ".")
 }
 
 fn load_template_new_command(project_dir: &Path) -> anyhow::Result<Option<String>> {
@@ -269,5 +307,31 @@ mod tests {
         };
 
         assert_eq!(cmd.get_project_name(), "http-hello-world");
+    }
+
+    #[test]
+    fn get_project_name_skips_dot_segments_in_subfolder() {
+        for subfolder in ["templates/hello/.", "templates/hello/./"] {
+            let cmd = NewCommand {
+                git: "https://github.com/wasmCloud/wasmCloud.git".to_string(),
+                name: None,
+                subfolder: Some(subfolder.to_string()),
+                git_ref: None,
+            };
+            assert_eq!(cmd.get_project_name(), "hello", "{subfolder}");
+        }
+    }
+
+    #[test]
+    fn get_project_name_falls_back_to_repo_for_a_dot_subfolder() {
+        for subfolder in [".", "./", ""] {
+            let cmd = NewCommand {
+                git: "https://github.com/wasmCloud/wasmCloud.git".to_string(),
+                name: None,
+                subfolder: Some(subfolder.to_string()),
+                git_ref: None,
+            };
+            assert_eq!(cmd.get_project_name(), "wasmCloud", "{subfolder:?}");
+        }
     }
 }

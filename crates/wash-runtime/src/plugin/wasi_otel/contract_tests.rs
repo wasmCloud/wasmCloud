@@ -960,7 +960,7 @@ fn encodings_of_one_attribute_value_share_a_total() {
         name: "requests".into(),
         value,
         is_monotonic: true,
-        attributes: vec![value::attribute("ratio".into(), encoded)],
+        attributes: vec![value::AttributeDecoder::default().attribute("ratio".into(), encoded)],
         series_start: Some((1, 0)),
     };
     let mut totals = CumulativeTotals::default();
