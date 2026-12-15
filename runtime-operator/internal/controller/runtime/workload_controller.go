@@ -114,6 +114,9 @@ type WorkloadReconciler struct {
 	// Spec.Environment). When false, cross-tenant scheduling is rejected
 	// and a Warning Event is recorded on the Workload.
 	AllowSharedHosts bool
+	// PublishedPortRanges limits the real ports each namespace's Workloads
+	// may publish. Nil allows any namespace any port.
+	PublishedPortRanges PublishedPortRanges
 	// siblingPlacements spreads a ReplicaSet's replicas across hosts.
 	siblingPlacements siblingPlacements
 	// EvictionLimiter paces stopping workloads placed outside the
@@ -235,6 +238,10 @@ func (r *WorkloadReconciler) reconcileHostSelection(ctx context.Context, workloa
 
 	if !workload.Status.AllTrue(runtimev1alpha1.WorkloadConditionConfig) {
 		return condition.ErrStatusUnknown(fmt.Errorf("waiting for config"))
+	}
+
+	if err := r.denyPublishedPort(workload); err != nil {
+		return err
 	}
 
 	condition.ForceStatusUpdate(ctx)
@@ -542,6 +549,26 @@ func (r *WorkloadReconciler) evictOutsideEnvironment(ctx context.Context, worklo
 	condition.ForceStatusUpdate(ctx)
 	condition.RequireOptimisticLock(ctx)
 	return condition.ErrStatusUnknown(reason)
+}
+
+// denyPublishedPort refuses to place a Workload that publishes a port outside
+// the ranges the operator allows its namespace, so a tenant cannot take a
+// port another tenant serves on.
+func (r *WorkloadReconciler) denyPublishedPort(workload *runtimev1alpha1.Workload) error {
+	port, denied := r.PublishedPortRanges.disallowed(workload.Namespace, &workload.Spec)
+	if !denied {
+		return nil
+	}
+	allowed := r.PublishedPortRanges.describe(workload.Namespace)
+	if r.Recorder != nil {
+		r.Recorder.Eventf(workload, nil, corev1.EventTypeWarning,
+			string(reasonPublishedPortNotAllowed), "Reject",
+			"Port %d is outside the published ports namespace %q may use (%s)",
+			port, workload.Namespace, allowed)
+	}
+	return condition.ErrWithReason(reasonPublishedPortNotAllowed, fmt.Errorf(
+		"port %d is outside the published ports namespace %q may use (%s); the operator's publishedPortRanges sets them",
+		port, workload.Namespace, allowed))
 }
 
 // denyEnvironment records that the workload's own spec.environment is refused,

@@ -79,6 +79,9 @@ type EmbeddedOperatorConfig struct {
 	// is locked to the workload's own namespace and any non-matching
 	// Environment is rejected with a Warning Event.
 	AllowSharedHosts bool
+	// PublishedPortRanges limits the real ports each namespace's Workloads
+	// may publish. Nil allows any namespace any port.
+	PublishedPortRanges runtime_controllers.PublishedPortRanges
 }
 
 // CacheOptions returns the cache settings for a manager hosting the operator.
@@ -213,6 +216,7 @@ func NewEmbeddedOperator(
 		Recorder:             mgr.GetEventRecorder("workload-controller"),
 		OperatorNamespace:    cfg.Namespace,
 		AllowSharedHosts:     cfg.AllowSharedHosts,
+		PublishedPortRanges:  cfg.PublishedPortRanges,
 		EvictionLimiter:      runtime_controllers.NewEvictionLimiter(),
 		RetiredHosts:         retiredHosts,
 	}).SetupWithManager(mgr); err != nil {
@@ -235,6 +239,8 @@ func NewEmbeddedOperator(
 		Client:               mgr.GetClient(),
 		Scheme:               mgr.GetScheme(),
 		Recorder:             mgr.GetEventRecorder("workload-deployment-controller"),
+		OperatorNamespace:    cfg.Namespace,
+		AllowSharedHosts:     cfg.AllowSharedHosts,
 	}).SetupWithManager(mgr); err != nil {
 		return nil, err
 	}

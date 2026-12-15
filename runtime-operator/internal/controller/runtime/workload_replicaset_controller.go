@@ -254,9 +254,10 @@ func (r *WorkloadReplicaSetReconciler) reconcileScaleDown(ctx context.Context, r
 	}
 
 	// Terminating replicas already satisfy earlier deletion decisions. Keep
-	// available replicas first, then the lexicographic prefix, so the excess
-	// taken from the end removes unavailable replicas before healthy ones and
-	// is independent of list order.
+	// replicas a rollout has not released for published ports first, then
+	// available ones, then the lexicographic prefix, so the excess taken
+	// from the end removes released replicas first and unavailable ones
+	// before healthy ones, independent of list order.
 	live := make([]runtimev1alpha1.Workload, 0, len(workloads.Items))
 	for _, w := range workloads.Items {
 		if w.DeletionTimestamp.IsZero() {
@@ -264,6 +265,12 @@ func (r *WorkloadReplicaSetReconciler) reconcileScaleDown(ctx context.Context, r
 		}
 	}
 	slices.SortFunc(live, func(a, b runtimev1alpha1.Workload) int {
+		if aGone, bGone := releasedForPublishedPorts(&a), releasedForPublishedPorts(&b); aGone != bGone {
+			if aGone {
+				return 1
+			}
+			return -1
+		}
 		if aUp, bUp := a.Status.IsAvailable(), b.Status.IsAvailable(); aUp != bUp {
 			if aUp {
 				return -1

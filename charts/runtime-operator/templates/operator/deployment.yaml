@@ -56,6 +56,15 @@ spec:
             - "-host-namespaces={{ . }}"
             {{- end }}
             - "-allow-shared-hosts={{ .Values.operator.allowSharedHosts }}"
+            {{- with .Values.operator.publishedPortRanges }}
+            {{- $entries := list }}
+            {{- range $namespace, $ranges := . }}
+            {{- range $ranges }}
+            {{- $entries = append $entries (printf "%s=%v" $namespace .) }}
+            {{- end }}
+            {{- end }}
+            - "-published-port-ranges={{ join "," $entries }}"
+            {{- end }}
             # Always leader-gate the operator. Harmless at the default
             # replicas: 1, and required if replicas is ever raised.
             - "-leader-elect"

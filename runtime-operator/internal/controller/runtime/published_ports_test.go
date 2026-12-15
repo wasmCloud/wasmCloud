@@ -6,13 +6,16 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"google.golang.org/protobuf/encoding/protojson"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
@@ -123,8 +126,8 @@ func TestFindFreeHostCountsAHolderNotYetStarted(t *testing.T) {
 	if got := condition.ErrorConditionFor(runtimev1alpha1.WorkloadConditionHostSelection, err).Reason; got != reasonPublishedPortsInUse {
 		t.Fatalf("reason = %q, want %q", got, reasonPublishedPortsInUse)
 	}
-	if !strings.Contains(err.Error(), "sibling") {
-		t.Fatalf("error does not name the holder: %v", err)
+	if !strings.Contains(err.Error(), "another namespace") || strings.Contains(err.Error(), "sibling") {
+		t.Fatalf("error does not redact the other namespace's holder: %v", err)
 	}
 }
 
@@ -207,39 +210,244 @@ func stuckReplicaOf(rs *runtimev1alpha1.WorkloadReplicaSet, reason condition.Con
 	return workload
 }
 
-// A rollout frees the previous revision only when the new revision's replicas
-// are stuck on ports the previous one also publishes.
-func TestPreviousHoldsPublishedPorts(t *testing.T) {
-	prev := replicaSetWith("prev", "prev-uid", publishingSpec(31000))
-	cur := replicaSetWith("cur", "cur-uid", publishingSpec(31000))
-	other := replicaSetWith("cur", "cur-uid", publishingSpec(31005))
+// replicaOn is a replica of rs placed on hostID.
+func replicaOn(rs *runtimev1alpha1.WorkloadReplicaSet, name, hostID string) *runtimev1alpha1.Workload {
+	workload := stuckReplicaOf(rs, "")
+	workload.Name, workload.UID = name, types.UID(name+"-uid")
+	workload.Spec = rs.Spec.Template.Spec
+	workload.Status.Conditions = nil
+	workload.Status.HostID = hostID
+	return workload
+}
+
+// rolloutFixture is a rollout from prev to cur, both publishing 31000, with
+// one replica each of prev on hosts a and b, and the given replicas of cur
+// stuck on the port.
+type rolloutFixture struct {
+	deployment *runtimev1alpha1.WorkloadDeployment
+	prev, cur  runtimev1alpha1.WorkloadReplicaSet
+	hostA      *runtimev1alpha1.Host
+	hostB      *runtimev1alpha1.Host
+}
+
+func newRolloutFixture(replicas int32) *rolloutFixture {
+	f := &rolloutFixture{
+		deployment: &runtimev1alpha1.WorkloadDeployment{ObjectMeta: metav1.ObjectMeta{Name: testDeploymentName, Namespace: testTenant, UID: "deployment-uid"}},
+		prev:       replicaSetWith("prev", "prev-uid", publishingSpec(31000)),
+		cur:        replicaSetWith("cur", "cur-uid", publishingSpec(31000)),
+		hostA:      readyHost("a", otherTenant),
+		hostB:      readyHost("b", otherTenant),
+	}
+	f.prev.Spec.Replicas = new(replicas)
+	f.cur.Spec.Replicas = new(replicas)
+	return f
+}
+
+func (f *rolloutFixture) reconciler(t *testing.T, objs ...client.Object) *WorkloadDeploymentReconciler {
+	t.Helper()
+	objs = append(objs, f.prev.DeepCopy(), f.hostA, f.hostB)
+	return &WorkloadDeploymentReconciler{
+		Client:            portSchedulingClient(t, objs...),
+		OperatorNamespace: testNamespace,
+		AllowSharedHosts:  true,
+	}
+}
+
+func (f *rolloutFixture) release(t *testing.T, r *WorkloadDeploymentReconciler) bool {
+	t.Helper()
+	var prev runtimev1alpha1.WorkloadReplicaSet
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(&f.prev), &prev); err != nil {
+		t.Fatal(err)
+	}
+	released, err := r.releasePreviousForPublishedPorts(t.Context(), f.deployment, &f.cur,
+		[]runtimev1alpha1.WorkloadReplicaSet{prev, f.cur}, f.prev.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return released
+}
+
+func (f *rolloutFixture) previousReplicas(t *testing.T, r *WorkloadDeploymentReconciler) int32 {
+	t.Helper()
+	var prev runtimev1alpha1.WorkloadReplicaSet
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(&f.prev), &prev); err != nil {
+		t.Fatal(err)
+	}
+	return *prev.Spec.Replicas
+}
+
+func marked(t *testing.T, r *WorkloadDeploymentReconciler, w *runtimev1alpha1.Workload) bool {
+	t.Helper()
+	var got runtimev1alpha1.Workload
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(w), &got); err != nil {
+		t.Fatal(err)
+	}
+	return releasedForPublishedPorts(&got)
+}
+
+// A rollout releases a previous replica that alone holds the port on its
+// host: it marks it and scales the previous ReplicaSet down by one, rather
+// than deleting the whole previous ReplicaSet.
+func TestReleasePreviousReleasesOnlyTheSoleBlocker(t *testing.T) {
+	f := newRolloutFixture(2)
+	oldA := replicaOn(&f.prev, "prev-a", f.hostA.HostID)
+	oldB := replicaOn(&f.prev, "prev-b", f.hostB.HostID)
+	stuck := stuckReplicaOf(&f.cur, reasonPublishedPortsInUse)
+	// Another tenant also publishes 31000 on host b, so freeing it frees nothing.
+	r := f.reconciler(t, oldA, oldB, stuck, holder("squatter", "squatter-uid", f.hostB.HostID, true, 31000))
+
+	if !f.release(t, r) {
+		t.Fatal("did not release the replica that alone blocks host a")
+	}
+	if !marked(t, r, oldA) || marked(t, r, oldB) {
+		t.Fatal("marked the wrong previous replica")
+	}
+	if got := f.previousReplicas(t, r); got != 1 {
+		t.Fatalf("previous replicas = %d, want 1", got)
+	}
+}
+
+// Nothing is released when every previous replica shares its host's port
+// with something else: another Workload, or the host's own plugin.
+func TestReleasePreviousKeepsReplicasThatDoNotAloneBlock(t *testing.T) {
+	f := newRolloutFixture(2)
+	f.hostA.ReservedPorts = []uint32{31000}
+	oldA := replicaOn(&f.prev, "prev-a", f.hostA.HostID)
+	oldB := replicaOn(&f.prev, "prev-b", f.hostB.HostID)
+	r := f.reconciler(t, oldA, oldB, stuckReplicaOf(&f.cur, reasonPublishedPortsInUse),
+		holder("squatter", "squatter-uid", f.hostB.HostID, true, 31000))
+
+	if f.release(t, r) {
+		t.Fatal("released a replica whose host stays blocked")
+	}
+	if got := f.previousReplicas(t, r); got != 2 {
+		t.Fatalf("previous replicas = %d, want 2", got)
+	}
+}
+
+// A host the new template cannot use is no reason to release.
+func TestReleasePreviousSkipsHostsTheNewTemplateCannotUse(t *testing.T) {
+	f := newRolloutFixture(1)
+	f.cur.Spec.Template.Spec.HostSelector = map[string]string{"rack": "r1"}
+	old := replicaOn(&f.prev, "prev-a", f.hostA.HostID)
+	r := f.reconciler(t, old, stuckReplicaOf(&f.cur, reasonPublishedPortsInUse))
+	if f.release(t, r) {
+		t.Fatal("released a replica on a host the new replicas cannot select")
+	}
+}
+
+// Without a new replica stuck on a shared port, nothing is released.
+func TestReleasePreviousNeedsAReplicaStuckOnASharedPort(t *testing.T) {
 	cases := []struct {
-		name    string
-		current runtimev1alpha1.WorkloadReplicaSet
-		reason  condition.ConditionReason
-		want    bool
+		name   string
+		spec   runtimev1alpha1.WorkloadSpec
+		reason condition.ConditionReason
 	}{
-		{"stuck on a shared port", cur, reasonPublishedPortsInUse, true},
-		{"unplaced for another reason", cur, "Reconcile", false},
-		{"no port in common", other, reasonPublishedPortsInUse, false},
+		{"unplaced for another reason", publishingSpec(31000), "Reconcile"},
+		{"no port in common", publishingSpec(31005), reasonPublishedPortsInUse},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := fake.NewClientBuilder().
-				WithScheme(newScaleTestScheme(t)).
-				WithObjects(stuckReplicaOf(&tc.current, tc.reason)).
-				WithIndex(&runtimev1alpha1.Workload{}, workloadReplicaSetOwnerIndex, replicaSetOwnerIndexValue(replicaSetKind)).
-				Build()
-			r := &WorkloadDeploymentReconciler{Client: c}
-			got, err := r.previousHoldsPublishedPorts(context.Background(), &tc.current,
-				[]runtimev1alpha1.WorkloadReplicaSet{prev, tc.current}, prev.Name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got != tc.want {
-				t.Fatalf("previousHoldsPublishedPorts = %v, want %v", got, tc.want)
+			f := newRolloutFixture(1)
+			f.cur.Spec.Template.Spec = tc.spec
+			r := f.reconciler(t, replicaOn(&f.prev, "prev-a", f.hostA.HostID), stuckReplicaOf(&f.cur, tc.reason))
+			if f.release(t, r) {
+				t.Fatal("released without a replica stuck on a shared port")
 			}
 		})
+	}
+}
+
+// Releases go one at a time: the next waits until the last has let a new
+// replica place.
+func TestReleasePreviousReleasesOneAtATime(t *testing.T) {
+	f := newRolloutFixture(2)
+	oldA := replicaOn(&f.prev, "prev-a", f.hostA.HostID)
+	oldB := replicaOn(&f.prev, "prev-b", f.hostB.HostID)
+	stuck0 := stuckReplicaOf(&f.cur, reasonPublishedPortsInUse)
+	stuck1 := stuckReplicaOf(&f.cur, reasonPublishedPortsInUse)
+	stuck1.Name, stuck1.UID = "cur-1", "cur-uid-1"
+	r := f.reconciler(t, oldA, oldB, stuck0, stuck1)
+
+	if !f.release(t, r) {
+		t.Fatal("did not release the first blocker")
+	}
+	if !marked(t, r, oldA) || marked(t, r, oldB) {
+		t.Fatal("released more than one replica at once")
+	}
+	if f.release(t, r) {
+		t.Fatal("released again before a new replica placed")
+	}
+
+	// The first release lets a new replica place on host a.
+	if err := r.Delete(t.Context(), oldA); err != nil {
+		t.Fatal(err)
+	}
+	stuck0.Status.HostID = f.hostA.HostID
+	if err := r.Status().Update(t.Context(), stuck0); err != nil {
+		t.Fatal(err)
+	}
+	if !f.release(t, r) {
+		t.Fatal("did not release the next blocker once a new replica placed")
+	}
+	if !marked(t, r, oldB) {
+		t.Fatal("did not mark the second blocker")
+	}
+	if got := f.previousReplicas(t, r); got != 0 {
+		t.Fatalf("previous replicas = %d, want 0", got)
+	}
+}
+
+// A previous release that let nothing place, because another Workload took
+// the host first, stops holding up the next one after the grace period.
+func TestReleasePreviousRetriesAfterGrace(t *testing.T) {
+	f := newRolloutFixture(2)
+	f.prev.Annotations = map[string]string{publishedPortReleasesAnnotation: publishedPortRelease{
+		placed: 0, at: time.Now().Add(-2 * publishedPortReleaseGrace),
+	}.String()}
+	old := replicaOn(&f.prev, "prev-b", f.hostB.HostID)
+	r := f.reconciler(t, old, stuckReplicaOf(&f.cur, reasonPublishedPortsInUse))
+	if !f.release(t, r) {
+		t.Fatal("a stale release kept holding up the rollout")
+	}
+}
+
+// Scale-down removes replicas a rollout released before any other, even
+// available ones.
+func TestReplicaScaleDownRemovesReleasedReplicasFirst(t *testing.T) {
+	rs := cleanupReplicaSet()
+	rs.Spec.Replicas = new(int32(1))
+	bad := failedCleanupWorkload(rs, "a-bad", time.Now())
+	released := cleanupWorkload(rs, "b-released")
+	released.Status.SetConditions(condition.ReadyCondition(condition.TypeReady))
+	released.Annotations[publishedPortReleaseAnnotation] = "next"
+	r := newCleanupReconciler(t, interceptor.Funcs{}, rs, bad, released)
+	if err := r.reconcileScaleDown(t.Context(), rs); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(released), &runtimev1alpha1.Workload{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("scale-down kept the released replica: %v", err)
+	}
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(bad), &runtimev1alpha1.Workload{}); err != nil {
+		t.Fatalf("scale-down removed a replica it was not asked to: %v", err)
+	}
+}
+
+// A clash with another namespace's Workload does not name it.
+func TestPublishedPortHoldersRedactOtherNamespaces(t *testing.T) {
+	same := holder("neighbor", "neighbor-uid", "a-id", true, 31000)
+	same.Namespace = testTenant
+	other := holder("secret-app", "secret-uid", "b-id", true, 31000)
+	r := &WorkloadReconciler{Client: portSchedulingClient(t, same, other)}
+	holders, err := r.publishedPortHolders(t.Context(), publishingWorkload(31000), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(holders["a-id"], testTenant+"/neighbor") {
+		t.Fatalf("same-namespace holder not named: %q", holders["a-id"])
+	}
+	if strings.Contains(holders["b-id"], "secret") || strings.Contains(holders["b-id"], otherTenant) {
+		t.Fatalf("other-namespace holder leaked: %q", holders["b-id"])
 	}
 }
 
