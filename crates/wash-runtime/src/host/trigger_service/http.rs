@@ -131,7 +131,6 @@ impl AccessorTask<SharedCtx> for HttpTask {
             accessor.with(|mut access| crate::host::http::p3_request(access.get(), req));
 
         let mut resp_tx = Some(resp_tx);
-        let slot = pool_slot.as_ref();
 
         let handler_fut = async move {
             let response = match exchange(&service, accessor, wasi_req).await {
@@ -168,9 +167,6 @@ impl AccessorTask<SharedCtx> for HttpTask {
                     });
                     if let Some(tx) = resp_tx.take() {
                         tx.end(StoreEnd::Faulted(&e));
-                    }
-                    if let Some(slot) = slot {
-                        slot.note_store_fault();
                     }
                     return Err(e.context("service HTTP handler trapped"));
                 }
@@ -225,8 +221,18 @@ impl AccessorTask<SharedCtx> for HttpTask {
         )
         .await
         {
-            // The handler's error faults the store; see the type's docs.
-            Ok((handler_result, ())) => handler_result?,
+            // The handler's error faults the store; see the type's docs. Noted
+            // only here, where the task returns it: the handler can fail
+            // while the request body is still being read, and a timeout in
+            // that window returns `Ok`, leaving no fault for the note to name.
+            Ok((handler_result, ())) => {
+                if handler_result.is_err()
+                    && let Some(slot) = &pool_slot
+                {
+                    slot.note_store_fault();
+                }
+                handler_result?
+            }
             // The guest work behind the timed-out exchange cannot be cancelled
             // from the host. On a pooled instance the remedy is retirement:
             // stop admitting, drain, and let the store's teardown end the
