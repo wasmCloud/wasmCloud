@@ -233,8 +233,11 @@ func (r *WorkloadReconciler) releaseHostOnPublishedPortClash(ctx context.Context
 // so the scale-down, which removes marked replicas first, cannot choose
 // from a cache that does not show it yet. The previous ReplicaSet records
 // the UID of the replica it was scaled down for, in the same update, so a
-// mark is never counted twice. A mark naming another ReplicaSet, left by an
-// abandoned rollout, is not acted on. Reports whether it changed anything.
+// mark is never counted twice. The second pass checks the mark again first:
+// one left by another rollout, or no longer justified because no new replica
+// is stuck, the budget no longer allows it, or the replica no longer alone
+// blocks its host, is cleared rather than scaled down for. Reports whether
+// it changed anything.
 func (r *WorkloadDeploymentReconciler) releasePreviousForPublishedPorts(
 	ctx context.Context,
 	deployment *runtimev1alpha1.WorkloadDeployment,
@@ -260,44 +263,36 @@ func (r *WorkloadDeploymentReconciler) releasePreviousForPublishedPorts(
 	if err != nil {
 		return false, err
 	}
+	mark, inFlight := pendingMark(previous, old)
+	if inFlight {
+		// Scaled down for it already; scale-down removes it next.
+		return false, nil
+	}
 
-	// Second pass: a mark the cache shows, not yet scaled down for. Only a
-	// mark this rollout made counts: one an abandoned rollout left was never
-	// weighed against this rollout's budget.
-	for i := range old {
-		victim := &old[i]
-		if victim.Annotations[publishedPortReleaseAnnotation] != current.Name {
-			continue
-		}
-		if previous.Annotations[publishedPortReleasesAnnotation] == string(victim.UID) {
-			// Scaled down for it already; scale-down removes it next.
-			return false, nil
-		}
-		return true, r.scaleDownFor(ctx, deployment, previous, victim)
+	stuck, ready, err := r.publishedPortPlacement(ctx, current)
+	if err != nil {
+		return false, err
+	}
+	affordable := releaseBudget(current, previous, old, ready)
+	check, checkable := r.newBlockerCheck(current, previous)
+
+	// Second pass: a mark the cache shows, not yet scaled down for. It is
+	// acted on only if it is this rollout's and still justified.
+	if mark != nil {
+		justified := mark.Annotations[publishedPortReleaseAnnotation] == current.Name &&
+			stuck > 0 && affordable(mark) && checkable
+		return true, r.settleMark(ctx, deployment, previous, mark, check, justified)
 	}
 
 	// First pass: choose a replica and mark it.
-	stuck, ready, err := r.publishedPortPlacement(ctx, current)
-	if err != nil || stuck == 0 {
-		return false, err
+	if stuck == 0 || !checkable {
+		return false, nil
 	}
-	running := 0
-	for i := range old {
-		if old[i].Status.IsAvailable() {
-			running++
-		}
-	}
-	desired := int(*previous.Spec.Replicas)
-	if current.Spec.Replicas != nil {
-		desired = int(*current.Spec.Replicas)
-	}
-	victim, err := r.soleBlockingReplica(ctx, current, previous, old)
+	victim, err := r.soleBlockingReplica(ctx, check, old)
 	if err != nil || victim == nil {
 		return false, err
 	}
-	// Removing a replica that is not available costs nothing, so only a
-	// healthy one waits for the budget.
-	if victim.Status.IsAvailable() && running+ready < desired {
+	if !affordable(victim) {
 		return false, nil
 	}
 	if err := r.confirmDeploymentForChildWrite(ctx, deployment); err != nil {
@@ -312,6 +307,87 @@ func (r *WorkloadDeploymentReconciler) releasePreviousForPublishedPorts(
 		return false, client.IgnoreNotFound(err)
 	}
 	return true, nil
+}
+
+// pendingMark finds a replica of old marked for release that previous has
+// not been scaled down for yet. inFlight reports a marked replica it has
+// been scaled down for, which scale-down removes next.
+func pendingMark(previous *runtimev1alpha1.WorkloadReplicaSet, old []runtimev1alpha1.Workload) (mark *runtimev1alpha1.Workload, inFlight bool) {
+	for i := range old {
+		if !releasedForPublishedPorts(&old[i]) {
+			continue
+		}
+		if previous.Annotations[publishedPortReleasesAnnotation] == string(old[i].UID) {
+			return nil, true
+		}
+		if mark == nil {
+			mark = &old[i]
+		}
+	}
+	return mark, false
+}
+
+// releaseBudget reports whether releasing a previous replica keeps the
+// rollout within one missing replica: the previous replicas still running
+// plus the new replicas available are at least the desired count. Removing a
+// replica that is not available costs nothing, so only a healthy one waits
+// for the budget.
+func releaseBudget(
+	current, previous *runtimev1alpha1.WorkloadReplicaSet,
+	old []runtimev1alpha1.Workload,
+	ready int,
+) func(*runtimev1alpha1.Workload) bool {
+	running := 0
+	for i := range old {
+		if old[i].Status.IsAvailable() {
+			running++
+		}
+	}
+	desired := int(*previous.Spec.Replicas)
+	if current.Spec.Replicas != nil {
+		desired = int(*current.Spec.Replicas)
+	}
+	return func(w *runtimev1alpha1.Workload) bool {
+		return !w.Status.IsAvailable() || running+ready >= desired
+	}
+}
+
+// settleMark scales previous down for mark if it still alone blocks its
+// host and justified holds, and otherwise clears it.
+func (r *WorkloadDeploymentReconciler) settleMark(
+	ctx context.Context,
+	deployment *runtimev1alpha1.WorkloadDeployment,
+	previous *runtimev1alpha1.WorkloadReplicaSet,
+	mark *runtimev1alpha1.Workload,
+	check blockerCheck,
+	justified bool,
+) error {
+	if justified {
+		alone, err := r.blocksAlone(ctx, check, mark)
+		if err != nil {
+			return err
+		}
+		justified = alone
+	}
+	if !justified {
+		return r.unmark(ctx, deployment, mark)
+	}
+	return r.scaleDownFor(ctx, deployment, previous, mark)
+}
+
+// unmark clears a release mark that is no longer justified, so neither this
+// rollout nor scale-down acts on it.
+func (r *WorkloadDeploymentReconciler) unmark(
+	ctx context.Context,
+	deployment *runtimev1alpha1.WorkloadDeployment,
+	w *runtimev1alpha1.Workload,
+) error {
+	if err := r.confirmDeploymentForChildWrite(ctx, deployment); err != nil {
+		return err
+	}
+	patch := client.MergeFrom(w.DeepCopy())
+	delete(w.Annotations, publishedPortReleaseAnnotation)
+	return client.IgnoreNotFound(r.Patch(ctx, w, patch))
 }
 
 // scaleDownFor scales previous down by one for victim, a replica already
@@ -382,16 +458,19 @@ func (r *WorkloadDeploymentReconciler) publishedPortPlacement(ctx context.Contex
 	return stuck, ready, nil
 }
 
-// soleBlockingReplica picks one of old, previous's live replicas, whose host
-// would take a replica of current if that replica were gone: the host passes
-// current's host filter, holds none of current's ports for itself, and no
-// other Workload publishes one of them there. Unavailable replicas come
-// first, then by name.
-func (r *WorkloadDeploymentReconciler) soleBlockingReplica(
-	ctx context.Context,
-	current, previous *runtimev1alpha1.WorkloadReplicaSet,
-	old []runtimev1alpha1.Workload,
-) (*runtimev1alpha1.Workload, error) {
+// blockerCheck holds what deciding whether a previous replica alone blocks
+// a new one needs: the new template's host filter and published ports.
+type blockerCheck struct {
+	spec     *runtimev1alpha1.WorkloadSpec
+	filter   hostFilter
+	ports    []int32
+	previous types.UID
+}
+
+// newBlockerCheck is the check for a rollout from previous to current. It
+// reports false when current's template may be placed nowhere, so no
+// previous replica blocks it.
+func (r *WorkloadDeploymentReconciler) newBlockerCheck(current, previous *runtimev1alpha1.WorkloadReplicaSet) (blockerCheck, bool) {
 	spec := &current.Spec.Template.Spec
 	environment, err := hostEnvironmentFilter(r.AllowSharedHosts, current.Namespace, spec)
 	if err != nil {
@@ -399,10 +478,45 @@ func (r *WorkloadDeploymentReconciler) soleBlockingReplica(
 		// selection with that reason, not a port clash, and say so on their
 		// own conditions. No host would take them, so there is nothing to
 		// free.
-		return nil, nil
+		return blockerCheck{}, false
 	}
-	filter := newHostFilter(r.IdentityLeases, current.Namespace, spec, environment)
-	ports := publishedPorts(spec)
+	return blockerCheck{
+		spec:     spec,
+		filter:   newHostFilter(r.IdentityLeases, current.Namespace, spec, environment),
+		ports:    publishedPorts(spec),
+		previous: previous.UID,
+	}, true
+}
+
+// blocksAlone reports whether w's host would take a replica of the new
+// template if w were gone: the host passes the template's host filter,
+// holds none of its ports for itself, and no Workload but a previous
+// replica publishes one of them there.
+func (r *WorkloadDeploymentReconciler) blocksAlone(ctx context.Context, c blockerCheck, w *runtimev1alpha1.Workload) (bool, error) {
+	if w.Status.HostID == "" {
+		return false, nil
+	}
+	host, err := r.hostByID(ctx, w.Status.HostID)
+	if err != nil {
+		return false, err
+	}
+	if host == nil || hostReservesPublishedPort(host, c.spec) {
+		return false, nil
+	}
+	if fits, _ := c.filter.fits(host); !fits {
+		return false, nil
+	}
+	return r.onlyPreviousHolds(ctx, c.ports, host.HostID, c.previous)
+}
+
+// soleBlockingReplica picks one of old, previous's live replicas, that
+// alone blocks its host (see blocksAlone). Unavailable replicas come first,
+// then by name.
+func (r *WorkloadDeploymentReconciler) soleBlockingReplica(
+	ctx context.Context,
+	c blockerCheck,
+	old []runtimev1alpha1.Workload,
+) (*runtimev1alpha1.Workload, error) {
 	slices.SortFunc(old, func(a, b runtimev1alpha1.Workload) int {
 		if aUp, bUp := a.Status.IsAvailable(), b.Status.IsAvailable(); aUp != bUp {
 			if aUp {
@@ -413,26 +527,12 @@ func (r *WorkloadDeploymentReconciler) soleBlockingReplica(
 		return strings.Compare(a.Name, b.Name)
 	})
 	for i := range old {
-		w := &old[i]
-		if w.Status.HostID == "" {
-			continue
-		}
-		host, err := r.hostByID(ctx, w.Status.HostID)
+		alone, err := r.blocksAlone(ctx, c, &old[i])
 		if err != nil {
 			return nil, err
 		}
-		if host == nil || hostReservesPublishedPort(host, spec) {
-			continue
-		}
-		if fits, _ := filter.fits(host); !fits {
-			continue
-		}
-		sole, err := r.onlyPreviousHolds(ctx, ports, host.HostID, previous.UID)
-		if err != nil {
-			return nil, err
-		}
-		if sole {
-			return w, nil
+		if alone {
+			return &old[i], nil
 		}
 	}
 	return nil, nil
