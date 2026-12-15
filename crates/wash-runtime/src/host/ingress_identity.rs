@@ -292,6 +292,7 @@ pub(crate) fn admit(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn x509_peer(
     connection: &IngressConnection,
     workload_id: &str,
