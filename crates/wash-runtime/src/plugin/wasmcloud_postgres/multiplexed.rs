@@ -54,9 +54,9 @@ pub struct PgId {
     max_result_bytes: usize,
 }
 
-/// Parse a named interface's `url` once, through [`Url::parse`] normalization,
-/// and hand the result to every consumer. The egress checks and [`build_pool`]
-/// must see the same host: normalization resolves dot segments and can move the
+/// Parse a named interface's `url` through [`Url::parse`] normalization. The
+/// egress checks and [`build_pool`] each call this so they see the same host:
+/// normalization resolves dot segments and can move the
 /// authority (`postgres://evil:5432/@allowed/../app` becomes
 /// `postgres://evil:5432/app`), so checking the raw string while connecting
 /// with the normalized one would let a URL pass `allowedHosts` for one host and
