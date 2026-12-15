@@ -272,8 +272,8 @@ struct CollectConsumer {
     buf: Vec<u8>,
     limit: usize,
     /// Every byte in `buf`, charged to a shared budget. `None` for an
-    /// uncharged collection; for a refused one it is dropped with the
-    /// consumer, which returns the bytes to the budget.
+    /// uncharged collection, and for a refused one, whose charge is dropped
+    /// (returning its bytes to the budget) before the refusal is reported.
     charge: Option<BudgetCharge>,
     done: Option<tokio::sync::oneshot::Sender<Collected>>,
 }
@@ -321,6 +321,10 @@ impl<D> StreamConsumer<D> for CollectConsumer {
             // reported by other means (here, `done`). `Cancelled` is reserved
             // for wrapping up early under `finish`, and returning it without
             // taking an item while `finish` is false traps the caller.
+            //
+            // Return any budget charge before reporting, so a caller that
+            // retries on the error finds the bytes already released.
+            drop(this.charge.take());
             if let Some(tx) = this.done.take() {
                 let _ = tx.send(Err(CollectError::LimitExceeded { limit: this.limit }));
             }
@@ -330,7 +334,9 @@ impl<D> StreamConsumer<D> for CollectConsumer {
             && let Err(ceiling) = charge.grow(n)
         {
             // Refused the same way as the per-call limit above, for the same
-            // reason: the chunk is never buffered.
+            // reason: the chunk is never buffered. The charge is returned
+            // before the error is sent, as above.
+            drop(this.charge.take());
             if let Some(tx) = this.done.take() {
                 let _ = tx.send(Err(CollectError::BudgetExhausted { ceiling }));
             }

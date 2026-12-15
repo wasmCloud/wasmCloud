@@ -86,12 +86,17 @@ fn write_budget_ceiling(memory_limit: Option<u64>) -> usize {
         .max(DEFAULT_MAX_OBJECT_SIZE)
 }
 
-/// The host-wide budget every async `write-data` collects its body against.
+/// The process-wide budget every async `write-data` collects its body against.
+///
+/// It is one static shared by every [`MultiplexedAsyncBlobstore`] in the
+/// process, so several hosts embedded in one process share a single ceiling
+/// sized from the one memory limit they also share.
 ///
 /// The per-object ceiling bounds one call. Without this, a guest that starts
 /// many writes at once holds up to that ceiling in each, and the sum is what
 /// exhausts the host. Each workload draws on it through its own share (see
-/// [`WorkloadWriteBudgets`]), so no one workload can hold all of it.
+/// [`WorkloadWriteBudgets`]), so no one workload can hold all of it once the
+/// budget is larger than one object.
 fn write_budget() -> &'static Arc<CollectBudget> {
     static BUDGET: LazyLock<Arc<CollectBudget>> = LazyLock::new(|| {
         CollectBudget::new(write_budget_ceiling(
@@ -113,6 +118,11 @@ const WORKLOAD_SHARE: usize = 4;
 /// available to everyone else. Never less than one object at
 /// [`DEFAULT_MAX_OBJECT_SIZE`], so any workload can make one full-size write,
 /// and never more than the host's own ceiling.
+///
+/// The one-object floor wins over the quarter on a small host: below four
+/// objects of host budget a share is more than a quarter, and at one object
+/// (a host memory limit of 512 MiB or less) one workload's share is the whole
+/// host budget.
 fn workload_share_ceiling(host_ceiling: usize) -> usize {
     (host_ceiling / WORKLOAD_SHARE)
         .max(DEFAULT_MAX_OBJECT_SIZE)
@@ -124,8 +134,10 @@ fn workload_share_ceiling(host_ceiling: usize) -> usize {
 /// A share is a [`CollectBudget`] whose parent is the host budget, so a write
 /// counts against both and is refused when either is full. A workload that
 /// fills its share gets `quota-exceeded` on its own writes while other
-/// workloads keep writing. Several workloads together can still fill the host
-/// budget; this bounds what any one of them takes.
+/// workloads keep writing, unless the host budget is so small that a share
+/// floored at one object covers all of it (see [`workload_share_ceiling`]).
+/// Several workloads together can still fill the host budget; this bounds
+/// what any one of them takes.
 #[derive(Debug)]
 struct WorkloadWriteBudgets {
     host: Arc<CollectBudget>,
