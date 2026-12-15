@@ -805,6 +805,8 @@ What an identity's expiry and rotation reach depends on the path:
 - `wasi:tls/client`: expiry and rotation reach the
   plugin's next handshake. A session already established stays authenticated
   until the plugin or the peer closes it.
+- Native plugins such as `wasmcloud:nats`: a connection keeps the identity
+  it authenticated with until it reconnects.
 
 None of these is revocation: a credential that must stop working now needs the
 server to stop accepting it.

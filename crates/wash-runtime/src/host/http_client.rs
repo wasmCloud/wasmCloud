@@ -1298,6 +1298,9 @@ enum SelectedPoolKey {
     Selected(Arc<str>, u64),
 }
 
+/// The latest rotation selected, by caller and then by selection key.
+type SelectedRotations = BTreeMap<String, BTreeMap<Arc<str>, u64>>;
+
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct SelectedCacheKey {
     caller: Arc<str>,
@@ -1343,6 +1346,11 @@ pub struct WorkloadClients {
     selected_generations: Arc<std::sync::RwLock<BTreeMap<String, u64>>>,
     next_selected_generation: Arc<std::sync::atomic::AtomicU64>,
     selected_clients: moka::sync::Cache<SelectedCacheKey, PooledClient>,
+    /// The latest [`TlsSelection::Selected`] rotation each caller has
+    /// selected, by key. A request that read an earlier rotation uses the
+    /// latest one's pool, so a retired pool is not rebuilt. Removed with the
+    /// caller on `invalidate`.
+    selected_rotations: Arc<std::sync::Mutex<SelectedRotations>>,
     /// The address check every client's new connections pass; see
     /// [`Self::install_egress_gate`].
     egress: Arc<OnceLock<EgressAddressGate>>,
@@ -1525,6 +1533,7 @@ impl WorkloadClients {
             release_pending: Arc::default(),
             selected_generations: Arc::default(),
             next_selected_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            selected_rotations: Arc::default(),
             selected_clients: moka::sync::Cache::builder()
                 .max_capacity(MAX_SELECTED_CLIENTS)
                 .time_to_idle(WORKLOAD_CLIENT_IDLE)
@@ -1768,6 +1777,7 @@ impl WorkloadClients {
         selection: SelectedPoolKey,
         config: impl FnOnce() -> Arc<rustls::ClientConfig>,
     ) -> PooledClient {
+        let (selection, rotated) = self.latest_rotation(workload_id, selection);
         let existing_gen = self
             .selected_generations
             .read()
@@ -1809,12 +1819,6 @@ impl WorkloadClients {
             }
             SelectedPoolKey::WithoutIdentitySecret | SelectedPoolKey::Selected(..) => None,
         };
-        let retires = match &selection {
-            SelectedPoolKey::Selected(key, rotation) if *rotation > 0 => {
-                Some((Arc::clone(key), *rotation))
-            }
-            _ => None,
-        };
         let cache_key = SelectedCacheKey {
             caller: Arc::from(workload_id),
             generation,
@@ -1829,7 +1833,7 @@ impl WorkloadClients {
             .copied()
             .unwrap_or(1);
         let idle = idle_per_authority(calls, self.quotas.limits().outbound_http);
-        let caller = Arc::clone(&cache_key.caller);
+        let built = cache_key.clone();
         let entry = self.selected_clients.entry(cache_key).or_insert_with(|| {
             PooledClient::bounded(
                 config(),
@@ -1845,26 +1849,84 @@ impl WorkloadClients {
                 },
             )
         });
-        // A new rotation's first pool retires the earlier rotations' pools, so
-        // connections that presented a replaced credential are not kept idle
-        // until they time out. Dropping a pool closes its idle connections;
-        // a request already sent holds its own and completes.
-        if let Some((key, rotation)) = retires.filter(|_| entry.is_fresh()) {
-            // Only fails when the cache was built without closure support,
-            // which this one never is.
-            let _ = self
-                .selected_clients
-                .invalidate_entries_if(move |cached, _| {
-                    cached.caller == caller
-                        && matches!(
-                            &cached.selection,
-                            SelectedPoolKey::Selected(other, earlier)
-                                if *other == key && *earlier < rotation
-                        )
-                });
-            drop(self.release_invalidated());
+        if let SelectedPoolKey::Selected(key, rotation) = &built.selection {
+            // A higher rotation's first request retires the lower rotations'
+            // pools, so connections that presented a replaced credential are
+            // not kept idle until they time out. Dropping a pool closes its
+            // idle connections; a request already sent holds its own and
+            // completes.
+            if rotated {
+                let caller = Arc::clone(&built.caller);
+                let (key, rotation) = (Arc::clone(key), *rotation);
+                // Only fails when the cache was built without closure
+                // support, which this one never is.
+                let _ = self
+                    .selected_clients
+                    .invalidate_entries_if(move |cached, _| {
+                        cached.caller == caller
+                            && matches!(
+                                &cached.selection,
+                                SelectedPoolKey::Selected(other, earlier)
+                                    if *other == key && *earlier < rotation
+                            )
+                    });
+                drop(self.release_invalidated());
+            } else if entry.is_fresh() && self.latest_rotation_of(workload_id, key) > *rotation {
+                // A higher rotation was recorded after this request read the
+                // latest, and its retirement may have run before this pool
+                // was cached. This request still uses it; no later one will.
+                self.selected_clients.invalidate(&built);
+                drop(self.release_invalidated());
+            }
         }
         entry.into_value()
+    }
+
+    /// `selection` raised to the latest rotation `workload_id` has selected
+    /// for its key, recording it, and whether it is a new latest.
+    fn latest_rotation(
+        &self,
+        workload_id: &str,
+        selection: SelectedPoolKey,
+    ) -> (SelectedPoolKey, bool) {
+        let SelectedPoolKey::Selected(key, rotation) = selection else {
+            return (selection, false);
+        };
+        let mut rotations = self
+            .selected_rotations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let latest = match rotations.get_mut(workload_id) {
+            Some(keys) => keys.get_mut(&*key),
+            None => None,
+        };
+        match latest {
+            Some(latest) if rotation > *latest => {
+                *latest = rotation;
+                (SelectedPoolKey::Selected(key, rotation), true)
+            }
+            Some(latest) => {
+                let latest = *latest;
+                (SelectedPoolKey::Selected(key, latest), false)
+            }
+            None => {
+                rotations
+                    .entry(workload_id.to_string())
+                    .or_default()
+                    .insert(Arc::clone(&key), rotation);
+                (SelectedPoolKey::Selected(key, rotation), false)
+            }
+        }
+    }
+
+    fn latest_rotation_of(&self, workload_id: &str, key: &str) -> u64 {
+        self.selected_rotations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(workload_id)
+            .and_then(|keys| keys.get(key))
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Drop `workload_id`'s pooled client — call when the workload stops.
@@ -1897,6 +1959,10 @@ impl WorkloadClients {
         self.call_concurrency
             .write()
             .unwrap_or_else(|e| e.into_inner())
+            .remove(workload_id);
+        self.selected_rotations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(workload_id);
         drop(self.release_invalidated());
     }
@@ -5496,10 +5562,13 @@ pub(crate) mod tests {
         assert_eq!(first_closed, Some(0));
 
         send(1).await;
+        // Read before the rotation, dispatched after it: served by the latest
+        // rotation's pool rather than rebuilding the retired one.
+        send(0).await;
         assert_eq!(
             accepts.load(Ordering::SeqCst),
             2,
-            "the current rotation keeps its pool"
+            "the current rotation keeps its pool, and an earlier one is not rebuilt"
         );
         server.abort();
     }
