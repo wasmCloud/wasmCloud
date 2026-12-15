@@ -169,9 +169,9 @@ impl WasmcloudPostgres {
     /// provide it via config.
     ///
     /// `max_result_bytes` (default 64 MiB) caps the rows one sync `query` call may
-    /// return, counted as each column's name plus its wire value. The async
-    /// interface streams rows and is not limited by it. A named import's `url`
-    /// accepts the same parameter.
+    /// return, counted as the host row and entry structs plus each column's name
+    /// and wire value. The async interface streams rows and is not limited by it.
+    /// A named import's `url` accepts the same parameter.
     ///
     /// `sslmode=require`, `verify-ca`, and `verify-full` all enable TLS and verify both
     /// the server certificate chain and hostname against public web PKI roots (so
@@ -292,7 +292,8 @@ struct ParsedPgUrl {
     tls: bool,
 }
 
-/// Parse a postgres URL into a [`tokio_postgres::Config`], pool size, and TLS flag.
+/// Parse a postgres URL into a [`tokio_postgres::Config`], pool size, sync query
+/// result limit, and TLS flag.
 ///
 /// `tokio_postgres` rejects a query key or `sslmode` value it does not know,
 /// so the options this plugin reads itself are handled before parsing:
@@ -571,7 +572,7 @@ impl<'a> query::Host for ActiveCtx<'a> {
             }
         };
 
-        Ok(execute_query(&client, &q, &params, plugin.max_result_bytes).await)
+        Ok(execute_query(client, &q, &params, plugin.max_result_bytes).await)
     }
 
     #[instrument(name = "wasmcloud.postgres.query_batch", skip_all, fields(query = %q))]
@@ -797,16 +798,22 @@ impl<'a> postgres_types::FromSql<'a> for RawLen {
     }
 }
 
-/// The bytes `row` contributes to a result: each column's name and wire value.
+/// The bytes `row` contributes to a result: the host row and entry structs plus
+/// each column's name and wire value.
+///
+/// Counting the struct sizes keeps zero-column rows (`SELECT FROM ...`) and
+/// rows full of `NULL` or one-byte values from bypassing the ceiling.
 fn row_size(row: &tokio_postgres::Row) -> usize {
     row.columns()
         .iter()
         .enumerate()
         .map(|(idx, col)| {
             let value = row.try_get::<_, RawLen>(idx).map_or(0, |len| len.0);
-            col.name().len().saturating_add(value)
+            std::mem::size_of::<types::ResultRowEntry>()
+                .saturating_add(col.name().len())
+                .saturating_add(value)
         })
-        .fold(0, usize::saturating_add)
+        .fold(std::mem::size_of::<ResultRow>(), usize::saturating_add)
 }
 
 /// Run a parameterized query on a connection and map rows to WIT result rows.
@@ -815,9 +822,11 @@ fn row_size(row: &tokio_postgres::Row) -> usize {
 /// The sync surface returns the whole result in one value, so rows are read one
 /// at a time and the running size is checked before each row is converted.
 /// A result over `max_result_bytes` fails with [`QueryError::Unexpected`]
-/// instead of buffering it; the async surface streams and has no such limit.
+/// instead of buffering it and discards the connection rather than returning a
+/// still-draining session to the pool; the async surface streams and has no
+/// such limit.
 async fn execute_query(
-    client: &deadpool_postgres::Client,
+    client: deadpool_postgres::Client,
     q: &str,
     params: &[PgValue],
     max_result_bytes: usize,
@@ -842,6 +851,11 @@ async fn execute_query(
     })? {
         total = total.saturating_add(row_size(&row));
         if total > max_result_bytes {
+            // Discard this connection instead of returning it to the pool:
+            // dropping `stream` does not cancel the query on PostgreSQL, so a
+            // recycled connection would sit draining the remaining rows until
+            // ReadyForQuery.
+            drop(deadpool_postgres::Object::take(client));
             return Err(QueryError::Unexpected(format!(
                 "query result exceeds the host limit of {max_result_bytes} bytes; \
                  select fewer rows or columns, or use the streaming 0.2.0 interface"
@@ -1276,6 +1290,9 @@ mod tests {
         assert_eq!(pg.max_result_bytes, 1_048_576);
         assert_eq!(pg.pool_size, 3);
 
+        let pg = plugin("postgres://u:p@bouncer/?max_result_bytes=134217728").unwrap();
+        assert_eq!(pg.max_result_bytes, 128 * 1024 * 1024);
+
         let pg = plugin("postgres://u:p@bouncer/?max%5Fresult%5Fbytes=4096").unwrap();
         assert_eq!(pg.max_result_bytes, 4096);
 
@@ -1327,19 +1344,43 @@ mod tests {
         }
         let client = client.ok_or_else(|| anyhow::anyhow!("postgres did not become ready"))?;
 
-        // Ten rows of one 1000-byte column named `v`: 1001 bytes each.
+        // Ten rows of one 1000-byte column named `v`.
+        let per_row = std::mem::size_of::<ResultRow>()
+            + std::mem::size_of::<types::ResultRowEntry>()
+            + 1
+            + 1000;
         let sql = "SELECT repeat('x', 1000) AS v FROM generate_series(1, 10)";
-        let rows = execute_query(&client, sql, &[], 10 * 1001).await;
+        let rows = execute_query(client, sql, &[], 10 * per_row).await;
         assert_eq!(rows.map(|r| r.len()).ok(), Some(10));
 
-        match execute_query(&client, sql, &[], 10 * 1001 - 1).await {
+        let over_limit = 10 * per_row - 1;
+        match execute_query(pool.get().await?, sql, &[], over_limit).await {
             Err(QueryError::Unexpected(msg)) => {
                 assert!(
-                    msg.contains("exceeds the host limit of 10009 bytes"),
+                    msg.contains(&format!("exceeds the host limit of {over_limit} bytes")),
                     "{msg}"
                 )
             }
             other => panic!("expected the result to be refused, got {other:?}"),
+        }
+
+        // Zero-column rows still count their host row struct and cannot bypass the ceiling.
+        let empty_row_sql = "SELECT FROM generate_series(1, 10)";
+        let empty_exact = 10 * std::mem::size_of::<ResultRow>();
+        let rows = execute_query(pool.get().await?, empty_row_sql, &[], empty_exact).await;
+        assert_eq!(rows.map(|r| r.len()).ok(), Some(10));
+
+        match execute_query(pool.get().await?, empty_row_sql, &[], empty_exact - 1).await {
+            Err(QueryError::Unexpected(msg)) => {
+                assert!(
+                    msg.contains(&format!(
+                        "exceeds the host limit of {} bytes",
+                        empty_exact - 1
+                    )),
+                    "{msg}"
+                )
+            }
+            other => panic!("expected zero-column result to be refused, got {other:?}"),
         }
         Ok(())
     }
