@@ -782,6 +782,19 @@ impl HostPluginConfig {
         {
             grants.push("network egress");
         }
+        if self
+            .allowed_hosts
+            .iter()
+            .any(|host| host.tls.as_ref().is_some_and(|tls| tls.identity.is_some()))
+        {
+            grants.push("TLS client identity");
+        }
+        if matches!(
+            self.workload_config,
+            Some(WorkloadConfigPolicy::Allow | WorkloadConfigPolicy::Warn)
+        ) {
+            grants.push("workload-supplied host config");
+        }
         grants
     }
 
