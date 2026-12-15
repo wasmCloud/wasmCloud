@@ -2248,3 +2248,34 @@ mod grant_renewal_tests;
 
 #[path = "peer_scope_tests.rs"]
 mod peer_scope_tests;
+
+/// A renewed SVID raises the resolver's rotation, which is what makes the
+/// workload's pooled clients close connections that presented the old one.
+#[tokio::test]
+async fn a_renewed_svid_raises_the_rotation() {
+    let issuer = FakeIssuer::new(Duration::from_secs(600));
+    let credentials = store(issuer.clone());
+    credentials
+        .bind(
+            "w1",
+            grant(vec![MtlsDestination::new("127.0.0.1", 8443).unwrap()], &[]),
+        )
+        .unwrap();
+    credentials.admit("w1", &app()).unwrap();
+    eventually(|| credentials.spiffe_id("w1").is_some()).await;
+
+    let resolver = credentials.tls_resolver(Arc::new(issuer.host_tls()));
+    let issued = resolver.rotation("w1");
+    assert!(issued > 0, "an issued SVID is a rotation");
+    assert_eq!(
+        resolver.rotation("w2"),
+        0,
+        "a workload without one has none"
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    eventually(|| issuer.x509_calls.load(Ordering::SeqCst) >= 2).await;
+    eventually(|| resolver.rotation("w1") > issued).await;
+    credentials.release_all();
+}

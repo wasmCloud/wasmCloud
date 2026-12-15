@@ -166,6 +166,13 @@ When implementing `ClientTlsConfigResolver`, return `None` from
 A wrapper must forward the complete `DestinationTls` value from the inner
 resolver so that credential expiry and revocation also close the connection,
 and `destination_tls_added`, so that a credential granted later does too.
+A resolver whose client certificate can be replaced reports a rising
+`rotation` for the workloads that present it; the workload's pooled clients
+are then replaced, closing idle connections that presented the old certificate.
+A wrapper must add the inner resolver's `rotation` to its own.
+`RotatingIdentityTls` does this for one `RotatingClientIdentity` shared by every
+workload, as `wash host --http-client-identity-refresh` installs it.
+Workload X.509-SVID renewals are reported the same way.
 
 When constructing the generated `Workload` message directly, use
 `identity: None` for a workload without an identity grant.

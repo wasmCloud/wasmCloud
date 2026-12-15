@@ -184,7 +184,7 @@ async fn issue_x509(
             workload_id = request.workload_id,
             spiffe_id, "installed X.509-SVID"
         );
-        entry.presenting.store(Some(Arc::new(Presenting {
+        entry.set_presenting(Some(Arc::new(Presenting {
             spiffe_id,
             key,
             config: Arc::new(config),
