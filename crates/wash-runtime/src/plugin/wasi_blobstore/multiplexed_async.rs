@@ -12,22 +12,25 @@
 //! the `wasi:blobstore` layer). `get-data`/`list-objects` build a
 //! [`StreamReader`] from a buffered `Vec` (the backend reads whole objects into
 //! memory); `write-data` drains the guest's `stream<u8>` into a `Vec` via
-//! [`collect_stream`](crate::plugin::stream_collect::collect_stream), up to the
-//! same per-object ceiling as the sync surface, before handing it to the
-//! backend.
+//! [`collect_stream_charged`], up to the same per-object ceiling as the sync
+//! surface and within a host-wide [`write_budget`] on the bytes every
+//! in-progress `write-data` holds, before handing it to the backend.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use wasmtime::component::{Accessor, Resource, StreamReader};
 
 use crate::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
 use crate::engine::workload::WorkloadItem;
 use crate::plugin::multiplex::Multiplexer;
+use crate::plugin::stream_collect::{CollectBudget, CollectError, collect_stream_charged};
 use crate::plugin::{HostPlugin, WitInterfaces};
 use crate::wit::{WitInterface, WitWorld};
 
-use super::multiplexed::{BlobBackendError, BlobContainer, BlobId, BlobProvider};
+use super::multiplexed::{
+    BlobBackendError, BlobContainer, BlobId, BlobProvider, DEFAULT_MAX_OBJECT_SIZE,
+};
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -60,6 +63,74 @@ impl From<BlobBackendError> for AsyncError {
             BlobBackendError::Other(s) => AsyncError::Other(s),
         }
     }
+}
+
+/// The write budget's ceiling when the host's memory limit cannot be read.
+const FALLBACK_WRITE_BUDGET: usize = 8 * DEFAULT_MAX_OBJECT_SIZE;
+
+/// The share of the host's memory limit that in-progress `write-data` bodies
+/// may hold together, as a divisor.
+const WRITE_BUDGET_SHARE: u64 = 8;
+
+/// The ceiling on bytes every in-progress `write-data` on this host may hold
+/// at once, given the host's memory limit.
+///
+/// An eighth of the limit, never less than one object at
+/// [`DEFAULT_MAX_OBJECT_SIZE`] so a host with little memory can still take one
+/// full-size write, and [`FALLBACK_WRITE_BUDGET`] when no limit is readable.
+fn write_budget_ceiling(memory_limit: Option<u64>) -> usize {
+    memory_limit
+        .map(|limit| usize::try_from(limit / WRITE_BUDGET_SHARE).unwrap_or(usize::MAX))
+        .unwrap_or(FALLBACK_WRITE_BUDGET)
+        .max(DEFAULT_MAX_OBJECT_SIZE)
+}
+
+/// The host-wide budget every async `write-data` collects its body against.
+///
+/// The per-object ceiling bounds one call. Without this, a guest that starts
+/// many writes at once holds up to that ceiling in each, and the sum is what
+/// exhausts the host. Shared by every workload on the host, so it bounds the
+/// total, not each tenant's share of it.
+fn write_budget() -> &'static Arc<CollectBudget> {
+    static BUDGET: LazyLock<Arc<CollectBudget>> = LazyLock::new(|| {
+        CollectBudget::new(write_budget_ceiling(
+            crate::engine::host_memory::detected_memory_limit(),
+        ))
+    });
+    &BUDGET
+}
+
+/// The body of `write-data`, with its per-object `limit` and shared `budget`
+/// as parameters so tests can exercise both without 64 MiB bodies.
+async fn write_data_bounded<T: 'static + Send>(
+    accessor: &Accessor<T, SharedCtx>,
+    self_: Resource<BlobContainer>,
+    name: ObjectName,
+    data: StreamReader<u8>,
+    limit: usize,
+    budget: &Arc<CollectBudget>,
+) -> wasmtime::Result<Result<(), AsyncError>> {
+    let (backend, container) = accessor.with(|mut a| container_ref(&mut a, &self_))?;
+    // Drain the guest's stream into memory, then hand the whole object to the
+    // backend. The stream is collected before any backend sees it, so a
+    // backend's own size limit cannot stop a guest that streams without end
+    // from exhausting host memory first: `limit` bounds this body, `budget`
+    // the sum across every write in progress.
+    let (bytes, _charge) = match collect_stream_charged(accessor, data, limit, budget).await? {
+        Ok(collected) => collected,
+        Err(e @ (CollectError::LimitExceeded { .. } | CollectError::BudgetExhausted { .. })) => {
+            // `quota-exceeded` carries no message, so the limit goes to the
+            // host log for the operator.
+            tracing::warn!(container, object = name, error = %e, "refused write-data body");
+            return Ok(Err(AsyncError::QuotaExceeded));
+        }
+        Err(e @ CollectError::Abandoned) => return Ok(Err(AsyncError::Other(e.to_string()))),
+    };
+    // `_charge` keeps the body counted until the backend has taken it.
+    Ok(backend
+        .write_data(&container, &name, bytes)
+        .await
+        .map_err(Into::into))
 }
 
 /// Read `(backend, container-name)` out of a container resource. Kept tiny so it
@@ -306,26 +377,15 @@ impl<T: 'static + Send> bindings::wasmcloud::blobstore::container::HostContainer
         name: ObjectName,
         data: StreamReader<u8>,
     ) -> wasmtime::Result<Result<(), AsyncError>> {
-        let (backend, container) = accessor.with(|mut a| container_ref(&mut a, &self_))?;
-        // Drain the guest's stream into memory, then hand the whole object to
-        // the backend. Bounded by the same ceiling as the sync surface's
-        // `outgoing-value`: the stream is collected before any backend sees
-        // it, so a backend's own size limit cannot stop a guest that streams
-        // without end from exhausting host memory first.
-        let bytes = match crate::plugin::stream_collect::collect_stream(
+        write_data_bounded(
             accessor,
+            self_,
+            name,
             data,
-            super::multiplexed::DEFAULT_MAX_OBJECT_SIZE,
+            DEFAULT_MAX_OBJECT_SIZE,
+            write_budget(),
         )
-        .await?
-        {
-            Ok(bytes) => bytes,
-            Err(e) => return Ok(Err(AsyncError::Other(e.to_string()))),
-        };
-        Ok(backend
-            .write_data(&container, &name, bytes)
-            .await
-            .map_err(Into::into))
+        .await
     }
 
     async fn list_objects(

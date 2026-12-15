@@ -228,7 +228,10 @@ where
             // The one collection failure with a named WIT case: the guest
             // wrote a body no broker would have taken anyway.
             e @ CollectError::LimitExceeded { .. } => MsgError::MessageTooLarge(e.to_string()),
-            e @ CollectError::Abandoned => MsgError::Other(e.to_string()),
+            // Messaging collects uncharged, so it never sees `BudgetExhausted`.
+            e @ (CollectError::Abandoned | CollectError::BudgetExhausted { .. }) => {
+                MsgError::Other(e.to_string())
+            }
         }))
 }
 
