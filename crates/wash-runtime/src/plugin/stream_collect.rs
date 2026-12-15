@@ -85,6 +85,10 @@ pub(crate) struct CollectBudget {
 }
 
 impl CollectBudget {
+    #[cfg(all(
+        feature = "wasi-blobstore",
+        feature = "wasm_component_model_implements"
+    ))]
     pub(crate) fn new(ceiling: usize) -> Arc<Self> {
         Arc::new(Self {
             held: AtomicUsize::new(0),
@@ -95,6 +99,10 @@ impl CollectBudget {
 
     /// A budget of `ceiling` bytes whose every charge also counts against
     /// `parent`.
+    #[cfg(all(
+        feature = "wasi-blobstore",
+        feature = "wasm_component_model_implements"
+    ))]
     pub(crate) fn with_parent(ceiling: usize, parent: Arc<CollectBudget>) -> Arc<Self> {
         Arc::new(Self {
             held: AtomicUsize::new(0),
@@ -103,6 +111,10 @@ impl CollectBudget {
         })
     }
 
+    #[cfg(all(
+        feature = "wasi-blobstore",
+        feature = "wasm_component_model_implements"
+    ))]
     pub(crate) fn ceiling(&self) -> usize {
         self.ceiling
     }
@@ -214,6 +226,10 @@ where
 /// The returned [`BudgetCharge`] covers the whole body; the bytes stay counted
 /// until the caller drops it. A collection that fails returns its charge
 /// before it reports.
+#[cfg(all(
+    feature = "wasi-blobstore",
+    feature = "wasm_component_model_implements"
+))]
 pub(crate) async fn collect_stream_charged<T, D>(
     accessor: &Accessor<T, D>,
     stream: StreamReader<u8>,
