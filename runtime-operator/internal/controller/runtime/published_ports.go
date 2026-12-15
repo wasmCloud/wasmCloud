@@ -212,10 +212,12 @@ func (r *WorkloadReconciler) releaseHostOnPublishedPortClash(ctx context.Context
 // maxUnavailable 1, and only a replica that alone keeps its host from taking
 // the new revision: its host passes the filter host selection applies, and
 // no other Workload, nor the host itself or its plugins, holds the port
-// there. A release goes ahead only while the previous replicas still
-// running plus the new replicas placed are at least the desired count, so
-// that afterwards at most one is missing. If something else takes a freed
-// port, no new replica places and no further replica is released.
+// there. Unavailable replicas go first, and since removing one costs no
+// availability, they are released whatever the budget. A healthy replica is
+// released only while the previous replicas still running plus the new
+// replicas placed are at least the desired count, so that afterwards at most
+// one is missing. If something else takes a freed port, no new replica
+// places and no further healthy replica is released.
 //
 // A release takes two passes. The first marks the replica. A later pass,
 // once the cache shows the mark, scales the previous ReplicaSet down by one,
@@ -277,12 +279,14 @@ func (r *WorkloadDeploymentReconciler) releasePreviousForPublishedPorts(
 	if current.Spec.Replicas != nil {
 		desired = int(*current.Spec.Replicas)
 	}
-	if running+placed < desired {
-		return false, nil
-	}
 	victim, err := r.soleBlockingReplica(ctx, current, previous, old)
 	if err != nil || victim == nil {
 		return false, err
+	}
+	// Removing a replica that is not available costs nothing, so only a
+	// healthy one waits for the budget.
+	if victim.Status.IsAvailable() && running+placed < desired {
+		return false, nil
 	}
 	if err := r.confirmDeploymentForChildWrite(ctx, deployment); err != nil {
 		return false, err
@@ -364,10 +368,11 @@ func (r *WorkloadDeploymentReconciler) publishedPortPlacement(ctx context.Contex
 	return stuck, placed, nil
 }
 
-// soleBlockingReplica picks, by name, one of old, previous's live replicas,
-// whose host would take a replica of current if that replica were gone: the
-// host passes current's host filter, holds none of current's ports for
-// itself, and no other Workload publishes one of them there.
+// soleBlockingReplica picks one of old, previous's live replicas, whose host
+// would take a replica of current if that replica were gone: the host passes
+// current's host filter, holds none of current's ports for itself, and no
+// other Workload publishes one of them there. Unavailable replicas come
+// first, then by name.
 func (r *WorkloadDeploymentReconciler) soleBlockingReplica(
 	ctx context.Context,
 	current, previous *runtimev1alpha1.WorkloadReplicaSet,
@@ -380,7 +385,15 @@ func (r *WorkloadDeploymentReconciler) soleBlockingReplica(
 	}
 	filter := newHostFilter(r.IdentityLeases, current.Namespace, spec, environment)
 	ports := publishedPorts(spec)
-	slices.SortFunc(old, func(a, b runtimev1alpha1.Workload) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(old, func(a, b runtimev1alpha1.Workload) int {
+		if aUp, bUp := a.Status.IsAvailable(), b.Status.IsAvailable(); aUp != bUp {
+			if aUp {
+				return 1
+			}
+			return -1
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
 	for i := range old {
 		w := &old[i]
 		if w.Status.HostID == "" {

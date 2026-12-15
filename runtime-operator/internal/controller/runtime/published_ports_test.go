@@ -436,15 +436,34 @@ func TestReleasePreviousStopsWhenAFreedPortIsTaken(t *testing.T) {
 	}
 }
 
-// An unavailable previous replica counts as missing already.
-func TestReleasePreviousCountsUnavailableReplicasAsMissing(t *testing.T) {
+// A crashed previous replica is released first and whatever the budget,
+// since removing it costs no availability: a rollout that fixes a broken
+// revision is not held up by the replicas it replaces.
+func TestReleasePreviousReleasesUnavailableReplicasFirst(t *testing.T) {
 	f := newRolloutFixture(2)
 	oldA := replicaOn(&f.prev, "prev-a", f.hostA.HostID)
 	oldB := replicaOn(&f.prev, "prev-b", f.hostB.HostID)
-	oldB.Status.Conditions = nil
+	oldB.Status.Conditions = nil // crashed
 	r := f.reconciler(t, oldA, oldB, stuckReplicaOf(&f.cur, reasonPublishedPortsInUse))
-	if f.release(t, r) {
-		t.Fatal("released a replica with another previous replica already down")
+	if !f.release(t, r) {
+		t.Fatal("did not release the crashed replica")
+	}
+	if !marked(t, r, oldB) || marked(t, r, oldA) {
+		t.Fatal("released the healthy replica ahead of the crashed one")
+	}
+}
+
+// A crashed replica still counts against the budget for a healthy one: when
+// the crashed one does not alone block its host, the healthy one waits.
+func TestReleasePreviousGatesHealthyReplicasOnTheBudget(t *testing.T) {
+	f := newRolloutFixture(2)
+	oldA := replicaOn(&f.prev, "prev-a", f.hostA.HostID)
+	oldB := replicaOn(&f.prev, "prev-b", f.hostB.HostID)
+	oldB.Status.Conditions = nil // crashed
+	r := f.reconciler(t, oldA, oldB, stuckReplicaOf(&f.cur, reasonPublishedPortsInUse),
+		holder("squatter", "squatter-uid", f.hostB.HostID, true, 31000))
+	if f.release(t, r) || marked(t, r, oldA) {
+		t.Fatal("released a healthy replica with another previous replica already down")
 	}
 }
 
