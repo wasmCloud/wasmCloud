@@ -700,6 +700,8 @@ struct Entry {
     /// `Some` once admitted: one task per credential.
     renewal: Mutex<Option<Vec<tokio::task::JoinHandle<()>>>>,
     lease_changed: Arc<tokio::sync::Notify>,
+    /// Wakes connections to ungranted destinations when a renewal adds one.
+    destinations_changed: Arc<tokio::sync::Notify>,
     /// The scheduling lease's expiry, kept in step with `grant`.
     lease_expiry: LeaseExpiry,
 }
@@ -1134,6 +1136,7 @@ impl WorkloadCredentials {
                 released: Mutex::new(false),
                 renewal: Mutex::new(None),
                 lease_changed: Arc::default(),
+                destinations_changed: Arc::default(),
                 lease_expiry,
             }),
         );
@@ -1271,7 +1274,7 @@ impl WorkloadCredentials {
                 .is_some_and(|bound| Arc::ptr_eq(bound, &entry)),
             "workload {workload_id} was replaced during the renewal"
         );
-        let added = entry.store(|| {
+        let (added, added_destination) = entry.store(|| {
             let mut current = entry.grant.lock().unwrap_or_else(|e| e.into_inner());
             anyhow::ensure!(
                 current.namespace == grant.namespace && current.identity_ref == grant.identity_ref,
@@ -1324,10 +1327,14 @@ impl WorkloadCredentials {
                 .store(Arc::new(grant.ingress_hosts.clone()));
             *entry.lease_expiry.lock().unwrap_or_else(|e| e.into_inner()) =
                 grant.scheduling_lease.expires_at;
+            let added_destination = grant.mtls_destinations.len() > current.mtls_destinations.len();
             *current = grant;
-            Ok(added)
+            Ok((added, added_destination))
         })?;
         entry.lease_changed.notify_waiters();
+        if added_destination {
+            entry.destinations_changed.notify_waiters();
+        }
 
         // A workload not yet admitted starts every credential at admit.
         let mut renewal = entry.renewal.lock().unwrap_or_else(|e| e.into_inner());
@@ -1734,8 +1741,8 @@ async fn destination_granted(entry: Weak<Entry>, host: String, port: u16) {
         let Some(held) = entry.upgrade() else {
             return;
         };
-        let lease_changed = Arc::clone(&held.lease_changed);
-        let renewed = lease_changed.notified();
+        let destinations_changed = Arc::clone(&held.destinations_changed);
+        let renewed = destinations_changed.notified();
         tokio::pin!(renewed);
         renewed.as_mut().enable();
         if held.mtls_destination(&host, port).is_some() {
