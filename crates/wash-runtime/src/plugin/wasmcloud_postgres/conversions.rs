@@ -15,6 +15,7 @@
 use core::net::IpAddr;
 use std::collections::HashMap;
 use std::error::Error;
+use std::fmt::Write as _;
 use std::str::FromStr;
 
 use anyhow::Context as _;
@@ -306,21 +307,29 @@ impl<'a> NumericParts<'a> {
         for i in 0..=weight {
             let group = digit(i);
             if i == 0 {
-                out.push_str(&group.to_string());
+                let _ = write!(out, "{group}");
             } else {
-                out.push_str(&format!("{group:04}"));
+                let _ = write!(out, "{group:04}");
             }
         }
         if self.dscale > 0 {
             out.push('.');
-            // Whole groups through the display scale, then cut to it.
-            let end = out.len() + usize::from(self.dscale);
+            let mut remaining = usize::from(self.dscale);
             let mut i = weight + 1;
-            while out.len() < end {
-                out.push_str(&format!("{:04}", digit(i)));
+            while remaining > 0 {
+                let group = digit(i);
+                let group_digits = [
+                    b'0' + (group / 1000) as u8,
+                    b'0' + ((group / 100) % 10) as u8,
+                    b'0' + ((group / 10) % 10) as u8,
+                    b'0' + (group % 10) as u8,
+                ];
+                for byte in group_digits.into_iter().take(remaining) {
+                    out.push(byte as char);
+                }
+                remaining = remaining.saturating_sub(4);
                 i += 1;
             }
-            out.truncate(end);
         }
         Ok(out)
     }
@@ -3071,7 +3080,16 @@ mod tests {
     #[test]
     fn numeric_decodes_to_its_printed_text() -> TestResult {
         for text in [
-            "0", "1", "1.5", "-2.50", "12345.6789", "0.0001", "-0.000123", "10000", "99999999",
+            "0",
+            "1",
+            "1.5",
+            "-2.50",
+            "-9999.5",
+            "12345.6789",
+            "0.0001",
+            "-0.000123",
+            "10000",
+            "99999999",
             "1e20",
         ] {
             let mut wire = BytesMut::new();
@@ -3082,9 +3100,13 @@ mod tests {
             let expected = pg_bigdecimal::BigDecimal::from_str(text)?;
             let got = pg_bigdecimal::BigDecimal::from_str(&decoded)?;
             assert_eq!(got, expected, "{text} decoded as {decoded}");
+            let max_len = NumericParts::parse(&PgType::NUMERIC, &wire)?.text_len();
+            let expected_cap = String::with_capacity(max_len).capacity();
+            assert!(decoded.len() <= max_len, "{decoded}");
             assert!(
-                decoded.len() <= NumericParts::parse(&PgType::NUMERIC, &wire)?.text_len(),
-                "{decoded}"
+                decoded.capacity() <= expected_cap,
+                "{decoded} allocated {} > {expected_cap}",
+                decoded.capacity()
             );
         }
         // ndigits, weight, sign, dscale, then digits: 1.50 with display scale 2.
