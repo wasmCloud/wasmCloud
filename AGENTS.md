@@ -11,6 +11,8 @@
   Use `gh` if available; otherwise ask the user.
   If it is not ready, stop and tell the user.
 - Do development work on a feature branch, never directly on `main`.
+- Sign off every commit with `git commit -s`.
+  CI requires a DCO `Signed-off-by:` trailer on every commit.
 - Search for existing implementations, helpers, test utilities, dependencies, and tooling before adding code.
   Reuse or extend them where their behavior and ownership fit,
   and keep new abstractions focused on the current requirement.
