@@ -91,9 +91,11 @@ of its own; it defaults to `deny`, under which the grants above are ceilings a
 workload may narrow but never widen.
 
 This component imports `wasmcloud:nats` plainly, so it gets the *unnamed*
-binding — the entry's own `config`. A workload that wants two bindings labels
-its imports (`(implements orders)`) and the host declares each under that
-entry's `bindings.<name>`.
+binding — the entry's own `config`. A workload that wants two bindings imports
+the interface once per label in its WIT world (`import orders:
+wasmcloud:nats/jetstream@0.1.4;`), gives each label its own `hostInterfaces`
+entry with `name: orders`, and the host declares each under that entry's
+`bindings.<name>`.
 
 The manifest then says only what it wants delivered:
 
@@ -152,10 +154,25 @@ so a rotated credential is picked up without redeploying.
 ### Under `wash dev`
 
 `wash dev` leaves the manifest free to describe its own binding, so a project
-stays runnable on its own: put the same keys — `servers` and the grants —
-straight in the interface's `config`, or declare them once under
-`dev.wasmcloud_nats` in `.wash/config.yaml`. `dev.data_nats_url` is the address
-a binding that names no `servers` of its own falls back to.
+stays runnable on its own. Put the same keys (`servers` and the grants)
+straight in the interface's `config`, or declare them once for the project as a
+`wasmcloud-nats` entry under `dev.plugins` in `.wash/config.yaml`, written the
+same way as the host entry above:
+
+```yaml
+dev:
+  plugins:
+    - id: wasmcloud-nats
+      config:
+        servers: nats://127.0.0.1:4222
+        subject-allow: orders.processed,orders.received
+        stream-allow: ORDERS,PROCESSED
+        bucket-allow: order-totals
+```
+
+`dev.data_nats_url` is the address a binding that names no `servers` of its own
+falls back to. The older `dev.wasmcloud_nats` key has been removed, and
+`wash dev` refuses a config file that still uses it.
 
 ## Try it
 
