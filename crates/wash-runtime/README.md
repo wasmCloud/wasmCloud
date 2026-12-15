@@ -173,6 +173,7 @@ A wrapper must add the inner resolver's `rotation` to its own.
 `RotatingIdentityTls` does this for one `RotatingClientIdentity` shared by every
 workload, as `wash host --http-client-identity-refresh` installs it.
 Workload X.509-SVID renewals are reported the same way.
+A rotation replaces all of the workload's idle connections, including those that presented no certificate.
 
 When constructing the generated `Workload` message directly, use
 `identity: None` for a workload without an identity grant.
