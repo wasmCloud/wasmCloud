@@ -63,6 +63,13 @@ pub struct PgId {
 /// would reject multi-host failover URLs (`h1:5432,h2:5433`) and would resolve
 /// dot segments by rules `tokio_postgres` does not share.
 fn parse_named_url(url: &str) -> anyhow::Result<ParsedPgUrl> {
+    // Surrounding whitespace is common in a URL read from a secret file
+    // (`echo` adds a trailing newline). Interior control characters are never
+    // meaningful in a URL, so refuse them rather than guess.
+    let url = url.trim();
+    if url.chars().any(char::is_control) {
+        bail!("named wasmcloud:postgres url must not contain control characters");
+    }
     let Some((scheme, rest)) = url.split_once("://") else {
         bail!("named wasmcloud:postgres url must be a postgres:// or postgresql:// URL");
     };
@@ -70,7 +77,21 @@ fn parse_named_url(url: &str) -> anyhow::Result<ParsedPgUrl> {
     if scheme != "postgres" && scheme != "postgresql" {
         bail!("named wasmcloud:postgres url must be a postgres:// or postgresql:// URL");
     }
-    parse_pg_url(&format!("{scheme}://{rest}"))
+    let parsed = parse_pg_url(&format!("{scheme}://{rest}"))?;
+    // `tokio_postgres` ends the user info at the first '@', so a raw '@' in the
+    // password leaves the rest in the host. Say so instead of dialing it.
+    if parsed
+        .config
+        .get_hosts()
+        .iter()
+        .any(|host| matches!(host, tokio_postgres::config::Host::Tcp(host) if host.contains('@')))
+    {
+        bail!(
+            "named wasmcloud:postgres url has an '@' in its host; percent-encode '@' in the \
+             user name or password as %40"
+        );
+    }
+    Ok(parsed)
 }
 
 fn check_url_egress(url: &str, policy: &PluginEgressPolicy) -> anyhow::Result<()> {
@@ -494,6 +515,40 @@ mod url_option_tests {
         // Every host is checked, not only the first.
         assert!(
             check_url_egress(url, &PluginEgressPolicy::allowing(&["h1.internal:5432"])).is_err()
+        );
+    }
+
+    #[test]
+    fn a_named_interface_url_is_trimmed_and_refuses_control_characters() {
+        for url in [
+            "postgres://u:p@db.internal/app\n",
+            "  postgres://u:p@db.internal/app?sslmode=require\r\n",
+        ] {
+            let parsed = parse_named_url(url).unwrap();
+            assert_eq!(parsed.config.get_dbname(), Some("app"), "{url:?}");
+            check_url_egress(url, &PluginEgressPolicy::allowing(&["db.internal:5432"])).unwrap();
+        }
+        for url in [
+            "postgres://u:p@db.internal/a\npp",
+            "postgres://u:p@db.inter\tnal/app",
+        ] {
+            let err = parse_named_url(url).err().unwrap();
+            assert!(format!("{err:#}").contains("control characters"), "{url:?}");
+        }
+    }
+
+    #[test]
+    fn a_raw_at_sign_in_the_password_is_refused_with_a_hint() {
+        let err = parse_named_url("postgres://u:p@ss@db.internal/app")
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("%40"), "{err:#}");
+
+        let parsed = parse_named_url("postgres://u:p%40ss@db.internal/app").unwrap();
+        assert_eq!(parsed.config.get_password(), Some(&b"p@ss"[..]));
+        assert_eq!(
+            parsed.config.get_hosts(),
+            &[tokio_postgres::config::Host::Tcp("db.internal".into())]
         );
     }
 
