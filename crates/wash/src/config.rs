@@ -747,6 +747,31 @@ impl HostPluginConfig {
         self.source.file.is_some() || self.source.image.is_some()
     }
 
+    /// The host resources this entry grants its plugin beyond running code:
+    /// host directories, secrets, and network reach. Empty for an entry that
+    /// asks for none of them.
+    pub fn requested_grants(&self) -> Vec<&'static str> {
+        let mut grants = Vec::new();
+        if !self.volumes.is_empty() || !self.volume_mounts.is_empty() {
+            grants.push("hostPath volumes");
+        }
+        if !self.environment.secret_from.is_empty()
+            || self
+                .bindings
+                .values()
+                .any(|binding| !binding.environment.secret_from.is_empty())
+        {
+            grants.push("secrets");
+        }
+        if !self.allowed_hosts.is_empty()
+            || !self.allowed_ip_name_lookups.is_empty()
+            || !self.allowed_host_loopback_ports.is_empty()
+        {
+            grants.push("network egress");
+        }
+        grants
+    }
+
     /// Refuse fields that only mean something for a plugin this host loads.
     ///
     /// A native entry configures a plugin the host already has: there is no
