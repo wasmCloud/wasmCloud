@@ -14,8 +14,8 @@
 //! accepts only TLS connections, so a plaintext session would fail outright.
 //!
 //! The backends run with a deliberately low `max_invocations` so instances are
-//! recycled mid-test — the serverless-churn case the pool exists for. These
-//! assertions then hold the template to its claims:
+//! recycled mid-test, which is the serverless-churn case the pool exists
+//! for. These assertions then hold the template to its claims:
 //!
 //!  * concurrent server connections stay bounded by the pool cap,
 //!  * every pooled server connection is encrypted, and
@@ -234,6 +234,7 @@ fn workload(
             host_interfaces,
             volumes: vec![],
             owner: None,
+            plugin_secrets: Vec::new(),
         },
     }
 }
@@ -444,7 +445,7 @@ async fn test_postgres_shared_pool_e2e() -> Result<()> {
 
     // A burst of requests across both backends. With max_invocations: 5 the
     // backend instances are recycled several times during this loop, dropping
-    // their loopback connections without a Terminate — the pool must reset and
+    // their loopback connections without a Terminate. The pool must reset and
     // reuse the underlying sessions.
     let mut handles = Vec::new();
     for i in 0..16 {
@@ -505,7 +506,7 @@ async fn test_postgres_shared_pool_e2e() -> Result<()> {
     //    workload's fixed UPSTREAM_ADDR, testing the wrong thing.) Both
     //    pinned and idle sessions die at once; the pool must surface prompt
     //    errors (not hangs) to the clients, close the dead sessions to free
-    //    their capacity slots, and dial fresh ones for the retries — requests
+    //    their capacity slots, and dial fresh ones for the retries. Requests
     //    must succeed again without restarting the workload. (get_with_retry
     //    absorbs the error window.)
     let killed = psql_i64(
