@@ -5,6 +5,9 @@ name: tools-bump
 #   - wasm-tools (bytecodealliance/wasm-tools), consumed by wit.yml
 #   - protoc (protocolbuffers/protobuf), consumed by the setup-protoc action
 #   - cargo-llvm-cov (taiki-e/cargo-llvm-cov), consumed by coverage.yml
+#   - gobco (rillig/gobco), consumed by coverage.yml
+#   - osv-scanner (google/osv-scanner), consumed by audit.yml; its SHA-256
+#     pin is updated from the release's checksums file
 #
 # Why this exists: Dependabot's `github-actions` ecosystem tracks `uses:`
 # refs (the action SHA), not arbitrary `with:` inputs or versions fetched
@@ -19,7 +22,7 @@ name: tools-bump
 # .github/chainguard/tools-bump.sts.yaml) rather than GITHUB_TOKEN. The
 # repo does not allow GITHUB_TOKEN to create pull requests, and PRs opened
 # by GITHUB_TOKEN would not trigger the workflows that consume these pins
-# (wit.yml, wash.yml, examples.yml, codeql.yml).
+# (wit.yml, wash.yml, examples.yml, codeql.yml, audit.yml).
 
 on:
   schedule:
@@ -76,6 +79,6 @@ jobs:
             dependencies
             github-actions
           body: |
-            Bumps the CI pipeline's pinned tool versions (wasm-tools, protoc, cargo-llvm-cov) to upstream's latest stable releases.
+            Bumps the CI pipeline's pinned tool versions (wasm-tools, protoc, cargo-llvm-cov, gobco, osv-scanner) to upstream's latest stable releases.
 
             ${{ steps.update.outputs.body }}

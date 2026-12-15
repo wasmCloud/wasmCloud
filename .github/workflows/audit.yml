@@ -172,13 +172,12 @@ jobs:
           persist-credentials: false
       # Installs the prebuilt binary from the GitHub release rather than
       # building it with go install, which makes hundreds of module proxy and
-      # checksum database requests and fails when any one of them does. Bump
-      # both values together from the release's osv-scanner_SHA256SUMS.
+      # checksum database requests and fails when any one of them does. The
+      # version and SHA-256 are pinned in .github/tool-versions.env and kept
+      # current by tools-bump.yml.
       - name: Install osv-scanner
-        env:
-          OSV_SCANNER_VERSION: 2.7.0
-          OSV_SCANNER_SHA256: 160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b
         run: |
+          source .github/tool-versions.env
           binary="${RUNNER_TEMP}/osv-scanner"
           curl -fsSL --retry 3 -o "${binary}" \
             "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
