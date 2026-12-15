@@ -29,7 +29,10 @@ const MAX_LOG_CONTAINER_BYTES: usize = 32 * 1024;
 /// whole batch, including other workloads' records.
 const MAX_LOG_DEPTH: usize = 16;
 
-/// The longest encoded array decoded for an attribute.
+/// How many bytes of encoded arrays the host decodes per span or metric data
+/// point. A span's events and links share its budget. A decoded element can
+/// take several times the memory of its JSON text, and the guest picks how many
+/// attributes a span or data point has.
 const MAX_ATTRIBUTE_ARRAY_BYTES: usize = 64 * 1024;
 
 /// Decodes the body and attributes of one log record, which share a budget
@@ -116,22 +119,47 @@ fn decode_bytes(string: &str) -> Option<Vec<u8>> {
     STANDARD.decode(string.strip_prefix(BYTES_PREFIX)?).ok()
 }
 
-/// Decode a span, event, link or metric attribute.
-pub(super) fn attribute(key: String, encoded: &str) -> KeyValue {
-    KeyValue::new(key, attribute_value(encoded))
+/// Decodes the attributes of one span, with its events and links, or of one
+/// metric data point, which share a budget for arrays.
+pub(super) struct AttributeDecoder {
+    array_bytes_left: usize,
 }
 
-/// Objects are not parsed, since [`Value`] cannot hold them.
-fn attribute_value(encoded: &str) -> Value {
-    let start = encoded.trim_start();
-    let is_skipped = start.starts_with('{')
-        || (start.starts_with('[') && encoded.len() > MAX_ATTRIBUTE_ARRAY_BYTES);
+impl Default for AttributeDecoder {
+    fn default() -> Self {
+        Self {
+            array_bytes_left: MAX_ATTRIBUTE_ARRAY_BYTES,
+        }
+    }
+}
 
-    (!is_skipped)
-        .then_some(encoded)
-        .and_then(|encoded| serde_json::from_str(encoded).ok())
-        .and_then(scalar_or_array)
-        .unwrap_or_else(|| Value::String(encoded.to_owned().into()))
+impl AttributeDecoder {
+    /// Decode a span, event, link or metric attribute.
+    pub(super) fn attribute(&mut self, key: String, encoded: &str) -> KeyValue {
+        KeyValue::new(key, self.value(encoded))
+    }
+
+    /// Objects are not parsed, since [`Value`] cannot hold them. Arrays past
+    /// the budget stay strings.
+    fn value(&mut self, encoded: &str) -> Value {
+        let as_text = || Value::String(encoded.to_owned().into());
+
+        let start = encoded.trim_start();
+        if start.starts_with('{') {
+            return as_text();
+        }
+        if start.starts_with('[') {
+            let Some(left) = self.array_bytes_left.checked_sub(encoded.len()) else {
+                return as_text();
+            };
+            self.array_bytes_left = left;
+        }
+
+        serde_json::from_str(encoded)
+            .ok()
+            .and_then(scalar_or_array)
+            .unwrap_or_else(as_text)
+    }
 }
 
 /// `None` for the shapes [`Value`] cannot hold: null, objects, nested or mixed
@@ -203,7 +231,9 @@ mod tests {
     }
 
     fn decoded(encoded: &str) -> Value {
-        attribute("key".into(), encoded).value
+        AttributeDecoder::default()
+            .attribute("key".into(), encoded)
+            .value
     }
 
     fn strings(items: &[&str]) -> Value {
@@ -353,5 +383,21 @@ mod tests {
 
         let list = format!(" [{}0]", "0,".repeat(MAX_ATTRIBUTE_ARRAY_BYTES / 2));
         assert_eq!(decoded(&list), Value::String(list.into()));
+    }
+
+    #[test]
+    fn a_span_or_data_point_shares_one_budget_for_arrays() {
+        let list = format!("[{}0]", "0,".repeat(MAX_ATTRIBUTE_ARRAY_BYTES / 4));
+        let mut decoder = AttributeDecoder::default();
+
+        assert!(matches!(
+            decoder.attribute("first".into(), &list).value,
+            Value::Array(Array::I64(_))
+        ));
+        assert_eq!(
+            decoder.attribute("second".into(), &list).value,
+            Value::String(list.clone().into())
+        );
+        assert_eq!(decoder.attribute("scalar".into(), "1").value, Value::I64(1));
     }
 }

@@ -14,7 +14,7 @@ use super::bindings::wasi::otel::tracing as wasi_tracing;
 use super::bindings::wasi::otel::tracing::{
     SpanContext as WitSpanContext, TraceFlags as WitTraceFlags,
 };
-use super::value::{LogDecoder, attribute};
+use super::value::{AttributeDecoder, LogDecoder};
 
 /// The severity texts the host forwards. The SDK takes only `&'static str`, so
 /// a guest's text is matched against these rather than leaked to make one.
@@ -275,7 +275,7 @@ pub fn extract_gauge_values(metrics: &wasi_metrics::ResourceMetrics) -> Vec<Gaug
                         values.push((
                             metric.name.clone(),
                             metric_number_to_f64(&point.value),
-                            convert_key_values(&point.attributes),
+                            convert_key_values(&mut AttributeDecoder::default(), &point.attributes),
                         ));
                     }
                 }
@@ -326,7 +326,10 @@ pub fn extract_counter_values(metrics: &wasi_metrics::ResourceMetrics) -> Vec<Co
                             name: metric.name.clone(),
                             value: metric_number_to_f64(&point.value),
                             is_monotonic: s.is_monotonic,
-                            attributes: convert_key_values(&point.attributes),
+                            attributes: convert_key_values(
+                                &mut AttributeDecoder::default(),
+                                &point.attributes,
+                            ),
                             series_start,
                         });
                     }
@@ -360,10 +363,13 @@ fn time_since_epoch(seconds: u64, nanoseconds: u32) -> Option<SystemTime> {
 }
 
 /// Convert WASI key-value pairs to OpenTelemetry KeyValue attributes
-fn convert_key_values(attrs: &[super::bindings::wasi::otel::types::KeyValue]) -> Vec<KeyValue> {
+fn convert_key_values(
+    decoder: &mut AttributeDecoder,
+    attrs: &[super::bindings::wasi::otel::types::KeyValue],
+) -> Vec<KeyValue> {
     attrs
         .iter()
-        .map(|kv| attribute(kv.key.clone(), &kv.value))
+        .map(|kv| decoder.attribute(kv.key.clone(), &kv.value))
         .collect()
 }
 
@@ -484,39 +490,46 @@ pub fn summarize_span_data(span: &wasi_tracing::SpanData) -> SpanSummary {
     }
 }
 
-/// Extract span attributes as KeyValue vector
-pub fn extract_span_attributes(span: &wasi_tracing::SpanData) -> Vec<KeyValue> {
-    convert_key_values(&span.attributes)
+/// A span's attributes, events and links, decoded with one shared budget.
+pub struct SpanParts {
+    pub attributes: Vec<KeyValue>,
+    pub events: Vec<(String, SystemTime, Vec<KeyValue>)>,
+    pub links: Vec<Link>,
 }
 
-/// Extract span events for recording
-pub fn extract_span_events(
-    span: &wasi_tracing::SpanData,
-) -> Vec<(String, SystemTime, Vec<KeyValue>)> {
-    span.events
+/// Extract a span's attributes, events and links for recording. Links keep
+/// their span context.
+pub fn extract_span_parts(span: &wasi_tracing::SpanData) -> SpanParts {
+    let mut decoder = AttributeDecoder::default();
+    let attributes = convert_key_values(&mut decoder, &span.attributes);
+    let events = span
+        .events
         .iter()
         .map(|e| {
             (
                 e.name.clone(),
                 convert_datetime(&e.time),
-                convert_key_values(&e.attributes),
+                convert_key_values(&mut decoder, &e.attributes),
             )
         })
-        .collect()
-}
-
-/// Extract span links, preserving each link's span context and attributes.
-pub fn extract_span_links(span: &wasi_tracing::SpanData) -> Vec<Link> {
-    span.links
+        .collect();
+    let links = span
+        .links
         .iter()
         .map(|link| {
             Link::new(
                 wit_span_context_to_otel(&link.span_context),
-                convert_key_values(&link.attributes),
+                convert_key_values(&mut decoder, &link.attributes),
                 0,
             )
         })
-        .collect()
+        .collect();
+
+    SpanParts {
+        attributes,
+        events,
+        links,
+    }
 }
 
 #[cfg(test)]
@@ -614,11 +627,12 @@ mod tests {
                 .to_string(),
             "fedcba9876543210"
         );
-        assert_eq!(
-            extract_span_attributes(&span),
-            vec![KeyValue::new("route", "/hello")]
-        );
-        let events = extract_span_events(&span);
+        let SpanParts {
+            attributes,
+            events,
+            links,
+        } = extract_span_parts(&span);
+        assert_eq!(attributes, vec![KeyValue::new("route", "/hello")]);
         assert_eq!(
             events,
             vec![(
@@ -627,7 +641,6 @@ mod tests {
                 vec![KeyValue::new("route", "/hello")]
             )]
         );
-        let links = extract_span_links(&span);
         assert_eq!(links.len(), 1);
         assert_eq!(
             links.first().map(|l| l.span_context.clone()),
