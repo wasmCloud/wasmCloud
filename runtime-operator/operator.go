@@ -241,6 +241,7 @@ func NewEmbeddedOperator(
 		Recorder:             mgr.GetEventRecorder("workload-deployment-controller"),
 		OperatorNamespace:    cfg.Namespace,
 		AllowSharedHosts:     cfg.AllowSharedHosts,
+		IdentityLeases:       cfg.IdentityLeases,
 	}).SetupWithManager(mgr); err != nil {
 		return nil, err
 	}

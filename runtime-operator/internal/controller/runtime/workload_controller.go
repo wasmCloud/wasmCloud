@@ -334,16 +334,14 @@ func (r *WorkloadReconciler) findFreeHost(ctx context.Context, workload *runtime
 	rand.Shuffle(len(hostList.Items), func(i, j int) {
 		hostList.Items[i], hostList.Items[j] = hostList.Items[j], hostList.Items[i]
 	})
-	features := requiredHostFeatures(r.IdentityLeases, workload.Namespace, &workload.Spec)
+	filter := newHostFilter(r.IdentityLeases, workload.Namespace, &workload.Spec, environmentFilter)
 	lacking := 0
 	var missingFeatures []string
 	candidates := make([]*runtimev1alpha1.Host, 0, len(hostList.Items))
 	for i := range hostList.Items {
 		host := &hostList.Items[i]
-		if !isSchedulable(host) || !supportsIdentity(host, &workload.Spec, r.IdentityLeases != nil) {
-			continue
-		}
-		if missing := missingHostFeatures(host, features); len(missing) > 0 {
+		fits, missing := filter.fits(host)
+		if len(missing) > 0 {
 			lacking++
 			for _, feature := range missing {
 				if !slices.Contains(missingFeatures, feature) {
@@ -352,20 +350,32 @@ func (r *WorkloadReconciler) findFreeHost(ctx context.Context, workload *runtime
 			}
 			continue
 		}
-		candidates = append(candidates, host)
+		if fits {
+			candidates = append(candidates, host)
+		}
 	}
 	candidates, clashes, err := r.withoutPublishedPortClashes(ctx, workload, candidates)
 	if err != nil {
 		return nil, err
 	}
 	if len(candidates) == 0 {
+		lackingNote := ""
 		if lacking > 0 {
-			return nil, fmt.Errorf("no suitable host found: %d matching host(s) do not advertise %s", lacking, strings.Join(missingFeatures, ", "))
+			lackingNote = fmt.Sprintf("%d matching host(s) do not advertise %s", lacking, strings.Join(missingFeatures, ", "))
 		}
+		// A port clash is reported ahead of missing features: the clashing
+		// hosts are the ones that could take this Workload, and a rollout
+		// reads this reason to free them.
 		if len(clashes) > 0 {
+			if lackingNote != "" {
+				lackingNote = "; " + lackingNote
+			}
 			return nil, condition.ErrWithReason(reasonPublishedPortsInUse, fmt.Errorf(
-				"no suitable host found: every matching host already publishes a port this Workload publishes (%s)",
-				strings.Join(clashes, "; ")))
+				"no suitable host found: every otherwise suitable host already publishes a port this Workload publishes (%s)%s",
+				strings.Join(clashes, "; "), lackingNote))
+		}
+		if lackingNote != "" {
+			return nil, fmt.Errorf("no suitable host found: %s", lackingNote)
 		}
 		return nil, fmt.Errorf("no suitable host found")
 	}
@@ -610,6 +620,44 @@ func hostEnvironmentFilter(allowSharedHosts bool, namespace string, spec *runtim
 		return namespace, nil
 	}
 	return "", nil
+}
+
+// hostFilter is the test host selection applies to every host it lists for
+// a Workload, apart from published ports other Workloads hold. A rollout
+// uses the same test before it frees a host for a new revision.
+type hostFilter struct {
+	spec        *runtimev1alpha1.WorkloadSpec
+	selector    labels.Selector
+	environment string
+	features    []string
+	signed      bool
+}
+
+// newHostFilter is the filter for a Workload with spec in namespace that may
+// be placed in environment ("" for any), under leases (nil when the
+// operator signs none).
+func newHostFilter(leases *workloadidentity.Signer, namespace string, spec *runtimev1alpha1.WorkloadSpec, environment string) hostFilter {
+	return hostFilter{
+		spec:        spec,
+		selector:    labels.SelectorFromSet(spec.HostSelector),
+		environment: environment,
+		features:    requiredHostFeatures(leases, namespace, spec),
+		signed:      leases != nil,
+	}
+}
+
+// fits reports whether host can take the Workload, and the features it
+// lacks when that is the only reason it cannot.
+func (f hostFilter) fits(host *runtimev1alpha1.Host) (bool, []string) {
+	if !isSchedulable(host) || !supportsIdentity(host, f.spec, f.signed) ||
+		!f.selector.Matches(labels.Set(host.Labels)) ||
+		(f.environment != "" && host.Environment != f.environment) {
+		return false, nil
+	}
+	if missing := missingHostFeatures(host, f.features); len(missing) > 0 {
+		return false, missing
+	}
+	return true, nil
 }
 
 // requiredHostFeatures lists the host features a start request for spec in
