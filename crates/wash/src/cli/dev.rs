@@ -230,13 +230,13 @@ impl CliCommand for DevCommand {
         // grant.
         //
         // A dev host declares bindings the same way `wash host` does
-        // (`dev.wasmcloud_nats`, with `dev.data_nats_url` as the address a
-        // binding falls back to), but leaves a workload free to describe its
-        // own: a project's manifest has to stay runnable on its own, and the
-        // operator boundary `wash host` enforces has no one to enforce it for
-        // here. With no `data_nats_url` there is no default, and a binding
-        // must name its own servers — in `dev.wasmcloud_nats`, or inline on
-        // the interface.
+        // (a `dev.plugins` entry with `id: wasmcloud-nats`, with
+        // `dev.data_nats_url` as the address a binding falls back to), but
+        // leaves a workload free to describe its own: a project's manifest has
+        // to stay runnable on its own, and the operator boundary `wash host`
+        // enforces has no one to enforce it for here. With no `data_nats_url`
+        // there is no default, and a binding must name its own servers, in
+        // that `dev.plugins` entry or inline on the interface.
         host_builder = host_builder.with_plugin(Arc::new(
             plugin::wasmcloud_nats::WasmcloudNats::new().with_lattice_prefixes(vec![
                 format!("{}.", wash_runtime::washlet::HOST_API_PREFIX),
