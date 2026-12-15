@@ -5,11 +5,11 @@
 //! saturates. Three layers are measured separately so the cost can be
 //! attributed:
 //!
-//!  * `/` — the Service's router alone (no backend call, no database).
-//!  * `/users` — the full chain: router -> linked backend call -> sqlx ->
+//!  * `/` is the Service's router alone (no backend call, no database).
+//!  * `/users` is the full chain: router -> linked backend call -> sqlx ->
 //!    loopback pool -> upstream session -> Postgres.
-//!  * a direct `tokio-postgres` client from the test process — the same
-//!    `SELECT`, with none of the workload in the way.
+//!  * a direct `tokio-postgres` client from the test process, running the same
+//!    `SELECT` with none of the workload in the way.
 //!
 //! Postgres-side counters are sampled around each phase, so the per-request
 //! upstream cost (sessions dialed, transactions executed) is measured from the
@@ -149,7 +149,7 @@ fn local_resources(env: HashMap<String, String>) -> LocalResources {
 }
 
 /// `warm` is the per-backend `pool_size`. Every warm instance holds its sqlx
-/// connection — and therefore pins one upstream session — for as long as it
+/// connection, and therefore pins one upstream session, for as long as it
 /// lives, so the total across both backends must stay below the service's
 /// `MAX_SESSIONS` or a burst served by cold instances would wait on a session
 /// that is never returned.
@@ -207,6 +207,7 @@ fn workload(
             host_interfaces,
             volumes: vec![],
             owner: None,
+            plugin_secrets: Vec::new(),
         },
     }
 }
@@ -512,7 +513,7 @@ async fn bench_postgres_shared_pool() -> Result<()> {
     );
     println!("\n/users body: {body}");
 
-    // Phase 1: router only. No backend call, no database — the floor for
+    // Phase 1: router only. No backend call, no database. This is the floor for
     // anything this workload can serve.
     header("/ (router only: HTTP ingress -> service, no backend, no DB)");
     for &c in LEVELS {
@@ -547,7 +548,7 @@ async fn bench_postgres_shared_pool() -> Result<()> {
     }
 
     // Phase 3: the same SELECT straight from the test process over one
-    // connection, serialized — the database's own floor for this query.
+    // connection, serialized. This is the database's own floor for this query.
     let (pg_client, connection) = tokio_postgres::connect(
         &format!("host={host_ip} port={pg_port} user=app password=app dbname=app"),
         tokio_postgres::NoTls,
@@ -584,7 +585,7 @@ async fn bench_postgres_shared_pool() -> Result<()> {
     // The reset tax. Every client disconnect makes the pool run
     // `Sync` + `ROLLBACK` + `DISCARD ALL` on the upstream before the session is
     // reusable, so measure what those two extra statements cost on the same
-    // connection — that is the floor for the reset, independent of the guest.
+    // connection. That is the floor for the reset, independent of the guest.
     // Measured on their own: `DISCARD ALL` deallocates prepared statements, so
     // pairing them with the prepared `SELECT` above would invalidate it.
     let mut reset: Vec<u64> = Vec::new();
