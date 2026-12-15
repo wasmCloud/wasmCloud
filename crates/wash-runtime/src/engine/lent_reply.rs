@@ -146,23 +146,20 @@ impl LentReplies {
         }
     }
 
-    /// Answer every reply still lent, for a driver that stopped serving with
-    /// calls on its store. Called before the store drops, as [`Self::fault`]
-    /// is.
-    pub(crate) fn stop(&self) {
-        let lent = std::mem::take(&mut self.lock().lent);
-        for pending in lent.into_values() {
-            pending.end(StoreEnd::Stopped);
-        }
-    }
-
     /// Answer every reply still lent with `end`, for a store that can't say
-    /// which of its calls was in flight alone. A fault goes through
+    /// which of its calls was in flight alone: a fault goes through
     /// [`Self::fault`], so an exit is never handed to one call as its own.
+    /// Called before the store drops, while its tasks still hold their
+    /// [`LentReply`]s.
     pub(crate) fn end(&self, end: StoreEnd<'_>) {
         match end {
             StoreEnd::Faulted(err) => self.fault(err, false),
-            StoreEnd::Stopped => self.stop(),
+            StoreEnd::Stopped => {
+                let lent = std::mem::take(&mut self.lock().lent);
+                for pending in lent.into_values() {
+                    pending.end(StoreEnd::Stopped);
+                }
+            }
         }
     }
 }
@@ -179,6 +176,15 @@ impl<R> LentReply<R> {
     fn take(&mut self) -> Option<Box<dyn Lent>> {
         let replies = self.replies.take()?;
         replies.lock().lent.remove(&self.key)
+    }
+
+    /// Answer the call as its store ending with `end` would, unless the store
+    /// already has. What a task that sees its store's fault first answers
+    /// with, so its answer is the one the driver would give.
+    pub(crate) fn end(mut self, end: StoreEnd<'_>) {
+        if let Some(lent) = self.take() {
+            lent.end(end);
+        }
     }
 
     /// Answer the call, unless its store's fault already has.
@@ -290,7 +296,7 @@ mod tests {
             .send("returned".to_string());
         let _held = replies.lend(held_tx, |end| end.describe("store"));
 
-        replies.stop();
+        replies.end(StoreEnd::Stopped);
         assert_eq!(answered.try_recv().as_deref(), Ok("returned"));
         assert_eq!(
             held.try_recv().as_deref(),

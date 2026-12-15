@@ -75,7 +75,7 @@ pub use messaging::{BrokerMessage, MessagingJob};
 pub(crate) use messaging::{AsyncMessaging, MessagingTask, deliver_message, delivery_ended};
 
 #[cfg(feature = "host-component-plugins")]
-pub(crate) use capability::decode_bind_reply;
+pub(crate) use capability::{decode_bind_reply, start_trapped};
 
 #[cfg(feature = "host-component-plugins")]
 use capability::{
@@ -341,7 +341,6 @@ impl PreparedIngress {
                         resp_tx: replies.lend(resp_tx, |end| Err(request_ended(SERVICE, end))),
                         abandoned,
                         pool_slot: None,
-                        store: SERVICE,
                     }) {
                         tracing::error!(err = %e, "failed to spawn HTTP invocation task");
                     }
@@ -367,7 +366,6 @@ impl PreparedIngress {
                         abandoned,
                         attributes,
                         pool_slot: None,
-                        store: SERVICE,
                     }) {
                         tracing::error!(err = %e, "failed to spawn messaging invocation task");
                     }
@@ -701,12 +699,13 @@ impl PreparedTriggerDriver {
                     }
                     // Capability stores have one ingress, so proxy drops can flush
                     // without waiting for other ingress channels to close.
-                    futures::future::join_all(prepared.iter_mut().map(|p| p.serve(accessor))).await
+                    futures::future::join_all(prepared.0.iter_mut().map(|p| p.serve(accessor)))
+                        .await
                 })
                 .await
                 .inspect_err(|e| {
                     crate::engine::trap_remediation::note_guest_fault(store.data(), e);
-                    for ingress in prepared.iter_mut() {
+                    for ingress in prepared.0.iter_mut() {
                         ingress.end(StoreEnd::Faulted(e));
                     }
                 })
@@ -736,20 +735,6 @@ impl PreparedTriggerDriver {
 /// with [`StoreEnd::Stopped`] when dropped, for a store the driver stopped
 /// serving with calls on it.
 struct StopOnDrop(Vec<PreparedIngress>);
-
-impl std::ops::Deref for StopOnDrop {
-    type Target = Vec<PreparedIngress>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for StopOnDrop {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
