@@ -517,6 +517,10 @@ func (r *WorkloadDeploymentReconciler) reconcileScale(ctx context.Context, deplo
 		}
 
 		deployment.Status.PreviousReplicaSet = nil
+		// ErrSkipReconciliation ends the pass before reconcileReady runs;
+		// requeue so Ready picks up Scale's new generation even if the
+		// previous ReplicaSet was already gone and emits no delete event.
+		condition.ForceRequeue(ctx)
 		return condition.ErrSkipReconciliation()
 	}
 

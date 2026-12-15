@@ -351,3 +351,62 @@ func TestStampVerifiedScaleReadErrors(t *testing.T) {
 		})
 	}
 }
+
+// Retiring PreviousReplicaSet ends the pass before reconcileReady runs. Even
+// when the previous set was already deleted (so no delete watch event fires),
+// the pass must requeue promptly so Ready picks up Scale's new generation.
+func TestRetiringPreviousReplicaSetRequeuesForReadyStamp(t *testing.T) {
+	r, key, got := rolledOut(t)
+	firstSet := got.Status.CurrentReplicaSet.Name
+
+	got.Spec.Template.Spec.HostSelector = map[string]string{"zone": "c"}
+	if err := r.Update(t.Context(), got); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass 1: Sync fails on the new template.
+	// Pass 2: Deploy creates the new ReplicaSet and records PreviousReplicaSet.
+	reconcilePass(t, r, key)
+	got = reconcilePass(t, r, key)
+	if got.Status.PreviousReplicaSet == nil || got.Status.PreviousReplicaSet.Name != firstSet {
+		t.Fatalf("PreviousReplicaSet = %v, want %s", got.Status.PreviousReplicaSet, firstSet)
+	}
+
+	// Pass 3: mark the new set started so Sync becomes True while Scale holds
+	// its previous generation via ErrNoop.
+	markReplicaSetStarted(t, r, got)
+	got = reconcilePass(t, r, key)
+	if !got.Status.AllTrue(runtimev1alpha1.WorkloadDeploymentConditionSync, runtimev1alpha1.WorkloadDeploymentConditionDeploy) {
+		t.Fatalf("Sync and Deploy should be True before retirement")
+	}
+
+	// Remove the previous set out-of-band and bring the new set to Available.
+	prev := &runtimev1alpha1.WorkloadReplicaSet{}
+	if err := r.Get(t.Context(), types.NamespacedName{Namespace: got.Namespace, Name: firstSet}, prev); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delete(t.Context(), prev); err != nil {
+		t.Fatal(err)
+	}
+	markReplicaSetAvailable(t, r, got)
+
+	// Pass 4: Scale stamps generation 2, clears PreviousReplicaSet, and cuts
+	// the pass short with ErrSkipReconciliation. It must still request an
+	// immediate requeue so Ready advances on the next pass.
+	res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if res.RequeueAfter != time.Second {
+		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, time.Second)
+	}
+
+	got = reconcilePass(t, r, key)
+	if got.Status.PreviousReplicaSet != nil {
+		t.Fatalf("PreviousReplicaSet = %v, want nil", got.Status.PreviousReplicaSet)
+	}
+	if !got.Status.IsAvailable() || readyGeneration(got) != got.Generation {
+		t.Fatalf("Ready = %v for generation %d, want true for %d",
+			got.Status.IsAvailable(), readyGeneration(got), got.Generation)
+	}
+}
