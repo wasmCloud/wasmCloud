@@ -762,8 +762,10 @@ fn split_bracket(name: &str) -> Option<(&str, &str)> {
 /// The name a lenient server may file a query parameter under.
 ///
 /// Servers disagree about which names are the same. Java-style lookups fold
-/// case, PHP turns `.` and space into `_`, reads `key[]` as `key` and an
-/// unclosed `key[x` as `key_x`, and some frameworks trim whitespace. Folding
+/// case, PHP turns `.` and space into `_`, reads `key[]` as `key`, an
+/// unclosed `key[x` as `key_x` and a name with a NUL in it only up to the
+/// NUL, and some frameworks trim whitespace. After an unclosed `[`, every
+/// later `[` folds to `_` as well, so `x[api[key` matches `x_api_key`. Folding
 /// all of these together may refuse a request a strict server would accept,
 /// which is the safe way to be wrong. Only ASCII case is folded: the caller
 /// refuses non-ASCII names next to a secret.
@@ -777,13 +779,16 @@ pub(super) fn lenient_param_name(name: &str, strip_suffix: bool) -> String {
         '.' | ' ' => '_',
         c => c.to_ascii_lowercase(),
     };
+    // PHP reads a name only up to its first NUL.
+    let name = name.split('\0').next().unwrap_or_default();
     let name = trim_param_name(name);
     match split_bracket(name) {
-        // PHP turns an unclosed first `[` into `_`.
+        // PHP turns an unclosed first `[` into `_`. Folding any later `[`
+        // too merges more names than PHP does, which only refuses more.
         Some((base, rest)) if !rest.contains(']') => base
             .chars()
             .chain(std::iter::once('_'))
-            .chain(rest.chars())
+            .chain(rest.chars().map(|c| if c == '[' { '_' } else { c }))
             .map(fold)
             .collect(),
         Some((base, _)) if strip_suffix => base.trim_end().chars().map(fold).collect(),
