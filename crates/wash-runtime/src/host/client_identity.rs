@@ -316,6 +316,45 @@ pub(super) fn chain_validity(certs: &[CertificateDer<'_>]) -> Result<(SystemTime
     Ok((not_before, not_after))
 }
 
+/// One configuration for every workload, presenting `identity`, that reports
+/// its rotations so pooled connections that presented a replaced certificate
+/// are closed rather than reused.
+///
+/// Build `config` with
+/// [`ClientTlsOptions::build_with_resolver`](crate::host::http_client::ClientTlsOptions::build_with_resolver)
+/// from the same `identity`, and install this with
+/// [`DefaultOutgoingHandler::with_tls_config_resolver`](crate::host::http::DefaultOutgoingHandler::with_tls_config_resolver).
+#[derive(Debug)]
+pub struct RotatingIdentityTls {
+    config: Arc<rustls::ClientConfig>,
+    identity: Arc<RotatingClientIdentity>,
+}
+
+impl RotatingIdentityTls {
+    #[must_use]
+    pub fn new(config: Arc<rustls::ClientConfig>, identity: Arc<RotatingClientIdentity>) -> Self {
+        Self { config, identity }
+    }
+}
+
+impl crate::host::http_client::ClientTlsConfigResolver for RotatingIdentityTls {
+    fn config_for(&self, _workload_id: &str) -> Arc<rustls::ClientConfig> {
+        Arc::clone(&self.config)
+    }
+
+    fn host_config(&self) -> Arc<rustls::ClientConfig> {
+        Arc::clone(&self.config)
+    }
+
+    fn host_trusts_destination_overrides(&self) -> bool {
+        true
+    }
+
+    fn rotation(&self, _workload_id: &str) -> u64 {
+        self.identity.rotation()
+    }
+}
+
 /// Re-read `source` on an interval, replacing `identity` when it changes.
 ///
 /// Polling supports atomically relinked Kubernetes Secret volumes. A dropped

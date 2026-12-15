@@ -1282,7 +1282,9 @@ impl HostCommand {
 
     /// Build outbound TLS and start identity refresh when configured.
     fn egress_handler(&self) -> anyhow::Result<wash_runtime::host::http::DefaultOutgoingHandler> {
-        use wash_runtime::host::client_identity::{RotatingClientIdentity, spawn_refresh};
+        use wash_runtime::host::client_identity::{
+            RotatingClientIdentity, RotatingIdentityTls, spawn_refresh,
+        };
         use wash_runtime::host::http::DefaultOutgoingHandler;
 
         let options = self.client_tls_options()?;
@@ -1303,9 +1305,11 @@ impl HostCommand {
         let config = options
             .build_with_resolver(Arc::clone(&rotating) as _)
             .context("failed to load --http-client-ca-path CA certificates")?;
-        spawn_refresh(rotating, identity, interval)
+        spawn_refresh(Arc::clone(&rotating), identity, interval)
             .context("invalid --http-client-identity-refresh")?;
-        Ok(DefaultOutgoingHandler::with_tls_config(config))
+        Ok(DefaultOutgoingHandler::with_tls_config_resolver(Arc::new(
+            RotatingIdentityTls::new(config, rotating),
+        )))
     }
 
     /// Outbound TLS for components: which servers to trust, and which

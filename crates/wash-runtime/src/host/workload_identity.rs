@@ -690,6 +690,9 @@ struct Entry {
     loaded_digests: Mutex<Vec<String>>,
     /// The identity, key and expiry of the same issuance.
     presenting: ArcSwapOption<Presenting>,
+    /// Bumped after each store to `presenting`, so pooled connections that
+    /// presented a replaced SVID are closed rather than reused.
+    presenting_rotation: std::sync::atomic::AtomicU64,
     /// Cancelled by revoke, closing every connection that presented an SVID.
     revoked: tokio_util::sync::CancellationToken,
     /// Only grows, as a renewed grant adds audiences.
@@ -743,6 +746,12 @@ impl Entry {
         read_expiry(&self.lease_expiry)
     }
 
+    fn set_presenting(&self, presenting: Option<Arc<Presenting>>) {
+        self.presenting.store(presenting);
+        self.presenting_rotation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
     fn admitted(&self) -> bool {
         self.renewal
             .lock()
@@ -761,7 +770,7 @@ impl Entry {
                 .scheduling_lease
                 .token
                 .zeroize();
-            self.presenting.store(None);
+            self.set_presenting(None);
             for jwt in self.jwts.lock().unwrap_or_else(|e| e.into_inner()).values() {
                 jwt.current.store(None);
                 jwt.revoked.cancel();
@@ -1131,6 +1140,7 @@ impl WorkloadCredentials {
                 grant: Mutex::new(grant),
                 loaded_digests: Mutex::default(),
                 presenting: ArcSwapOption::empty(),
+                presenting_rotation: std::sync::atomic::AtomicU64::new(0),
                 revoked: tokio_util::sync::CancellationToken::new(),
                 jwts: Mutex::new(jwts),
                 released: Mutex::new(false),
@@ -1642,6 +1652,15 @@ impl ClientTlsConfigResolver for IdentityTls {
 
     fn host_config(&self) -> Arc<rustls::ClientConfig> {
         self.inner.host_config()
+    }
+
+    fn rotation(&self, workload_id: &str) -> u64 {
+        let presenting = self.credentials.entry(workload_id).map_or(0, |entry| {
+            entry
+                .presenting_rotation
+                .load(std::sync::atomic::Ordering::Acquire)
+        });
+        self.inner.rotation(workload_id) + presenting
     }
 
     fn host_trusts_destination_overrides(&self) -> bool {
