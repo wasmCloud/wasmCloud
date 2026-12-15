@@ -209,6 +209,10 @@ struct DriverState {
     /// timed-out call left running, and waiting for the pool's next dispatch
     /// would leave that running for as long as traffic stayed away.
     drained: tokio::sync::Notify,
+    /// Set by a call whose own task returned the error that faults the store.
+    /// Its slot is gone by the time the driver sees the fault, so `on_store`
+    /// no longer counts it.
+    faulted_by_call: AtomicBool,
 }
 
 impl DriverState {
@@ -247,6 +251,14 @@ impl PoolSlot {
     /// requires retiring its instance (bytecodealliance/wasmtime#11833).
     pub(crate) fn retire_instance(&self) {
         self.state.retire();
+    }
+
+    /// Record that this call's task is about to return the error that faults
+    /// the store. Its slot drops before the driver sees the fault, so without
+    /// this the driver would count one call fewer on the store and could hand
+    /// the fault (an exit, say) to another call as its own.
+    pub(crate) fn note_store_fault(&self) {
+        self.state.faulted_by_call.store(true, Ordering::SeqCst);
     }
 }
 
@@ -508,6 +520,7 @@ impl InstanceDriver {
             on_store: AtomicUsize::new(0),
             retired: AtomicBool::new(false),
             drained: tokio::sync::Notify::new(),
+            faulted_by_call: AtomicBool::new(false),
         });
         let task_state = Arc::clone(&state);
         let replies = Arc::new(LentReplies::default());
@@ -641,8 +654,19 @@ impl InstanceDriver {
                     // reserved before close never reach it, and waiting for
                     // them first would hold every caller's answer hostage to
                     // whoever holds a permit.
-                    let sole_in_flight = task_state.on_store.load(Ordering::SeqCst) == 1;
-                    let clean_sole_exit = sole_in_flight
+                    // A call whose task returned the fault itself has already
+                    // answered its reply and released its slot, so the store
+                    // held it alone only if no other call is left on it, and
+                    // no reply still lent is the faulting call's own.
+                    let on_store = task_state.on_store.load(Ordering::SeqCst);
+                    let faulted_by_call = task_state.faulted_by_call.load(Ordering::SeqCst);
+                    let sole_call = if faulted_by_call {
+                        on_store == 0
+                    } else {
+                        on_store == 1
+                    };
+                    let sole_in_flight = sole_call && !faulted_by_call;
+                    let clean_sole_exit = sole_call
                         && e.chain()
                             .find_map(|cause| cause.downcast_ref::<wasmtime_wasi::I32Exit>())
                             .is_some_and(|exit| exit.0 == 0);
@@ -777,6 +801,7 @@ impl InstanceDriver {
                     on_store: AtomicUsize::new(0),
                     retired: AtomicBool::new(false),
                     drained: tokio::sync::Notify::new(),
+                    faulted_by_call: AtomicBool::new(false),
                 }),
                 admitted: AtomicUsize::new(0),
                 max_concurrency,

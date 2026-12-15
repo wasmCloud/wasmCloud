@@ -180,7 +180,12 @@ impl AccessorTask<SharedCtx> for MessagingTask {
         )
         .await;
         match &outcome {
-            Err(e) => result_tx.end(StoreEnd::Faulted(e)),
+            Err(e) => {
+                result_tx.end(StoreEnd::Faulted(e));
+                if let Some(slot) = &pool_slot {
+                    slot.note_store_fault();
+                }
+            }
             Ok(()) => result_tx.send(reply),
         }
         outcome
