@@ -74,7 +74,8 @@ const DEFAULT_POOL_SIZE: usize = 10;
 /// `Semaphore::new` cannot panic on an oversized value.
 const MAX_POOL_SIZE: usize = 4096;
 /// Default ceiling on the bytes one `query` call may return through the sync
-/// (`0.1.1-draft`) surface, which hands the guest the whole result at once.
+/// (`0.1.1-draft`) surface, which hands the guest the whole result at once, and
+/// on the bytes of any one row the async (`0.2.0`) surface streams.
 /// Operators can change it with the `max_result_bytes` URL parameter.
 const DEFAULT_MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -144,7 +145,8 @@ pub struct WasmcloudPostgres {
     base_config: tokio_postgres::Config,
     /// Max pool size per database
     pool_size: usize,
-    /// Most bytes one sync `query` result may hold, see [`execute_query`]
+    /// Most bytes one sync `query` result, or one async row, may hold, see
+    /// [`execute_query`]
     max_result_bytes: usize,
     /// Whether TLS should be used for connections
     tls: bool,
@@ -172,7 +174,8 @@ impl WasmcloudPostgres {
     ///
     /// `max_result_bytes` (default 64 MiB) caps the rows one sync `query` call may
     /// return, counted as the host row and entry structs plus each column's name
-    /// and wire value. The async interface streams rows and is not limited by it.
+    /// and decoded value. The async interface streams rows and applies it to each
+    /// row instead.
     /// A named import's `url` accepts the same parameter.
     ///
     /// `sslmode=require`, `verify-ca`, and `verify-full` all enable TLS and verify both
@@ -953,8 +956,8 @@ fn row_size(row: &tokio_postgres::Row) -> usize {
 /// at a time and the running size is checked before each row is converted.
 /// A result over `max_result_bytes` fails with [`QueryError::Unexpected`]
 /// instead of buffering it and discards the connection rather than returning a
-/// still-draining session to the pool; the async surface streams and has no
-/// such limit.
+/// still-draining session to the pool. The async surface streams, so it
+/// applies the limit to each row rather than to the result.
 async fn execute_query(
     client: deadpool_postgres::Client,
     q: &str,
@@ -1567,9 +1570,12 @@ mod tests {
 
     /// A sync `query` whose rows add up past the ceiling fails before the rest
     /// of the result is read or converted, and one under it is returned whole.
-    #[tokio::test]
-    #[ignore = "requires Docker (postgres)"]
-    async fn a_sync_query_result_over_the_ceiling_is_refused() -> anyhow::Result<()> {
+    /// A Postgres 16 container and a pool of one connection to it, once it
+    /// accepts connections. Keep the container alive while the pool is used.
+    pub(super) async fn postgres_pool() -> anyhow::Result<(
+        testcontainers::ContainerAsync<testcontainers::GenericImage>,
+        Pool,
+    )> {
         use testcontainers::{
             GenericImage, ImageExt,
             core::{IntoContainerPort, WaitFor},
@@ -1588,17 +1594,20 @@ mod tests {
         let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
         let parsed = parse_pg_url(&url)?;
         let pool = build_pool(parsed.config, 1, false)?;
-        let mut client = None;
         for _ in 0..40 {
             match pool.get().await {
-                Ok(c) => {
-                    client = Some(c);
-                    break;
-                }
+                Ok(_) => return Ok((container, pool)),
                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
             }
         }
-        let client = client.ok_or_else(|| anyhow::anyhow!("postgres did not become ready"))?;
+        anyhow::bail!("postgres did not become ready")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Docker (postgres)"]
+    async fn a_sync_query_result_over_the_ceiling_is_refused() -> anyhow::Result<()> {
+        let (_container, pool) = postgres_pool().await?;
+        let client = pool.get().await?;
 
         // Ten rows of one 1000-byte column named `v`.
         let per_row = std::mem::size_of::<ResultRow>()
