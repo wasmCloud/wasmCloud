@@ -15,10 +15,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::Context as _;
+use anyhow::bail;
 use deadpool_postgres::Pool;
 use tokio::sync::RwLock;
-use url::Url;
 
 use crate::engine::ctx::ActiveCtx;
 use crate::plugin::PluginEgressPolicy;
@@ -54,16 +53,24 @@ pub struct PgId {
     max_result_bytes: usize,
 }
 
-/// Parse a named interface's `url` through [`Url::parse`] normalization. The
-/// egress checks and [`build_pool`] each call this so they see the same host:
-/// normalization resolves dot segments and can move the
-/// authority (`postgres://evil:5432/@allowed/../app` becomes
-/// `postgres://evil:5432/app`), so checking the raw string while connecting
-/// with the normalized one would let a URL pass `allowedHosts` for one host and
-/// connect to another.
+/// Parse a named interface's `url` for both the egress checks and
+/// [`build_pool`]. Each of them calls this, so they read the host from the same
+/// parse of the same string and cannot disagree about where the pool connects.
+///
+/// Only the scheme is normalized (`POSTGRES://` becomes `postgres://`), because
+/// `tokio_postgres` and [`parse_pg_url`] only recognize the lowercase spelling.
+/// The rest goes to `tokio_postgres` unchanged. A full [`url::Url`] round trip
+/// would reject multi-host failover URLs (`h1:5432,h2:5433`) and would resolve
+/// dot segments by rules `tokio_postgres` does not share.
 fn parse_named_url(url: &str) -> anyhow::Result<ParsedPgUrl> {
-    let normalized = Url::parse(url).context("failed to parse postgres URL")?;
-    parse_pg_url(normalized.as_str())
+    let Some((scheme, rest)) = url.split_once("://") else {
+        bail!("named wasmcloud:postgres url must be a postgres:// or postgresql:// URL");
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "postgres" && scheme != "postgresql" {
+        bail!("named wasmcloud:postgres url must be a postgres:// or postgresql:// URL");
+    }
+    parse_pg_url(&format!("{scheme}://{rest}"))
 }
 
 fn check_url_egress(url: &str, policy: &PluginEgressPolicy) -> anyhow::Result<()> {
@@ -424,28 +431,87 @@ mod url_option_tests {
         }
     }
 
-    /// The egress checks and the pool must agree on the host. `Url::parse`
-    /// resolves `/@allowed.com/..` away, so this URL connects to `evil.com`; a
-    /// check on the raw string would see `allowed.com` and let it through.
+    /// The egress checks and the pool read the host from the same parse, so a
+    /// URL that hides one host behind another's path is checked against the
+    /// host it actually connects to.
     #[test]
     fn egress_checks_see_the_host_the_pool_connects_to() {
         let policy = PluginEgressPolicy::allowing(&["allowed.com:5432"]);
 
-        for url in [
-            "postgres://evil.com:5432/@allowed.com/../app",
-            "postgres://evil.com:5432/x/@allowed.com/../../app",
-            "postgres://evil.com/@allowed.com:5432/./../app",
+        for (url, host) in [
+            (
+                "postgres://evil.com:5432/@allowed.com/../app",
+                "allowed.com",
+            ),
+            (
+                "postgres://evil.com:5432/x/@allowed.com/../../app",
+                "allowed.com",
+            ),
+            (
+                "postgres://u:p@evil.com:5432/@allowed.com/../app",
+                "evil.com",
+            ),
+            (
+                "postgres://u:p@evil.com:5432/app?application_name=@allowed.com",
+                "evil.com",
+            ),
         ] {
             let parsed = parse_named_url(url).unwrap();
             assert_eq!(
                 parsed.config.get_hosts(),
-                &[tokio_postgres::config::Host::Tcp("evil.com".into())],
+                &[tokio_postgres::config::Host::Tcp(host.into())],
                 "{url}"
             );
-            assert!(check_url_egress(url, &policy).is_err(), "{url}");
+            assert_eq!(
+                check_url_egress(url, &policy).is_ok(),
+                host == "allowed.com",
+                "{url}"
+            );
         }
 
         check_url_egress("postgres://u:p@allowed.com:5432/app", &policy).unwrap();
+    }
+
+    #[test]
+    fn a_named_interface_url_may_list_failover_hosts() {
+        let url = "postgres://u:p@h1.internal:5432,h2.internal:5433/app?pool_size=2";
+        let pg = pg_id_from_url(url).unwrap();
+        assert_eq!(pg.pool.status().max_size, 2);
+
+        let parsed = parse_named_url(url).unwrap();
+        assert_eq!(parsed.config.get_ports(), &[5432, 5433]);
+
+        check_url_egress(
+            url,
+            &PluginEgressPolicy::allowing(&["h1.internal:5432", "h2.internal:5433"]),
+        )
+        .unwrap();
+        // Every host is checked, not only the first.
+        assert!(
+            check_url_egress(url, &PluginEgressPolicy::allowing(&["h1.internal:5432"])).is_err()
+        );
+    }
+
+    #[test]
+    fn a_named_interface_url_needs_a_postgres_scheme() {
+        for url in [
+            "PostgreSQL://u:p@db.internal/app",
+            "POSTGRES://u:p@db.internal/app",
+        ] {
+            pg_id_from_url(url).unwrap();
+        }
+        for url in [
+            "host=db.internal user=u dbname=app",
+            "mysql://u:p@db.internal/app",
+            "db.internal:5432",
+        ] {
+            assert!(pg_id_from_url(url).is_err(), "{url}");
+            assert!(
+                check_url_egress(url, &PluginEgressPolicy::allowing(&["db.internal:5432"]))
+                    .is_err(),
+                "{url}"
+            );
+        }
     }
 }
 
