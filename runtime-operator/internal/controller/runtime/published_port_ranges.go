@@ -35,18 +35,24 @@ func (p PortRange) String() string {
 // Giving each tenant its own ranges stops one tenant from taking, or
 // waiting for, a port another tenant serves on.
 //
-// A nil map allows any namespace any port. Otherwise a namespace that is
-// not listed may publish none.
+// A namespace that is not listed may publish no port, so an empty map
+// allows none. The key AnyNamespace grants its ranges to every namespace,
+// for a cluster without tenants to keep apart.
 type PublishedPortRanges map[string][]PortRange
+
+// AnyNamespace is the PublishedPortRanges key whose ranges every namespace
+// may publish.
+const AnyNamespace = "*"
 
 // ParsePublishedPortRanges reads a comma-separated list of
 // namespace=first-last or namespace=port entries; a namespace may appear
-// more than once. Two namespaces may not share a port. An empty string is a
-// nil map, which allows any namespace any port.
+// more than once, and the namespace * grants its ranges to every namespace.
+// Two keys may not share a port, so * cannot overlap a named namespace. An
+// empty string allows no namespace any port.
 func ParsePublishedPortRanges(s string) (PublishedPortRanges, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return nil, nil
+		return PublishedPortRanges{}, nil
 	}
 	ranges := PublishedPortRanges{}
 	for entry := range strings.SplitSeq(s, ",") {
@@ -104,10 +110,7 @@ func parsePort(s string) (int32, error) {
 
 // disallowed reports a port spec publishes that namespace may not.
 func (p PublishedPortRanges) disallowed(namespace string, spec *runtimev1alpha1.WorkloadSpec) (int32, bool) {
-	if p == nil {
-		return 0, false
-	}
-	allowed := p[namespace]
+	allowed := p.allowed(namespace)
 	for _, port := range publishedPorts(spec) {
 		if !slices.ContainsFunc(allowed, func(r PortRange) bool { return r.contains(port) }) {
 			return port, true
@@ -118,7 +121,7 @@ func (p PublishedPortRanges) disallowed(namespace string, spec *runtimev1alpha1.
 
 // describe lists the ranges namespace may publish, for a refusal.
 func (p PublishedPortRanges) describe(namespace string) string {
-	allowed := p[namespace]
+	allowed := p.allowed(namespace)
 	if len(allowed) == 0 {
 		return "none"
 	}
@@ -127,4 +130,12 @@ func (p PublishedPortRanges) describe(namespace string) string {
 		parts = append(parts, r.String())
 	}
 	return strings.Join(parts, ", ")
+}
+
+// allowed is the ranges namespace may publish: its own and every namespace's.
+func (p PublishedPortRanges) allowed(namespace string) []PortRange {
+	if namespace == AnyNamespace {
+		return p[AnyNamespace]
+	}
+	return append(slices.Clip(p[namespace]), p[AnyNamespace]...)
 }

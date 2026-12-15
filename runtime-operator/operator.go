@@ -79,8 +79,8 @@ type EmbeddedOperatorConfig struct {
 	// is locked to the workload's own namespace and any non-matching
 	// Environment is rejected with a Warning Event.
 	AllowSharedHosts bool
-	// PublishedPortRanges limits the real ports each namespace's Workloads
-	// may publish. Nil allows any namespace any port.
+	// PublishedPortRanges lists the real ports each namespace's Workloads
+	// may publish. A namespace it does not list may publish none.
 	PublishedPortRanges runtime_controllers.PublishedPortRanges
 }
 

@@ -214,18 +214,21 @@ operator:
   # `service.ports[].publish`, as a map of namespace to a list of ranges
   # ("31000-31099") or single ports ("31200"). A host publishes a port for
   # one Workload at a time whatever its namespace, so on shared hosts
-  # whichever Workload publishes a port first holds it, and a tenant can
+  # whichever Workload publishes a port first holds it, and a tenant could
   # take a port another tenant expects to serve on. Giving each namespace
-  # its own ranges prevents that. Two namespaces may not share a port, and
-  # once any range is set a namespace that is not listed may publish none:
-  # its Workloads get `HostSelection=False` with reason
-  # `PublishedPortNotAllowed`. Empty (the default) lets any namespace
-  # publish any port. The ranges are checked when a Workload is placed;
-  # narrowing them does not stop Workloads already running.
+  # its own ranges prevents that. Two namespaces may not share a port.
+  # A namespace that is not listed may publish none, so the default (empty)
+  # allows no Workload to publish: its Workloads get `HostSelection=False`
+  # with reason `PublishedPortNotAllowed`. The key "*" grants its ranges to
+  # every namespace, for a cluster without tenants to keep apart; it may not
+  # overlap a named namespace's range. The ranges are checked when a
+  # Workload is placed; narrowing them does not stop Workloads already
+  # running. Ports host component plugins publish are not affected.
   # Example:
   #   publishedPortRanges:
   #     team-a: ["31000-31099"]
   #     team-b: ["31100-31199", "31250"]
+  #     "*": ["32000-32099"]
   publishedPortRanges: {}
   # -- Additional environment variables for the operator container, appended
   # after the chart-managed vars. Standard Kubernetes env shape (supports
@@ -1281,7 +1284,9 @@ runtime:
         # Off by default. With it off, a workload or plugin declaring a
         # published port fails to start rather than coming up silently
         # unreachable. Publishing makes a service reachable by every co-tenant
-        # on the machine unless socketEgress is `enforce`.
+        # on the machine unless socketEgress is `enforce`. A Workload also
+        # needs its port granted to its namespace by the operator's
+        # `publishedPortRanges`; plugin ports do not.
         publishPorts: false
         # -- Address published ports bind. Empty keeps the host's default,
         # loopback, which nothing outside the pod reaches. Set `0.0.0.0` or

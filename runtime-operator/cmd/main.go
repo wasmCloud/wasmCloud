@@ -176,11 +176,11 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 		&publishedPortRanges,
 		"published-port-ranges",
 		"",
-		"Comma-separated namespace=first-last (or namespace=port) entries limiting the real ports "+
-			"each namespace's Workloads may publish. A namespace may appear more than once; two "+
-			"namespaces may not share a port, and an unlisted namespace may publish none. "+
-			"If empty, any namespace may publish any port, and on shared hosts whichever "+
-			"Workload publishes a port first holds it.",
+		"Comma-separated namespace=first-last (or namespace=port) entries granting the real ports "+
+			"each namespace's Workloads may publish. A namespace may appear more than once, and the "+
+			"namespace * grants its ranges to every namespace. Two entries' namespaces may not share "+
+			"a port. A namespace that is not listed may publish none, so empty (the default) allows "+
+			"no published ports.",
 	)
 
 	fs.IntVar(&workloadConcurrency, "workload-concurrency", 8,
