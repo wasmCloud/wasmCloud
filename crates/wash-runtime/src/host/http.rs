@@ -1396,16 +1396,23 @@ pub trait OutgoingHandler: Send + Sync + 'static {
 
     /// [`Self::send_request`] under the decision [`Self::destination_tls`]
     /// made for this request. A handler that makes decisions sends by the one
-    /// it is given rather than deciding again. The default ignores it.
+    /// it is given rather than deciding again. The default forwards `Default`
+    /// to [`Self::send_request`] and refuses any non-`Default` selection so a
+    /// partial override cannot silently bypass caller TLS policy.
     fn send_request_with(
         &self,
         workload_id: &str,
         request: hyper::Request<WasiBody>,
         options: Option<RequestOptions>,
         fut: RequestIoFuture,
-        _tls: crate::host::http_client::TlsSelection,
+        tls: crate::host::http_client::TlsSelection,
     ) -> SendFuture {
-        self.send_request(workload_id, request, options, fut)
+        match tls {
+            crate::host::http_client::TlsSelection::Default => {
+                self.send_request(workload_id, request, options, fut)
+            }
+            _ => deny_request(request),
+        }
     }
 
     /// Whether this handler never presents a client certificate for any
@@ -1449,13 +1456,21 @@ pub trait OutgoingHandler: Send + Sync + 'static {
     }
 
     /// The gRPC transport under the TLS decision already made for this request.
+    /// The default forwards `Default` to [`Self::grpc_transport_for`] and
+    /// refuses any non-`Default` selection so a partial override cannot
+    /// silently fall back to an unpolicied connection.
     fn grpc_transport_with(
         &self,
         workload_id: &str,
         uri: &http::Uri,
-        _tls: crate::host::http_client::TlsSelection,
+        tls: crate::host::http_client::TlsSelection,
     ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error> {
-        self.grpc_transport_for(workload_id, uri)
+        match tls {
+            crate::host::http_client::TlsSelection::Default => {
+                self.grpc_transport_for(workload_id, uri)
+            }
+            _ => Err(wasmtime_wasi_http::Error::HttpRequestDenied),
+        }
     }
 
     /// Pooled HTTP/2 transport for `workload_id`'s gRPC egress.
@@ -2658,6 +2673,11 @@ pub struct Ingress<T: Router, O: OutgoingHandler = DefaultOutgoingHandler> {
     /// The host's address check, for the gRPC path that connects without the
     /// outgoing handler; installed by [`HostEgress::install_egress_gate`].
     egress_gate: OnceLock<crate::host::egress_policy::EgressAddressGate>,
+    /// Mirror of caller TLS policies installed via [`HostEgress::set_caller_tls`],
+    /// so `Ingress` enforces policy decisions even if a custom `OutgoingHandler`
+    /// implements `set_caller_tls` without overriding `destination_tls`.
+    caller_tls:
+        std::sync::RwLock<HashMap<Arc<str>, Arc<dyn crate::host::http_client::CallerTlsPolicy>>>,
     /// Same-host local routing: when enabled, outgoing requests whose
     /// authority matches a hostname this ingress serves are dispatched
     /// in-memory to the co-located workload instead of egressing to the
@@ -2867,6 +2887,7 @@ impl<T: Router, O: OutgoingHandler> IngressBuilder<T, O> {
             meters: RwLock::new(Meters::new(MeterKind::Off)),
             grpc_tls: OnceLock::new(),
             egress_gate: OnceLock::new(),
+            caller_tls: std::sync::RwLock::default(),
             local_routing: self.local_routing,
             // Always a registry: see `take_local_slot` for why an unbounded
             // local-dispatch path is not an option.
@@ -2896,6 +2917,37 @@ impl<T: Router> Ingress<T, DefaultOutgoingHandler> {
 }
 
 impl<T: Router, O: OutgoingHandler> Ingress<T, O> {
+    /// Decide the destination TLS policy for `workload_id`'s request to `uri`.
+    ///
+    /// Consults `self.outgoing_handler.destination_tls`, and if a caller TLS
+    /// policy was installed via [`HostEgress::set_caller_tls`] while the
+    /// handler returned `Default` (e.g. a custom wrapper that implemented
+    /// `set_caller_tls` without overriding `destination_tls`), falls back to
+    /// the installed policy's decision so local routing and gRPC cannot bypass
+    /// it.
+    fn resolve_destination_tls(
+        &self,
+        workload_id: &str,
+        uri: &http::Uri,
+    ) -> crate::host::http_client::TlsSelection {
+        let handler_tls = self.outgoing_handler.destination_tls(workload_id, uri);
+        if !matches!(handler_tls, crate::host::http_client::TlsSelection::Default) {
+            return handler_tls;
+        }
+        let policy = self
+            .caller_tls
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(workload_id)
+            .cloned();
+        match policy {
+            Some(policy) => {
+                policy.select(&crate::host::http_client::TlsRequest::new(workload_id, uri))
+            }
+            None => handler_tls,
+        }
+    }
+
     /// Empty the routing tables once this ingress has drained, so a host that
     /// is stopped but still held lets go of the workloads it routed. Detached
     /// because a drain outlasts this call, bounded by
@@ -4094,7 +4146,21 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
         caller: &str,
         policy: Option<Arc<dyn crate::host::http_client::CallerTlsPolicy>>,
     ) -> anyhow::Result<()> {
-        self.outgoing_handler.set_caller_tls(caller, policy)
+        self.outgoing_handler
+            .set_caller_tls(caller, policy.clone())?;
+        let mut policies = self
+            .caller_tls
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match policy {
+            Some(policy) => {
+                policies.insert(Arc::from(caller), policy);
+            }
+            None => {
+                policies.remove(caller);
+            }
+        }
+        Ok(())
     }
 
     fn never_presents_client_identity(&self) -> bool {
@@ -4175,9 +4241,7 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
         }
         let inner: SendFuture = if brokered {
             if self.outgoing_handler.accepts_secrets() {
-                let tls = self
-                    .outgoing_handler
-                    .destination_tls(workload_id, request.uri());
+                let tls = self.resolve_destination_tls(workload_id, request.uri());
                 if matches!(tls, crate::host::http_client::TlsSelection::Refused(_)) {
                     warn!(
                         workload_id = %crate::host::http_client::display_caller_id(workload_id),
@@ -4217,9 +4281,7 @@ impl<T: Router, O: OutgoingHandler> HostEgress for Ingress<T, O> {
             );
             deny_request(request)
         } else {
-            let tls = self
-                .outgoing_handler
-                .destination_tls(workload_id, request.uri());
+            let tls = self.resolve_destination_tls(workload_id, request.uri());
             let mut secret_grpc = None;
             let substituted = if !carries_placeholder(&request) {
                 Some(Substituted::default())
@@ -6815,9 +6877,86 @@ mod tests {
                 &[AllowedHost::Any],
             ))
             .await;
+            assert!(matches!(
+                result,
+                Err(wasmtime_wasi_http::Error::HttpRequestDenied)
+            ));
+        }
+    }
+
+    /// A custom `OutgoingHandler` that overrides `set_caller_tls` without
+    /// overriding `destination_tls`, `send_request_with`, or
+    /// `grpc_transport_with` must still fail closed rather than bypassing the
+    /// installed caller TLS policy.
+    #[tokio::test]
+    async fn partial_outgoing_handler_cannot_bypass_installed_caller_tls() {
+        use crate::host::http_client::{CallerTlsPolicy, TlsRequest, TlsSelection};
+
+        struct PartialWrapper;
+        impl OutgoingHandler for PartialWrapper {
+            fn send_request(
+                &self,
+                _workload_id: &str,
+                _request: hyper::Request<WasiBody>,
+                _options: Option<RequestOptions>,
+                _fut: RequestIoFuture,
+            ) -> SendFuture {
+                panic!("send_request must not be reached when caller TLS is non-Default");
+            }
+
+            fn set_caller_tls(
+                &self,
+                _caller: &str,
+                _policy: Option<Arc<dyn CallerTlsPolicy>>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct SelectOrRefuse;
+        impl CallerTlsPolicy for SelectOrRefuse {
+            fn select(&self, request: &TlsRequest<'_>) -> TlsSelection {
+                if request.uri.scheme() == Some(&http::uri::Scheme::HTTPS) {
+                    TlsSelection::Selected {
+                        key: "k".into(),
+                        config: crate::host::http_client::default_client_tls_config(),
+                    }
+                } else {
+                    TlsSelection::Refused("plaintext refused".into())
+                }
+            }
+        }
+
+        let server = Ingress::builder(DevRouter::default(), "127.0.0.1:0".parse().unwrap())
+            .outgoing_handler(PartialWrapper)
+            .build()
+            .await
+            .unwrap();
+        server
+            .set_caller_tls("plugin", Some(Arc::new(SelectOrRefuse)))
+            .unwrap();
+
+        for (uri, grpc) in [
+            ("http://example.com/", false),
+            ("https://example.com/", false),
+            ("https://example.com/", true),
+        ] {
+            let mut req = build_request(uri);
+            if grpc {
+                req.headers_mut()
+                    .insert("content-type", "application/grpc".parse().unwrap());
+            }
+            let result = Box::into_pin(server.outgoing_request(
+                "plugin",
+                req,
+                None,
+                no_io(),
+                &[AllowedHost::Any],
+            ))
+            .await;
             assert!(
                 matches!(result, Err(wasmtime_wasi_http::Error::HttpRequestDenied)),
-                "grpc: {grpc}"
+                "expected HttpRequestDenied for {uri} (grpc={grpc})"
             );
         }
     }

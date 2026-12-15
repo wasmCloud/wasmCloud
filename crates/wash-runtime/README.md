@@ -841,7 +841,8 @@ The entry must name the host with no port or scheme. `wasi:tls/client` sees
 only the server name, so only a grant for the whole host applies; `api.example.com:443` with `tls: {}` loads but leaves
 every handshake refused. The same entry also permits egress to every port of
 that host, which is the cost of a handshake that cannot say which port it is
-on.
+on, and refuses plaintext `http://` requests to that host on every port (for
+example `http://api.example.com:8080/health`).
 
 ## Egress as the calling workload
 
