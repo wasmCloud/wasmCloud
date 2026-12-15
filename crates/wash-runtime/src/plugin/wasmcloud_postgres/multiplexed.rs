@@ -26,9 +26,10 @@ use crate::plugin::multiplex::{BackendProvider, Multiplexer};
 use crate::wit::WitInterface;
 
 use super::{
-    DEFAULT_MAX_RESULT_BYTES, DEFAULT_POOL_SIZE, PLUGIN_POSTGRES_ID, PgValue, PreparedEntry,
-    PreparedStatementExecError, QueryError, ResultRow, StatementPrepareError, WasmcloudPostgres,
-    bindings, build_pool, execute_query, parse_pg_url, pg_error_string, wrong_type_message,
+    DEFAULT_MAX_RESULT_BYTES, DEFAULT_POOL_SIZE, PLUGIN_POSTGRES_ID, ParsedPgUrl, PgValue,
+    PreparedEntry, PreparedStatementExecError, QueryError, ResultRow, StatementPrepareError,
+    WasmcloudPostgres, bindings, build_pool, execute_query, parse_pg_url, pg_error_string,
+    wrong_type_message,
 };
 
 /// The single `wasmcloud:postgres` backend type. Unlike `wasi:keyvalue` (which
@@ -53,13 +54,25 @@ pub struct PgId {
     max_result_bytes: usize,
 }
 
+/// Parse a named interface's `url` once, through [`Url::parse`] normalization,
+/// and hand the result to every consumer. The egress checks and [`build_pool`]
+/// must see the same host: normalization resolves dot segments and can move the
+/// authority (`postgres://evil:5432/@allowed/../app` becomes
+/// `postgres://evil:5432/app`), so checking the raw string while connecting
+/// with the normalized one would let a URL pass `allowedHosts` for one host and
+/// connect to another.
+fn parse_named_url(url: &str) -> anyhow::Result<ParsedPgUrl> {
+    let normalized = Url::parse(url).context("failed to parse postgres URL")?;
+    parse_pg_url(normalized.as_str())
+}
+
 fn check_url_egress(url: &str, policy: &PluginEgressPolicy) -> anyhow::Result<()> {
-    let parsed = parse_pg_url(url)?;
+    let parsed = parse_named_url(url)?;
     super::check_egress(&parsed.config, policy)
 }
 
 async fn check_resolved_url_egress(url: &str, policy: &PluginEgressPolicy) -> anyhow::Result<()> {
-    let parsed = parse_pg_url(url)?;
+    let parsed = parse_named_url(url)?;
     super::check_resolved_egress(&parsed.config, policy).await
 }
 
@@ -67,8 +80,7 @@ async fn check_resolved_url_egress(url: &str, policy: &PluginEgressPolicy) -> an
 /// URL (credentials + database). Unlike the legacy bouncer config, the URL here
 /// is complete: the named interface owns its role and target database.
 fn pg_id_from_url(url: &str) -> anyhow::Result<PgId> {
-    let normalized = Url::parse(url).context("failed to parse postgres URL")?;
-    let parsed = parse_pg_url(normalized.as_str())?;
+    let parsed = parse_named_url(url)?;
     Ok(PgId {
         pool: build_pool(parsed.config, parsed.pool_size, parsed.tls)?,
         max_result_bytes: parsed.max_result_bytes,
@@ -410,6 +422,30 @@ mod url_option_tests {
                 "{url}: {err:#}"
             );
         }
+    }
+
+    /// The egress checks and the pool must agree on the host. `Url::parse`
+    /// resolves `/@allowed.com/..` away, so this URL connects to `evil.com`; a
+    /// check on the raw string would see `allowed.com` and let it through.
+    #[test]
+    fn egress_checks_see_the_host_the_pool_connects_to() {
+        let policy = PluginEgressPolicy::allowing(&["allowed.com:5432"]);
+
+        for url in [
+            "postgres://evil.com:5432/@allowed.com/../app",
+            "postgres://evil.com:5432/x/@allowed.com/../../app",
+            "postgres://evil.com/@allowed.com:5432/./../app",
+        ] {
+            let parsed = parse_named_url(url).unwrap();
+            assert_eq!(
+                parsed.config.get_hosts(),
+                &[tokio_postgres::config::Host::Tcp("evil.com".into())],
+                "{url}"
+            );
+            assert!(check_url_egress(url, &policy).is_err(), "{url}");
+        }
+
+        check_url_egress("postgres://u:p@allowed.com:5432/app", &policy).unwrap();
     }
 }
 
