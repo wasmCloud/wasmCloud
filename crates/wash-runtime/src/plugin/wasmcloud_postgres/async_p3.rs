@@ -127,12 +127,14 @@ async fn client_for(
 /// exposes no column metadata of its own). A background task then owns the
 /// connection and the row stream, forwarding converted rows over a bounded
 /// channel and resolving the completion future when the stream ends — or with
-/// the error, if one surfaces mid-stream.
+/// the error, if one surfaces mid-stream. No row may decode to more than
+/// `max_row_bytes`, see [`drain_query`].
 async fn stream_query<U>(
     store: &Accessor<U, SharedCtx>,
     client: deadpool_postgres::Client,
     q: String,
     params: Vec<PgValue>,
+    max_row_bytes: usize,
 ) -> wasmtime::Result<Result<(Vec<String>, StreamReader<Row>, CompletionFuture), Error>> {
     let stmt = match client.prepare(&q).await {
         Ok(s) => s,
@@ -147,7 +149,7 @@ async fn stream_query<U>(
     let (row_tx, row_rx) = mpsc::channel::<Row>(ROW_CHANNEL_CAPACITY);
     let (done_tx, done_rx) = oneshot::channel::<Result<(), Error>>();
     tokio::spawn(async move {
-        let result = drain_query(client, stmt, params, row_tx).await;
+        let result = drain_query(client, stmt, params, row_tx, max_row_bytes).await;
         let _ = done_tx.send(result);
     });
 
@@ -160,11 +162,17 @@ async fn stream_query<U>(
 
 /// Body of the row-fetch task: execute the prepared statement and forward each
 /// converted row to `row_tx`, stopping early if the guest drops the stream.
+///
+/// Each row is measured before it is converted, as the sync surface measures
+/// its whole result: a few wire bytes can decode to far more (a `numeric`
+/// states up to 131072 printed digits in 10 bytes), so a row over
+/// `max_row_bytes` fails with `error::other` instead of being built.
 async fn drain_query(
     client: deadpool_postgres::Client,
     stmt: tokio_postgres::Statement,
     params: Vec<PgValue>,
     row_tx: mpsc::Sender<Row>,
+    max_row_bytes: usize,
 ) -> Result<(), Error> {
     let param_refs = params
         .iter()
@@ -178,6 +186,15 @@ async fn drain_query(
     loop {
         match stream.try_next().await {
             Ok(Some(row)) => {
+                if super::row_size(&row) > max_row_bytes {
+                    // As in `execute_query`: dropping the stream does not
+                    // cancel the query, so keep this connection out of the pool.
+                    drop(deadpool_postgres::Object::take(client));
+                    return Err(Error::Other(format!(
+                        "query row exceeds the host limit of {max_row_bytes} bytes; \
+                         select fewer or smaller columns"
+                    )));
+                }
                 let values = conversions::row_to_values(&row)?;
                 if row_tx.send(values).await.is_err() {
                     // Guest dropped the stream; stop fetching.
@@ -339,7 +356,7 @@ impl<U> query::HostWithStore<U> for SharedCtx {
             Ok(c) => c,
             Err(e) => return Ok(Err(e)),
         };
-        stream_query(store, client, q, params).await
+        stream_query(store, client, q, params, plugin.max_result_bytes).await
     }
 
     async fn query_batch(
@@ -423,7 +440,7 @@ impl<U> bindings::named_imports::wasmcloud::postgres0_2_0::query::HostWithStore<
             Ok(c) => c,
             Err(e) => return Ok(Err(Error::ConnectionFailed(e))),
         };
-        stream_query(store, client, q, params).await
+        stream_query(store, client, q, params, id.max_result_bytes()).await
     }
 
     async fn query_batch(
@@ -516,4 +533,43 @@ pub(super) fn add_named_to_linker(
         extract_active_ctx,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row of 10000 `numeric`s that each print as 131072 digits is about
+    /// 140 KB on the wire and over 1 GB decoded. It is refused before it is
+    /// built; a small row still streams.
+    #[tokio::test]
+    #[ignore = "requires Docker (postgres)"]
+    async fn an_async_row_over_the_ceiling_is_refused_before_it_decodes() -> anyhow::Result<()> {
+        let (_container, pool) = super::super::tests::postgres_pool().await?;
+        let limit = 64 << 20;
+
+        let client = pool.get().await?;
+        let stmt = client
+            .prepare("SELECT array_fill('1e131071'::numeric, ARRAY[10000]) AS v")
+            .await?;
+        let (tx, mut rx) = mpsc::channel(1);
+        match drain_query(client, stmt, Vec::new(), tx, limit).await {
+            Err(Error::Other(msg)) => assert!(msg.contains("exceeds the host limit"), "{msg}"),
+            other => panic!("expected the row to be refused, got {other:?}"),
+        }
+        assert!(rx.recv().await.is_none());
+
+        let client = pool.get().await?;
+        let stmt = client.prepare("SELECT 1.50::numeric AS v").await?;
+        let (tx, mut rx) = mpsc::channel(1);
+        drain_query(client, stmt, Vec::new(), tx, limit)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let row = rx.recv().await;
+        assert!(
+            matches!(row.as_deref(), Some([PgValue::Numeric(n)]) if n == "1.50"),
+            "{row:?}"
+        );
+        Ok(())
+    }
 }

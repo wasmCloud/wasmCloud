@@ -48,8 +48,8 @@ const POSTGRES_BACKEND: &str = "postgres";
 #[derive(Clone)]
 pub struct PgId {
     pool: Pool,
-    /// Most bytes one sync `query` result may hold, from the URL's
-    /// `max_result_bytes` (default 64 MiB).
+    /// Most bytes one sync `query` result, or one async row, may hold, from the
+    /// URL's `max_result_bytes` (default 64 MiB).
     max_result_bytes: usize,
 }
 
@@ -107,6 +107,11 @@ impl PgId {
             .get()
             .await
             .map_err(|e| format!("failed to get connection: {e}"))
+    }
+
+    /// The `max_result_bytes` limit, which the async binding applies per row.
+    pub(super) fn max_result_bytes(&self) -> usize {
+        self.max_result_bytes
     }
 
     /// Run a parameterized query on this named import's connection.
