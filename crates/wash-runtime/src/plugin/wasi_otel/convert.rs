@@ -362,15 +362,24 @@ fn time_since_epoch(seconds: u64, nanoseconds: u32) -> Option<SystemTime> {
         .and_then(|duration| UNIX_EPOCH.checked_add(duration))
 }
 
-/// Convert WASI key-value pairs to OpenTelemetry KeyValue attributes
+/// Convert WASI key-value pairs to OpenTelemetry KeyValue attributes.
+///
+/// Attributes are decoded in key order, so which arrays fit the budget does not
+/// depend on the order the guest wrote them in. Otherwise one metric series
+/// could decode differently between exports and split its total.
 fn convert_key_values(
     decoder: &mut AttributeDecoder,
     attrs: &[super::bindings::wasi::otel::types::KeyValue],
 ) -> Vec<KeyValue> {
-    attrs
-        .iter()
-        .map(|kv| decoder.attribute(kv.key.clone(), &kv.value))
-        .collect()
+    let mut by_key: Vec<_> = attrs.iter().enumerate().collect();
+    by_key.sort_by(|(_, a), (_, b)| a.key.cmp(&b.key));
+
+    let mut decoded: Vec<_> = by_key
+        .into_iter()
+        .map(|(index, kv)| (index, decoder.attribute(kv.key.clone(), &kv.value)))
+        .collect();
+    decoded.sort_by_key(|(index, _)| *index);
+    decoded.into_iter().map(|(_, kv)| kv).collect()
 }
 
 /// Convert WASI trace flags to OTel `TraceFlags`, preserving the sampled bit.
@@ -592,6 +601,74 @@ mod tests {
         assert!(!converted.is_valid());
         assert!(!converted.is_sampled());
         assert!(otel_span_context_to_wit(&converted).trace_state.is_empty());
+    }
+
+    /// An array attribute that takes about a third of the decoding budget.
+    fn big_array(key: &str) -> types::KeyValue {
+        types::KeyValue {
+            key: key.into(),
+            value: format!("[{}0]", "0,".repeat(10 * 1024)),
+        }
+    }
+
+    fn is_array(kv: &KeyValue) -> bool {
+        matches!(kv.value, opentelemetry::Value::Array(_))
+    }
+
+    #[test]
+    fn a_span_shares_its_array_budget_with_its_events_and_links() {
+        let span = t::SpanData {
+            span_context: context(),
+            parent_span_id: String::new(),
+            span_kind: t::SpanKind::Internal,
+            name: "request".into(),
+            start_time: time(),
+            end_time: time(),
+            attributes: vec![big_array("a"), big_array("b")],
+            events: vec![t::Event {
+                name: "ready".into(),
+                time: time(),
+                attributes: vec![big_array("c")],
+            }],
+            links: vec![t::Link {
+                span_context: context(),
+                attributes: vec![big_array("d")],
+            }],
+            status: t::Status::Unset,
+            instrumentation_scope: scope(),
+            dropped_attributes: 0,
+            dropped_events: 0,
+            dropped_links: 0,
+        };
+        let SpanParts {
+            attributes,
+            events,
+            links,
+        } = extract_span_parts(&span);
+        assert!(attributes.iter().all(is_array));
+        assert!(events.iter().flat_map(|(_, _, kvs)| kvs).all(is_array));
+        assert!(!links.iter().flat_map(|l| &l.attributes).any(is_array));
+    }
+
+    #[test]
+    fn attribute_order_does_not_change_which_arrays_decode() {
+        let forward = [
+            big_array("a"),
+            big_array("b"),
+            big_array("c"),
+            big_array("d"),
+        ];
+        let mut backward = forward.clone();
+        backward.reverse();
+
+        let decoded = |attrs: &[types::KeyValue]| {
+            let mut kvs = convert_key_values(&mut AttributeDecoder::default(), attrs);
+            kvs.sort_by(|x, y| x.key.cmp(&y.key));
+            kvs
+        };
+        let forward = decoded(&forward);
+        assert_eq!(forward, decoded(&backward));
+        assert_eq!(forward.iter().filter(|kv| is_array(kv)).count(), 3);
     }
 
     #[test]
