@@ -48,6 +48,24 @@ fn is_own_address(ip: core::net::IpAddr) -> bool {
         || std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
 }
 
+/// Whether a listener on `a` and one on `b`, for the same port, would compete
+/// for the same connections.
+///
+/// `0.0.0.0` overlaps every IPv4 address and `::` every IPv6 address. `::`
+/// also overlaps every IPv4 address where an IPv6 wildcard listener is
+/// dual-stack by default: the publisher does not set `IPV6_V6ONLY`, so the OS
+/// default decides, and Windows and OpenBSD default to IPv6 only. IPv4-mapped
+/// IPv6 addresses are compared as the IPv4 address they carry.
+fn addresses_overlap(a: IpAddr, b: IpAddr) -> bool {
+    const V6_WILDCARD_IS_DUAL_STACK: bool = !cfg!(any(windows, target_os = "openbsd"));
+    let (a, b) = (a.to_canonical(), b.to_canonical());
+    let covers = |wide: IpAddr, other: IpAddr| match wide {
+        IpAddr::V4(v4) => v4.is_unspecified() && other.is_ipv4(),
+        IpAddr::V6(v6) => v6.is_unspecified() && (other.is_ipv6() || V6_WILDCARD_IS_DUAL_STACK),
+    };
+    a == b || covers(a, b) || covers(b, a)
+}
+
 /// Who holds a port reservation. Labels only — the publisher's behavior does
 /// not branch on it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -143,10 +161,22 @@ impl PortTable {
 
     /// Claim `addr` for `owner`.
     ///
+    /// A reservation on an unspecified address overlaps every reservation of
+    /// the same port that it would receive traffic for, so `0.0.0.0:p` and
+    /// `127.0.0.1:p` conflict even though they are different keys. Letting
+    /// both through would hand the port's traffic to whichever listener the
+    /// OS prefers: on platforms where `SO_REUSEADDR` permits the second bind,
+    /// the more specific address silently takes its share from the wildcard.
+    ///
+    /// Overlap with a reservation the same owner holds is allowed: the traffic
+    /// reaches that owner whichever listener takes it. HTTP ingress relies on
+    /// this to reserve each address it may be reached on.
+    ///
     /// # Errors
     ///
-    /// Fails if the port is already reserved, naming the current holder so the
-    /// operator can find the other declaration.
+    /// Fails if `addr` is already reserved, or another owner holds an
+    /// overlapping reservation, naming the current holder so the operator can
+    /// find the other declaration.
     pub fn reserve(
         self: &Arc<Self>,
         protocol: Protocol,
@@ -160,6 +190,16 @@ impl PortTable {
             .map_err(|e| anyhow::anyhow!("port table lock poisoned: {e}"))?;
         if let Some(holder) = reserved.get(&key) {
             bail!("{protocol} port {addr} is already published by {holder}");
+        }
+        if let Some(((_, held), holder)) =
+            reserved.iter().find(|((held_protocol, held), holder)| {
+                *held_protocol == protocol
+                    && held.port() == addr.port()
+                    && **holder != owner
+                    && addresses_overlap(held.ip(), addr.ip())
+            })
+        {
+            bail!("{protocol} port {addr} overlaps {held}, which is already published by {holder}");
         }
         reserved.insert(key, owner);
         Ok(PortReservation {
@@ -358,6 +398,102 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("host plugin 'gateway'"), "got: {err}");
+    }
+
+    /// A wildcard reservation and a specific one for the same port would split
+    /// the port's traffic between two owners, so the second is refused in
+    /// either order.
+    #[test]
+    fn a_wildcard_and_a_specific_reservation_of_one_port_conflict() {
+        let owner = || PortOwner::Plugin("gateway".into());
+        let mut pairs = vec![
+            ("0.0.0.0:31000", "127.0.0.1:31000"),
+            ("[::]:31000", "[::1]:31000"),
+            ("0.0.0.0:31000", "[::ffff:127.0.0.1]:31000"),
+        ];
+        if !cfg!(any(windows, target_os = "openbsd")) {
+            pairs.extend([
+                ("[::]:31000", "127.0.0.1:31000"),
+                ("[::]:31000", "0.0.0.0:31000"),
+            ]);
+        }
+        for (a, b) in pairs {
+            for (first, second) in [(a, b), (b, a)] {
+                let table = PortTable::new();
+                let _held = table.reserve(Protocol::Tcp, addr(first), owner()).unwrap();
+                let err = table
+                    .reserve(
+                        Protocol::Tcp,
+                        addr(second),
+                        PortOwner::Workload("w-1".into()),
+                    )
+                    .expect_err(&format!("{second} should conflict with {first}"))
+                    .to_string();
+                assert!(err.contains("host plugin 'gateway'"), "got: {err}");
+            }
+        }
+    }
+
+    /// Overlap is about addresses that would share traffic, not about ports
+    /// alone.
+    #[test]
+    fn reservations_that_cannot_share_traffic_do_not_conflict() {
+        let owner = || PortOwner::Plugin("gateway".into());
+        let pairs = [
+            ("127.0.0.1:31000", "127.0.0.2:31000"),
+            ("0.0.0.0:31000", "[::1]:31000"),
+            ("0.0.0.0:31000", "0.0.0.0:31001"),
+        ];
+        for (first, second) in pairs {
+            let table = PortTable::new();
+            let _held = table.reserve(Protocol::Tcp, addr(first), owner()).unwrap();
+            table
+                .reserve(Protocol::Tcp, addr(second), owner())
+                .unwrap_or_else(|e| panic!("{second} should not conflict with {first}: {e}"));
+        }
+        let table = PortTable::new();
+        let _tcp = table
+            .reserve(Protocol::Tcp, addr("0.0.0.0:31000"), owner())
+            .unwrap();
+        table
+            .reserve(Protocol::Udp, addr("127.0.0.1:31000"), owner())
+            .unwrap();
+    }
+
+    /// One owner may hold overlapping reservations, as HTTP ingress does for
+    /// each address it can be reached on, but not the same one twice.
+    #[test]
+    fn one_owner_may_hold_overlapping_reservations() {
+        let table = PortTable::new();
+        let owner = PortOwner::Host("HTTP ingress".into());
+        let _held: Vec<_> = [
+            "127.0.0.1:31000",
+            "[::1]:31000",
+            "0.0.0.0:31000",
+            "[::]:31000",
+        ]
+        .into_iter()
+        .map(|a| {
+            table
+                .reserve(Protocol::Tcp, addr(a), owner.clone())
+                .unwrap()
+        })
+        .collect();
+
+        let err = table
+            .reserve(Protocol::Tcp, addr("0.0.0.0:31000"), owner)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already published"), "got: {err}");
+        let err = table
+            .reserve(
+                Protocol::Tcp,
+                addr("127.0.0.2:31000"),
+                PortOwner::Workload("w-1".into()),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTP ingress"), "got: {err}");
     }
 
     #[test]
