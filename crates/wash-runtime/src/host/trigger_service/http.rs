@@ -79,8 +79,9 @@ async fn exchange(
 /// `test_trigger_service_http_restarts_on_fault`.
 ///
 /// Should the handler's error reach this task instead, the task answers the
-/// request through its lent reply, as the driver would, and returns the error so the store faults all the same rather than serving
-/// on an instance that may not be enterable. The one exception is the host
+/// request through its lent reply, as the driver would, and returns the error
+/// so the store faults all the same rather than serving on an instance that
+/// may not be enterable. The one exception is the host
 /// failing to move the request or response through the resource table, which
 /// never enters the guest: that request alone fails.
 pub(crate) struct HttpTask {
@@ -130,6 +131,7 @@ impl AccessorTask<SharedCtx> for HttpTask {
             accessor.with(|mut access| crate::host::http::p3_request(access.get(), req));
 
         let mut resp_tx = Some(resp_tx);
+        let slot = pool_slot.as_ref();
 
         let handler_fut = async move {
             let response = match exchange(&service, accessor, wasi_req).await {
@@ -166,6 +168,9 @@ impl AccessorTask<SharedCtx> for HttpTask {
                     });
                     if let Some(tx) = resp_tx.take() {
                         tx.end(StoreEnd::Faulted(&e));
+                    }
+                    if let Some(slot) = slot {
+                        slot.note_store_fault();
                     }
                     return Err(e.context("service HTTP handler trapped"));
                 }

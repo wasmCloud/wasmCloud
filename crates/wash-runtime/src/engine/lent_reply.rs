@@ -42,7 +42,7 @@ impl StoreEnd<'_> {
     pub(crate) fn describe(self, store: &str) -> String {
         match self {
             StoreEnd::Faulted(err) => format!("{store} faulted: {err:#}"),
-            StoreEnd::Stopped => format!("{store} stopped with the call in flight"),
+            StoreEnd::Stopped => format!("{store} stopped before answering the call"),
         }
     }
 
@@ -51,7 +51,7 @@ impl StoreEnd<'_> {
     pub(crate) fn summarize(self, store: &str) -> String {
         match self {
             StoreEnd::Faulted(_) => format!("{store} faulted; the host log has the cause"),
-            StoreEnd::Stopped => format!("{store} stopped with the call in flight"),
+            StoreEnd::Stopped => format!("{store} stopped before answering the call"),
         }
     }
 }
@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(answered.try_recv().as_deref(), Ok("returned"));
         assert_eq!(
             held.try_recv().as_deref(),
-            Ok("store stopped with the call in flight")
+            Ok("store stopped before answering the call")
         );
     }
 
@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(summary, "store faulted; the host log has the cause");
         assert_eq!(
             StoreEnd::Stopped.summarize("store"),
-            "store stopped with the call in flight"
+            "store stopped before answering the call"
         );
     }
 }

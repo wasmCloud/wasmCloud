@@ -367,7 +367,7 @@ async fn a_stopped_pooled_instance_answers_its_in_flight_call() -> anyhow::Resul
         .expect_err("a stalled call must not succeed");
     let error = format!("{error:#}");
     assert!(
-        error.contains("pooled instance stopped with the call in flight"),
+        error.contains("pooled instance stopped before answering the call"),
         "{error}"
     );
     Ok(())
