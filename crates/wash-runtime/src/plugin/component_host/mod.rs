@@ -460,6 +460,9 @@ impl ComponentHostPlugin {
             "host component plugin '{id}' declares `identity: {{ caller: true }}` but does not \
              import `wasi:http/client@0.3.x`"
         );
+        // Without `wasi-tls` the host links no `wasi:tls`, so a plugin importing it
+        // fails to instantiate and this warning has nothing to add.
+        #[cfg(feature = "wasi-tls")]
         if tls_policy.is_none() && clients.tls_client && engine.tls_provider.is_none() {
             warn!(
                 plugin_id = id,
@@ -2429,12 +2432,15 @@ fn build_plugin_store(
     if let Some(host) = &store_context.host_ref {
         ctx_builder = ctx_builder.with_host(host);
     }
-    ctx_builder = ctx_builder.with_tls_provider(crate::engine::ctx::SharedTlsProvider::new(
-        crate::plugin::tls::provider::PluginTlsProvider::with_fallback(
-            store_context.tls_policy.clone(),
-            engine.tls_provider.clone(),
-        ),
-    ));
+    #[cfg(feature = "wasi-tls")]
+    {
+        ctx_builder = ctx_builder.with_tls_provider(crate::engine::ctx::SharedTlsProvider::new(
+            crate::plugin::tls::provider::PluginTlsProvider::with_fallback(
+                store_context.tls_policy.clone(),
+                engine.tls_provider.clone(),
+            ),
+        ));
+    }
     let mut ctx = ctx_builder.build();
     ctx.plugin_callers = store_context.delegation_state.clone();
     // The handles pinned at load, handed over the way a workload's store gets
