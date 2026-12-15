@@ -27,6 +27,9 @@
 // `start` handler future `Send`.
 #![cfg_attr(coverage_nightly, recursion_limit = "256")]
 #![cfg(feature = "washlet")]
+// The coverage nightly's instrumentation overflows the default limit proving
+// the `workload_start` future is `Send`.
+#![cfg_attr(coverage_nightly, recursion_limit = "256")]
 
 use std::pin::Pin;
 use std::sync::Arc;
