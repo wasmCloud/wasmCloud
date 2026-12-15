@@ -413,7 +413,9 @@ pub enum SecretForm {
     /// case, in `.`, space or an unclosed `[` for `_`, in surrounding
     /// whitespace, or by a `[...]` suffix. A `[...]` suffix is ignored only
     /// when this name has none, so `filter[api_key]` can sit next to
-    /// `filter[page]`. The request is also refused if any other query
+    /// `filter[page]`, but a longer name such as `filter[api_key][]` or
+    /// `filter[api_key]x` is still refused, as is any other index next to a
+    /// name with an empty `[]`. The request is also refused if any other query
     /// parameter name decodes to non-ASCII. An API that uses both `key` and
     /// `Key` as different parameters cannot carry a secret in either.
     Query(String),

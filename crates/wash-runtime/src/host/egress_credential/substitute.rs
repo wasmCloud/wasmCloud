@@ -308,7 +308,10 @@ fn substitute_uri<B>(
             if !candidate_name.is_ascii() && candidate_name != name {
                 return Err(secret.refuse(CredentialError::Misplaced));
             }
-            if lenient_param_name(&candidate_name, strip_suffix) == lenient_name {
+            if same_lenient_param(
+                &lenient_param_name(&candidate_name, strip_suffix),
+                &lenient_name,
+            ) {
                 param_occurrences += 1;
             }
         }
@@ -716,8 +719,31 @@ fn contains_basic_credential(
     false
 }
 
-/// Whether `name` ends in a closed `[...]` suffix after a non-empty base,
-/// as in `filter[api_key]`.
+/// Whether a lenient server may file `candidate` under the same parameter as
+/// `secret`, both already passed through [`lenient_param_name`].
+///
+/// When the secret's name keeps its `[...]` suffix, PHP also reads a longer
+/// name into it: text after the last `]` is ignored (`filter[api_key]x`), and
+/// a deeper index (`filter[api_key][]`) replaces the secret with an array. An
+/// empty `[]` in the secret's name appends, so any other index at that level
+/// (`key[0]` next to `key[]`) lands in the same array.
+fn same_lenient_param(candidate: &str, secret: &str) -> bool {
+    if candidate == secret {
+        return true;
+    }
+    if secret.ends_with(']') && candidate.starts_with(secret) {
+        return true;
+    }
+    match secret.find("[]") {
+        Some(at) => candidate
+            .get(..=at)
+            .is_some_and(|prefix| secret.get(..=at) == Some(prefix)),
+        None => false,
+    }
+}
+
+/// Whether `name` has a closed `[...]` suffix after a non-empty base, as in
+/// `filter[api_key]`.
 fn has_bracket_suffix(name: &str) -> bool {
     matches!(split_bracket(trim_param_name(name)), Some((_, rest)) if rest.contains(']'))
 }

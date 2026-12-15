@@ -527,6 +527,30 @@ fn a_bracketed_secret_name_compares_in_full() {
         format!("filter[api_key]={PLACEHOLDER}&filter[api.key]=guest-suffix"),
         format!("filter[api_key]={PLACEHOLDER}&filter%5Bapi_key%5D=guest-suffix"),
         format!("filter[api_key]={PLACEHOLDER}&+filter[api_key]=guest-suffix"),
+        // PHP ignores text after the last `]` and nests deeper indices.
+        format!("filter[api_key]={PLACEHOLDER}&filter[api_key]x=guest-suffix"),
+        format!("filter[api_key]={PLACEHOLDER}&filter[api_key][]=guest-suffix"),
+        format!("filter[api_key][0]=guest-prefix&filter[api_key]={PLACEHOLDER}"),
+    ] {
+        let mut req = request(&format!("https://api.example.com/?{query}"), &[]);
+        assert_eq!(
+            run(&mut req, std::slice::from_ref(&secret)),
+            Err(CredentialError::Misplaced),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn an_appending_secret_name_refuses_sibling_indices() {
+    let secret = secret_in(
+        SecretForm::Query("key[]".into()),
+        Some(b"s-0123456789abcdef"),
+    );
+    for query in [
+        format!("key[0]=guest-prefix&key[]={PLACEHOLDER}"),
+        format!("key[]={PLACEHOLDER}&KEY[x]=guest-suffix"),
+        format!("key[]={PLACEHOLDER}&key[]=guest-suffix"),
     ] {
         let mut req = request(&format!("https://api.example.com/?{query}"), &[]);
         assert_eq!(
