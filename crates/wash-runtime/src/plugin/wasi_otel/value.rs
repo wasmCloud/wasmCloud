@@ -32,7 +32,8 @@ const MAX_LOG_DEPTH: usize = 16;
 /// How many bytes of encoded arrays the host decodes per span or metric data
 /// point. A span's events and links share its budget. A decoded element can
 /// take several times the memory of its JSON text, and the guest picks how many
-/// attributes a span or data point has.
+/// attributes a span or data point has. This bounds the decoding cost of each
+/// span or data point, not of a whole export, which can hold many.
 const MAX_ATTRIBUTE_ARRAY_BYTES: usize = 64 * 1024;
 
 /// Decodes the body and attributes of one log record, which share a budget
