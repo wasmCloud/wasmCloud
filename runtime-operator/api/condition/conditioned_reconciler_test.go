@@ -858,6 +858,68 @@ func TestConditionedReconcilerStampGeneration(t *testing.T) {
 	}
 }
 
+func TestConditionedReconcilerStampGenerationOverridesTrackGeneration(t *testing.T) {
+	const later ConditionType = "Later"
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+	obj := &conditionedResource{
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testName, Generation: 3},
+	}
+	kubeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(obj).
+		WithStatusSubresource(obj).
+		Build()
+
+	stampAt := int64(2)
+	r := NewConditionedReconciler(kubeClient, scheme, obj, time.Second)
+	r.TrackGeneration()
+	r.BatchStatusUpdates()
+	r.SetCondition(testCondition, func(ctx context.Context, _ *conditionedResource) error {
+		StampGeneration(ctx, stampAt)
+		return nil
+	})
+	r.SetCondition(later, func(context.Context, *conditionedResource) error { return nil })
+
+	stored := &conditionedResource{}
+	pass := func() (Condition, Condition) {
+		t.Helper()
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
+		if _, err := r.Reconcile(t.Context(), req); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if err := kubeClient.Get(t.Context(), client.ObjectKeyFromObject(obj), stored); err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		return stored.Status.GetCondition(testCondition), stored.Status.GetCondition(later)
+	}
+
+	// Explicit StampGeneration overrides TrackGeneration; sibling conditions
+	// that do not stamp still receive the object's generation.
+	first, second := pass()
+	if first.ObservedGeneration != 2 || second.ObservedGeneration != 3 {
+		t.Fatalf("generations = %d, %d; want 2, 3", first.ObservedGeneration, second.ObservedGeneration)
+	}
+
+	// Passing 0 falls back to TrackGeneration without a transition.
+	transitioned := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+	for i := range stored.Status.Conditions {
+		if stored.Status.Conditions[i].Type == testCondition {
+			stored.Status.Conditions[i].LastTransitionTime = transitioned
+		}
+	}
+	if err := kubeClient.Status().Update(t.Context(), stored); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	stampAt = 0
+	if first, second = pass(); first.ObservedGeneration != 3 || second.ObservedGeneration != 3 {
+		t.Fatalf("generations = %d, %d after fallback; want 3, 3", first.ObservedGeneration, second.ObservedGeneration)
+	}
+	if !first.LastTransitionTime.Equal(&transitioned) {
+		t.Errorf("falling back to TrackGeneration moved LastTransitionTime from %v to %v", transitioned, first.LastTransitionTime)
+	}
+}
+
 func TestForcedStatusUpdateSkipsEmptyPatch(t *testing.T) {
 	for _, locked := range []bool{false, true} {
 		for _, changed := range []bool{false, true} {
