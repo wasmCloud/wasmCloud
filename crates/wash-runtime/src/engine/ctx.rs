@@ -575,7 +575,7 @@ impl Ctx {
                 self.http_hooks.workload_owner.as_ref(),
                 Some(&self.component_id),
             ),
-            self.sockets.quota.clone().unwrap_or_else(|| {
+            self.http_hooks.http_quota.clone().unwrap_or_else(|| {
                 crate::host::quota::default_registry().for_guest(&self.workload_id)
             }),
         )))
