@@ -640,6 +640,24 @@ pub(crate) fn rearm_for_call(store: &mut impl wasmtime::AsContextMut<Data = Shar
         .set_epoch_deadline(EPOCH_DEADLINE_TICKS);
 }
 
+/// Drop a guest resource on a shared store under the standard shared-store
+/// abandonment budget so a spinning destructor cannot wedge the store.
+pub(crate) async fn drop_resource_bounded(
+    accessor: &wasmtime::component::Accessor<SharedCtx>,
+    resource: wasmtime::component::ResourceAny,
+    label: &'static str,
+) -> wasmtime::Result<()> {
+    let deadline = crate::timeouts::shared_store_call();
+    let call = DispatchedCall::new(label, deadline);
+    let flag = call.flag();
+    let _timer = flag.clone().arm_after(deadline);
+    let _abandoned = accessor.with(|mut access| {
+        rearm_for_call(&mut access);
+        access.get().abandoned.watch(flag)
+    });
+    resource.resource_drop_concurrent(accessor).await
+}
+
 /// What a store does about a call that is both abandoned and wedged; see
 /// [`arm_epoch_deadline`].
 #[derive(Clone, Copy, PartialEq, Eq)]

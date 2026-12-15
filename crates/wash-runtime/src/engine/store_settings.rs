@@ -9,6 +9,8 @@ use std::num::NonZeroUsize;
 use crate::engine::abandon::{AbandonedCallPolicy, arm_epoch_deadline};
 use crate::engine::ctx::SharedCtx;
 
+pub(crate) const DEFAULT_MAX_FIBERS: u32 = 64;
+
 /// Engine-wide settings applied to each store as it is built.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StoreSettings {
@@ -38,4 +40,12 @@ pub(crate) fn configure_store(
         store.set_hostcall_fuel(fuel.get());
     }
     store.data_mut().store_settings = settings;
+}
+
+/// Raise a store's budget before any guest initializer can create a companion.
+pub(crate) fn apply_fiber_budget(store: &mut wasmtime::Store<SharedCtx>, needed: u32) {
+    if needed > store.data().effective_max_fibers {
+        store.set_max_fibers(needed);
+        store.data_mut().effective_max_fibers = needed;
+    }
 }

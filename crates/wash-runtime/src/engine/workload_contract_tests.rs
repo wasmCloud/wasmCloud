@@ -497,7 +497,9 @@ mod external_calls {
                     panic!("expected component route")
                 };
                 match &call.mode {
-                    EphemeralCallMode::PlainValue => assert_eq!(payload, "u32"),
+                    EphemeralCallMode::PlainValue => {
+                        assert!(payload == "u32")
+                    }
                     EphemeralCallMode::Relocated {
                         param_tys,
                         result_tys,
@@ -521,16 +523,40 @@ mod external_calls {
     }
 
     #[tokio::test]
-    async fn store_bound_handles_and_unregistered_payloads_fail_deployment() -> anyhow::Result<()> {
+    async fn resource_callbacks_route_to_the_owning_component_or_service() -> anyhow::Result<()> {
         let callee = component("callee", EXPORTER);
         let id = callee.id().to_string();
         let resolved = resolve(Some(service(SERVICE_EXPORTER)), [callee]).await?;
         let claim = resolved.claim_service_dispatch()?;
-        for payload in [
-            "(own $resource)",
-            "error-context",
-            "(stream (tuple u32 string))",
-        ] {
+        {
+            let payload = "(own $resource)";
+            for result in [false, true] {
+                let signature = signature(payload, result);
+                let params = signature.params().map(|(_, ty)| ty).collect::<Vec<_>>();
+                let results = signature.results().collect::<Vec<_>>();
+                let funcs = [ExternalCallFunc {
+                    name: "f",
+                    param_tys: &params,
+                    result_tys: &results,
+                }];
+                let components = resolved
+                    .external_export_invocations(&id, API, &funcs)
+                    .await?;
+                assert!(matches!(components["f"].target, LinkedTarget::Companion(_)));
+                let services = resolved.service_export_invocations(&claim, API, &funcs)?;
+                assert!(matches!(services["f"].target, LinkedTarget::Service(_)));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn error_context_and_unregistered_payloads_fail_deployment() -> anyhow::Result<()> {
+        let callee = component("callee", EXPORTER);
+        let id = callee.id().to_string();
+        let resolved = resolve(Some(service(SERVICE_EXPORTER)), [callee]).await?;
+        let claim = resolved.claim_service_dispatch()?;
+        for payload in ["error-context", "(stream (tuple u32 string))"] {
             for result in [false, true] {
                 let signature = signature(payload, result);
                 let params = signature.params().map(|(_, ty)| ty).collect::<Vec<_>>();
