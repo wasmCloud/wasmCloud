@@ -114,8 +114,8 @@ type WorkloadReconciler struct {
 	// Spec.Environment). When false, cross-tenant scheduling is rejected
 	// and a Warning Event is recorded on the Workload.
 	AllowSharedHosts bool
-	// PublishedPortRanges limits the real ports each namespace's Workloads
-	// may publish. Nil allows any namespace any port.
+	// PublishedPortRanges lists the real ports each namespace's Workloads
+	// may publish. A namespace it does not list may publish none.
 	PublishedPortRanges PublishedPortRanges
 	// siblingPlacements spreads a ReplicaSet's replicas across hosts.
 	siblingPlacements siblingPlacements
@@ -567,7 +567,7 @@ func (r *WorkloadReconciler) denyPublishedPort(workload *runtimev1alpha1.Workloa
 			port, workload.Namespace, allowed)
 	}
 	return condition.ErrWithReason(reasonPublishedPortNotAllowed, fmt.Errorf(
-		"port %d is outside the published ports namespace %q may use (%s); the operator's publishedPortRanges sets them",
+		"port %d is outside the published ports namespace %q may use (%s); the operator's publishedPortRanges grants them",
 		port, workload.Namespace, allowed))
 }
 

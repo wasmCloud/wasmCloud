@@ -149,7 +149,7 @@ The following are enforced in every mode:
 - `wasi:http` requests to a host outside `allowedHosts`.
 - The machine's own loopback, which needs `--allow-host-loopback` *and* a grant in the workload's spec, and never reaches a port the host owns.
 - Listening: a component cannot accept connections. A service listens on its workload's virtual network, and outside it only on ports its spec publishes, which needs `--publish-ports` *and* a `publish` entry in the spec.
-- Published ports are first come, first served on a host, whatever the namespace. On hosts shared between tenants, one tenant can publish a port first and keep another from placing, or receive connections clients meant for the other. The operator's `publishedPortRanges` gives each namespace its own ports; without it, any namespace may publish any port. A clash with another namespace's Workload is reported without naming it.
+- Published ports are first come, first served on a host, whatever the namespace. On hosts shared between tenants, one tenant can publish a port first and keep another from placing, or receive connections clients meant for the other. The operator's `publishedPortRanges` therefore grants each namespace its own ports, and a namespace it does not list may publish none, so by default no Workload can publish. A clash with another namespace's Workload is reported without naming it.
 - `hostPath` volumes: one must lie inside an `--allowed-host-path` directory, and none may expose a reserved host path, a kernel filesystem, or the `emptyDir` scratch holding other workloads' volumes.
 - Per-workload and host-wide connection limits.
 
