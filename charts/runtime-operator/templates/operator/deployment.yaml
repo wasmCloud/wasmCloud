@@ -59,7 +59,17 @@ spec:
             {{- with .Values.operator.publishedPortRanges }}
             {{- $entries := list }}
             {{- range $namespace, $ranges := . }}
+            {{- if not (kindIs "slice" $ranges) }}
+            {{- if or (kindIs "string" $ranges) (kindIs "float64" $ranges) (kindIs "int" $ranges) (kindIs "int64" $ranges) }}
+            {{- $ranges = list $ranges }}
+            {{- else }}
+            {{- fail (printf "operator.publishedPortRanges.%s must be a range like \"31000-31099\", a port, or a list of them; got %s" $namespace (kindOf $ranges)) }}
+            {{- end }}
+            {{- end }}
             {{- range $ranges }}
+            {{- if not (or (kindIs "string" .) (kindIs "float64" .) (kindIs "int" .) (kindIs "int64" .)) }}
+            {{- fail (printf "operator.publishedPortRanges.%s entries must be a range like \"31000-31099\" or a port; got %s" $namespace (kindOf .)) }}
+            {{- end }}
             {{- $entries = append $entries (printf "%s=%v" $namespace .) }}
             {{- end }}
             {{- end }}

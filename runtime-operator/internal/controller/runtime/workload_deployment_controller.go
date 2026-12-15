@@ -23,6 +23,7 @@ import (
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
+	"go.wasmcloud.dev/runtime-operator/v2/pkg/workloadidentity"
 )
 
 const (
@@ -48,7 +49,9 @@ type WorkloadDeploymentReconciler struct {
 	OperatorNamespace string
 	// AllowSharedHosts has the same meaning as on WorkloadReconciler.
 	AllowSharedHosts bool
-	reconciler       condition.AnyConditionedReconciler
+	// IdentityLeases has the same meaning as on WorkloadReconciler.
+	IdentityLeases *workloadidentity.Signer
+	reconciler     condition.AnyConditionedReconciler
 }
 
 func (r *WorkloadDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {

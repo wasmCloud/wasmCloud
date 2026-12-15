@@ -211,8 +211,8 @@ operator:
   # host's environment cannot be checked.
   allowSharedHosts: true
   # -- Real ports each namespace's Workloads may publish with
-  # `service.ports[].publish`, as a map of namespace to a list of ranges
-  # ("31000-31099") or single ports ("31200"). A host publishes a port for
+  # `service.ports[].publish`, as a map of namespace to a range
+  # ("31000-31099"), a single port (31200), or a list of them. A host publishes a port for
   # one Workload at a time whatever its namespace, so on shared hosts
   # whichever Workload publishes a port first holds it, and a tenant could
   # take a port another tenant expects to serve on. Giving each namespace
@@ -226,8 +226,8 @@ operator:
   # running. Ports host component plugins publish are not affected.
   # Example:
   #   publishedPortRanges:
-  #     team-a: ["31000-31099"]
-  #     team-b: ["31100-31199", "31250"]
+  #     team-a: "31000-31099"
+  #     team-b: ["31100-31199", 31250]
   #     "*": ["32000-32099"]
   publishedPortRanges: {}
   # -- Additional environment variables for the operator container, appended

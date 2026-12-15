@@ -6,11 +6,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -39,13 +37,10 @@ const (
 	// Scale-down removes marked replicas first.
 	publishedPortReleaseAnnotation = "runtime.wasmcloud.dev/released-for-published-ports"
 
-	// publishedPortReleasesAnnotation records a rollout's last release from
-	// a previous WorkloadReplicaSet, as publishedPortRelease formats it.
+	// publishedPortReleasesAnnotation names, on a previous
+	// WorkloadReplicaSet, the UID of the marked replica a rollout last
+	// scaled it down for.
 	publishedPortReleasesAnnotation = "runtime.wasmcloud.dev/published-port-release"
-
-	// publishedPortReleaseGrace is how long a rollout waits for a release to
-	// let a new replica place before it releases another.
-	publishedPortReleaseGrace = time.Minute
 )
 
 // publishedPorts is the real ports spec's service publishes.
@@ -215,13 +210,19 @@ func (r *WorkloadReconciler) releaseHostOnPublishedPortClash(ctx context.Context
 //
 // It releases one previous replica at a time, like a Deployment with
 // maxUnavailable 1, and only a replica that alone keeps its host from taking
-// the new revision: one on a host where another Workload, the host itself or
-// one of its plugins also holds the port is kept, since removing it would
-// free nothing. The release marks the replica, which scale-down removes
-// first, and scales the previous ReplicaSet down by one. It records how
-// many new replicas were placed at the time, so the next release waits for
-// that number to grow rather than releasing again for a new replica that has
-// not yet retried placement. Reports whether it released anything.
+// the new revision: its host passes the filter host selection applies, and
+// no other Workload, nor the host itself or its plugins, holds the port
+// there. A release goes ahead only while the previous replicas still
+// running plus the new replicas placed are at least the desired count, so
+// that afterwards at most one is missing. If something else takes a freed
+// port, no new replica places and no further replica is released.
+//
+// A release takes two passes. The first marks the replica. A later pass,
+// once the cache shows the mark, scales the previous ReplicaSet down by one,
+// so the scale-down, which removes marked replicas first, cannot choose
+// from a cache that does not show it yet. The previous ReplicaSet records
+// the UID of the replica it was scaled down for, in the same update, so a
+// mark is never counted twice. Reports whether it changed anything.
 func (r *WorkloadDeploymentReconciler) releasePreviousForPublishedPorts(
 	ctx context.Context,
 	deployment *runtimev1alpha1.WorkloadDeployment,
@@ -243,78 +244,117 @@ func (r *WorkloadDeploymentReconciler) releasePreviousForPublishedPorts(
 		!templatesSharePublishedPort(&current.Spec.Template.Spec, &previous.Spec.Template.Spec) {
 		return false, nil
 	}
+	old, err := r.liveReplicas(ctx, previous)
+	if err != nil {
+		return false, err
+	}
+
+	// Second pass: a mark the cache shows, not yet scaled down for.
+	for i := range old {
+		victim := &old[i]
+		if !releasedForPublishedPorts(victim) {
+			continue
+		}
+		if previous.Annotations[publishedPortReleasesAnnotation] == string(victim.UID) {
+			// Scaled down for it already; scale-down removes it next.
+			return false, nil
+		}
+		return true, r.scaleDownFor(ctx, deployment, previous, victim)
+	}
+
+	// First pass: choose a replica and mark it.
 	stuck, placed, err := r.publishedPortPlacement(ctx, current)
 	if err != nil || stuck == 0 {
 		return false, err
 	}
-	// One at a time: the next release waits until the last one has let a
-	// new replica place, or until it has had time to and evidently could
-	// not, because another Workload took the host first.
-	if last, ok := lastPublishedPortRelease(previous); ok &&
-		placed <= last.placed && time.Since(last.at) < publishedPortReleaseGrace {
+	running := 0
+	for i := range old {
+		if old[i].Status.IsAvailable() {
+			running++
+		}
+	}
+	desired := int(*previous.Spec.Replicas)
+	if current.Spec.Replicas != nil {
+		desired = int(*current.Spec.Replicas)
+	}
+	if running+placed < desired {
 		return false, nil
 	}
-	victims, err := r.soleBlockingReplicas(ctx, current, previous)
-	if err != nil || len(victims) == 0 {
+	victim, err := r.soleBlockingReplica(ctx, current, previous, old)
+	if err != nil || victim == nil {
 		return false, err
 	}
-	victims = victims[:1]
-
 	if err := r.confirmDeploymentForChildWrite(ctx, deployment); err != nil {
 		return false, err
 	}
-	// Mark before scaling down, so the scale-down that follows removes
-	// these replicas and not others.
-	for i := range victims {
-		victim := &victims[i]
-		if victim.Annotations[publishedPortReleaseAnnotation] != "" {
-			continue
-		}
-		patch := client.MergeFrom(victim.DeepCopy())
-		if victim.Annotations == nil {
-			victim.Annotations = map[string]string{}
-		}
-		victim.Annotations[publishedPortReleaseAnnotation] = current.Name
-		if err := r.Patch(ctx, victim, patch); err != nil {
-			return false, client.IgnoreNotFound(err)
-		}
+	patch := client.MergeFrom(victim.DeepCopy())
+	if victim.Annotations == nil {
+		victim.Annotations = map[string]string{}
 	}
-	replicas := *previous.Spec.Replicas - int32(len(victims))
+	victim.Annotations[publishedPortReleaseAnnotation] = current.Name
+	if err := r.Patch(ctx, victim, patch); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	return true, nil
+}
+
+// scaleDownFor scales previous down by one for victim, a replica already
+// marked for release, and records victim's UID in the same update.
+func (r *WorkloadDeploymentReconciler) scaleDownFor(
+	ctx context.Context,
+	deployment *runtimev1alpha1.WorkloadDeployment,
+	previous *runtimev1alpha1.WorkloadReplicaSet,
+	victim *runtimev1alpha1.Workload,
+) error {
+	if err := r.confirmDeploymentForChildWrite(ctx, deployment); err != nil {
+		return err
+	}
+	replicas := max(0, *previous.Spec.Replicas-1)
 	previous.Spec.Replicas = &replicas
 	if previous.Annotations == nil {
 		previous.Annotations = map[string]string{}
 	}
-	previous.Annotations[publishedPortReleasesAnnotation] = publishedPortRelease{placed: placed, at: time.Now()}.String()
+	previous.Annotations[publishedPortReleasesAnnotation] = string(victim.UID)
 	if err := r.Update(ctx, previous); err != nil {
-		return false, fmt.Errorf("scaling down WorkloadReplicaSet %s: %w", previous.Name, err)
+		return fmt.Errorf("scaling down WorkloadReplicaSet %s: %w", previous.Name, err)
 	}
 	if r.Recorder != nil {
-		names := make([]string, 0, len(victims))
-		for i := range victims {
-			names = append(names, victims[i].Name)
-		}
 		r.Recorder.Eventf(deployment, nil, corev1.EventTypeNormal, "PublishedPortsReleased", "Rollout",
-			"Released %s from WorkloadReplicaSet %s before the new one is available, because each alone holds a published port a new replica needs",
-			strings.Join(names, ", "), previous.Name)
+			"Released %s from WorkloadReplicaSet %s before the new one is available, because it alone holds a published port a new replica needs",
+			victim.Name, previous.Name)
 	}
-	return true, nil
+	return nil
+}
+
+// liveReplicas lists rs's replicas that are not being deleted.
+func (r *WorkloadDeploymentReconciler) liveReplicas(ctx context.Context, rs *runtimev1alpha1.WorkloadReplicaSet) ([]runtimev1alpha1.Workload, error) {
+	var workloads runtimev1alpha1.WorkloadList
+	if err := r.List(ctx, &workloads,
+		client.InNamespace(rs.Namespace),
+		client.MatchingFields{workloadReplicaSetOwnerIndex: string(rs.UID)},
+	); err != nil {
+		return nil, err
+	}
+	live := workloads.Items[:0]
+	for _, w := range workloads.Items {
+		if w.DeletionTimestamp.IsZero() {
+			live = append(live, w)
+		}
+	}
+	return live, nil
 }
 
 // publishedPortPlacement counts current's live replicas that found no host
 // because every suitable one publishes a port they need, and those that
 // have a host.
 func (r *WorkloadDeploymentReconciler) publishedPortPlacement(ctx context.Context, current *runtimev1alpha1.WorkloadReplicaSet) (stuck, placed int, err error) {
-	var workloads runtimev1alpha1.WorkloadList
-	if err := r.List(ctx, &workloads,
-		client.InNamespace(current.Namespace),
-		client.MatchingFields{workloadReplicaSetOwnerIndex: string(current.UID)},
-	); err != nil {
+	live, err := r.liveReplicas(ctx, current)
+	if err != nil {
 		return 0, 0, err
 	}
-	for i := range workloads.Items {
-		w := &workloads.Items[i]
+	for i := range live {
+		w := &live[i]
 		switch {
-		case !w.DeletionTimestamp.IsZero():
 		case w.Status.HostID != "":
 			placed++
 		case w.Status.GetCondition(runtimev1alpha1.WorkloadConditionHostSelection).Reason == reasonPublishedPortsInUse:
@@ -324,34 +364,36 @@ func (r *WorkloadDeploymentReconciler) publishedPortPlacement(ctx context.Contex
 	return stuck, placed, nil
 }
 
-// soleBlockingReplicas lists previous's live replicas whose host would take
-// a replica of current if that replica were gone: the host suits current's
-// template and nothing else there holds a port current publishes. Replicas
-// already marked for release come first, then by name.
-func (r *WorkloadDeploymentReconciler) soleBlockingReplicas(
+// soleBlockingReplica picks, by name, one of old, previous's live replicas,
+// whose host would take a replica of current if that replica were gone: the
+// host passes current's host filter, holds none of current's ports for
+// itself, and no other Workload publishes one of them there.
+func (r *WorkloadDeploymentReconciler) soleBlockingReplica(
 	ctx context.Context,
 	current, previous *runtimev1alpha1.WorkloadReplicaSet,
-) ([]runtimev1alpha1.Workload, error) {
-	var workloads runtimev1alpha1.WorkloadList
-	if err := r.List(ctx, &workloads,
-		client.InNamespace(previous.Namespace),
-		client.MatchingFields{workloadReplicaSetOwnerIndex: string(previous.UID)},
-	); err != nil {
-		return nil, err
-	}
+	old []runtimev1alpha1.Workload,
+) (*runtimev1alpha1.Workload, error) {
 	spec := &current.Spec.Template.Spec
+	environment, err := hostEnvironmentFilter(r.AllowSharedHosts, current.Namespace, spec)
+	if err != nil {
+		return nil, nil
+	}
+	filter := newHostFilter(r.IdentityLeases, current.Namespace, spec, environment)
 	ports := publishedPorts(spec)
-	var victims []runtimev1alpha1.Workload
-	for i := range workloads.Items {
-		w := &workloads.Items[i]
-		if !w.DeletionTimestamp.IsZero() || w.Status.HostID == "" {
+	slices.SortFunc(old, func(a, b runtimev1alpha1.Workload) int { return strings.Compare(a.Name, b.Name) })
+	for i := range old {
+		w := &old[i]
+		if w.Status.HostID == "" {
 			continue
 		}
 		host, err := r.hostByID(ctx, w.Status.HostID)
 		if err != nil {
 			return nil, err
 		}
-		if host == nil || !r.hostSuits(host, current.Namespace, spec) {
+		if host == nil || hostReservesPublishedPort(host, spec) {
+			continue
+		}
+		if fits, _ := filter.fits(host); !fits {
 			continue
 		}
 		sole, err := r.onlyPreviousHolds(ctx, ports, host.HostID, previous.UID)
@@ -359,35 +401,10 @@ func (r *WorkloadDeploymentReconciler) soleBlockingReplicas(
 			return nil, err
 		}
 		if sole {
-			victims = append(victims, *w)
+			return w, nil
 		}
 	}
-	slices.SortFunc(victims, func(a, b runtimev1alpha1.Workload) int {
-		if aMarked, bMarked := releasedForPublishedPorts(&a), releasedForPublishedPorts(&b); aMarked != bMarked {
-			if aMarked {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.Name, b.Name)
-	})
-	return victims, nil
-}
-
-// hostSuits reports whether host could take a Workload with spec in
-// namespace, apart from the ports other Workloads publish there.
-func (r *WorkloadDeploymentReconciler) hostSuits(host *runtimev1alpha1.Host, namespace string, spec *runtimev1alpha1.WorkloadSpec) bool {
-	if !isSchedulable(host) || hostReservesPublishedPort(host, spec) {
-		return false
-	}
-	if !labels.SelectorFromSet(spec.HostSelector).Matches(labels.Set(host.Labels)) {
-		return false
-	}
-	environment, err := hostEnvironmentFilter(r.AllowSharedHosts, namespace, spec)
-	if err != nil {
-		return false
-	}
-	return environment == "" || host.Environment == environment
+	return nil, nil
 }
 
 // onlyPreviousHolds reports whether every Workload publishing one of ports on
@@ -429,31 +446,4 @@ func (r *WorkloadDeploymentReconciler) hostByID(ctx context.Context, hostID stri
 // way for a new replica that needs its published port.
 func releasedForPublishedPorts(workload *runtimev1alpha1.Workload) bool {
 	return workload.Annotations[publishedPortReleaseAnnotation] != ""
-}
-
-// publishedPortRelease records a rollout's last release from a previous
-// WorkloadReplicaSet: how many new replicas had a host then, and when.
-type publishedPortRelease struct {
-	placed int
-	at     time.Time
-}
-
-func (p publishedPortRelease) String() string {
-	return fmt.Sprintf("%d@%s", p.placed, p.at.UTC().Format(time.RFC3339))
-}
-
-func lastPublishedPortRelease(rs *runtimev1alpha1.WorkloadReplicaSet) (publishedPortRelease, bool) {
-	placed, at, ok := strings.Cut(rs.Annotations[publishedPortReleasesAnnotation], "@")
-	if !ok {
-		return publishedPortRelease{}, false
-	}
-	n, err := strconv.Atoi(placed)
-	if err != nil {
-		return publishedPortRelease{}, false
-	}
-	t, err := time.Parse(time.RFC3339, at)
-	if err != nil {
-		return publishedPortRelease{}, false
-	}
-	return publishedPortRelease{placed: n, at: t}, true
 }

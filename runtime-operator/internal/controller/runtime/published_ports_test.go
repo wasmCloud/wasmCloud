@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"google.golang.org/protobuf/encoding/protojson"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -216,6 +217,7 @@ func replicaOn(rs *runtimev1alpha1.WorkloadReplicaSet, name, hostID string) *run
 	workload.Name, workload.UID = name, types.UID(name+"-uid")
 	workload.Spec = rs.Spec.Template.Spec
 	workload.Status.Conditions = nil
+	workload.Status.SetConditions(condition.ReadyCondition(condition.TypeReady))
 	workload.Status.HostID = hostID
 	return workload
 }
@@ -276,6 +278,15 @@ func (f *rolloutFixture) previousReplicas(t *testing.T, r *WorkloadDeploymentRec
 	return *prev.Spec.Replicas
 }
 
+func (f *rolloutFixture) scaledDownFor(t *testing.T, r *WorkloadDeploymentReconciler) string {
+	t.Helper()
+	var prev runtimev1alpha1.WorkloadReplicaSet
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(&f.prev), &prev); err != nil {
+		t.Fatal(err)
+	}
+	return prev.Annotations[publishedPortReleasesAnnotation]
+}
+
 func marked(t *testing.T, r *WorkloadDeploymentReconciler, w *runtimev1alpha1.Workload) bool {
 	t.Helper()
 	var got runtimev1alpha1.Workload
@@ -286,8 +297,9 @@ func marked(t *testing.T, r *WorkloadDeploymentReconciler, w *runtimev1alpha1.Wo
 }
 
 // A rollout releases a previous replica that alone holds the port on its
-// host: it marks it and scales the previous ReplicaSet down by one, rather
-// than deleting the whole previous ReplicaSet.
+// host, rather than deleting the whole previous ReplicaSet. It marks the
+// replica in one pass and scales the previous ReplicaSet down for it in a
+// later one, once the cache shows the mark, and only once.
 func TestReleasePreviousReleasesOnlyTheSoleBlocker(t *testing.T) {
 	f := newRolloutFixture(2)
 	oldA := replicaOn(&f.prev, "prev-a", f.hostA.HostID)
@@ -297,13 +309,22 @@ func TestReleasePreviousReleasesOnlyTheSoleBlocker(t *testing.T) {
 	r := f.reconciler(t, oldA, oldB, stuck, holder("squatter", "squatter-uid", f.hostB.HostID, true, 31000))
 
 	if !f.release(t, r) {
-		t.Fatal("did not release the replica that alone blocks host a")
+		t.Fatal("did not mark the replica that alone blocks host a")
 	}
 	if !marked(t, r, oldA) || marked(t, r, oldB) {
 		t.Fatal("marked the wrong previous replica")
 	}
-	if got := f.previousReplicas(t, r); got != 1 {
-		t.Fatalf("previous replicas = %d, want 1", got)
+	if got := f.previousReplicas(t, r); got != 2 {
+		t.Fatalf("scaled down to %d in the pass that marked", got)
+	}
+	if !f.release(t, r) {
+		t.Fatal("did not scale down for the marked replica")
+	}
+	if got, by := f.previousReplicas(t, r), f.scaledDownFor(t, r); got != 1 || by != string(oldA.UID) {
+		t.Fatalf("previous replicas = %d for %q, want 1 for %s", got, by, oldA.UID)
+	}
+	if f.release(t, r) || f.previousReplicas(t, r) != 1 {
+		t.Fatal("scaled down twice for one mark")
 	}
 }
 
@@ -359,7 +380,7 @@ func TestReleasePreviousNeedsAReplicaStuckOnASharedPort(t *testing.T) {
 }
 
 // Releases go one at a time: the next waits until the last has let a new
-// replica place.
+// replica place, so at most one replica is missing.
 func TestReleasePreviousReleasesOneAtATime(t *testing.T) {
 	f := newRolloutFixture(2)
 	oldA := replicaOn(&f.prev, "prev-a", f.hostA.HostID)
@@ -369,46 +390,61 @@ func TestReleasePreviousReleasesOneAtATime(t *testing.T) {
 	stuck1.Name, stuck1.UID = "cur-1", "cur-uid-1"
 	r := f.reconciler(t, oldA, oldB, stuck0, stuck1)
 
-	if !f.release(t, r) {
-		t.Fatal("did not release the first blocker")
+	for pass := range 2 { // mark, then scale down
+		if !f.release(t, r) {
+			t.Fatalf("did not release the first blocker in pass %d", pass)
+		}
 	}
 	if !marked(t, r, oldA) || marked(t, r, oldB) {
 		t.Fatal("released more than one replica at once")
 	}
 	if f.release(t, r) {
-		t.Fatal("released again before a new replica placed")
+		t.Fatal("acted again while the first release was in flight")
 	}
 
-	// The first release lets a new replica place on host a.
+	// Scale-down removes the first; no new replica has placed yet.
 	if err := r.Delete(t.Context(), oldA); err != nil {
 		t.Fatal(err)
 	}
+	if f.release(t, r) {
+		t.Fatal("released a second replica before the first release let a new one place")
+	}
+
+	// The first release lets a new replica place on host a.
 	stuck0.Status.HostID = f.hostA.HostID
 	if err := r.Status().Update(t.Context(), stuck0); err != nil {
 		t.Fatal(err)
 	}
-	if !f.release(t, r) {
+	if !f.release(t, r) || !marked(t, r, oldB) {
 		t.Fatal("did not release the next blocker once a new replica placed")
-	}
-	if !marked(t, r, oldB) {
-		t.Fatal("did not mark the second blocker")
-	}
-	if got := f.previousReplicas(t, r); got != 0 {
-		t.Fatalf("previous replicas = %d, want 0", got)
 	}
 }
 
-// A previous release that let nothing place, because another Workload took
-// the host first, stops holding up the next one after the grace period.
-func TestReleasePreviousRetriesAfterGrace(t *testing.T) {
+// If something else takes a freed port, no new replica places, and the
+// rollout releases nothing more however long it waits.
+func TestReleasePreviousStopsWhenAFreedPortIsTaken(t *testing.T) {
 	f := newRolloutFixture(2)
-	f.prev.Annotations = map[string]string{publishedPortReleasesAnnotation: publishedPortRelease{
-		placed: 0, at: time.Now().Add(-2 * publishedPortReleaseGrace),
-	}.String()}
-	old := replicaOn(&f.prev, "prev-b", f.hostB.HostID)
-	r := f.reconciler(t, old, stuckReplicaOf(&f.cur, reasonPublishedPortsInUse))
-	if !f.release(t, r) {
-		t.Fatal("a stale release kept holding up the rollout")
+	f.prev.Spec.Replicas = new(int32(1)) // one already released
+	oldB := replicaOn(&f.prev, "prev-b", f.hostB.HostID)
+	stuck0 := stuckReplicaOf(&f.cur, reasonPublishedPortsInUse)
+	stuck1 := stuckReplicaOf(&f.cur, reasonPublishedPortsInUse)
+	stuck1.Name, stuck1.UID = "cur-1", "cur-uid-1"
+	r := f.reconciler(t, oldB, stuck0, stuck1,
+		holder("thief", "thief-uid", f.hostA.HostID, true, 31000))
+	if f.release(t, r) || marked(t, r, oldB) {
+		t.Fatal("released another replica with one already missing")
+	}
+}
+
+// An unavailable previous replica counts as missing already.
+func TestReleasePreviousCountsUnavailableReplicasAsMissing(t *testing.T) {
+	f := newRolloutFixture(2)
+	oldA := replicaOn(&f.prev, "prev-a", f.hostA.HostID)
+	oldB := replicaOn(&f.prev, "prev-b", f.hostB.HostID)
+	oldB.Status.Conditions = nil
+	r := f.reconciler(t, oldA, oldB, stuckReplicaOf(&f.cur, reasonPublishedPortsInUse))
+	if f.release(t, r) {
+		t.Fatal("released a replica with another previous replica already down")
 	}
 }
 
@@ -522,5 +558,68 @@ func TestHostReservesPublishedPort(t *testing.T) {
 	other := publishingSpec(31001)
 	if hostReservesPublishedPort(host, &other) || hostReservesPublishedPort(nil, &spec) {
 		t.Error("a different port, or an unknown host, must not clash")
+	}
+}
+
+// withPluginSecrets makes spec need hosts that advertise plugin secret refs.
+func withPluginSecrets(spec runtimev1alpha1.WorkloadSpec) runtimev1alpha1.WorkloadSpec {
+	spec.PluginSecretFrom = []runtimev1alpha1.PluginSecretReference{{Name: "db"}}
+	return spec
+}
+
+// When the hosts with the features a Workload needs are all held, the port
+// clash is the reason, not the hosts lacking features, so a rollout can free
+// one.
+func TestFindFreeHostReportsAClashAheadOfMissingFeatures(t *testing.T) {
+	capable := hostWithFeatures("capable", runtimev1alpha1.HostFeaturePluginSecretRefs)
+	plain := readyHost("plain", otherTenant)
+	workload := publishingWorkload(31000)
+	workload.Spec = withPluginSecrets(workload.Spec)
+	r := &WorkloadReconciler{
+		Client: portSchedulingClient(t, capable, plain,
+			holder("old", "old-uid", capable.HostID, true, 31000)),
+		OperatorNamespace: testNamespace,
+		AllowSharedHosts:  true,
+	}
+	_, err := r.findFreeHost(t.Context(), workload)
+	if got := condition.ErrorConditionFor(runtimev1alpha1.WorkloadConditionHostSelection, err).Reason; got != reasonPublishedPortsInUse {
+		t.Fatalf("reason = %q (%v), want %q", got, err, reasonPublishedPortsInUse)
+	}
+	if !strings.Contains(err.Error(), runtimev1alpha1.HostFeaturePluginSecretRefs) {
+		t.Fatalf("error drops the hosts lacking features: %v", err)
+	}
+}
+
+// A rollout does not free a host the new revision could not use anyway: one
+// lacking a feature it needs, or workload identity it asks for.
+func TestReleasePreviousSkipsHostsLackingWhatTheNewTemplateNeeds(t *testing.T) {
+	cases := []struct {
+		name string
+		spec runtimev1alpha1.WorkloadSpec
+	}{
+		{"missing feature", withPluginSecrets(publishingSpec(31000))},
+		{"no workload identity", func() runtimev1alpha1.WorkloadSpec {
+			spec := publishingSpec(31000)
+			spec.IdentityRef = &corev1.LocalObjectReference{Name: "id"}
+			return spec
+		}()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRolloutFixture(1)
+			f.cur.Spec.Template.Spec = tc.spec
+			r := f.reconciler(t, replicaOn(&f.prev, "prev-a", f.hostA.HostID), stuckReplicaOf(&f.cur, reasonPublishedPortsInUse))
+			if f.release(t, r) {
+				t.Fatal("released a replica on a host the new replicas cannot use")
+			}
+		})
+	}
+	// The same rollout releases once the host advertises the feature.
+	f := newRolloutFixture(1)
+	f.cur.Spec.Template.Spec = withPluginSecrets(publishingSpec(31000))
+	advertiseFeature(f.hostA, runtimev1alpha1.HostFeaturePluginSecretRefs)
+	r := f.reconciler(t, replicaOn(&f.prev, "prev-a", f.hostA.HostID), stuckReplicaOf(&f.cur, reasonPublishedPortsInUse))
+	if !f.release(t, r) {
+		t.Fatal("did not release on a host that advertises the feature")
 	}
 }
