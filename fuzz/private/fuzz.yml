@@ -249,7 +249,7 @@ jobs:
           key: fuzz-build-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('source/Cargo.lock', 'harness/fuzz/**') }}
           restore-keys: fuzz-build-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
