@@ -13,11 +13,12 @@
 //! [`StreamReader`] from a buffered `Vec` (the backend reads whole objects into
 //! memory); `write-data` drains the guest's `stream<u8>` into a `Vec` via
 //! [`collect_stream_charged`], up to the same per-object ceiling as the sync
-//! surface and within a host-wide [`write_budget`] on the bytes every
-//! in-progress `write-data` holds, before handing it to the backend.
+//! surface and within the workload's share of a host-wide [`write_budget`] on
+//! the bytes every in-progress `write-data` holds, before handing it to the
+//! backend.
 
-use std::collections::HashSet;
-use std::sync::{Arc, LazyLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use wasmtime::component::{Accessor, Resource, StreamReader};
 
@@ -89,8 +90,8 @@ fn write_budget_ceiling(memory_limit: Option<u64>) -> usize {
 ///
 /// The per-object ceiling bounds one call. Without this, a guest that starts
 /// many writes at once holds up to that ceiling in each, and the sum is what
-/// exhausts the host. Shared by every workload on the host, so it bounds the
-/// total, not each tenant's share of it.
+/// exhausts the host. Each workload draws on it through its own share (see
+/// [`WorkloadWriteBudgets`]), so no one workload can hold all of it.
 fn write_budget() -> &'static Arc<CollectBudget> {
     static BUDGET: LazyLock<Arc<CollectBudget>> = LazyLock::new(|| {
         CollectBudget::new(write_budget_ceiling(
@@ -100,7 +101,67 @@ fn write_budget() -> &'static Arc<CollectBudget> {
     &BUDGET
 }
 
-/// The body of `write-data`, with its per-object `limit` and shared `budget`
+/// How many workloads' full shares the host budget holds: each workload may
+/// hold at most this fraction of it.
+const WORKLOAD_SHARE: usize = 4;
+
+/// The ceiling on one workload's share of a host write budget of
+/// `host_ceiling` bytes.
+///
+/// A quarter of the host's, so one workload that opens slow streams and never
+/// finishes them can hold at most a quarter of the budget and the rest stays
+/// available to everyone else. Never less than one object at
+/// [`DEFAULT_MAX_OBJECT_SIZE`], so any workload can make one full-size write,
+/// and never more than the host's own ceiling.
+fn workload_share_ceiling(host_ceiling: usize) -> usize {
+    (host_ceiling / WORKLOAD_SHARE)
+        .max(DEFAULT_MAX_OBJECT_SIZE)
+        .min(host_ceiling)
+}
+
+/// Each bound workload's share of the host write budget.
+///
+/// A share is a [`CollectBudget`] whose parent is the host budget, so a write
+/// counts against both and is refused when either is full. A workload that
+/// fills its share gets `quota-exceeded` on its own writes while other
+/// workloads keep writing. Several workloads together can still fill the host
+/// budget; this bounds what any one of them takes.
+#[derive(Debug)]
+struct WorkloadWriteBudgets {
+    host: Arc<CollectBudget>,
+    shares: Mutex<HashMap<Arc<str>, Arc<CollectBudget>>>,
+}
+
+impl WorkloadWriteBudgets {
+    fn new(host: Arc<CollectBudget>) -> Self {
+        Self {
+            host,
+            shares: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The share for `workload_id`, created the first time it writes.
+    fn for_workload(&self, workload_id: &Arc<str>) -> Arc<CollectBudget> {
+        let mut shares = self.shares.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(shares.entry(Arc::clone(workload_id)).or_insert_with(|| {
+            CollectBudget::with_parent(
+                workload_share_ceiling(self.host.ceiling()),
+                Arc::clone(&self.host),
+            )
+        }))
+    }
+
+    /// Drop the share for an unbound workload. A write still in progress keeps
+    /// its own reference, so its bytes stay counted until it finishes.
+    fn forget(&self, workload_id: &str) {
+        self.shares
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workload_id);
+    }
+}
+
+/// The body of `write-data`, with its per-object `limit` and `budget`
 /// as parameters so tests can exercise both without 64 MiB bodies.
 async fn write_data_bounded<T: 'static + Send>(
     accessor: &Accessor<T, SharedCtx>,
@@ -115,7 +176,7 @@ async fn write_data_bounded<T: 'static + Send>(
     // backend. The stream is collected before any backend sees it, so a
     // backend's own size limit cannot stop a guest that streams without end
     // from exhausting host memory first: `limit` bounds this body, `budget`
-    // the sum across every write in progress.
+    // (the workload's share of the host's) the sum across writes in progress.
     let (bytes, _charge) = match collect_stream_charged(accessor, data, limit, budget).await? {
         Ok(collected) => collected,
         Err(e @ (CollectError::LimitExceeded { .. } | CollectError::BudgetExhausted { .. })) => {
@@ -377,13 +438,18 @@ impl<T: 'static + Send> bindings::wasmcloud::blobstore::container::HostContainer
         name: ObjectName,
         data: StreamReader<u8>,
     ) -> wasmtime::Result<Result<(), AsyncError>> {
+        let budget = accessor.with(|mut a| {
+            let ctx = a.get();
+            ctx.try_get_plugin::<MultiplexedAsyncBlobstore>(MULTIPLEXED_ASYNC_BLOBSTORE_ID)
+                .map(|plugin| plugin.write_budgets.for_workload(&ctx.workload_id))
+        })?;
         write_data_bounded(
             accessor,
             self_,
             name,
             data,
             DEFAULT_MAX_OBJECT_SIZE,
-            write_budget(),
+            &budget,
         )
         .await
     }
@@ -480,6 +546,7 @@ impl bindings::wasmcloud::blobstore::container::Host for ActiveCtx<'_> {}
 /// [`BlobBackend`] providers with [`super::multiplexed::MultiplexedBlobstore`].
 pub struct MultiplexedAsyncBlobstore {
     mux: Multiplexer<BlobId>,
+    write_budgets: WorkloadWriteBudgets,
 }
 
 impl Default for MultiplexedAsyncBlobstore {
@@ -492,7 +559,16 @@ impl MultiplexedAsyncBlobstore {
     pub fn new() -> Self {
         Self {
             mux: Multiplexer::new("wasmcloud", "blobstore", DEFAULT_BACKEND),
+            write_budgets: WorkloadWriteBudgets::new(Arc::clone(write_budget())),
         }
+    }
+
+    /// Collect writes against `host` instead of the process-wide
+    /// [`write_budget`], so a test can fill a budget it owns.
+    #[cfg(test)]
+    fn with_host_write_budget(mut self, host: Arc<CollectBudget>) -> Self {
+        self.write_budgets = WorkloadWriteBudgets::new(host);
+        self
     }
 
     /// Register a backend provider keyed by its `backend_type()`.
@@ -615,6 +691,7 @@ impl HostPlugin for MultiplexedAsyncBlobstore {
         _interfaces: WitInterfaces<'_>,
     ) -> anyhow::Result<()> {
         self.mux.forget_default(workload_id);
+        self.write_budgets.forget(workload_id);
         Ok(())
     }
 }
