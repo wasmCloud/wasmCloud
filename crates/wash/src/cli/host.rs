@@ -732,7 +732,7 @@ pub struct HostCommand {
     pub wasi_webgpu: bool,
 
     /// PostgreSQL connection URL for the wasmcloud:postgres plugin
-    /// (e.g. postgres://user:pass@bouncer:6432?sslmode=require&pool_size=10)
+    /// (e.g. postgres://user:pass@bouncer:6432?sslmode=require&pool_size=10&max_result_bytes=67108864)
     #[arg(
         long = "postgres-url",
         env = "WASH_POSTGRES_URL",

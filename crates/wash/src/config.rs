@@ -1488,7 +1488,7 @@ pub struct DevConfig {
     pub wasi_blobstore_path: Option<PathBuf>,
 
     /// Optional PostgreSQL connection URL for the wasmcloud:postgres plugin.
-    /// Example: postgres://user:pass@bouncer:6432?sslmode=require&pool_size=10
+    /// Example: postgres://user:pass@bouncer:6432?sslmode=require&pool_size=10&max_result_bytes=67108864
     #[serde(skip_serializing_if = "Option::is_none")]
     pub postgres_url: Option<url::Url>,
 
