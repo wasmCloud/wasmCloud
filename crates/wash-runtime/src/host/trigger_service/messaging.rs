@@ -143,10 +143,9 @@ pub(super) fn bind_handler(
 /// and the delivery after it starts a new one. The task never runs again, so
 /// the driver answers the delivery with the fault through its lent reply.
 ///
-/// [`deliver_message`]'s own trap answer is what a cold store serving one
-/// delivery sends, and what this task sends should the handler's error reach
-/// it before the store faults; it returns the error either way, so the store
-/// faults all the same.
+/// Should the handler's error reach this task before the store faults, the
+/// task answers the delivery through its lent reply, as the driver would, and
+/// returns the error so the store faults all the same.
 pub(crate) struct MessagingTask {
     pub(crate) handler: std::sync::Arc<AsyncMessaging>,
     pub(crate) msg: BrokerMessage,
@@ -159,9 +158,6 @@ pub(crate) struct MessagingTask {
     /// and can retire the instance. `None` for a service, whose singleton is
     /// not the pool's to retire.
     pub(crate) pool_slot: Option<crate::engine::instance_driver::PoolSlot>,
-    /// What the caller hears this delivery's store named as if it ends under
-    /// the delivery: the workload's service, or a pooled instance.
-    pub(crate) store: &'static str,
 }
 
 impl AccessorTask<SharedCtx> for MessagingTask {
@@ -173,7 +169,6 @@ impl AccessorTask<SharedCtx> for MessagingTask {
             abandoned,
             attributes,
             pool_slot,
-            store,
         } = self;
         let (reply, outcome) = deliver_message(
             accessor,
@@ -182,10 +177,12 @@ impl AccessorTask<SharedCtx> for MessagingTask {
             abandoned,
             attributes,
             pool_slot.as_ref(),
-            store,
         )
         .await;
-        result_tx.send(reply);
+        match &outcome {
+            Err(e) => result_tx.end(StoreEnd::Faulted(e)),
+            Ok(()) => result_tx.send(reply),
+        }
         outcome
     }
 }
@@ -203,8 +200,7 @@ pub(crate) fn delivery_ended(store: &str, end: StoreEnd<'_>) -> String {
 /// serving one delivery owns its own.
 ///
 /// `pool_slot` is `None` where there is no instance to retire: a service, and
-/// a cold store serving one delivery and being dropped. `store` names the store
-/// in the disposition a trap answers with, as [`delivery_ended`] does.
+/// a cold store serving one delivery and being dropped.
 pub(crate) async fn deliver_message(
     accessor: &Accessor<SharedCtx>,
     handler: &AsyncMessaging,
@@ -212,7 +208,6 @@ pub(crate) async fn deliver_message(
     abandoned: Arc<AbandonFlag>,
     attributes: Arc<[opentelemetry::KeyValue]>,
     pool_slot: Option<&crate::engine::instance_driver::PoolSlot>,
-    store: &str,
 ) -> (Result<(), String>, wasmtime::Result<()>) {
     // The epoch deadline measures this call's own execution, so re-arm it
     // here. `watch_until_abandoned` below owns the registration.
@@ -283,7 +278,7 @@ pub(crate) async fn deliver_message(
     match outcome {
         Ok(result) => (result.map_err(render_handle_error), Ok(())),
         Err(e) => (
-            Err(delivery_ended(store, StoreEnd::Faulted(&e))),
+            Err(format!("handle-message trapped: {e:#}")),
             Err(e.context("messaging handler trapped; discarding its instance")),
         ),
     }

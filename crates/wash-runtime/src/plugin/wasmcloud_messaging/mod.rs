@@ -413,16 +413,8 @@ pub(crate) async fn deliver_pooled(
     // Two unwraps, not one: the outer is `run_concurrent` faulting, the inner
     // the delivery's own trap.
     call.await_reply(store.run_concurrent(async move |accessor| {
-        let (reply, outcome) = deliver_message(
-            accessor,
-            &handler,
-            msg,
-            abandoned,
-            attributes,
-            None,
-            "messaging instance",
-        )
-        .await;
+        let (reply, outcome) =
+            deliver_message(accessor, &handler, msg, abandoned, attributes, None).await;
         let _ = result_tx.send(reply);
         outcome
     }))

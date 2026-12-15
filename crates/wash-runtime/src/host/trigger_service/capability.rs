@@ -238,7 +238,7 @@ pub(super) fn plugin_ended(end: StoreEnd<'_>) -> wasmtime::Error {
 /// trapping, or an instance that can no longer be entered) means the plugin
 /// may not serve again. Any other start error, such as an argument of the
 /// wrong type, is about this call alone.
-fn start_trapped(err: &wasmtime::Error) -> bool {
+pub(crate) fn start_trapped(err: &wasmtime::Error) -> bool {
     err.downcast_ref::<wasmtime::Trap>().is_some()
 }
 
@@ -328,13 +328,6 @@ impl AccessorTask<SharedCtx> for SecretSourceTask {
                 reply.send(Ok(answer));
                 Ok(())
             }
-            // See [`start_trapped`]: a trap starting the resolve is answered
-            // and faulted as a trap running it is, so the plugin is rebuilt
-            // rather than failing every later resolve the same way.
-            Err(ResolveFailed::Start(e)) if start_trapped(&e) => {
-                reply.send(Err(plugin_ended(StoreEnd::Faulted(&e))));
-                Err(e.context("secret-source resolve failed to start"))
-            }
             Err(ResolveFailed::Start(e)) => {
                 reply.send(Err(e));
                 Ok(())
@@ -342,9 +335,9 @@ impl AccessorTask<SharedCtx> for SecretSourceTask {
             // The resolve may be any workload's, so its caller hears only that
             // the plugin faulted. The error faults the store, so the plugin is
             // rebuilt rather than left serving on an instance it may no longer
-            // be able to enter.
+            // be able to enter, or failing every later resolve the same way.
             Err(ResolveFailed::Trapped(e)) => {
-                reply.send(Err(plugin_ended(StoreEnd::Faulted(&e))));
+                reply.end(StoreEnd::Faulted(&e));
                 Err(e)
             }
         }
@@ -478,7 +471,7 @@ impl AccessorTask<SharedCtx> for CapabilityTask {
             // See [`start_trapped`]: the plugin is rebuilt rather than failing
             // every later call the same way.
             Err(e) if start_trapped(&e) => {
-                reply.send(Err(plugin_ended(StoreEnd::Faulted(&e))));
+                reply.end(StoreEnd::Faulted(&e));
                 return Err(e.context(format!(
                     "capability call {interface}/{func} failed to start"
                 )));

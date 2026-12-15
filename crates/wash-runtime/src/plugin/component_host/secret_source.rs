@@ -212,10 +212,10 @@ pub(crate) fn secret_source_resolve(
 
 /// How a `resolve` call on the shared plugin instance failed.
 pub(crate) enum ResolveFailed {
-    /// The call never started. Only this resolve fails.
+    /// The call never started, for a reason that is about this resolve alone.
     Start(wasmtime::Error),
-    /// The guest trapped running the call, so the plugin's store may not be
-    /// enterable again.
+    /// The guest trapped starting or running the call, so the plugin's store
+    /// may not be enterable again.
     Trapped(wasmtime::Error),
 }
 
@@ -263,7 +263,13 @@ impl SecretSourceResolve {
                 self.0
                     .start_call_concurrent(access.as_context_mut(), (request,))
             })
-            .map_err(ResolveFailed::Start)?;
+            .map_err(|e| {
+                if crate::host::trigger_service::start_trapped(&e) {
+                    ResolveFailed::Trapped(e.context("secret-source resolve failed to start"))
+                } else {
+                    ResolveFailed::Start(e)
+                }
+            })?;
         // Bound as the host, so no call it makes is attributed to a workload.
         job_guard.set_task(call.task(), CallerIdentity::Host);
         let (answer,) = crate::engine::abandon::watch_until_abandoned(

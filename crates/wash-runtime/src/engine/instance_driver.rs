@@ -522,9 +522,6 @@ impl InstanceDriver {
                 .run_concurrent(async |accessor| {
                     loop {
                         let (job, guard) = tokio::select! {
-                            // A job already admitted comes first, so a stale
-                            // drained signal cannot end the loop under it.
-                            biased;
                             received = rx.recv() => match received {
                                 Some(received) => received,
                                 None => break,
@@ -570,7 +567,6 @@ impl InstanceDriver {
                                         .lend(resp_tx, |end| Err(request_ended(POOLED, end))),
                                     abandoned,
                                     pool_slot: Some(slot),
-                                    store: POOLED,
                                 })
                             }
                             InstanceJob::Messaging(job) => {
@@ -599,7 +595,6 @@ impl InstanceDriver {
                                     abandoned,
                                     attributes,
                                     pool_slot: Some(slot),
-                                    store: POOLED,
                                 })
                             }
                             InstanceJob::Linked(job) => {
@@ -633,7 +628,7 @@ impl InstanceDriver {
                 // Either can leave calls on the store, whose replies would
                 // drop with it, or admitted calls still in the channel.
                 Ok(()) => {
-                    replies.stop();
+                    replies.end(StoreEnd::Stopped);
                     drop(store);
                     // Sends reserved before close can still arrive.
                     while let Some((job, _guard)) = rx.recv().await {
