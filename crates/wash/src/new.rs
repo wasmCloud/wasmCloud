@@ -306,7 +306,9 @@ fn copy_dir_within<'a>(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{clone_template, copy_dir_recursive, copy_tree_limited, extract_subfolder};
+    use super::{clone_template, extract_subfolder};
+    #[cfg(unix)]
+    use super::{copy_dir_recursive, copy_tree_limited};
     use tokio::process::Command;
 
     async fn run_git_in_repo(repo: &Path, args: &[&str]) {
