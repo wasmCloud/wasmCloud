@@ -150,13 +150,19 @@ impl LentReplies {
     /// calls on its store. Called before the store drops, as [`Self::fault`]
     /// is.
     pub(crate) fn stop(&self) {
-        self.end(StoreEnd::Stopped);
-    }
-
-    fn end(&self, end: StoreEnd<'_>) {
         let lent = std::mem::take(&mut self.lock().lent);
         for pending in lent.into_values() {
-            pending.end(end);
+            pending.end(StoreEnd::Stopped);
+        }
+    }
+
+    /// Answer every reply still lent with `end`, for a store that can't say
+    /// which of its calls was in flight alone. A fault goes through
+    /// [`Self::fault`], so an exit is never handed to one call as its own.
+    pub(crate) fn end(&self, end: StoreEnd<'_>) {
+        match end {
+            StoreEnd::Faulted(err) => self.fault(err, false),
+            StoreEnd::Stopped => self.stop(),
         }
     }
 }

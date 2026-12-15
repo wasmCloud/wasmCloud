@@ -8,7 +8,8 @@ use std::sync::Arc;
 use http_body_util::BodyExt;
 use wasmtime::component::{Accessor, AccessorTask};
 use wasmtime_wasi_http::p3::bindings::Service;
-use wasmtime_wasi_http::{Error, WasiBody};
+use wasmtime_wasi_http::p3::bindings::http::types::ErrorCode;
+use wasmtime_wasi_http::{Error, WasiBody, WasiHttpView};
 
 use crate::engine::ctx::SharedCtx;
 use crate::engine::lent_reply::{LentReply, StoreEnd};
@@ -23,6 +24,49 @@ pub(crate) fn request_ended(store: &str, end: StoreEnd<'_>) -> anyhow::Error {
     anyhow::anyhow!(end.summarize(store))
 }
 
+/// How one exchange with the guest's `wasi:http/handler#handle` failed.
+enum ExchangeError {
+    /// The host could not move the request into the store's resource table or
+    /// the response out of it. That happens outside the guest, so the
+    /// instance is untouched and can keep serving.
+    Host(wasmtime::Error),
+    /// The call into the guest failed: a trap, or a host import failing while
+    /// the guest ran. The store may not be enterable again.
+    Guest(wasmtime::Error),
+}
+
+/// [`Service::handle`], with the host's own table steps told apart from the
+/// call into the guest. Classifying the error after the fact cannot do this:
+/// a host import can fail with a resource table error while the guest runs,
+/// and an async import's failure carries no wasm backtrace to show it.
+async fn exchange(
+    service: &Service,
+    accessor: &Accessor<SharedCtx>,
+    req: wasmtime_wasi_http::p3::Request,
+) -> Result<Result<wasmtime_wasi_http::p3::Response, ErrorCode>, ExchangeError> {
+    let req = accessor
+        .with(|mut access| access.data_mut().http().table.push(req))
+        .map_err(|e| {
+            ExchangeError::Host(wasmtime::Error::from(e).context("failed to push request to table"))
+        })?;
+    match service
+        .wasi_http_handler()
+        .call_handle(accessor, req)
+        .await
+        .map_err(ExchangeError::Guest)?
+    {
+        Ok(res) => accessor
+            .with(|mut access| access.data_mut().http().table.delete(res))
+            .map(Ok)
+            .map_err(|e| {
+                ExchangeError::Host(
+                    wasmtime::Error::from(e).context("failed to delete response from table"),
+                )
+            }),
+        Err(code) => Ok(Err(code)),
+    }
+}
+
 /// Handles one inbound HTTP request on a shared instance: the workload's
 /// service, or one warm instance of a pooled component (see
 /// [`crate::engine::instance_driver`]).
@@ -35,9 +79,11 @@ pub(crate) fn request_ended(store: &str, end: StoreEnd<'_>) -> anyhow::Error {
 /// `test_trigger_service_http_restarts_on_fault`.
 ///
 /// Should the handler's error reach this task instead, the task answers the
-/// request without the cause, as [`request_ended`] does, and returns the error
-/// so the store faults all the same rather than serving on an instance that
-/// may not be enterable.
+/// request with [`request_ended`], the same answer the lent reply would give,
+/// and returns the error so the store faults all the same rather than serving
+/// on an instance that may not be enterable. The one exception is the host
+/// failing to move the request or response through the resource table, which
+/// never enters the guest: that request alone fails.
 pub(crate) struct HttpTask {
     pub(crate) service: Arc<Service>,
     pub(crate) req: hyper::Request<WasiBody>,
@@ -50,6 +96,9 @@ pub(crate) struct HttpTask {
     /// can retire the instance. `None` for a service, whose singleton instance
     /// is not the pool's to retire.
     pub(crate) pool_slot: Option<crate::engine::instance_driver::PoolSlot>,
+    /// What the caller hears this call's store named as if it ends under the
+    /// call: the workload's service, or a pooled instance.
+    pub(crate) store: &'static str,
 }
 
 impl AccessorTask<SharedCtx> for HttpTask {
@@ -60,6 +109,7 @@ impl AccessorTask<SharedCtx> for HttpTask {
             resp_tx,
             abandoned,
             pool_slot,
+            store,
         } = self;
 
         // The epoch deadline measures this call's own execution, so re-arm it
@@ -87,7 +137,7 @@ impl AccessorTask<SharedCtx> for HttpTask {
         let mut resp_tx = Some(resp_tx);
 
         let handler_fut = async move {
-            let response = match service.handle(accessor, wasi_req).await {
+            let response = match exchange(&service, accessor, wasi_req).await {
                 Ok(Ok(response)) => response,
                 Ok(Err(error_code)) => {
                     tracing::error!(?error_code, "service HTTP handler returned error");
@@ -100,14 +150,27 @@ impl AccessorTask<SharedCtx> for HttpTask {
                     }
                     return Ok(());
                 }
-                Err(e) => {
+                // The host could not hand the request to the guest, or take
+                // its response back: the instance is untouched, so only this
+                // request fails and the store keeps serving.
+                Err(ExchangeError::Host(e)) => {
+                    tracing::error!(
+                        err = %format_args!("{e:#}"),
+                        "failed to exchange an HTTP request with {store}"
+                    );
+                    if let Some(tx) = resp_tx.take() {
+                        tx.send(Err(anyhow::anyhow!(
+                            "{store} could not exchange the request; the host log has the cause"
+                        )));
+                    }
+                    return Ok(());
+                }
+                Err(ExchangeError::Guest(e)) => {
                     accessor.with(|mut access| {
                         crate::engine::trap_remediation::note_guest_fault(access.data_mut(), &e)
                     });
                     if let Some(tx) = resp_tx.take() {
-                        tx.send(Err(anyhow::anyhow!(
-                            "service HTTP handler trapped; the host log has the cause"
-                        )));
+                        tx.send(Err(request_ended(store, StoreEnd::Faulted(&e))));
                     }
                     return Err(e.context("service HTTP handler trapped"));
                 }

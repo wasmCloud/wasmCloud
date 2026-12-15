@@ -1616,7 +1616,10 @@ impl ResolvedWorkload {
                         match recipe.build().await {
                             Ok(fresh) => store = fresh,
                             Err(e) => {
-                                error!(err = %e, "failed to rebuild trigger service store; giving up");
+                                error!(
+                                    err = %format_args!("{e:#}"),
+                                    "failed to rebuild trigger service store; giving up"
+                                );
                                 break;
                             }
                         }
