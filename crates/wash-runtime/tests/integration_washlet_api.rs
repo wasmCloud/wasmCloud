@@ -23,6 +23,9 @@
 //! Requires Docker (NATS) or `NATS_URL`; marked `#[ignore]`, run with
 //! `cargo test --include-ignored`. A local server exercises the same cases.
 
+// Like the library: the coverage nightly needs more depth to prove the large
+// `start` handler future `Send`.
+#![cfg_attr(coverage_nightly, recursion_limit = "256")]
 #![cfg(feature = "washlet")]
 
 use std::pin::Pin;
