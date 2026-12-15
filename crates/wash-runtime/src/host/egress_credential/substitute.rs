@@ -136,17 +136,17 @@ impl Substituted {
         // lost its case. Each secret is lowercased once, so the scan stays a
         // linear `memmem`. A secret is at least `MIN_SECRET_LEN` bytes, so
         // it cannot match inside ordinary names such as `content-type`.
-        let sent_lowercase: Vec<Zeroizing<Vec<u8>>> = self
-            .sent
-            .iter()
-            .map(|(sent, _)| Zeroizing::new(sent.to_ascii_lowercase()))
-            .collect();
+        let sent_lowercase: Vec<Zeroizing<Vec<u8>>> = if headers.is_empty() {
+            Vec::new()
+        } else {
+            self.sent
+                .iter()
+                .map(|(sent, _)| Zeroizing::new(sent.to_ascii_lowercase()))
+                .collect()
+        };
         let name_exposes_secret = |bytes: &[u8]| {
             let mut candidates = 0;
             any_spelling(bytes, |spelling| {
-                if contains_secret(spelling) {
-                    return true;
-                }
                 let lowercase = Zeroizing::new(spelling.to_ascii_lowercase());
                 sent_lowercase.iter().any(|sent| contains(&lowercase, sent))
                     || contains_basic_credential(spelling, &mut candidates, contains_secret)
@@ -292,18 +292,26 @@ fn substitute_uri<B>(
         // Refuse duplicate query parameters with the same name (across both
         // `&` and `;` delimiters) so a guest cannot splice guest-chosen text
         // alongside the secret via HTTP parameter pollution. Names compare as
-        // a lenient server might read them; see [`lenient_param_name`].
-        let lenient_name = lenient_param_name(&name);
-        let param_occurrences = query
-            .split(['&', ';'])
-            .filter(|candidate| {
-                url::form_urlencoded::parse(candidate.as_bytes())
-                    .next()
-                    .is_some_and(|(candidate_name, _)| {
-                        lenient_param_name(&candidate_name) == lenient_name
-                    })
-            })
-            .count();
+        // a lenient server might read them; see [`lenient_param_name`]. Any
+        // other name that decodes to non-ASCII is refused outright, since
+        // servers fold Unicode names (case, NFKC, best-fit mappings) in too
+        // many ways to model one by one.
+        let strip_suffix = !has_bracket_suffix(&name);
+        let lenient_name = lenient_param_name(&name, strip_suffix);
+        let mut param_occurrences = 0;
+        for candidate in query.split(['&', ';']) {
+            let Some((candidate_name, _)) =
+                url::form_urlencoded::parse(candidate.as_bytes()).next()
+            else {
+                continue;
+            };
+            if !candidate_name.is_ascii() && candidate_name != name {
+                return Err(secret.refuse(CredentialError::Misplaced));
+            }
+            if lenient_param_name(&candidate_name, strip_suffix) == lenient_name {
+                param_occurrences += 1;
+            }
+        }
         if param_occurrences > 1 {
             return Err(secret.refuse(CredentialError::Misplaced));
         }
@@ -708,26 +716,53 @@ fn contains_basic_credential(
     false
 }
 
+/// Whether `name` ends in a closed `[...]` suffix after a non-empty base,
+/// as in `filter[api_key]`.
+fn has_bracket_suffix(name: &str) -> bool {
+    matches!(split_bracket(trim_param_name(name)), Some((_, rest)) if rest.contains(']'))
+}
+
+fn trim_param_name(name: &str) -> &str {
+    name.trim_matches(|c: char| c.is_whitespace() || c.is_control())
+}
+
+/// Split `name` at its first `[`, when that is not the first character.
+/// The second part keeps the text after the `[`.
+fn split_bracket(name: &str) -> Option<(&str, &str)> {
+    let (base, rest) = name.split_once('[')?;
+    (!base.is_empty()).then_some((base, rest))
+}
+
 /// The name a lenient server may file a query parameter under.
 ///
 /// Servers disagree about which names are the same. Java-style lookups fold
-/// case per character, so `\u{212A}ey` (KELVIN SIGN) and `\u{17F}ey` (LONG S)
-/// can read as `key`. PHP turns `.` and space into `_` and reads `key[]` as
-/// `key`, and some frameworks trim whitespace. Folding all of these together
-/// may refuse a request a strict server would accept, which is the safe way
-/// to be wrong.
-pub(super) fn lenient_param_name(name: &str) -> String {
-    let name = name.trim_matches(|c: char| c.is_whitespace() || c.is_control());
-    let name = match name.find('[') {
-        Some(at) if at > 0 => &name[..at],
-        _ => name,
+/// case, PHP turns `.` and space into `_`, reads `key[]` as `key` and an
+/// unclosed `key[x` as `key_x`, and some frameworks trim whitespace. Folding
+/// all of these together may refuse a request a strict server would accept,
+/// which is the safe way to be wrong. Only ASCII case is folded: the caller
+/// refuses non-ASCII names next to a secret.
+///
+/// With `strip_suffix`, a closed `[...]` suffix is cut off. The caller turns
+/// it off when the secret's own name has such a suffix, so that
+/// `filter[api_key]` and `filter[page]` stay distinct and both names are
+/// compared in full.
+pub(super) fn lenient_param_name(name: &str, strip_suffix: bool) -> String {
+    let fold = |c: char| match c {
+        '.' | ' ' => '_',
+        c => c.to_ascii_lowercase(),
     };
-    name.trim_end()
-        .chars()
-        .map(|c| if matches!(c, '.' | ' ') { '_' } else { c })
-        .flat_map(char::to_uppercase)
-        .flat_map(char::to_lowercase)
-        .collect()
+    let name = trim_param_name(name);
+    match split_bracket(name) {
+        // PHP turns an unclosed first `[` into `_`.
+        Some((base, rest)) if !rest.contains(']') => base
+            .chars()
+            .chain(std::iter::once('_'))
+            .chain(rest.chars())
+            .map(fold)
+            .collect(),
+        Some((base, _)) if strip_suffix => base.trim_end().chars().map(fold).collect(),
+        _ => name.chars().map(fold).collect(),
+    }
 }
 
 pub(super) fn contains(haystack: &[u8], needle: &[u8]) -> bool {

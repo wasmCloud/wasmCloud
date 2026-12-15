@@ -409,11 +409,13 @@ pub enum SecretForm {
     /// The whole value of this query parameter.
     ///
     /// The request is refused if any other query parameter could be read as
-    /// the same name by a lenient server: one that differs only in case
-    /// (including Unicode case folding), in `.` or space for `_`, in
-    /// surrounding whitespace, or by a `[...]` suffix. An API that uses both
-    /// `key` and `Key` as different parameters cannot carry a secret in
-    /// either.
+    /// the same name by a lenient server: one that differs only in ASCII
+    /// case, in `.`, space or an unclosed `[` for `_`, in surrounding
+    /// whitespace, or by a `[...]` suffix. A `[...]` suffix is ignored only
+    /// when this name has none, so `filter[api_key]` can sit next to
+    /// `filter[page]`. The request is also refused if any other query
+    /// parameter name decodes to non-ASCII. An API that uses both `key` and
+    /// `Key` as different parameters cannot carry a secret in either.
     Query(String),
 }
 
