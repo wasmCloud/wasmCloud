@@ -209,12 +209,21 @@ fn check_count(
 /// key, and an `i32` value length (`-1` for a null value) and the value. Each
 /// entry therefore takes at least 8 bytes.
 fn check_hstore_count(ty: &PgType, raw: &[u8]) -> Result<(), Box<dyn Error + Sync + Send>> {
+    let (count, entries) = hstore_count(ty, raw)?;
+    check_count(ty, "entries", count, entries.len(), 8)
+}
+
+/// An `hstore` value's stated entry count, and the bytes after it.
+pub(super) fn hstore_count<'a>(
+    ty: &PgType,
+    raw: &'a [u8],
+) -> Result<(usize, &'a [u8]), Box<dyn Error + Sync + Send>> {
     let (count, entries) = raw
         .split_first_chunk::<4>()
         .ok_or_else(|| format!("invalid {ty}, no entry count"))?;
     let count = usize::try_from(i32::from_be_bytes(*count))
         .map_err(|_| format!("invalid {ty}, negative entry count"))?;
-    check_count(ty, "entries", count, entries.len(), 8)
+    Ok((count, entries))
 }
 
 /// Checks an array value's element count before postgres-types decodes it.
@@ -225,6 +234,15 @@ fn check_hstore_count(ty: &PgType, raw: &[u8]) -> Result<(), Box<dyn Error + Syn
 /// element therefore takes at least 4 bytes, and the element count is the
 /// product of the dimension lengths.
 fn check_array_count(ty: &PgType, raw: &[u8]) -> Result<(), Box<dyn Error + Sync + Send>> {
+    let (elements, rest) = array_count(ty, raw)?;
+    check_count(ty, "elements", elements, rest.len(), 4)
+}
+
+/// An array value's stated element count, and the bytes after its header.
+pub(super) fn array_count<'a>(
+    ty: &PgType,
+    raw: &'a [u8],
+) -> Result<(usize, &'a [u8]), Box<dyn Error + Sync + Send>> {
     let (header, mut rest) = raw
         .split_first_chunk::<12>()
         .ok_or_else(|| format!("invalid {ty}, no array header"))?;
@@ -244,7 +262,7 @@ fn check_array_count(ty: &PgType, raw: &[u8]) -> Result<(), Box<dyn Error + Sync
             .ok_or_else(|| format!("invalid {ty}, too many array elements"))?;
         rest = after;
     }
-    check_count(ty, "elements", elements, rest.len(), 4)
+    Ok((elements, rest))
 }
 
 /// An `int2vector` inside an `int2vector[]`.

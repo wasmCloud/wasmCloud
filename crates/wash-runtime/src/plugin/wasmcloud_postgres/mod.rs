@@ -772,34 +772,119 @@ fn wrong_type_message(e: &tokio_postgres::Error) -> Option<String> {
         .then(|| format!("{e}: {cause}"))
 }
 
-/// The wire size of one column value, read without copying it.
+/// What decoding one column value will hold in host memory, measured from the
+/// raw bytes the server sent without decoding them.
 ///
-/// Accepts every type and decodes nothing: `from_sql` sees the raw bytes the
-/// server sent, so a row can be measured before it is converted into owned
-/// guest values.
-struct RawLen(usize);
+/// Accepts every type, so a row can be measured before it is converted into
+/// owned guest values. See [`decoded_len`].
+struct DecodedLen(usize);
 
-impl<'a> postgres_types::FromSql<'a> for RawLen {
+impl<'a> postgres_types::FromSql<'a> for DecodedLen {
     fn from_sql(
-        _: &postgres_types::Type,
+        ty: &PgType,
         raw: &'a [u8],
     ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        Ok(Self(raw.len()))
+        Ok(Self(decoded_len(ty, raw)))
     }
 
-    fn from_sql_null(
-        _: &postgres_types::Type,
-    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+    fn from_sql_null(_: &PgType) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
         Ok(Self(0))
     }
 
-    fn accepts(_: &postgres_types::Type) -> bool {
+    fn accepts(_: &PgType) -> bool {
         true
     }
 }
 
+/// How one decoded value of a type is laid out in host memory.
+enum Layout {
+    /// Only its fixed-size struct, of this many bytes.
+    Inline(usize),
+    /// Its struct plus a heap copy of its wire bytes.
+    Copied(usize),
+    /// Its struct plus a heap list of points. A point is two `float8`s, 16
+    /// bytes on the wire, and two `hashable-f64`s in memory.
+    Points(usize),
+    /// Its struct plus text formatted from a binary value, at most this long.
+    Formatted(usize, usize),
+}
+
+impl Layout {
+    /// How a value of `ty` (or each element of an array of `ty`) decodes.
+    ///
+    /// Each arm names the type `PgValue::from_sql` builds for that Postgres
+    /// type. A type it does not decode fails conversion and is kept nowhere, so
+    /// the fallback only needs to be generous.
+    fn of(ty: &PgType) -> Self {
+        use std::mem::size_of;
+        match *ty {
+            PgType::BOOL => Self::Inline(size_of::<bool>()),
+            PgType::INT2 => Self::Inline(size_of::<i16>()),
+            PgType::INT4 => Self::Inline(size_of::<i32>()),
+            PgType::INT8 | PgType::PG_LSN => Self::Inline(size_of::<i64>()),
+            PgType::FLOAT4 | PgType::FLOAT8 => Self::Inline(size_of::<types::HashableF64>()),
+            PgType::POINT => Self::Inline(size_of::<types::Point>()),
+            PgType::BOX | PgType::LSEG => Self::Inline(size_of::<(types::Point, types::Point)>()),
+            PgType::MACADDR => Self::Inline(size_of::<types::MacAddressEui48>()),
+            PgType::MACADDR8 => Self::Inline(size_of::<types::MacAddressEui64>()),
+            PgType::DATE => Self::Inline(size_of::<types::Date>()),
+            PgType::TIME => Self::Inline(size_of::<types::Time>()),
+            PgType::TIMESTAMP => Self::Inline(size_of::<types::Timestamp>()),
+            PgType::TIMESTAMPTZ => Self::Inline(size_of::<types::TimestampTz>()),
+            PgType::PATH | PgType::POLYGON => Self::Points(size_of::<Vec<types::Point>>()),
+            // "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+            PgType::UUID => Self::Formatted(size_of::<String>(), 36),
+            // "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128"
+            PgType::INET | PgType::CIDR => Self::Formatted(size_of::<String>(), 49),
+            PgType::BIT | PgType::CHAR => Self::Copied(size_of::<(u32, Vec<u8>)>()),
+            PgType::VARBIT | PgType::VARCHAR => Self::Copied(size_of::<(Option<u32>, Vec<u8>)>()),
+            PgType::BYTEA | PgType::INT2_VECTOR => Self::Copied(size_of::<Vec<u8>>()),
+            _ => Self::Copied(size_of::<PgValue>()),
+        }
+    }
+}
+
+/// The host memory decoding `raw`, a value of `ty`, will hold beyond the
+/// `ResultRowEntry` it sits in, and never less than `raw.len()`.
+///
+/// Arrays and `hstore` values count a struct for each element or entry they
+/// state they hold. Those structs are where a result outgrows its wire size:
+/// an empty `text` element is 4 bytes on the wire and a 24-byte `String` once
+/// decoded. A count that does not parse leaves the value to fail conversion.
+fn decoded_len(ty: &PgType, raw: &[u8]) -> usize {
+    let heap = |layout: &Layout, count: usize| match *layout {
+        Layout::Inline(_) => 0,
+        Layout::Copied(_) => raw.len(),
+        Layout::Points(_) => raw.len().saturating_mul(2),
+        Layout::Formatted(_, text) => text.saturating_mul(count),
+    };
+    let decoded = match ty.kind() {
+        postgres_types::Kind::Array(element) => {
+            let count = conversions::array_count(ty, raw).map_or(0, |(count, _)| count);
+            let layout = Layout::of(element);
+            let each = match layout {
+                Layout::Inline(size)
+                | Layout::Copied(size)
+                | Layout::Points(size)
+                | Layout::Formatted(size, _) => size,
+            };
+            count
+                .saturating_mul(each)
+                .saturating_add(heap(&layout, count))
+        }
+        postgres_types::Kind::Simple if ty.name() == "hstore" => {
+            let count = conversions::hstore_count(ty, raw).map_or(0, |(count, _)| count);
+            count
+                .saturating_mul(std::mem::size_of::<(String, Option<String>)>())
+                .saturating_add(raw.len())
+        }
+        _ => heap(&Layout::of(ty), 1),
+    };
+    decoded.max(raw.len())
+}
+
 /// The bytes `row` contributes to a result: the host row and entry structs plus
-/// each column's name and wire value.
+/// each column's name and decoded value.
 ///
 /// Counting the struct sizes keeps zero-column rows (`SELECT FROM ...`) and
 /// rows full of `NULL` or one-byte values from bypassing the ceiling.
@@ -808,7 +893,7 @@ fn row_size(row: &tokio_postgres::Row) -> usize {
         .iter()
         .enumerate()
         .map(|(idx, col)| {
-            let value = row.try_get::<_, RawLen>(idx).map_or(0, |len| len.0);
+            let value = row.try_get::<_, DecodedLen>(idx).map_or(0, |len| len.0);
             std::mem::size_of::<types::ResultRowEntry>()
                 .saturating_add(col.name().len())
                 .saturating_add(value)
@@ -1307,6 +1392,97 @@ mod tests {
         }
         assert!(plugin("postgres://u:p@bouncer/?max_result_bytes").is_err());
         assert!(plugin("postgres://u:p@bouncer/?max_result_bytes=10&max_result_bytes=20").is_err());
+    }
+
+    fn wire<T: postgres_types::ToSql>(value: &T, ty: &PgType) -> Vec<u8> {
+        let mut buf = bytes::BytesMut::new();
+        value.to_sql(ty, &mut buf).unwrap();
+        buf.to_vec()
+    }
+
+    /// An array of empty elements is a few bytes on the wire per element but a
+    /// whole struct per element once decoded. The cap must count the struct,
+    /// or one query could hold several times `max_result_bytes`.
+    #[test]
+    fn array_elements_count_their_decoded_struct_not_their_wire_bytes() {
+        const N: usize = 100_000;
+        let ty = PgType::TEXT_ARRAY;
+        let raw = wire(&vec![String::new(); N], &ty);
+        assert!(raw.len() < N * 5, "4 bytes per empty element on the wire");
+        let decoded = <PgValue as postgres_types::FromSql>::from_sql(&ty, &raw).unwrap();
+        let PgValue::TextArray(texts) = decoded else {
+            panic!("decoded {decoded:?}")
+        };
+        let held = texts.capacity() * std::mem::size_of::<String>();
+        assert!(
+            decoded_len(&ty, &raw) >= held,
+            "{} < {held}",
+            decoded_len(&ty, &raw)
+        );
+
+        let ty = PgType::BYTEA_ARRAY;
+        let raw = wire(&vec![Vec::<u8>::new(); N], &ty);
+        assert!(decoded_len(&ty, &raw) >= N * std::mem::size_of::<Vec<u8>>());
+
+        let ty = PgType::UUID_ARRAY;
+        let raw = wire(&vec![uuid::Uuid::nil(); N], &ty);
+        assert!(decoded_len(&ty, &raw) >= N * (std::mem::size_of::<String>() + 36));
+
+        let ty = PgType::TIMESTAMPTZ_ARRAY;
+        let raw = wire(&vec![time::OffsetDateTime::UNIX_EPOCH; N], &ty);
+        assert!(decoded_len(&ty, &raw) >= N * std::mem::size_of::<types::TimestampTz>());
+    }
+
+    /// An array whose elements decode no larger than they travel keeps the
+    /// wire size it was charged before, so results that fit still fit.
+    #[test]
+    fn compact_arrays_and_scalars_are_charged_their_wire_size() {
+        let ty = PgType::INT4_ARRAY;
+        let raw = wire(&vec![7i32; 1000], &ty);
+        assert_eq!(decoded_len(&ty, &raw), raw.len());
+
+        let ty = PgType::TEXT;
+        let raw = wire(&"hello", &ty);
+        assert_eq!(decoded_len(&ty, &raw), raw.len());
+
+        let ty = PgType::INT8;
+        let raw = wire(&7i64, &ty);
+        assert_eq!(decoded_len(&ty, &raw), raw.len());
+    }
+
+    /// A path's points are 16 bytes each on the wire and twice that decoded.
+    #[test]
+    fn points_count_their_decoded_size() {
+        let ty = PgType::PATH;
+        let points = vec![geo_types::coord! { x: 0.0, y: 0.0 }; 1000];
+        let raw = wire(&geo_types::LineString::new(points), &ty);
+        assert!(decoded_len(&ty, &raw) >= 1000 * std::mem::size_of::<types::Point>());
+    }
+
+    /// Each `hstore` entry decodes to a key and an optional value, however
+    /// short they are on the wire.
+    #[test]
+    fn hstore_entries_count_their_decoded_struct() {
+        let ty = PgType::new(
+            "hstore".into(),
+            16384,
+            postgres_types::Kind::Simple,
+            "public".into(),
+        );
+        let map: HashMap<String, Option<String>> =
+            (0..1000).map(|i| (i.to_string(), None)).collect();
+        let raw = wire(&map, &ty);
+        assert!(decoded_len(&ty, &raw) >= 1000 * std::mem::size_of::<(String, Option<String>)>());
+    }
+
+    /// A malformed array header does not panic or inflate the estimate; the
+    /// value is left to fail conversion.
+    #[test]
+    fn malformed_array_is_charged_its_wire_size() {
+        let ty = PgType::TEXT_ARRAY;
+        for raw in [&[][..], &[0, 0, 0, 1][..], &[0xff; 12][..]] {
+            assert_eq!(decoded_len(&ty, raw), raw.len());
+        }
     }
 
     /// A sync `query` whose rows add up past the ceiling fails before the rest
