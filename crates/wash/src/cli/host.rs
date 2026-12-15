@@ -1254,6 +1254,7 @@ impl HostCommand {
             port_range: self.publish_port_range,
             max_connections_per_port: self.publish_max_connections,
             readiness_timeout: self.publish_readiness_timeout,
+            ..Default::default()
         }
     }
 
