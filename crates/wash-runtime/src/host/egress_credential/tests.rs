@@ -463,6 +463,9 @@ fn query_names_a_lenient_server_merges_refuse() {
         format!("api_key={PLACEHOLDER}&api[key=guest-suffix"),
         format!("api_key={PLACEHOLDER}&api%5Bkey=guest-suffix"),
         format!("api[key=guest-prefix&api_key={PLACEHOLDER}"),
+        // PHP reads a name only up to its first NUL.
+        format!("api_key={PLACEHOLDER}&api_key%00junk=guest-suffix"),
+        format!("api_key%00junk=guest-prefix&api_key={PLACEHOLDER}"),
         // Java's per-character `equalsIgnoreCase` reads U+0130 as `i`.
         format!("api_key={PLACEHOLDER}&AP%C4%B0_KEY=guest-suffix"),
         // NFKC and Windows best-fit mapping read fullwidth letters as ASCII.
@@ -488,6 +491,25 @@ fn query_names_a_lenient_server_merges_refuse() {
         Ok(1),
         "names that no server merges with the secret's still pass"
     );
+}
+
+#[test]
+fn a_second_unclosed_bracket_still_folds_to_the_secret() {
+    let secret = secret_in(
+        SecretForm::Query("x_api_key".into()),
+        Some(b"s-0123456789abcdef"),
+    );
+    for query in [
+        format!("x_api_key={PLACEHOLDER}&x[api[key=guest-suffix"),
+        format!("x[api%5Bkey=guest-prefix&x_api_key={PLACEHOLDER}"),
+    ] {
+        let mut req = request(&format!("https://api.example.com/?{query}"), &[]);
+        assert_eq!(
+            run(&mut req, std::slice::from_ref(&secret)),
+            Err(CredentialError::Misplaced),
+            "{query}"
+        );
+    }
 }
 
 #[test]
@@ -569,6 +591,10 @@ fn the_lenient_name_folds_what_lenient_servers_merge() {
     assert_eq!(lenient_param_name("api [0]", true), "api");
     assert_eq!(lenient_param_name("api[key", true), "api_key");
     assert_eq!(lenient_param_name("api[key", false), "api_key");
+    assert_eq!(lenient_param_name("x[api[key", true), "x_api_key");
+    assert_eq!(lenient_param_name("x[api[key", false), "x_api_key");
+    assert_eq!(lenient_param_name("api_key\0junk", true), "api_key");
+    assert_eq!(lenient_param_name("Api.Key\0[x]", false), "api_key");
     assert_eq!(lenient_param_name("[key]", true), "[key]");
     assert_eq!(
         lenient_param_name("Filter[Api.Key]", false),
