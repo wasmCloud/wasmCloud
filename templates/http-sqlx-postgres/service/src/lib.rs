@@ -11,10 +11,10 @@
 //!
 //! This is the state/compute split that makes serverless database access
 //! efficient: the stateless `users`/`todos` components open cheap loopback
-//! connections (virtualized in-process — no TCP, no TLS, no auth) and may be
-//! torn down at any time, while the expensive part — real TCP connections
-//! authenticated against the database — lives here, bounded and reused across
-//! both components and across instance churn. The database credentials exist
+//! connections and may be torn down at any time. Those connections are
+//! virtualized in-process, with no TCP, TLS or auth. The expensive part is the
+//! real TCP connections authenticated against the database, and those live
+//! here, bounded and reused across both components and across instance churn. The database credentials exist
 //! only in this component; the stateless components never see them.
 //!
 //! Upstream sessions authenticate with a password read from the
@@ -30,15 +30,16 @@
 //!  2. A pooled upstream session is checked out (or dialed and authenticated,
 //!     up to `MAX_SESSIONS`; checkouts past the cap wait for a return), and
 //!     the client's startup parameters are applied to it.
-//!  3. The pool answers the handshake itself — `AuthenticationOk` without
-//!     credentials, since only components in this workload can reach the
-//!     loopback — and replays the real server's `ParameterStatus` values so
-//!     the client sees an ordinary Postgres.
+//!  3. The pool answers the handshake itself. It sends `AuthenticationOk`
+//!     without asking for credentials, since only components in this workload
+//!     can reach the loopback, and replays the real server's `ParameterStatus`
+//!     values so the client sees an ordinary Postgres.
 //!  4. Bytes are spliced between client and session at message granularity.
-//!  5. When the client disconnects — cleanly with `Terminate` or abruptly when
-//!     a serverless instance is torn down — the session is reset with
+//!  5. The client disconnects, either cleanly with `Terminate` or abruptly
+//!     when a serverless instance is torn down. The session is then reset with
 //!     `Sync` + `ROLLBACK` + `DISCARD ALL` and returned to the pool for the
-//!     next client. Sessions that fail to reset are closed, freeing capacity.
+//!     next client. Sessions that fail to reset, or take too long, are
+//!     dropped, freeing capacity.
 //!
 //! Not supported (out of scope for a session-pooling template): `COPY`
 //! sub-protocol, `CancelRequest`, SCRAM authentication, and TLS on the
@@ -62,6 +63,7 @@ use std::task::{Poll, Waker};
 
 use bindings::exports::wasi::cli::run::Guest as RunGuest;
 use bindings::exports::wasi::http::handler::Guest as HttpGuest;
+use bindings::wasi::clocks::monotonic_clock::wait_for;
 use bindings::wasi::http::types::{ErrorCode, Fields, Method, Request, Response};
 use bindings::wasi::sockets::types::{
     IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, TcpSocket,
@@ -82,7 +84,7 @@ const POOLER_ADDR: Ipv4SocketAddress = Ipv4SocketAddress {
 /// This has to exceed the total number of warm backend instances
 /// (`poolSize` summed over `users` and `todos` in `.wash/config.yaml`, 8 as
 /// configured). A warm instance keeps its sqlx connection open for as long as
-/// it lives, which pins one session here for that whole time — so sizing the
+/// it lives, which pins one session here for that whole time. Sizing the
 /// cap at or below the warm-instance count would leave a request served by a
 /// cold instance waiting for a session that is never coming back. The slack
 /// between the two is what serves bursts past the warm set.
@@ -96,10 +98,20 @@ const PREWARM_SESSIONS: usize = 4;
 /// mid-`COPY`) and is discarded rather than reused.
 const DRAIN_LIMIT: usize = 10_000;
 
-/// Upper bound on a single protocol message from either peer. Postgres allows
-/// up to 1 GiB; anything past this is treated as a corrupted length and the
+/// Upper bound on a single protocol message from either peer: the 1 GiB that
+/// Postgres itself allows. A length past it can only be corruption, so the
 /// connection is closed rather than buffered toward it.
-const MAX_MESSAGE_LEN: i32 = 16 * 1024 * 1024;
+const MAX_MESSAGE_LEN: i32 = 1 << 30;
+
+/// How long a session reset may take, from the moment the client goes away
+/// until the session is clean. A session that has not finished by then is
+/// discarded: the upstream may have gone silent, a client may have stopped
+/// reading a response, or the protocol may have left fewer `ReadyForQuery`
+/// messages than the reset is waiting for.
+const RESET_TIMEOUT_NS: u64 = 30_000_000_000;
+
+/// Upper bound on a request body the router buffers for a backend.
+const MAX_BODY_LEN: usize = 1024 * 1024;
 
 struct Component;
 
@@ -118,7 +130,14 @@ impl HttpGuest for Component {
             None => (target, String::new()),
         };
 
-        let (status, content_type, body) = route(&method, &path, &query).await;
+        let Some(body) = read_body(request).await else {
+            return Ok(make_response(
+                413,
+                "application/json",
+                br#"{"error":"request body too large"}"#.to_vec(),
+            ));
+        };
+        let (status, content_type, body) = route(&method, &path, &query, body).await;
         Ok(make_response(status, &content_type, body))
     }
 }
@@ -126,13 +145,13 @@ impl HttpGuest for Component {
 /// Dispatch by path to the matching stateless backend over a host-linked WIT
 /// call. The backends run sqlx on a current-thread Tokio runtime (the sqlx
 /// `wasm32-wasip2` pattern), so this call is synchronous.
-async fn route(method: &str, path: &str, query: &str) -> (u16, String, Vec<u8>) {
+async fn route(method: &str, path: &str, query: &str, body: Vec<u8>) -> (u16, String, Vec<u8>) {
     if path == "/users" || path.starts_with("/users/") {
         let r = users::handle(users::Request {
             method: method.to_string(),
             path: path.to_string(),
             query: query.to_string(),
-            body: Vec::new(),
+            body,
         })
         .await;
         (r.status, r.content_type, r.body)
@@ -141,7 +160,7 @@ async fn route(method: &str, path: &str, query: &str) -> (u16, String, Vec<u8>) 
             method: method.to_string(),
             path: path.to_string(),
             query: query.to_string(),
-            body: Vec::new(),
+            body,
         })
         .await;
         (r.status, r.content_type, r.body)
@@ -157,6 +176,24 @@ async fn route(method: &str, path: &str, query: &str) -> (u16, String, Vec<u8>) 
             "application/json".to_string(),
             br#"{"error":"not found"}"#.to_vec(),
         )
+    }
+}
+
+/// Read the whole request body for the backend, or `None` when it is larger
+/// than [`MAX_BODY_LEN`].
+async fn read_body(request: Request) -> Option<Vec<u8>> {
+    let (_done, done) = bindings::wit_future::new(|| Ok(()));
+    let (mut rx, _trailers) = Request::consume_body(request, done);
+    let mut body = Vec::new();
+    loop {
+        let (result, chunk) = rx.read(Vec::with_capacity(16 * 1024)).await;
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_BODY_LEN {
+            return None;
+        }
+        if !matches!(result, wit_bindgen::StreamResult::Complete(_)) {
+            return Some(body);
+        }
     }
 }
 
@@ -309,7 +346,7 @@ impl Pool {
         for dialed in 0..PREWARM_SESSIONS {
             // Claim a capacity slot before dialing, exactly like a checkout:
             // clients may already be connecting concurrently, and the cap is
-            // a shared budget — prewarm must not push the pool past it.
+            // a shared budget that prewarm must not push the pool past.
             if self.live.get() >= MAX_SESSIONS {
                 return dialed;
             }
@@ -354,6 +391,12 @@ impl Pool {
                 let claim = |pool: &Self| {
                     if queued {
                         pool.leave_queue(&ticket);
+                        // Capacity freed while this ticket waited may have
+                        // gone unclaimed: a return that found every queued
+                        // ticket already granted grants nobody, and a
+                        // checkout that queued after it would otherwise wait
+                        // for an unrelated return.
+                        pool.grant_spare();
                     }
                 };
                 let idle = self.idle.borrow_mut().pop();
@@ -403,8 +446,8 @@ impl Pool {
         self.grant_slot();
     }
 
-    /// Discard a broken session, freeing its capacity slot — and with it the
-    /// idle sessions, which were dialed to the same upstream.
+    /// Discard a broken session and the idle sessions with it, since they were
+    /// dialed to the same upstream, freeing their capacity slots.
     ///
     /// A session almost only fails mid-use because the upstream went away: a
     /// restart, a failover, an idle-session timeout. The parked sessions have
@@ -434,7 +477,7 @@ impl Pool {
 
     /// Hand the slot that was just freed to the longest-waiting checkout that
     /// has not already been granted one. Exactly one slot is freed per call, so
-    /// exactly one checkout is woken — waking all of them would make every
+    /// exactly one checkout is woken. Waking all of them would make every
     /// checkout cost O(waiters).
     ///
     /// Skipping already-granted tickets is what makes a burst of returns
@@ -458,6 +501,21 @@ impl Pool {
         drop(waiters);
         if let Some(waker) = waker {
             waker.wake();
+        }
+    }
+
+    /// Grant a waiting checkout if the pool holds capacity that no granted
+    /// ticket is already on its way to take.
+    fn grant_spare(&self) {
+        let spare = self.idle.borrow().len() + MAX_SESSIONS.saturating_sub(self.live.get());
+        let promised = self
+            .waiters
+            .borrow()
+            .iter()
+            .filter(|t| t.granted.get())
+            .count();
+        if spare > promised {
+            self.grant_slot();
         }
     }
 
@@ -722,6 +780,8 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
     // be fooled by a client that sent `DISCARD ALL` itself just before going
     // away, returning the session with the reset's responses still in flight.
     let owed = Cell::new(0u64);
+    // Wakes the reset deadline below once the client has gone away.
+    let reset_waker: RefCell<Option<Waker>> = RefCell::new(None);
     let Session {
         _sock: client_sock,
         tx: client_tx,
@@ -750,6 +810,9 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
     // write to a dropped reader returns promptly with the unwritten values
     // (`StreamResult::Dropped`) rather than blocking.
     let client_to_session = async {
+        // Set while an extended-protocol batch (Parse, Bind, Execute, ...) has
+        // been forwarded without the `Sync` that ends it.
+        let mut open_batch = false;
         loop {
             match read_pg_msg(&mut client_rx, &mut client_buf).await {
                 Some(msg) if msg.kind == b'X' => break, // Terminate: not forwarded
@@ -757,12 +820,35 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
                     if matches!(msg.kind, b'Q' | b'S' | b'F') {
                         owed.set(owed.get() + 1);
                     }
+                    match msg.kind {
+                        b'S' => open_batch = false,
+                        b'P' | b'B' | b'E' | b'D' | b'C' | b'H' => open_batch = true,
+                        _ => {}
+                    }
                     session_tx.write_all(msg.raw).await;
                 }
                 None => break, // client dropped without Terminate
             }
         }
         end.set(ClientEnd::Resetting);
+        if let Some(waker) = reset_waker.borrow_mut().take() {
+            waker.wake();
+        }
+        // A `CopyFail` ends a `COPY FROM STDIN` the client left running, and
+        // is ignored outside one.
+        session_tx
+            .write_all(pg_msg(b'f', b"client went away\0"))
+            .await;
+        if open_batch {
+            // `Sync` commits the implicit transaction of a batch outside
+            // `BEGIN`, so a batch the client never finished would be committed
+            // without the client ever seeing it succeed. Executing a portal
+            // that does not exist fails the batch first, and the `Sync` then
+            // rolls it back instead.
+            let mut execute = b"pool reset: abort batch\0".to_vec();
+            execute.extend_from_slice(&0i32.to_be_bytes());
+            session_tx.write_all(pg_msg(b'E', &execute)).await;
+        }
         owed.set(owed.get() + 3); // the reset's Sync, ROLLBACK, DISCARD ALL
         session_tx.write_all(pg_msg(b'S', &[])).await; // Sync
         session_tx.write_all(query_message("ROLLBACK")).await;
@@ -779,15 +865,15 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
     // time rather than a message at a time. Postgres sends one `DataRow` per
     // row: copying each into its own buffer and giving each its own stream
     // write is what made a large result set cost far more crossing the pool
-    // than it did in the database. Framing is still tracked — only complete
-    // messages are forwarded — so `session_buf` always resumes on a message
-    // boundary when the reset below takes over.
+    // than it did in the database. Framing is still tracked, and only
+    // complete messages are forwarded, so `session_buf` always resumes on a
+    // message boundary when the reset below takes over.
     let session_to_client = async {
         // Own the client's socket and write half so they drop the moment this
         // pump exits. When the upstream dies mid-session this is what unwinds
         // everything: closing the client's socket ends the other pump's read
-        // and surfaces an error to the client instead of an indefinite hang —
-        // and the freed pool slot lets the client's retry dial a fresh
+        // and surfaces an error to the client instead of an indefinite hang.
+        // The freed pool slot then lets the client's retry dial a fresh
         // session.
         let _client_sock = client_sock;
         let mut client_tx = client_tx;
@@ -848,7 +934,35 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
         }
     };
 
-    futures::join!(client_to_session, session_to_client);
+    // Once the client is gone, bound the rest of the splice. Without this, a
+    // reset waiting for a `ReadyForQuery` that never comes, or a forward
+    // blocked on a client that stopped reading, would hold the session's
+    // capacity slot forever.
+    let timed_out = {
+        let splice = async {
+            futures::join!(client_to_session, session_to_client);
+        };
+        let deadline = async {
+            futures::future::poll_fn(|cx| {
+                if end.get() == ClientEnd::Resetting {
+                    return Poll::Ready(());
+                }
+                *reset_waker.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            })
+            .await;
+            wait_for(RESET_TIMEOUT_NS).await;
+        };
+        futures::pin_mut!(splice, deadline);
+        matches!(
+            futures::future::select(splice, deadline).await,
+            futures::future::Either::Right(_)
+        )
+    };
+    if timed_out {
+        eprintln!("service: session reset timed out; discarding session");
+        fate.set(SessionFate::Discard);
+    }
     drop((client_rx, client_recv, client_buf));
 
     let session = Session {
@@ -922,9 +1036,9 @@ async fn apply_startup_params(
             continue;
         }
         sql.push_str(&format!(
-            "SELECT pg_catalog.set_config('{}', '{}', false);",
-            name.replace('\'', "''"),
-            value.replace('\'', "''"),
+            "SELECT pg_catalog.set_config({}, {}, false);",
+            escape_literal(&name),
+            escape_literal(&value),
         ));
     }
     if sql.is_empty() {
@@ -947,6 +1061,13 @@ async fn apply_startup_params(
         Some(error) => Err(StartupError::Rejected(error)),
         None => Ok(reported),
     }
+}
+
+/// Quote `value` as an escape string literal (`E'...'`). Its quoting rules do
+/// not depend on the server's `standard_conforming_strings` setting, unlike a
+/// plain `'...'` literal.
+fn escape_literal(value: &str) -> String {
+    format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
 /// Finish the server side of the Postgres startup handshake with a loopback
@@ -1020,7 +1141,7 @@ fn startup_message(user: &str, database: &str) -> Vec<u8> {
 /// malformed, which is fatal for the connection just as it is in
 /// [`read_pg_msg`].
 ///
-/// Only lengths are read — bodies are never copied or inspected — so this
+/// Only lengths are read, and bodies are never copied or inspected, so this
 /// costs a few bytes of scanning per message rather than a buffer per message.
 fn complete_prefix(buf: &[u8]) -> Option<usize> {
     let mut prefix = 0;
@@ -1141,8 +1262,6 @@ fn create_listener(addr: Ipv4SocketAddress) -> Result<TcpSocket, String> {
     Ok(sock)
 }
 
-/// Read the upstream address and credentials from workload config. The
-/// credentials live only in this component.
 /// Read the upstream from config. The password is not config: it arrives
 /// separately, from the `upstream-password` secret.
 fn upstream_config(password: String) -> Option<Upstream> {

@@ -1,4 +1,4 @@
-# http-sqlx-postgres — serverless components, pooled Postgres
+# Serverless components with pooled Postgres (http-sqlx-postgres)
 
 Serverless compute and database connection pooling pull in opposite
 directions: stateless components can be torn down at any moment, but a
@@ -6,7 +6,7 @@ connection pool is only useful if it outlives requests. This template resolves
 that by splitting the two across a workload:
 
 - **`users`** and **`todos`** are stateless, serverless components. They run
-  completely ordinary **sqlx** with a client-side `PgPool` — and hold **no
+  completely ordinary **sqlx** with a client-side `PgPool`. They hold **no
   database credentials**.
 - **`service`** is the workload's one long-lived component. It owns the
   **shared connection pool**: a bounded set of sessions to the real Postgres,
@@ -41,7 +41,7 @@ flowchart TB
   fix). Here the pool lives in the one component whose lifecycle matches it.
 - **The loopback hop is nearly free.** The runtime virtualizes `127.0.0.1`
   inside the workload, so a "connection" from `users` to the pool is an
-  in-process byte stream — no real TCP, no TLS, no password. sqlx neither
+  in-process byte stream with no real TCP, no TLS, and no password. sqlx neither
   knows nor cares: it speaks normal Postgres protocol to `127.0.0.1:6432`.
 - **Credentials stay in one place.** Only the `service` holds the database
   password, and it gets it from a wasmCloud secret rather than config. It
@@ -52,7 +52,7 @@ flowchart TB
   before it sends the password.
 - **Both backends share the same pool.** `users` and `todos` queries are
   served over the same bounded set of upstream sessions. When a client
-  disconnects — cleanly or because a serverless instance was torn down — the
+  disconnects (cleanly or because a serverless instance was torn down), the
   session is reset (`DISCARD ALL`) and handed to the next client.
 
 ## Prerequisites
@@ -107,8 +107,8 @@ flowchart TB
    ```
 
 5. **Watch the pool do its job.** Hammer the endpoints, then count the real
-   connections Postgres sees — bounded by the pool cap (16), not by the number
-   of requests:
+   connections Postgres sees. That count is bounded by the pool cap (16), not
+   by the number of requests:
 
    ```sh
    hey -n 500 http://127.0.0.1:8000/users   # or a curl loop
@@ -140,20 +140,23 @@ flowchart TB
   while an instance lives; the Service's pool makes even a cold instance's
   first query hit a warm, already-authenticated database session.
 - **`.wash/config.yaml`** gives each backend `poolSize: 4`, which keeps that
-  many instances warm between calls — see *Warm instances* below for why that
+  many instances warm between calls. See *Warm instances* below for why that
   is where most of the throughput comes from.
 - **Session reset**: when a client goes away, the Service sends
   `Sync` + `ROLLBACK` + `DISCARD ALL` and drains until every `ReadyForQuery`
   it still owes has arrived before reusing the session, so no prepared
-  statements, transactions, or session GUCs leak between clients. A session
-  that fails to reset is dropped on its own; only an upstream failure also
+  statements, transactions, or session GUCs leak between clients. If the
+  client left an extended-protocol batch unfinished, the Service fails it
+  before the `Sync`, so work the client never saw succeed is rolled back
+  rather than committed. A session that fails to reset, or has not finished
+  within 30 seconds, is dropped on its own; only an upstream failure also
   drops the idle sessions.
 - **`.cargo/config.toml`** sets `--cfg tokio_unstable`, which tokio requires
   to enable `tokio::net` on `wasm32-wasip2`. sqlx's `runtime-tokio` backend
   uses it to open TCP sockets over `wasi:sockets`.
-- **WIT** — all three crates share the single top-level
-  [`wit/world.wit`](wit/world.wit): one `wasmcloud:app` package that defines
-  the `users`/`todos` interfaces and a world per crate (`service`,
+- **WIT** is defined once. All three crates share the single top-level
+  [`wit/world.wit`](wit/world.wit), a single `wasmcloud:app` package that
+  defines the `users`/`todos` interfaces and a world per crate (`service`,
   `users-backend`, `todos-backend`). `wash build` fetches the WASI 0.3
   dependencies from the registry into the gitignored `wit/deps/`.
 
@@ -189,7 +192,7 @@ sequenceDiagram
     PG-->>P: drain until every owed ReadyForQuery arrives
     alt reset succeeded
         P->>P: return session to the idle list
-    else reset failed or overran
+    else reset failed, overran or timed out
         P->>P: drop only this session
     else upstream failed
         P->>P: drop it and every idle session
@@ -200,7 +203,7 @@ sequenceDiagram
 
 By default a component is instantiated per call and its state is ephemeral. For
 a backend that means a fresh sqlx pool and a fresh loopback connection every
-request — and because that connection is then dropped, the Service has to run
+request. Because that connection is then dropped, the Service has to run
 `ROLLBACK` + `DISCARD ALL` on the pooled session before the next request can
 use it. That reset costs more than the query it follows: about four upstream
 transactions per request where one would do.

@@ -56,6 +56,8 @@ interface todos {
 /// ordinary sqlx and are invoked by the router over host-linked WIT calls.
 world service {
     import wasi:sockets/types@0.3.0;
+    // Bounds how long a pooled session may take to reset.
+    import wasi:clocks/monotonic-clock@0.3.0;
     // TLS to the upstream database, layered on a wasi:sockets connection.
     import wasi:tls/client@0.3.0-draft;
     import wasi:tls/types@0.3.0-draft;

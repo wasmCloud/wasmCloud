@@ -1,7 +1,7 @@
 //! The stateless `/todos` backend.
 //!
 //! It exports `wasmcloud:app/todos` and is invoked by the Service's router
-//! over a host-linked WIT call — it does no HTTP or socket work of its own.
+//! over a host-linked WIT call. It does no HTTP or socket work of its own.
 //! For data it runs ordinary sqlx against the Service's **loopback Postgres
 //! endpoint** (`127.0.0.1:6432`): a client-side `PgPool` keeps the loopback
 //! connection warm while this instance lives, and the Service maps it onto a
@@ -11,7 +11,7 @@
 //! reachable from inside the workload, so it accepts the connection without
 //! them; the real credentials live in the Service alone. And because the
 //! Service pools the expensive upstream sessions, this component stays
-//! serverless — it can be torn down at any time and the next instance still
+//! serverless. It can be torn down at any time and the next instance still
 //! hits a warm database connection.
 
 mod bindings {
@@ -26,7 +26,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 
 /// The Service's loopback endpoint. Fixed because sidecar components do not
-/// receive workload config — the Service holds the real upstream address and
+/// receive workload config. The Service holds the real upstream address and
 /// credentials.
 const POOLER_URL: &str = "postgres://app@127.0.0.1:6432/app?sslmode=disable";
 
@@ -59,7 +59,7 @@ fn query() -> anyhow::Result<String> {
     });
     rt.block_on(async {
         // One connection is enough: requests to this instance are serialized
-        // through `block_on`. The win is reuse — while this instance is warm
+        // through `block_on`. The win is reuse: while this instance is warm,
         // its loopback connection (and the upstream session behind it) is
         // kept open instead of being re-established per request.
         let pool = POOL.get_or_init(|| {
