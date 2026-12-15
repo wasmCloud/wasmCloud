@@ -196,6 +196,7 @@ async fn publish_tcp(
 
     let permits = Arc::new(Semaphore::new(config.max_connections_per_port.max(1)));
     let readiness_timeout = config.readiness_timeout;
+    let idle_timeout = config.idle_timeout;
 
     let task = tokio::spawn(
         accept_loop(
@@ -205,6 +206,7 @@ async fn publish_tcp(
             permits,
             quota,
             readiness_timeout,
+            idle_timeout,
             owner.clone(),
             Arc::clone(&name),
         )

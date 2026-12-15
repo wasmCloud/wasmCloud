@@ -275,6 +275,18 @@ pub struct PublishConfig {
     /// allowance, while the quota stops the owner as a whole monopolising the
     /// host.
     pub max_connections_per_port: usize,
+    /// How long a spliced connection may go without moving a byte in either
+    /// direction before the host closes it.
+    ///
+    /// Without it, a peer that connects and goes quiet holds a per-port slot
+    /// and an `inbound` quota slot forever, so a handful of idle connections
+    /// can exhaust a port without sending anything.
+    ///
+    /// Data the guest has not yet read counts as activity, so a slow guest is
+    /// not mistaken for an idle peer. A guest that takes longer than this to
+    /// start its reply is cut off, so set it above the longest such pause the
+    /// owner's protocol allows. Zero disables the timeout.
+    pub idle_timeout: Duration,
     /// How long an accepted connection waits for the guest's virtual listener
     /// to appear and have room in its accept queue. Covers both cold start
     /// and the gap while a supervised guest restarts.
@@ -288,6 +300,7 @@ impl Default for PublishConfig {
             bind_address: IpAddr::V4(core::net::Ipv4Addr::LOCALHOST),
             port_range: None,
             max_connections_per_port: 256,
+            idle_timeout: Duration::from_secs(300),
             readiness_timeout: Duration::from_secs(5),
         }
     }
