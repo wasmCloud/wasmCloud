@@ -101,7 +101,7 @@ impl<D> StreamConsumer<D> for CollectConsumer {
     ) -> std::task::Poll<wasmtime::Result<StreamResult>> {
         let this = self.get_mut();
         let mut src = src.as_direct(store);
-        let bytes = src.remaining();
+        let bytes = src.remaining()?;
         if bytes.is_empty() {
             // No items offered (count == 0). This is an unbounded in-memory
             // sink, so it is always ready to accept; the actual end-of-stream

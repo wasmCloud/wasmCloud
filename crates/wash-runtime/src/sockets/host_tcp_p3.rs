@@ -105,12 +105,23 @@ fn get_socket_mut<'a>(
         .map_err(SocketError::trap)
 }
 
+type AcceptedTcp = std::io::Result<(TcpStream, std::net::SocketAddr)>;
+
+enum PendingAccept {
+    Connected {
+        stream: TcpStream,
+        peer: std::net::SocketAddr,
+        permit: Option<ConnectionSlot>,
+    },
+    Error(std::io::Error),
+}
+
 struct ListenStreamProducer<T> {
     listener: Arc<TcpListener>,
     family: SocketAddressFamily,
     options: NonInheritedOptions,
     permissions: SocketAddrCheck,
-    pending: Option<(std::io::Result<TcpStream>, Option<ConnectionSlot>)>,
+    pending: Option<PendingAccept>,
     getter: for<'a> fn(&'a mut T) -> WasiSocketsCtxView<'a>,
 }
 
@@ -140,21 +151,33 @@ where
                         }
                         continue;
                     };
-                    (Ok(stream), allowed.permit)
+                    PendingAccept::Connected {
+                        stream,
+                        peer: addr,
+                        permit: allowed.permit,
+                    }
                 }
-                Poll::Ready(Err(err)) => (Err(err), None),
+                Poll::Ready(Err(err)) => PendingAccept::Error(err),
                 Poll::Pending if finish => return Poll::Ready(Ok(StreamResult::Cancelled)),
                 Poll::Pending => return Poll::Pending,
             };
             self.pending = Some(pending);
         }
-        if dst.remaining(&mut store) == Some(0) {
+        if dst.remaining(&mut store)? == Some(0) {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
         // The loop above leaves `pending` set, so this only returns early if
         // that ever stops holding.
-        let Some((res, permit)) = self.pending.take() else {
+        let Some(pending) = self.pending.take() else {
             return Poll::Pending;
+        };
+        let (res, permit) = match pending {
+            PendingAccept::Connected {
+                stream,
+                peer,
+                permit,
+            } => (Ok((stream, peer)), permit),
+            PendingAccept::Error(err) => (Err(err), None),
         };
         let WasiSocketsCtxView { ctx, .. } = (self.getter)(store.data_mut());
         let owner = ctx.loopback.owner();
@@ -215,7 +238,7 @@ impl<D> StreamProducer<D> for ReceiveStreamProducer {
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
         let res = 'result: {
-            if dst.remaining(store.as_context_mut()) == Some(0) {
+            if dst.remaining(store.as_context_mut())? == Some(0) {
                 return match self.stream.poll_read_ready(cx) {
                     Poll::Ready(Ok(())) => Poll::Ready(Ok(StreamResult::Completed)),
                     Poll::Ready(Err(err)) => break 'result Err(err.into()),
@@ -225,7 +248,7 @@ impl<D> StreamProducer<D> for ReceiveStreamProducer {
             }
 
             let mut dst = dst.as_direct(store, DEFAULT_BUFFER_CAPACITY);
-            let buf = dst.remaining();
+            let buf = dst.remaining()?;
             loop {
                 match self.stream.try_read(buf) {
                     Ok(0) => break 'result Ok(()),
@@ -287,7 +310,7 @@ impl<D> StreamConsumer<D> for SendStreamConsumer {
     ) -> Poll<wasmtime::Result<StreamResult>> {
         let mut src = src.as_direct(store);
         let res = 'result: {
-            if src.remaining().is_empty() {
+            if src.remaining()?.is_empty() {
                 return match self.stream.poll_write_ready(cx) {
                     Poll::Ready(Ok(())) => Poll::Ready(Ok(StreamResult::Completed)),
                     Poll::Ready(Err(err)) => break 'result Err(err.into()),
@@ -296,7 +319,7 @@ impl<D> StreamConsumer<D> for SendStreamConsumer {
                 };
             }
             loop {
-                match self.stream.try_write(src.remaining()) {
+                match self.stream.try_write(src.remaining()?) {
                     Ok(n) => {
                         debug_assert!(n > 0);
                         src.mark_read(n);
@@ -882,7 +905,7 @@ where
                 Poll::Pending => return Poll::Pending,
             }
         }
-        if dst.remaining(&mut store) == Some(0) {
+        if dst.remaining(&mut store)? == Some(0) {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
         // The loop above leaves `pending` set, so this only returns early if
@@ -930,7 +953,7 @@ impl<D> StreamConsumer<D> for LoopbackSendStreamConsumer {
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
         let mut src = src.as_direct(store);
-        let data = src.remaining();
+        let data = src.remaining()?;
         if data.is_empty() {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
@@ -1020,7 +1043,7 @@ impl<D> StreamProducer<D> for LoopbackReceiveStreamProducer {
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
         // Zero-length read: report readiness without consuming data
-        if dst.remaining(store.as_context_mut()) == Some(0) {
+        if dst.remaining(store.as_context_mut())? == Some(0) {
             if self.pending.is_some() {
                 return Poll::Ready(Ok(StreamResult::Completed));
             }
@@ -1055,7 +1078,7 @@ impl<D> StreamProducer<D> for LoopbackReceiveStreamProducer {
         };
 
         let mut dst = dst.as_direct(store, DEFAULT_BUFFER_CAPACITY);
-        let buf = dst.remaining();
+        let buf = dst.remaining()?;
         let n = data.len().min(buf.len());
         if let Some((dst, src)) = buf.get_mut(..n).zip(data.get(..n)) {
             dst.copy_from_slice(src);
@@ -1094,7 +1117,7 @@ struct MergedListenStreamProducer<T> {
 }
 
 enum MergedAccept {
-    Network(std::io::Result<TcpStream>, Option<ConnectionSlot>),
+    Network(AcceptedTcp, Option<ConnectionSlot>),
     Loopback(super::loopback::TcpConn),
 }
 
@@ -1127,7 +1150,8 @@ where
                 Poll::Ready(Ok((stream, addr))) => {
                     ready = true;
                     if let Ok(allowed) = this.permissions.check(addr, SocketAddrUse::TcpAccept) {
-                        this.pending = Some(MergedAccept::Network(Ok(stream), allowed.permit));
+                        this.pending =
+                            Some(MergedAccept::Network(Ok((stream, addr)), allowed.permit));
                     } else {
                         refuse_accepted(stream);
                         refused += 1;
@@ -1177,7 +1201,7 @@ where
             }
         }
 
-        if dst.remaining(&mut store) == Some(0) {
+        if dst.remaining(&mut store)? == Some(0) {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
 
@@ -1279,7 +1303,7 @@ mod tests {
             mut src: Source<'_, T>,
             _finish: bool,
         ) -> Poll<wasmtime::Result<StreamResult>> {
-            let mut values = Vec::with_capacity(src.remaining(&mut store));
+            let mut values = Vec::with_capacity(src.remaining(&mut store)?);
             src.read(&mut store, &mut values)?;
             Poll::Ready(Ok(if self.0.send(values).is_ok() {
                 StreamResult::Completed

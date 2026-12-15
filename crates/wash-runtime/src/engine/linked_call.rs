@@ -5,10 +5,9 @@
 //! Each call is dispatched, by signature, down one of these paths (see
 //! [`LinkedTarget`]):
 //!
-//! - the **shared-store path** ([`invoke_shared_store_linked_export`] /
-//!   [`invoke_linked_sync_export`]), where the callee was pre-instantiated into
-//!   the caller's long-lived store and handles can cross the boundary by
-//!   identity,
+//! - the **shared-store path** ([`invoke_shared_store_linked_export`]), where
+//!   the callee was pre-instantiated into the caller's long-lived store and
+//!   handles can cross the boundary by identity,
 //! - the **ephemeral path** ([`invoke_ephemeral_linked_export`]), where a
 //!   plain-value call runs in a throwaway store built per call, and
 //! - the **service path** ([`invoke_service_export`]), where the callee is the
@@ -41,7 +40,7 @@ use wasmtime_wasi::WasiCtxBuilder;
 use crate::engine::abandon::AbandonedCallPolicy;
 #[cfg(feature = "wasi-tls")]
 use crate::engine::ctx::SharedTlsProvider;
-use crate::engine::ctx::{AccessorActiveCtxGuard, Ctx, SharedCtx, StoreActiveCtxGuard};
+use crate::engine::ctx::{AccessorActiveCtxGuard, Ctx, SharedCtx};
 use crate::engine::instance_driver::{InstanceJob, LinkedCall, LinkedJob};
 use crate::engine::instance_pool::{self, ComponentInstance, InstancePool};
 use crate::engine::store::relocate::{self, Relocated};
@@ -71,6 +70,7 @@ use crate::sockets::{self, loopback};
 /// TLS support that the request path has.
 #[derive(Clone)]
 pub(crate) struct ComponentCtxTemplate {
+    shared_store_components: std::collections::HashSet<Arc<str>>,
     component_id: Arc<str>,
     workload_id: Arc<str>,
     workload_namespace: Arc<str>,
@@ -89,6 +89,7 @@ pub(crate) struct ComponentCtxTemplate {
     guest_memory: Arc<crate::engine::guest_memory::GuestMemoryBudget>,
     /// What every store built from this template is configured with.
     store_settings: crate::engine::store_settings::StoreSettings,
+    initial_fibers: u32,
     /// The workload deploy's trap hints.
     trap_hints: Arc<crate::engine::trap_remediation::TrapHints>,
     /// The run's teardown flag.
@@ -100,6 +101,7 @@ pub(crate) struct ComponentCtxTemplate {
 impl ComponentCtxTemplate {
     fn from_metadata(metadata: &WorkloadMetadata) -> Self {
         Self {
+            shared_store_components: metadata.shared_store_components.clone(),
             component_id: metadata.id.clone(),
             workload_id: metadata.workload_id.clone(),
             workload_namespace: Arc::from(metadata.workload_namespace()),
@@ -111,6 +113,7 @@ impl ComponentCtxTemplate {
             socket_policy: metadata.socket_policy.clone(),
             guest_memory: metadata.guest_memory.clone(),
             store_settings: metadata.store_settings,
+            initial_fibers: metadata.initial_fibers,
             trap_hints: metadata.trap_hints.clone(),
             run_released: metadata.run_released.clone(),
             #[cfg(feature = "wasi-tls")]
@@ -137,7 +140,7 @@ pub(crate) fn component_ctx_template_from_metadata_with_tls(
 }
 
 /// A workload's components, keyed by id.
-type ComponentMap = RwLock<BTreeMap<Arc<str>, Box<WorkloadComponent>>>;
+pub(super) type ComponentMap = RwLock<BTreeMap<Arc<str>, Box<WorkloadComponent>>>;
 
 /// Everything needed to spin up a throwaway store for a single cross-component
 /// linked call.
@@ -237,24 +240,12 @@ pub(crate) fn func_is_ephemeral_safe(func_ty: &ComponentFunc) -> bool {
         && func_ty.results().all(|ty| type_is_ephemeral_safe(&ty))
 }
 
-/// Whether a type can cross an ephemeral-store boundary via [`relocate`].
-///
-/// True when the type is either:
-/// - handle-free, or
-/// - carrying only `stream<T>`/`future<T>` handles whose element type is
-///   relocatable (nested anywhere in aggregates).
-///
-/// `resource` (`own`/`borrow`) and `error-context` handles are not relocatable
-/// between two ephemeral-call stores, so a type carrying either is not
-/// bridge-safe. (A `resource` crosses only the host-component-plugin bridge,
-/// where a plugin-side registry exists — see
-/// [`crate::engine::store::resource_bridge`].)
 fn type_is_bridge_safe(ty: &Type, payloads: &super::stream_payload::StreamPayloads) -> bool {
     if !carries_cross_store_handle(ty) {
         return true;
     }
     match ty {
-        Type::Stream(st) => st.ty().is_some_and(|e| payloads.supports(&e)),
+        Type::Stream(st) => st.ty().is_none_or(|e| payloads.supports(&e)),
         Type::Future(ft) => ft.ty().is_none_or(|e| payloads.supports(&e)),
         Type::List(t) => type_is_bridge_safe(&t.ty(), payloads),
         Type::FixedLengthList(t) => type_is_bridge_safe(&t.ty(), payloads),
@@ -279,7 +270,6 @@ fn type_is_bridge_safe(ty: &Type, payloads: &super::stream_payload::StreamPayloa
 /// Whether every one of `tys` is [`type_is_bridge_safe`]. The type-list form of
 /// [`func_is_bridge_safe`], for a caller holding params and results separately
 /// rather than as one [`ComponentFunc`].
-#[cfg(feature = "host-component-plugins")]
 pub(crate) fn types_are_bridge_safe(
     tys: &[Type],
     payloads: &super::stream_payload::StreamPayloads,
@@ -406,6 +396,24 @@ async fn build_ctx_from_template(
     Ok(ctx)
 }
 
+pub(crate) fn shared_store_links(
+    active: &ComponentCtxTemplate,
+    linked: &[ComponentCtxTemplate],
+) -> std::collections::HashSet<Arc<str>> {
+    let mut shared = active.shared_store_components.clone();
+    loop {
+        let previous = shared.len();
+        for template in linked {
+            if shared.contains(&template.component_id) {
+                shared.extend(template.shared_store_components.iter().cloned());
+            }
+        }
+        if shared.len() == previous {
+            return shared;
+        }
+    }
+}
+
 pub(crate) async fn new_store_from_templates(
     engine: &wasmtime::Engine,
     stream_payloads: &Arc<super::stream_payload::StreamPayloads>,
@@ -448,6 +456,7 @@ pub(crate) async fn new_store_from_templates(
         active.store_settings,
         AbandonedCallPolicy::Trap,
     );
+    super::store_settings::apply_fiber_budget(&mut store, active.initial_fibers);
 
     let active_id = active.component_id.clone();
     for (linked_id, linked_pre) in linked_instances {
@@ -461,6 +470,7 @@ pub(crate) async fn new_store_from_templates(
         // stay in the chain underneath.
         let instance = instantiate_result
             .with_context(|| format!("failed to instantiate linked component '{linked_id}'"))?;
+
         store
             .data_mut()
             .exporter_instances
@@ -508,7 +518,7 @@ async fn linked_attributes(
     )
 }
 
-async fn new_ephemeral_store(
+pub(crate) async fn new_ephemeral_store(
     call: &EphemeralLinkedCall,
 ) -> anyhow::Result<wasmtime::Store<SharedCtx>> {
     let mut component_ids = call.linked_component_ids.clone();
@@ -528,7 +538,7 @@ async fn new_ephemeral_store(
     #[cfg(not(feature = "wasi-tls"))]
     let template_of = component_ctx_template_from_metadata;
 
-    let (active, linked, linked_instances) = {
+    let (active, linked, mut linked_instances) = {
         let components = components.read().await;
         let active = template_of(
             &components
@@ -560,6 +570,8 @@ async fn new_ephemeral_store(
         (active, linked, linked_instances)
     };
 
+    let shared = shared_store_links(&active, &linked);
+    linked_instances.retain(|(id, _)| shared.contains(id));
     let store = new_store_from_templates(
         &call.engine,
         &call.stream_payloads,
@@ -623,6 +635,10 @@ pub(crate) enum LinkedTarget {
     /// built for this call — and the call's values are copied or relocated into
     /// it.
     Ephemeral(Arc<EphemeralLinkedCall>),
+    /// The callee runs in a lazily started companion store scoped to the root
+    /// caller's store lifetime so handle-bearing sync calls never re-enter the
+    /// caller's event loop.
+    Companion(Arc<crate::engine::companion::CompanionTarget>),
     /// The callee is the workload's long-lived service, which is never
     /// instantiated a second time: the call is delivered to the instance
     /// already running (see [`crate::engine::dispatch`]). Only a host component
@@ -631,24 +647,90 @@ pub(crate) enum LinkedTarget {
     Service(Arc<ServiceExportCall>),
 }
 
+impl LinkedExportInvocation {
+    pub(crate) fn for_caller(&self, signature: &ComponentFunc) -> Self {
+        let mut invocation = self.clone();
+        if let LinkedTarget::Companion(target) = &self.target
+            && target
+                .param_tys
+                .iter()
+                .chain(target.result_tys.iter())
+                .any(super::value::resource_in_payload)
+        {
+            invocation.target =
+                LinkedTarget::Companion(Arc::new(super::companion::CompanionTarget {
+                    call: target.call.clone(),
+                    callback_group: target.callback_group.clone(),
+                    param_tys: signature.params().map(|(_, ty)| ty).collect(),
+                    result_tys: signature.results().collect(),
+                }));
+        }
+        #[cfg(feature = "host-component-plugins")]
+        if let LinkedTarget::Service(target) = &self.target
+            && target
+                .param_tys
+                .iter()
+                .chain(target.result_tys.iter())
+                .any(super::value::resource_in_payload)
+        {
+            invocation.target = LinkedTarget::Service(Arc::new(ServiceExportCall {
+                param_tys: signature.params().map(|(_, ty)| ty).collect(),
+                result_tys: signature.results().collect(),
+                ..(**target).clone()
+            }));
+        }
+        invocation
+    }
+}
+
 pub(crate) async fn invoke_linked_async_export(
     accessor: &Accessor<SharedCtx>,
     params: &[Val],
     results: &mut [Val],
     inv: &LinkedExportInvocation,
 ) -> wasmtime::Result<()> {
+    let mut resources = if matches!(inv.target, LinkedTarget::Companion(_)) {
+        accessor.with(|mut access| {
+            super::companion::CapturedResources::capture(&mut access.as_context_mut(), params)
+        })?
+    } else {
+        super::companion::CapturedResources::default()
+    };
+    let result = invoke_captured_export(accessor, params, results, inv, &mut resources).await;
+    resources.finish_loans(accessor).await?;
+    result
+}
+
+pub(crate) async fn invoke_captured_export(
+    accessor: &Accessor<SharedCtx>,
+    params: &[Val],
+    results: &mut [Val],
+    inv: &LinkedExportInvocation,
+    captured: &mut super::companion::CapturedResources,
+) -> wasmtime::Result<()> {
     match &inv.target {
         // The callee runs in a store of its own, so an exit ends that store
         // alone and is the callee's to report, never the caller's.
-        LinkedTarget::Ephemeral(call) => {
-            invoke_ephemeral_linked_export(accessor, params, results, inv, call)
-                .await
-                .or_else(|e| contain_cli_run_exit(results, inv, e))
-                .map_err(confine_callee_exit)
-        }
+        LinkedTarget::Ephemeral(call) => invoke_ephemeral_linked_export(
+            accessor,
+            params,
+            results,
+            inv,
+            call,
+            &mut captured.extracted_handles,
+        )
+        .await
+        .or_else(|e| contain_cli_run_exit(results, inv, e))
+        .map_err(confine_callee_exit),
+        LinkedTarget::Companion(target) => crate::engine::companion::invoke_companion_async_export(
+            accessor, params, results, inv, target, captured,
+        )
+        .await
+        .or_else(|e| contain_cli_run_exit(results, inv, e))
+        .map_err(confine_callee_exit),
         #[cfg(feature = "host-component-plugins")]
         LinkedTarget::Service(service_call) => {
-            invoke_service_export(accessor, params, results, inv, service_call).await
+            invoke_service_export(accessor, params, results, inv, service_call, captured).await
         }
         // The callee shares the caller's store, so its exit is the store's.
         LinkedTarget::SharedStore => {
@@ -724,12 +806,13 @@ fn contain_cli_run_exit(
 /// Dispatch an ephemeral linked call to either the plain-value copy path or the
 /// `stream`-relocating path, by the signature classification recorded at link
 /// time.
-async fn invoke_ephemeral_linked_export(
+pub(super) async fn invoke_ephemeral_linked_export(
     accessor: &Accessor<SharedCtx>,
     params: &[Val],
     results: &mut [Val],
     inv: &LinkedExportInvocation,
     ephemeral_call: &Arc<EphemeralLinkedCall>,
+    extracted: &mut usize,
 ) -> wasmtime::Result<()> {
     match &ephemeral_call.mode {
         EphemeralCallMode::Relocated {
@@ -742,8 +825,8 @@ async fn invoke_ephemeral_linked_export(
                 results,
                 inv,
                 ephemeral_call,
-                Arc::clone(param_tys),
-                Arc::clone(result_tys),
+                (param_tys, result_tys),
+                extracted,
             )
             .await
         }
@@ -767,17 +850,30 @@ async fn invoke_ephemeral_relocated(
     results: &mut [Val],
     inv: &LinkedExportInvocation,
     ephemeral_call: &Arc<EphemeralLinkedCall>,
-    param_tys: Arc<[Type]>,
-    result_tys: Arc<[Type]>,
+    types: (&Arc<[Type]>, &Arc<[Type]>),
+    extracted: &mut usize,
 ) -> wasmtime::Result<()> {
     // This path runs guest code like the plain one, so it is measured like it:
     // a signature carrying a `stream` or `future` is not a reason for a call to
     // be missing from the histogram.
+    let (param_tys, result_tys) = types;
+    let result_tys = Arc::clone(result_tys);
     let attributes = linked_attributes(ephemeral_call, inv).await;
-    // Extract args in the caller store: source-stream pumps run under the
-    // caller's (long-lived) runtime, so their drain signals are dropped here.
-    let args = accessor.with(|mut access| {
-        extract_all(access.as_context_mut(), params, &param_tys, &mut Vec::new())
+    let args = accessor.with(|mut access| -> wasmtime::Result<_> {
+        let mut pumps = Vec::new();
+        let args = extract_arguments(
+            access.as_context_mut(),
+            params,
+            param_tys,
+            &mut pumps,
+            extracted,
+        )?;
+        // A callee can return an argument reader while its producer still has
+        // work to do. Keep a companion caller alive until that reader drains.
+        if let Some(owner) = &access.as_context().data().payload_owner {
+            owner.retain_pumps(pumps)?;
+        }
+        Ok(args)
     })?;
 
     let (ready_tx, ready_rx) =
@@ -1063,6 +1159,7 @@ async fn invoke_ephemeral_plain(
                 .map_err(|e| {
                     crate::engine::pool_usage::explain_instantiate_failure(store.data(), e)
                 })?;
+
             ComponentInstance { store, instance }
         }
     };
@@ -1154,8 +1251,10 @@ async fn invoke_ephemeral_plain(
 /// included: a handle-free value relocates as itself, and using one path for
 /// both keeps `stream<T>`/`future<T>` working without a second implementation.
 #[cfg(feature = "host-component-plugins")]
+#[derive(Clone)]
 pub(crate) struct ServiceExportCall {
     /// The ingress the running service serves dispatched calls on.
+    pub(super) components: Weak<ComponentMap>,
     pub(crate) calls: Arc<crate::engine::dispatch::ServiceCalls>,
     pub(crate) param_tys: Arc<[Type]>,
     pub(crate) result_tys: Arc<[Type]>,
@@ -1185,7 +1284,24 @@ async fn invoke_service_export(
     results: &mut [Val],
     inv: &LinkedExportInvocation,
     service_call: &Arc<ServiceExportCall>,
+    captured: &mut super::companion::CapturedResources,
 ) -> wasmtime::Result<()> {
+    if service_call
+        .param_tys
+        .iter()
+        .chain(service_call.result_tys.iter())
+        .any(super::value::carries_resource)
+    {
+        return super::companion::service::invoke(
+            accessor,
+            params,
+            results,
+            inv,
+            service_call,
+            captured,
+        )
+        .await;
+    }
     let args = if service_call.plain {
         // Nothing in this signature can carry a handle, so relocation would
         // walk every value only to clone it. Skip to the clone.
@@ -1195,11 +1311,12 @@ async fn invoke_service_export(
             // The drain signals belong to pumps running under the caller's
             // store, which outlives this call, so they are dropped rather than
             // awaited.
-            extract_all(
+            extract_arguments(
                 access.as_context_mut(),
                 params,
                 &service_call.param_tys,
                 &mut Vec::new(),
+                &mut captured.extracted_handles,
             )
         })?
     };
@@ -1358,14 +1475,30 @@ impl crate::engine::dispatch::GuestCall for ServiceExportTask {
 /// it differs by path: a store about to be torn down has to wait for its result
 /// streams to drain, while one that goes on running does not.
 fn extract_all(
-    mut access: StoreContextMut<'_, SharedCtx>,
+    access: StoreContextMut<'_, SharedCtx>,
     vals: &[Val],
     tys: &[Type],
     dones: &mut Vec<Done>,
 ) -> wasmtime::Result<Vec<Relocated>> {
+    extract_arguments(access, vals, tys, dones, &mut 0)
+}
+
+fn extract_arguments(
+    mut access: StoreContextMut<'_, SharedCtx>,
+    vals: &[Val],
+    tys: &[Type],
+    dones: &mut Vec<Done>,
+    extracted: &mut usize,
+) -> wasmtime::Result<Vec<Relocated>> {
     let mut out = Vec::with_capacity(vals.len());
     for (val, ty) in vals.iter().zip(tys.iter()) {
-        out.push(relocate::extract(access.as_context_mut(), val, ty, dones)?);
+        out.push(relocate::extract_counted(
+            access.as_context_mut(),
+            val,
+            ty,
+            dones,
+            extracted,
+        )?);
     }
     Ok(out)
 }
@@ -1430,8 +1563,15 @@ async fn invoke_shared_store_linked_export(
         trace!(name = %inv.import_name, fn_name = %inv.export_name, "invoking dynamic export");
 
         let mut results_buf = vec![Val::Bool(false); results.len()];
-        func.call_concurrent(accessor, &lowered.vals, &mut results_buf)
-            .await?;
+        let call_timeout = crate::timeouts::shared_store_call();
+        timeout(
+            call_timeout,
+            func.call_concurrent(accessor, &lowered.vals, &mut results_buf),
+        )
+        .await
+        .map_err(|e| {
+            wasmtime::format_err!("function call timed out after {call_timeout:?}: {e}")
+        })??;
 
         accessor.with(|mut access| -> wasmtime::Result<_> {
             lift_results(&mut access.as_context_mut(), results_buf, results)?;
@@ -1455,53 +1595,28 @@ pub(crate) async fn invoke_linked_sync_export(
     results: &mut [Val],
     inv: &LinkedExportInvocation,
 ) -> wasmtime::Result<()> {
-    let mut active_ctx = StoreActiveCtxGuard::new(store, &inv.plugin_component_id)?;
-    let mut store = active_ctx.store_mut();
-
-    async {
-        let instance = store
-            .data()
-            .exporter_instances
-            .get(&inv.plugin_component_id)
-            .copied()
-            .with_context(|| {
-                format!(
-                    "linked component '{}' was not pre-instantiated in this store",
-                    inv.plugin_component_id
-                )
-            })?;
-
-        let func = instance
-            .get_func(&mut store, inv.func_idx)
-            .context("function not found")?;
-        let tys = inv.param_tys.get_or_init(|| {
-            func.ty(store.as_context())
-                .params()
-                .map(|(_, ty)| ty)
-                .collect::<Vec<_>>()
-                .into()
-        });
-        let lowered = lower_params(store, params, tys)?;
-        trace!(name = %inv.import_name, fn_name = %inv.export_name, "invoking dynamic export");
-
-        let mut results_buf = vec![Val::Bool(false); results.len()];
-
-        let call_timeout = crate::timeouts::shared_store_call();
-        timeout(
-            call_timeout,
-            func.call_async(&mut store, &lowered.vals, &mut results_buf),
-        )
-        .await
-        .map_err(|e| {
-            wasmtime::format_err!("function call timed out after {call_timeout:?}: {e}")
-        })??;
-
-        lift_results(store, results_buf, results)?;
-        lowered.release_identity_borrows(&mut *store)?;
-        trace!(name = %inv.import_name, fn_name = %inv.export_name, "invoked dynamic export");
-        Ok(())
+    match &inv.target {
+        LinkedTarget::Ephemeral(ephemeral) => {
+            invoke_ephemeral_plain(params, results, inv, ephemeral).await
+        }
+        LinkedTarget::Companion(target) => {
+            crate::engine::companion::invoke_companion_sync_export(
+                store, params, results, inv, target,
+            )
+            .await
+        }
+        LinkedTarget::SharedStore => Err(wasmtime::format_err!(
+            "sync linked call {}.{} carries store-bound handles and requires a companion store",
+            inv.import_name,
+            inv.export_name
+        )),
+        #[cfg(feature = "host-component-plugins")]
+        LinkedTarget::Service(_) => Err(wasmtime::format_err!(
+            "sync linked call {}.{} cannot target a service directly",
+            inv.import_name,
+            inv.export_name
+        )),
     }
-    .await
 }
 
 #[cfg(test)]

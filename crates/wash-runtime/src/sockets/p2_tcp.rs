@@ -25,9 +25,11 @@ impl TcpSocket {
                     .map_err(super::network::socket_error_from_util)?;
                 let reader = Arc::new(Mutex::new(TcpReader::new(client.clone())));
                 let writer = Arc::new(Mutex::new(TcpWriter::new(client.clone())));
+                let peer = socket.cached_peer_addr();
                 socket
                     .set_p2_streaming_state(P2TcpStreamingState {
                         stream: client.clone(),
+                        peer,
                         reader: reader.clone(),
                         writer: writer.clone(),
                     })
@@ -89,6 +91,7 @@ impl TcpSocket {
 
 pub(crate) struct P2TcpStreamingState {
     pub(crate) stream: Arc<tokio::net::TcpStream>,
+    pub(crate) peer: Option<std::net::SocketAddr>,
     reader: Arc<Mutex<TcpReader>>,
     writer: Arc<Mutex<TcpWriter>>,
 }
@@ -248,6 +251,10 @@ impl TcpWriter {
         match self.state {
             WriteState::Ready => {}
             WriteState::Closed => return Err(StreamError::Closed),
+            // A zero-length write is within any `check-write` allowance (`0 <= n`)
+            // and must not trap even while a background write is in flight
+            // (matches Wasmtime PR #14533).
+            WriteState::Writing(_) if bytes.is_empty() => return Ok(()),
             WriteState::Writing(_) | WriteState::Closing(_) | WriteState::Error(_) => {
                 return Err(StreamError::Trap(wasmtime::format_err!(
                     "unpermitted: must call check_write first"
@@ -503,6 +510,13 @@ impl OutputStream for LoopbackOutputStream {
         let Some(tx) = tx.as_mut() else {
             return Err(StreamError::Closed);
         };
+        if bytes.is_empty() {
+            return if tx.is_closed() {
+                Err(StreamError::Closed)
+            } else {
+                Ok(())
+            };
+        }
         let Some(permit) = bytes.len().try_into().ok().and_then(|n| {
             let permits = Arc::clone(&self.permits);
             permits.try_acquire_many_owned(n).ok()
@@ -685,6 +699,7 @@ mod tests {
         let writer = Arc::new(Mutex::new(TcpWriter::new(stream.clone())));
         let state = P2TcpStreamingState {
             stream,
+            peer: None,
             reader: reader.clone(),
             writer: writer.clone(),
         };
@@ -718,5 +733,30 @@ mod tests {
         state.shutdown(Shutdown::Both).unwrap();
         assert!(matches!(input.read(1), Err(StreamError::Closed)));
         assert!(matches!(output.check_write(), Err(StreamError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn empty_write_during_active_write_does_not_trap() {
+        let (stream, _peer) = pair().await;
+        let mut writer = TcpWriter::new(stream);
+        writer.state = WriteState::Writing(wasmtime_wasi::runtime::spawn(std::future::pending()));
+        assert!(writer.write(Bytes::new()).is_ok());
+        writer.cancel().await;
+    }
+
+    #[test]
+    fn loopback_empty_write_does_not_enqueue_frames() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut stream = LoopbackOutputStream {
+            tx: Arc::new(std::sync::Mutex::new(Some(tx))),
+            permits: Arc::new(tokio::sync::Semaphore::new(8)),
+        };
+        assert!(stream.write(Bytes::new()).is_ok());
+        assert!(rx.try_recv().is_err());
+        drop(rx);
+        assert!(matches!(
+            stream.write(Bytes::new()),
+            Err(StreamError::Closed)
+        ));
     }
 }

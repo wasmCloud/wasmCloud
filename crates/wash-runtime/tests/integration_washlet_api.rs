@@ -23,6 +23,7 @@
 //! Requires Docker (NATS) or `NATS_URL`; marked `#[ignore]`, run with
 //! `cargo test --include-ignored`. A local server exercises the same cases.
 
+#![cfg_attr(coverage_nightly, recursion_limit = "256")]
 #![cfg(feature = "washlet")]
 
 use std::pin::Pin;

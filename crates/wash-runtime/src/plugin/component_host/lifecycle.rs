@@ -188,7 +188,7 @@ pub(super) fn lifecycle_funcs(
 /// the swap, its own send targeting the previous, now-dead channel) or
 /// delivered through the new channel — never both, so no double delivery.
 pub(super) fn replay_snapshot(
-    bound: &BTreeMap<Arc<str>, BindInfo>,
+    bound: &BTreeMap<Arc<str>, Arc<BindInfo>>,
     lifecycle: Option<&LifecycleFuncs>,
 ) -> Vec<LifecycleReplay> {
     let Some(lifecycle) = lifecycle else {
@@ -489,7 +489,6 @@ pub(super) fn spawn_deferred_unbind(
 /// A `workload-info` for `on-workload-bind`, kept to deliver again on every
 /// replay, and the secrets `wasmcloud:host/binding-secrets` hands out while
 /// it runs.
-#[derive(Clone)]
 pub(super) struct BindInfo {
     pub(super) generation: BindGeneration,
     info: Val,
@@ -498,7 +497,6 @@ pub(super) struct BindInfo {
 
 /// The secrets of one `interface-binding`, which its `config` leaves out;
 /// empty for a binding that holds none.
-#[derive(Clone)]
 struct BindingSecrets {
     namespace: String,
     package: String,

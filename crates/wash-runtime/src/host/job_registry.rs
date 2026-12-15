@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use wasmtime::component::GuestTaskId;
+use wasmtime::component::{TaskGroupHook, TaskGroupId};
 
 use crate::engine::ctx::{CallerIdentity, WorkloadCaller};
 
@@ -39,9 +39,13 @@ struct JobEntry {
 struct Inner {
     next: JobId,
     jobs: BTreeMap<JobId, JobEntry>,
-    /// Maps a running guest task to its job and the caller that started it, so a
-    /// host import can resolve either from the current async call stack.
-    by_task: BTreeMap<GuestTaskId, (JobId, CallerIdentity)>,
+    /// Maps a running task group to its job and the caller that started it, so a
+    /// host import can resolve either from the active task group tracked by
+    /// [`TaskGroupHook`].
+    by_task: BTreeMap<TaskGroupId, (JobId, CallerIdentity)>,
+    /// The task group currently entered on this store's event loop, updated by
+    /// [`JobTaskGroupHook`] as Wasmtime switches threads.
+    current_group: Option<TaskGroupId>,
     /// Progress of this incarnation's lifecycle-bind replay, for post-fault
     /// attribution. A guest trap short-circuits `run_concurrent` and drops the
     /// serving future before its error handler runs, so a fault cannot be
@@ -102,21 +106,33 @@ impl JobRegistry {
         job
     }
 
-    /// Bind the guest task a job runs under, recording the caller so the identity
-    /// and cancel imports can resolve the job/caller from the async call stack.
+    /// Bind the task group a job runs under, recording the caller so the identity
+    /// and cancel imports can resolve the job/caller from the active task group.
     /// Called through [`JobGuard::set_task`] so the binding is cleaned on drop.
-    fn bind_task(&self, task: GuestTaskId, job: JobId, caller: CallerIdentity) {
+    fn bind_task(&self, task: TaskGroupId, job: JobId, caller: CallerIdentity) {
         self.lock().by_task.insert(task, (job, caller));
     }
 
+    /// The task group currently entered on the store, or `None` when no guest
+    /// task group is active.
+    pub fn current_task_group(&self) -> Option<TaskGroupId> {
+        self.lock().current_group
+    }
+
+    /// Build a [`TaskGroupHook`] that keeps [`Self::current_task_group`] in step
+    /// with Wasmtime's active thread on the store.
+    pub fn task_group_hook(self: &Arc<Self>) -> impl TaskGroupHook {
+        JobTaskGroupHook(Arc::clone(self))
+    }
+
     /// The job currently running under `task`, for `current-job`.
-    pub fn job_for_task(&self, task: GuestTaskId) -> Option<JobId> {
+    pub fn job_for_task(&self, task: TaskGroupId) -> Option<JobId> {
         self.lock().by_task.get(&task).map(|(job, _)| *job)
     }
 
     /// The caller that started the job running under `task`, for the host
     /// identity import.
-    pub fn caller_for_task(&self, task: GuestTaskId) -> Option<CallerIdentity> {
+    pub fn caller_for_task(&self, task: TaskGroupId) -> Option<CallerIdentity> {
         self.lock()
             .by_task
             .get(&task)
@@ -182,7 +198,7 @@ impl JobRegistry {
     /// task id is reused once its task ends, so by the time this job retires a
     /// newer job may already have rebound the same task id. Job ids are unique and
     /// never reused within an incarnation, so this test cannot false-match.
-    fn retire(&self, job: JobId, task: Option<GuestTaskId>) {
+    fn retire(&self, job: JobId, task: Option<TaskGroupId>) {
         let mut inner = self.lock();
         inner.jobs.remove(&job);
         if let Some(task) = task
@@ -210,6 +226,35 @@ impl JobRegistry {
     }
 }
 
+struct JobTaskGroupHook(Arc<JobRegistry>);
+
+impl TaskGroupHook for JobTaskGroupHook {
+    fn handle_start(&mut self, _id: TaskGroupId) -> wasmtime::Result<()> {
+        Ok(())
+    }
+
+    fn handle_enter(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
+        self.0.lock().current_group = Some(id);
+        Ok(())
+    }
+
+    fn handle_exit(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
+        let mut inner = self.0.lock();
+        if inner.current_group == Some(id) {
+            inner.current_group = None;
+        }
+        Ok(())
+    }
+
+    fn handle_finish(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
+        let mut inner = self.0.lock();
+        if inner.current_group == Some(id) {
+            inner.current_group = None;
+        }
+        Ok(())
+    }
+}
+
 /// RAII cleanup for one job: retires the job (and its task binding) from the
 /// registry on drop. Because a dropped task future skips any cleanup written as a
 /// trailing statement after an `.await`, the retire lives here instead, running
@@ -217,11 +262,11 @@ impl JobRegistry {
 pub struct JobGuard {
     registry: Arc<JobRegistry>,
     job: JobId,
-    task: Option<GuestTaskId>,
+    task: Option<TaskGroupId>,
 }
 
 impl JobGuard {
-    /// Guard an admitted `job`. The task id is attached later via
+    /// Guard an admitted `job`. The task group id is attached later via
     /// [`Self::set_task`] once the guest call starts.
     pub fn new(registry: Arc<JobRegistry>, job: JobId) -> Self {
         Self {
@@ -231,11 +276,11 @@ impl JobGuard {
         }
     }
 
-    /// Record the guest task the job runs under once the call has started,
+    /// Record the task group the job runs under once the call has started,
     /// binding it (and the `caller`) in the registry so `current-job`,
     /// `is-cancelled`, and the identity import resolve, and so drop cleans the
     /// binding.
-    pub fn set_task(&mut self, task: GuestTaskId, caller: CallerIdentity) {
+    pub fn set_task(&mut self, task: TaskGroupId, caller: CallerIdentity) {
         self.task = Some(task);
         self.registry.bind_task(task, self.job, caller);
     }
@@ -308,7 +353,7 @@ mod tests {
             assert_eq!(reg.live_jobs(), 1, "job stays live while its guard is held");
         }
         // Drop ran retire. The task-bound path (`set_task`) needs a real
-        // `GuestTaskId` and is exercised by the integration tests.
+        // `TaskGroupId` and is exercised by the integration tests.
         assert_eq!(reg.live_jobs(), 0, "guard drop retires the job");
     }
 }

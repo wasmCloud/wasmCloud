@@ -183,9 +183,9 @@ impl tcp::HostTcpSocket for WasiSocketsCtxView<'_> {
             } else {
                 SocketAddrUse::TcpAcceptVirtual
             };
-            // A peer that reset between `accept` and here has no address left to
-            // check. It is gone either way, so it is refused rather than made
-            // the error of this whole `accept` call.
+            // Refuse any accepted socket whose peer address cannot be resolved or
+            // fails the socket address policy check, rather than failing the
+            // entire `accept` call.
             let allowed = accepted
                 .remote_address()
                 .ok()
