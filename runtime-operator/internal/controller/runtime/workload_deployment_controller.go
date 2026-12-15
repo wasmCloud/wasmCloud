@@ -44,7 +44,11 @@ type WorkloadDeploymentReconciler struct {
 	APIReader            client.Reader
 	Scheme               *runtime.Scheme
 	Recorder             events.EventRecorder
-	reconciler           condition.AnyConditionedReconciler
+	// OperatorNamespace is the namespace every Host lives in.
+	OperatorNamespace string
+	// AllowSharedHosts has the same meaning as on WorkloadReconciler.
+	AllowSharedHosts bool
+	reconciler       condition.AnyConditionedReconciler
 }
 
 func (r *WorkloadDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -777,40 +781,4 @@ func resolveArtifacts(ctx context.Context, kubeClient client.Reader, namespace s
 	}
 
 	return nil
-}
-
-// previousHoldsPublishedPorts reports whether the replicas of current are
-// stuck unplaced on published ports that the previous revision also
-// publishes, so only removing the previous revision can let them place.
-func (r *WorkloadDeploymentReconciler) previousHoldsPublishedPorts(
-	ctx context.Context,
-	current *runtimev1alpha1.WorkloadReplicaSet,
-	replicaSets []runtimev1alpha1.WorkloadReplicaSet,
-	prevSetName string,
-) (bool, error) {
-	var previous *runtimev1alpha1.WorkloadReplicaSet
-	for i := range replicaSets {
-		if replicaSets[i].Name == prevSetName {
-			previous = &replicaSets[i]
-			break
-		}
-	}
-	if previous == nil || !templatesSharePublishedPort(&current.Spec.Template.Spec, &previous.Spec.Template.Spec) {
-		return false, nil
-	}
-	var workloads runtimev1alpha1.WorkloadList
-	if err := r.List(ctx, &workloads,
-		client.InNamespace(current.Namespace),
-		client.MatchingFields{workloadReplicaSetOwnerIndex: string(current.UID)},
-	); err != nil {
-		return false, err
-	}
-	for i := range workloads.Items {
-		w := &workloads.Items[i]
-		if w.Status.HostID == "" &&
-			w.Status.GetCondition(runtimev1alpha1.WorkloadConditionHostSelection).Reason == reasonPublishedPortsInUse {
-			return true, nil
-		}
-	}
-	return false, nil
 }

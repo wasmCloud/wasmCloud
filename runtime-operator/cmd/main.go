@@ -41,6 +41,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
+	runtime_controllers "go.wasmcloud.dev/runtime-operator/v2/internal/controller/runtime"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/logging"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/natsclient"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/wasmbus"
@@ -103,6 +104,7 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 		watchNamespaces             string
 		hostNamespaces              string
 		allowSharedHosts            bool
+		publishedPortRanges         string
 		workloadConcurrency         int
 		cleanupConcurrency          int
 		hostConcurrency             int
@@ -170,6 +172,17 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 			"environment is rejected.",
 	)
 
+	fs.StringVar(
+		&publishedPortRanges,
+		"published-port-ranges",
+		"",
+		"Comma-separated namespace=first-last (or namespace=port) entries limiting the real ports "+
+			"each namespace's Workloads may publish. A namespace may appear more than once; two "+
+			"namespaces may not share a port, and an unlisted namespace may publish none. "+
+			"If empty, any namespace may publish any port, and on shared hosts whichever "+
+			"Workload publishes a port first holds it.",
+	)
+
 	fs.IntVar(&workloadConcurrency, "workload-concurrency", 8,
 		"Maximum concurrent Workload reconciliations in each of the live and start pools.")
 	fs.IntVar(&cleanupConcurrency, "workload-cleanup-concurrency", 16, "Maximum concurrent Workload finalizations.")
@@ -187,6 +200,10 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 	if workloadConcurrency < 1 || cleanupConcurrency < 1 || hostConcurrency < 1 ||
 		replicaBatchSize < 1 || replicaConcurrency < 1 || readyRequeueInterval < 0 {
 		return errors.New("scaling concurrency and batch sizes must be positive; ready requeue interval must be nonnegative")
+	}
+	portRanges, err := runtime_controllers.ParsePublishedPortRanges(publishedPortRanges)
+	if err != nil {
+		return fmt.Errorf("invalid -published-port-ranges: %w", err)
 	}
 	logger, err := logOptions.Logger(os.Stderr)
 	if err != nil {
@@ -216,6 +233,7 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 		Namespace:                 operatorNamespace,
 		HostNamespaces:            splitCSVList(hostNamespaces),
 		AllowSharedHosts:          allowSharedHosts,
+		PublishedPortRanges:       portRanges,
 	}
 
 	if identityConfig != "" {
