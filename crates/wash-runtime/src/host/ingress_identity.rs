@@ -279,9 +279,10 @@ pub(crate) fn admit(
             },
         );
     }
-    let verified = x509_peer(connection, workload_id, SystemTime::now())
-        .map(|id| (id, "x509"))
-        .or_else(|| jwt_peer(connection, workload_id, headers).map(|id| (id, "jwt")));
+    let verified = match verified_x509_peer(connection, workload_id, SystemTime::now()) {
+        Some(id) => accept_x509_peer(connection, workload_id, id).map(|id| (id, "x509")),
+        None => jwt_peer(connection, workload_id, headers).map(|id| (id, "jwt")),
+    };
     if let Some((id, svid)) = verified
         && let Ok(value) = HeaderValue::from_str(id.as_str())
     {
@@ -296,17 +297,25 @@ pub(super) fn x509_peer(
     workload_id: &str,
     now: SystemTime,
 ) -> Option<SpiffeId> {
+    verified_x509_peer(connection, workload_id, now)
+        .and_then(|id| accept_x509_peer(connection, workload_id, id))
+}
+
+fn accept_x509_peer(
+    connection: &IngressConnection,
+    workload_id: &str,
+    id: SpiffeId,
+) -> Option<SpiffeId> {
     // Checked per request: the handshake accepts what any replica accepts,
     // and the routed one's grant may accept fewer trust domains.
-    verified_x509_peer(connection, workload_id, now).filter(|id| {
-        let accepted = connection
-            .credentials
-            .accepts_peer(workload_id, id.trust_domain());
-        if !accepted {
-            debug!(workload_id, peer = %id, "the workload does not accept callers from this trust domain");
-        }
-        accepted
-    })
+    if !connection
+        .credentials
+        .accepts_peer(workload_id, id.trust_domain())
+    {
+        debug!(workload_id, peer = %id, "the workload does not accept callers from this trust domain");
+        return None;
+    }
+    Some(id)
 }
 
 fn verified_x509_peer(
