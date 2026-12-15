@@ -1230,8 +1230,9 @@ runtime:
         allowMetadataEgress: false
         # -- Ranges exempt from `denySpecialRanges` and `denyPrivateRanges`, as
         # CIDR ("240.10.0.0/16") or single addresses. Never opens loopback, the
-        # unspecified address, or a cloud metadata endpoint. Workloads still
-        # need an `allowedHosts` entry for the destination.
+        # unspecified address, a cloud metadata endpoint, or a port the host or
+        # a host plugin `bind`s. Workloads still need an `allowedHosts` entry
+        # for the destination.
         allowEgressCidrs: []
         # -- Host-wide cap on live connections across every workload. Empty
         # derives it from the process's file-descriptor limit.

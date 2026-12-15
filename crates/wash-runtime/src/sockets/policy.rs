@@ -363,6 +363,16 @@ impl SocketPolicy {
             }
             self.gate(refusal.reason, addr)?;
         }
+        // A port the host or a plugin holds on a real address is the host's
+        // own, however the guest reached the address: a private-range grant or
+        // an operator's exemption covering it does not open the listener. This
+        // matches the `wasi:http` gate, which refuses the same ports.
+        let target = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        if let Some(table) = &self.host_owned_ports
+            && table.is_published(protocol, target)
+        {
+            self.gate(DenyReason::HostOwnedPort, addr)?;
+        }
         Ok(Route {
             addr,
             plane: Plane::Host,
@@ -858,6 +868,58 @@ mod tests {
         assert_eq!(
             denied(&policy.decide(SocketAddrUse::TcpConnect, addr("127.255.255.254:8080"))),
             Some(DenyReason::HostOwnedPort)
+        );
+    }
+
+    /// A plugin that binds a real address holds that port for itself. Neither
+    /// a grant covering the address nor an exemption opening its range lets a
+    /// workload's raw socket reach it; other ports on the address stay open.
+    #[test]
+    fn a_plugins_bound_port_is_refused_even_when_its_range_is_exempt() {
+        let table = PortTable::new();
+        let mut held = Vec::new();
+        for bound in ["10.0.0.5:50051", "240.10.0.5:50051"] {
+            held.push(
+                table
+                    .reserve(
+                        Protocol::Tcp,
+                        addr(bound),
+                        crate::host::ports::PortOwner::Plugin("grpc".into()),
+                    )
+                    .unwrap(),
+            );
+        }
+        let policy = SocketPolicy {
+            allowed_hosts: Arc::from([AllowedHost::Any]),
+            egress_addrs: EgressAddressPolicy {
+                exemptions: Arc::from(["240.10.0.0/16".parse().unwrap()]),
+                ..Default::default()
+            },
+            host_owned_ports: Some(table),
+            ..enforcing(GuestKind::Component)
+        };
+        for owned in [
+            "10.0.0.5:50051",
+            "240.10.0.5:50051",
+            "[::ffff:240.10.0.5]:50051",
+        ] {
+            assert_eq!(
+                denied(&policy.decide(SocketAddrUse::TcpConnect, addr(owned))),
+                Some(DenyReason::HostOwnedPort),
+                "{owned}"
+            );
+        }
+        for free in ["10.0.0.5:5432", "240.10.0.5:5432"] {
+            assert_eq!(
+                plane_of(&policy.decide(SocketAddrUse::TcpConnect, addr(free))),
+                Some(Plane::Host),
+                "{free}"
+            );
+        }
+        // UDP is a different port space.
+        assert_eq!(
+            plane_of(&policy.decide(SocketAddrUse::UdpOutgoingDatagram, addr("10.0.0.5:50051"))),
+            Some(Plane::Host)
         );
     }
 

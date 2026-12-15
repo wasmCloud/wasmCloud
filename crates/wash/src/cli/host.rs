@@ -961,9 +961,9 @@ pub struct HostCommand {
     /// as CIDR (`240.10.0.0/16`) or a single address. Repeatable, or
     /// comma-separated.
     ///
-    /// Never opens loopback, the unspecified address, or a cloud metadata
-    /// endpoint. Workloads still need an `allowedHosts` entry for the
-    /// destination.
+    /// Never opens loopback, the unspecified address, a cloud metadata
+    /// endpoint, or a port the host or a host plugin holds on a real address.
+    /// Workloads still need an `allowedHosts` entry for the destination.
     #[arg(
         long = "allow-egress-cidr",
         env = "WASH_ALLOW_EGRESS_CIDR",
