@@ -352,12 +352,16 @@ impl SocketPolicy {
         } else {
             names.and_then(|names| names.permitted_until(&self.allowed_hosts, addr))
         };
-        let in_range = self.egress_addrs.permits(addr.ip());
+        let range = self.egress_addrs.refusal(addr.ip());
+        let in_range = range.is_none();
         if named.is_none() {
             self.gate(DenyReason::NotPermitted, addr)?;
         }
-        if !in_range {
-            self.gate(DenyReason::BlockedRange, addr)?;
+        if let Some(refusal) = range {
+            if self.egress_mode == EgressMode::Enforce {
+                crate::host::egress_policy::log_refusal("socket", &addr, &refusal);
+            }
+            self.gate(refusal.reason, addr)?;
         }
         Ok(Route {
             addr,
@@ -754,7 +758,7 @@ mod tests {
         };
         assert_eq!(
             denied(&policy.decide(SocketAddrUse::TcpConnect, addr("169.254.169.254:80"))),
-            Some(DenyReason::BlockedRange)
+            Some(DenyReason::BlockedMetadata)
         );
         assert_eq!(
             plane_of(&policy.decide(SocketAddrUse::TcpConnect, addr("10.0.0.5:5432"))),
@@ -969,6 +973,32 @@ mod tests {
         assert_eq!(allowed_addr(&decision), Some(addr("127.0.0.1:53")));
     }
 
+    /// An operator's exemption opens its range to sockets, and refusals say
+    /// which range refused.
+    #[test]
+    fn an_exempted_range_is_reachable_and_its_neighbours_are_not() {
+        let policy = SocketPolicy {
+            allowed_hosts: Arc::from([AllowedHost::Any]),
+            egress_addrs: EgressAddressPolicy {
+                exemptions: Arc::from(["240.10.0.0/16".parse().unwrap()]),
+                ..Default::default()
+            },
+            ..enforcing(GuestKind::Component)
+        };
+        assert_eq!(
+            plane_of(&policy.decide(SocketAddrUse::TcpConnect, addr("240.10.0.5:5432"))),
+            Some(Plane::Host)
+        );
+        assert_eq!(
+            denied(&policy.decide(SocketAddrUse::TcpConnect, addr("240.11.0.5:5432"))),
+            Some(DenyReason::BlockedSpecial)
+        );
+        assert_eq!(
+            denied(&policy.decide(SocketAddrUse::TcpConnect, addr("169.254.169.254:80"))),
+            Some(DenyReason::BlockedMetadata)
+        );
+    }
+
     /// The datagram path runs the *same* policy as connect, so a refusal there
     /// is a refusal here. This is what would break if the two ever split again.
     #[test]
@@ -978,7 +1008,7 @@ mod tests {
             ..enforcing(GuestKind::Component)
         };
         for (reason, target) in [
-            (DenyReason::BlockedRange, "169.254.169.254:53"),
+            (DenyReason::BlockedMetadata, "169.254.169.254:53"),
             (DenyReason::HostLoopbackNotPermitted, "127.255.255.254:53"),
         ] {
             assert_eq!(
@@ -1167,7 +1197,7 @@ mod tests {
                 addr("169.254.169.254:80"),
                 &names
             )),
-            Some(DenyReason::BlockedRange)
+            Some(DenyReason::BlockedMetadata)
         );
     }
 
@@ -1362,7 +1392,7 @@ mod tests {
             Some(Plane::Host)
         );
         assert_eq!(meters.would_deny(DenyReason::NotPermitted), 1);
-        assert_eq!(meters.would_deny(DenyReason::BlockedRange), 1);
+        assert_eq!(meters.would_deny(DenyReason::BlockedMetadata), 1);
 
         // Enforcing, the first refusal is still the answer.
         assert_eq!(

@@ -1112,7 +1112,7 @@ fn plugin_network_blocks_host_owned_ports_on_aliases_and_non_loopback() {
     sockets.host_owned_ports = Some(ports);
     sockets.egress_addrs = EgressAddressPolicy {
         deny_special: false,
-        allow_private: true,
+        ..Default::default()
     };
     let network = PluginNetwork {
         sockets: Arc::new(sockets),

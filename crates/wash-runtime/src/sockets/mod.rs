@@ -210,7 +210,7 @@ pub enum Plane {
 /// truthful error rather than a blanket `access-denied`, and so each refusal
 /// can be metered separately — the counters are what tell an operator whether a
 /// policy rollout is about to break someone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DenyReason {
     /// No policy grants this address.
     NotPermitted,
@@ -221,8 +221,14 @@ pub enum DenyReason {
     /// A port the host itself owns: its ingress, its control plane, or a port
     /// it published for some workload.
     HostOwnedPort,
-    /// The address resolved into a range the egress policy denies.
-    BlockedRange,
+    /// The address is a cloud metadata endpoint, and the host does not
+    /// permit metadata egress.
+    BlockedMetadata,
+    /// The address resolved into a special range (loopback, link-local,
+    /// multicast, documentation, reserved) the egress policy denies.
+    BlockedSpecial,
+    /// The address resolved into a private range the egress policy denies.
+    BlockedPrivate,
     /// The owner's connection budget is spent.
     NoCapacity,
 }
@@ -235,8 +241,34 @@ impl DenyReason {
             Self::BindNotPermitted => "bind_not_permitted",
             Self::HostLoopbackNotPermitted => "host_loopback_not_permitted",
             Self::HostOwnedPort => "host_owned_port",
-            Self::BlockedRange => "blocked_range",
+            Self::BlockedMetadata => "blocked_metadata",
+            Self::BlockedSpecial => "blocked_special",
+            Self::BlockedPrivate => "blocked_private",
             Self::NoCapacity => "no_capacity",
+        }
+    }
+
+    /// Whether the host's address range policy, rather than a grant or a
+    /// budget, made this refusal.
+    pub fn is_range(self) -> bool {
+        matches!(
+            self,
+            Self::BlockedMetadata | Self::BlockedSpecial | Self::BlockedPrivate
+        )
+    }
+
+    /// What the operator can change to permit the destination, for a refusal
+    /// the host's own settings decide.
+    pub fn remedy(self) -> Option<&'static str> {
+        match self {
+            Self::BlockedMetadata => Some(
+                "set `--allow-metadata-egress` on the host to permit cloud metadata (an endpoint \
+                 inside link-local also needs that range permitted)",
+            ),
+            Self::BlockedSpecial | Self::BlockedPrivate => {
+                Some("exempt the range with `--allow-egress-cidr` on the host")
+            }
+            _ => None,
         }
     }
 

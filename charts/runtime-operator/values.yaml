@@ -1066,7 +1066,8 @@ runtime:
       #
       #                   The guarantee differs. A component plugin is
       #                   checked at the address a name resolved to, against
-      #                   `networking.denySpecialRanges`/`denyPrivateRanges`.
+      #                   `networking.denySpecialRanges`/`denyPrivateRanges`,
+      #                   `allowMetadataEgress` and `allowEgressCidrs`.
       #                   A native plugin checks the endpoint and its resolved
       #                   addresses before connecting, but its client can
       #                   resolve the name again. Use literal IP addresses
@@ -1212,14 +1213,26 @@ runtime:
         # address are indistinguishable, and a name that resolves to another
         # private service grants that service unless `denyPrivateRanges` is on.
         ipNameLookupGrantLifetime: ""
-        # -- Deny outbound connections to loopback, link-local (including the
-        # cloud metadata address), multicast, and documentation ranges —
-        # including whatever DNS returned for a permitted name.
+        # -- Deny outbound connections to loopback, link-local, multicast,
+        # documentation, and reserved (240.0.0.0/4) ranges, including whatever
+        # DNS returned for a permitted name. Cloud metadata has its own check
+        # (`allowMetadataEgress`), so turning this off does not open it. To
+        # reach one destination in these ranges, prefer `allowEgressCidrs`.
         denySpecialRanges: true
         # -- Deny outbound connections to private ranges (RFC1918, ULA, CGNAT).
         # Off by default: reaching a sibling service on a private address is
         # the ordinary in-cluster case.
         denyPrivateRanges: false
+        # -- Permit outbound connections to cloud metadata endpoints
+        # (169.254.169.254, fd00:ec2::254, 168.63.129.16, 100.100.100.200).
+        # Independent of `denySpecialRanges`; an endpoint inside a denied range,
+        # such as 169.254.169.254 in link-local, also needs that range permitted.
+        allowMetadataEgress: false
+        # -- Ranges exempt from `denySpecialRanges` and `denyPrivateRanges`, as
+        # CIDR ("240.10.0.0/16") or single addresses. Never opens loopback, the
+        # unspecified address, or a cloud metadata endpoint. Workloads still
+        # need an `allowedHosts` entry for the destination.
+        allowEgressCidrs: []
         # -- Host-wide cap on live connections across every workload. Empty
         # derives it from the process's file-descriptor limit.
         maxConnections: ""

@@ -8,7 +8,7 @@ use crate::host::allowed_hosts::AllowedHost;
 use crate::host::allowed_ip_name::{AllowedIpName, check_allowed_lookup, lookup_denial};
 use crate::host::allowed_loopback::{AllowedLoopbackPort, check_allowed_loopback};
 use crate::host::declared_port::Protocol;
-use crate::host::egress_policy::EgressAddressPolicy;
+use crate::host::egress_policy::{EgressAddressPolicy, RangeRefusal, log_refusal};
 use crate::host::ports::PortTable;
 use crate::host::quota::PolicyMeters;
 use crate::sockets::DenyReason;
@@ -122,7 +122,7 @@ impl PluginEgressPolicy {
             allowed_host_loopback_ports,
             host_loopback_enabled: socket_policy.host_loopback_enabled,
             host_owned_ports: socket_policy.host_owned_ports.clone(),
-            egress_addrs: socket_policy.egress_addrs,
+            egress_addrs: socket_policy.egress_addrs.clone(),
             egress_mode: socket_policy.egress_mode,
             meters: socket_policy.meters.clone(),
         }
@@ -214,14 +214,8 @@ impl PluginEgressPolicy {
                     format!("native plugin endpoint {target:?} is not permitted by allowedHosts"),
                 )?;
             }
-            if !self.egress_addrs.permits(ip) {
-                self.gate(
-                    DenyReason::BlockedRange,
-                    format!(
-                        "native plugin endpoint {target:?} is in an address range the egress \
-                         policy denies"
-                    ),
-                )?;
+            if let Some(refusal) = self.egress_addrs.refusal(ip) {
+                self.range_gate(target, &refusal)?;
             }
             return Ok(());
         }
@@ -405,14 +399,8 @@ impl PluginEgressPolicy {
                 {
                     self.gate(reason, message)?;
                 }
-            } else if !self.egress_addrs.permits(ip) {
-                self.gate(
-                    DenyReason::BlockedRange,
-                    format!(
-                        "native plugin endpoint {target:?} resolves into an address range the \
-                         egress policy denies"
-                    ),
-                )?;
+            } else if let Some(refusal) = self.egress_addrs.refusal(ip) {
+                self.range_gate(&target, &refusal)?;
             }
         }
         Ok(())
@@ -475,6 +463,18 @@ impl PluginEgressPolicy {
     /// Apply a refusal under the host's [`EgressMode`], the counterpart of
     /// [`SocketPolicy::gate`]: refuse it, or count it and allow it so an
     /// operator sees the blast radius without severing live traffic.
+    /// [`Self::gate`] for a range refusal, which the operator also sees in the
+    /// host log when it is enforced.
+    fn range_gate(&self, target: &str, refusal: &RangeRefusal) -> anyhow::Result<()> {
+        if self.egress_mode == EgressMode::Enforce {
+            log_refusal("native plugin", &target, refusal);
+        }
+        self.gate(
+            refusal.reason,
+            format!("native plugin endpoint {target:?} refused: {refusal}"),
+        )
+    }
+
     fn gate(&self, reason: DenyReason, message: String) -> anyhow::Result<()> {
         match self.egress_mode {
             EgressMode::Enforce => Err(anyhow!(message)),
@@ -803,6 +803,43 @@ mod tests {
         );
     }
 
+    /// A refused plugin endpoint tells the developer which range refused it
+    /// and what the operator can change.
+    #[test]
+    fn a_range_refusal_names_the_range_and_the_fix() {
+        let policy = PluginEgressPolicy::new(
+            Arc::from(["*".parse().unwrap()]),
+            Arc::from([]),
+            Arc::from([]),
+            &enforcing(false),
+        );
+        let error = policy
+            .check_url("postgres://240.10.0.5:5432", Protocol::Tcp, 5432)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("a reserved address (240.0.0.0/4)"),
+            "{error}"
+        );
+        assert!(error.contains("--allow-egress-cidr"), "{error}");
+
+        let exempted = PluginEgressPolicy::new(
+            Arc::from(["*".parse().unwrap()]),
+            Arc::from([]),
+            Arc::from([]),
+            &SocketPolicy {
+                egress_addrs: EgressAddressPolicy {
+                    exemptions: Arc::from(["240.10.0.0/16".parse().unwrap()]),
+                    ..Default::default()
+                },
+                ..enforcing(false)
+            },
+        );
+        exempted
+            .check_url("postgres://240.10.0.5:5432", Protocol::Tcp, 5432)
+            .unwrap();
+    }
+
     /// The native counterpart of the socket policy's count-mode test: an
     /// endpoint that fails both layers is counted under both.
     #[test]
@@ -822,7 +859,7 @@ mod tests {
             .check_url("http://169.254.169.254", Protocol::Tcp, 80)
             .unwrap();
         assert_eq!(meters.would_deny(DenyReason::NotPermitted), 1);
-        assert_eq!(meters.would_deny(DenyReason::BlockedRange), 1);
+        assert_eq!(meters.would_deny(DenyReason::BlockedMetadata), 1);
     }
 
     /// An opaque host is dialed as written, so an encoded spelling of a
@@ -971,7 +1008,7 @@ mod tests {
                 addrs(&["169.254.169.254:5432", "127.0.0.1:5432"]),
             )
             .unwrap();
-        assert_eq!(meters.would_deny(DenyReason::BlockedRange), 1);
+        assert_eq!(meters.would_deny(DenyReason::BlockedMetadata), 1);
         assert_eq!(meters.would_deny(DenyReason::HostLoopbackNotPermitted), 1);
     }
 

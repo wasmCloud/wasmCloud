@@ -72,7 +72,7 @@ The [threat model's actor table](THREAT_MODEL.md#actors-and-trust) lists who is 
 
 **Serving a request.** `runtime-gateway` receives an HTTP request and forwards it to a host serving a workload that declared a route for that hostname. The host parses the request, picks an instance of the workload's component, and calls its exported handler. The component sees only the request; it cannot see other workloads' traffic.
 
-**Outbound calls.** When a component makes an HTTP request, the host checks the destination name against the workload's `allowedHosts`. When it opens a raw socket, the host checks the resolved address against `allowedHosts` and the host's address policy, which by default refuses loopback, link-local (including cloud metadata) and multicast. Connections count against the workload's and the host's connection limits.
+**Outbound calls.** When a component makes an HTTP request, the host checks the destination name against the workload's `allowedHosts`. When it opens a raw socket, the host checks the resolved address against `allowedHosts` and the host's address policy, which by default refuses loopback, link-local, multicast and cloud metadata. Connections count against the workload's and the host's connection limits.
 
 **Calling a plugin.** When a component calls an interface a plugin implements, the host passes the plugin the calling workload's identity. The guest cannot set or forge it, and the plugin authorizes on it.
 
@@ -130,7 +130,7 @@ These are design elements that make wasmCloud secure and are not configurable.
 
 These are settings that strengthen or weaken a deployment. The threat model's [settings table](THREAT_MODEL.md#operator-settings-that-weaken-a-goal) lists each one's effect.
 
-- **Address policy.** `--deny-special-ranges` (on by default) refuses loopback, link-local and multicast egress. `--deny-private-ranges` also refuses RFC 1918, ULA and CGNAT addresses.
+- **Address policy.** `--deny-special-ranges` (on by default) refuses loopback, link-local and multicast egress. `--deny-private-ranges` also refuses RFC 1918, ULA and CGNAT addresses. `--allow-egress-cidr` exempts specific ranges from both. Cloud metadata endpoints have a separate check that only `--allow-metadata-egress` lifts.
 - **Enforce and count modes.** `--socket-egress` and `--guest-memory-mode` enforce by default. `count` reports what would have been refused without refusing it, for migrations.
 - **Memory limits.** `--max-guest-memory` and per-workload memory limits.
 - **Reserved paths.** `--reserved-host-path` names credential files no workload may mount, in addition to the files the host's own flags name.
