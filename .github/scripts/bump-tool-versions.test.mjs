@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { parseReleaseTag } from './bump-tool-versions.mjs';
+import { parseChecksum, parseReleaseTag } from './bump-tool-versions.mjs';
 
 test('accepts the tag formats the tracked tools publish', () => {
   // wasm-tools, cargo-llvm-cov and gobco use vMAJOR.MINOR.PATCH.
@@ -51,4 +51,43 @@ test('rejects non-numeric and malformed versions', () => {
 test('rejects a missing or non-string tag', () => {
   assert.throws(() => parseReleaseTag('example/tool', undefined), /not a string/);
   assert.throws(() => parseReleaseTag('example/tool', 123), /not a string/);
+});
+
+const HASH = 'fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8';
+
+test('picks the asset hash out of a sha256sum checksums file', () => {
+  const sums = [
+    `b8420d5485ba792626315f1bf9a5a2046e971d38eea75bf9090c38852dbc3b1b  osv-scanner_darwin_amd64`,
+    `${HASH}  osv-scanner_linux_amd64`,
+    `983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028f22c1b223ff81  osv-scanner_linux_arm64`,
+    '',
+  ].join('\n');
+  assert.equal(parseChecksum(sums, 'osv-scanner_linux_amd64'), HASH);
+  // Binary-mode entries mark the file name with `*`.
+  assert.equal(parseChecksum(`${HASH} *osv-scanner_linux_amd64\n`, 'osv-scanner_linux_amd64'), HASH);
+});
+
+test('rejects a missing or duplicated asset', () => {
+  assert.throws(() => parseChecksum(`${HASH}  osv-scanner_linux_arm64\n`, 'osv-scanner_linux_amd64'), /found 0/);
+  assert.throws(
+    () => parseChecksum(`${HASH}  osv-scanner_linux_amd64\n${HASH}  osv-scanner_linux_amd64\n`, 'osv-scanner_linux_amd64'),
+    /found 2/,
+  );
+  assert.throws(() => parseChecksum(undefined, 'osv-scanner_linux_amd64'), /not a string/);
+});
+
+test('rejects anything but a lowercase SHA-256', () => {
+  for (const hash of [
+    HASH.slice(1),
+    `${HASH}0`,
+    HASH.toUpperCase(),
+    `${HASH.slice(0, 63)}g`,
+    '$(curl${IFS}example.invalid)',
+  ]) {
+    assert.throws(
+      () => parseChecksum(`${hash}  osv-scanner_linux_amd64\n`, 'osv-scanner_linux_amd64'),
+      /refusing checksum/,
+      hash,
+    );
+  }
 });

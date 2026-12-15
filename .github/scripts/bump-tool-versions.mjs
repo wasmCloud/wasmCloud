@@ -5,6 +5,8 @@
 // Each tracked tool has a `<VAR>=<bare-semver>` line in
 // .github/tool-versions.env. For each, this resolves the latest
 // non-prerelease, non-draft release and rewrites the pin in place.
+// A tool installed from a release binary also has a `<VAR>=<sha256>` line,
+// which is rewritten from the checksums file published with that release.
 //
 // The pins live in that .env file rather than a workflow because the bump
 // PR is pushed with an octo-sts token (.github/chainguard/tools-bump.sts.yaml)
@@ -21,6 +23,7 @@
 //   PROTOC_VERSION     ← protocolbuffers/protobuf
 //   CARGO_LLVM_COV_VERSION ← taiki-e/cargo-llvm-cov
 //   GOBCO_VERSION ← rillig/gobco
+//   OSV_SCANNER_VERSION, OSV_SCANNER_SHA256 ← google/osv-scanner
 //
 // Usage: node bump-tool-versions.mjs [path-to-versions.env]
 //   Defaults to .github/tool-versions.env; the optional arg exists so
@@ -42,6 +45,16 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const TOOLS = [
+  {
+    var: 'OSV_SCANNER_VERSION',
+    repo: 'google/osv-scanner',
+    name: 'osv-scanner',
+    checksum: {
+      var: 'OSV_SCANNER_SHA256',
+      sumsAsset: 'osv-scanner_SHA256SUMS',
+      asset: 'osv-scanner_linux_amd64',
+    },
+  },
   {
     var: 'GOBCO_VERSION',
     repo: 'rillig/gobco',
@@ -84,6 +97,28 @@ export function parseReleaseTag(repo, tag) {
   return version;
 }
 
+// Returns the SHA-256 for `asset` from a `sha256sum`-format checksums
+// file, or throws if the asset is missing, listed twice, or its hash is not
+// 64 lowercase hex characters. The hash is written to tool-versions.env,
+// so it gets the same validation as a version.
+export function parseChecksum(sums, asset) {
+  if (typeof sums !== 'string') {
+    throw new Error(`checksums for ${asset} are not a string`);
+  }
+  const hashes = sums
+    .split('\n')
+    .map((line) => line.trim().match(/^(\S+)\s+\*?(\S+)$/))
+    .filter((match) => match && match[2] === asset)
+    .map((match) => match[1]);
+  if (hashes.length !== 1) {
+    throw new Error(`expected one checksum for ${asset}, found ${hashes.length}`);
+  }
+  if (!/^[0-9a-f]{64}$/.test(hashes[0])) {
+    throw new Error(`refusing checksum ${JSON.stringify(hashes[0])} for ${asset}: expected a SHA-256`);
+  }
+  return hashes[0];
+}
+
 // `releases/latest` returns the most recent non-prerelease, non-draft
 // release. Strip the leading `v` to match wit.yml's bare-semver format.
 async function latestVersion(repo, token) {
@@ -102,7 +137,19 @@ async function latestVersion(repo, token) {
   if (!tag) {
     throw new Error(`no tag_name in latest release for ${repo}`);
   }
-  return parseReleaseTag(repo, tag);
+  return { tag, version: parseReleaseTag(repo, tag) };
+}
+
+// Downloads a release's checksums file and returns the hash for one asset.
+async function releaseChecksum(repo, tag, { sumsAsset, asset }) {
+  const url = `https://github.com/${repo}/releases/download/${tag}/${sumsAsset}`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'wasmcloud-wit-tools-bump' },
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} ${res.statusText} for ${url}`);
+  }
+  return parseChecksum(await res.text(), asset);
 }
 
 // Matches a `NAME=<value>` pin line in the versions .env file. The value
@@ -133,15 +180,24 @@ async function main() {
       process.exit(1);
     }
     const current = match[2];
-    const latest = await latestVersion(tool.repo, token);
+    const { tag, version: latest } = await latestVersion(tool.repo, token);
     if (current === latest) {
       console.log(`${tool.name} is already at ${latest} — nothing to do`);
       continue;
     }
     content = content.replace(re, `$1${latest}`);
+    if (tool.checksum) {
+      const hashRe = pinRe(tool.checksum.var);
+      if (!hashRe.test(content)) {
+        console.error(`no '${tool.checksum.var}:' pin found in ${file}`);
+        process.exit(1);
+      }
+      const hash = await releaseChecksum(tool.repo, tag, tool.checksum);
+      content = content.replace(hashRe, `$1${hash}`);
+    }
     bumps.push(
       `- ${tool.name} \`${current}\` → \`${latest}\` ` +
-        `([release notes](https://github.com/${tool.repo}/releases/tag/v${latest}))`,
+        `([release notes](https://github.com/${tool.repo}/releases/tag/${tag}))`,
     );
     console.log(`${tool.name} ${current} → ${latest}`);
   }
