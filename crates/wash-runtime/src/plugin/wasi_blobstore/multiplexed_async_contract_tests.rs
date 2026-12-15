@@ -597,28 +597,47 @@ async fn async_list_objects_streams_the_backend_listing() {
     with_host(ctx, async |host| exercise_listing(host).await).await;
 }
 
-async fn exercise_oversized_write(host: &HostAccessor, backend: &BlobId) {
-    use super::super::multiplexed::DEFAULT_MAX_OBJECT_SIZE;
+async fn write_bounded(
+    host: &HostAccessor,
+    container: &Resource<BlobContainer>,
+    name: &str,
+    body: &[u8],
+    limit: usize,
+    budget: &Arc<CollectBudget>,
+) -> Result<(), AsyncError> {
+    let body = host
+        .with(|mut access| StreamReader::new(&mut access, body.to_vec()))
+        .unwrap();
+    write_data_bounded(host, borrow(container), name.into(), body, limit, budget)
+        .await
+        .unwrap()
+}
 
+async fn exercise_oversized_write(host: &HostAccessor, backend: &BlobId) {
+    const LIMIT: usize = 16;
+    let budget = CollectBudget::new(usize::MAX);
     let container = Route::Plain.create_container(host, "big").await.unwrap();
-    let at_limit = vec![0u8; DEFAULT_MAX_OBJECT_SIZE];
-    write_object(host, &container, "fits", &at_limit)
+
+    write_bounded(host, &container, "fits", &[7; LIMIT], LIMIT, &budget)
         .await
         .expect("a body at the ceiling is accepted");
-    drop(at_limit);
+    assert_eq!(
+        read_all(host, &container, "fits").await.unwrap(),
+        [7; LIMIT]
+    );
 
-    let over = vec![0u8; DEFAULT_MAX_OBJECT_SIZE + 1];
-    match write_object(host, &container, "too-big", &over).await {
-        Err(AsyncError::Other(msg)) => assert!(
-            msg.contains(&DEFAULT_MAX_OBJECT_SIZE.to_string()),
-            "error names the limit: {msg}"
+    assert!(
+        matches!(
+            write_bounded(host, &container, "too-big", &[7; LIMIT + 1], LIMIT, &budget).await,
+            Err(AsyncError::QuotaExceeded)
         ),
-        other => panic!("an over-limit body is refused, got {other:?}"),
-    }
+        "an over-limit body is refused as quota-exceeded"
+    );
     assert!(
         !backend.has_object("big", "too-big").await.unwrap(),
         "nothing reaches the backend for a refused body"
     );
+    assert_eq!(budget.held(), 0, "no write holds budget once it returns");
     drop_container(host, container);
 }
 
@@ -630,6 +649,53 @@ async fn async_write_data_refuses_a_body_over_the_object_ceiling() {
         exercise_oversized_write(host, &backend).await
     })
     .await;
+}
+
+async fn exercise_write_budget(host: &HostAccessor, backend: &BlobId) {
+    const CEILING: usize = 32;
+    let budget = CollectBudget::new(CEILING);
+    let container = Route::Plain.create_container(host, "shared").await.unwrap();
+
+    // Another write in progress, still holding 20 bytes of its body.
+    let in_flight = budget.charge(20).unwrap();
+    assert!(
+        matches!(
+            write_bounded(host, &container, "squeezed", &[1; 16], CEILING, &budget).await,
+            Err(AsyncError::QuotaExceeded)
+        ),
+        "a body that fits its own limit is refused when the shared budget is full"
+    );
+    assert!(!backend.has_object("shared", "squeezed").await.unwrap());
+    assert_eq!(budget.held(), 20, "the refused write returned what it took");
+
+    drop(in_flight);
+    write_bounded(host, &container, "squeezed", &[1; 16], CEILING, &budget)
+        .await
+        .expect("the same body fits once the other write is done");
+    assert_eq!(budget.held(), 0, "a finished write returns its charge");
+    drop_container(host, container);
+}
+
+#[tokio::test]
+async fn async_write_data_shares_one_budget_across_writes() {
+    let backend: BlobId = Arc::new(InMemoryBackend::new());
+    let ctx = ctx_with_default(&backend);
+    with_host(ctx, async |host| {
+        exercise_write_budget(host, &backend).await
+    })
+    .await;
+}
+
+#[test]
+fn write_budget_is_an_eighth_of_memory_floored_at_one_object() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    assert_eq!(write_budget_ceiling(None), 8 * DEFAULT_MAX_OBJECT_SIZE);
+    assert_eq!(write_budget_ceiling(Some(64 * GIB)), (8 * GIB) as usize);
+    assert_eq!(write_budget_ceiling(Some(GIB / 8)), DEFAULT_MAX_OBJECT_SIZE);
+    assert_eq!(
+        write_budget_ceiling(Some(u64::MAX)),
+        (u64::MAX / 8) as usize
+    );
 }
 
 async fn exercise_missing_default(host: &HostAccessor) {
