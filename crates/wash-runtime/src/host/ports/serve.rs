@@ -176,15 +176,23 @@ impl LastActivity {
 
     /// Resolve once `timeout` passes with no activity and `busy` reports no
     /// work outstanding. Never resolves for a zero `timeout`.
+    ///
+    /// While `busy`, it checks again every `busy_poll` and restarts the clock
+    /// only once the work clears, so the timeout runs from when the guest
+    /// caught up rather than from an earlier check.
     async fn idle_for(&self, timeout: Duration, busy: impl Fn() -> bool) {
         if timeout.is_zero() {
             return core::future::pending().await;
         }
+        let busy_poll = (timeout / 10).clamp(Duration::from_millis(1), Duration::from_secs(1));
         loop {
             let deadline = self.at() + timeout;
             if deadline > Instant::now() {
                 tokio::time::sleep_until(deadline).await;
             } else if busy() {
+                while busy() {
+                    tokio::time::sleep(busy_poll).await;
+                }
                 self.touch();
             } else {
                 return;
@@ -704,6 +712,34 @@ mod tests {
         let mut buf = [0u8; 5];
         client.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"reply");
+    }
+
+    /// Once a slow guest finishes with the data it was holding, it gets a
+    /// whole idle timeout to reply, however the release lines up with the
+    /// watchdog's checks.
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_that_catches_up_gets_the_whole_idle_timeout() {
+        let timeout = Duration::from_millis(100);
+        let activity = LastActivity::new();
+        let busy = AtomicBool::new(true);
+        let idle = activity.idle_for(timeout, || busy.load(Ordering::Relaxed));
+        tokio::pin!(idle);
+
+        let release_at = Instant::now() + timeout * 4 + timeout / 2;
+        assert!(
+            tokio::time::timeout_at(release_at, &mut idle)
+                .await
+                .is_err(),
+            "a guest holding data is not idle"
+        );
+        busy.store(false, Ordering::Relaxed);
+        let released = Instant::now();
+        idle.await;
+        assert!(
+            released.elapsed() >= timeout,
+            "closed {:?} after the guest caught up",
+            released.elapsed()
+        );
     }
 
     /// A zero idle timeout disables the timeout rather than closing every
