@@ -27,6 +27,12 @@ const (
 	// ports. A rollout reads it to free the ports its previous revision holds.
 	reasonPublishedPortsInUse condition.ConditionReason = "PublishedPortsInUse"
 
+	// hostReservedPortLabelPrefix starts a heartbeat label, one per port,
+	// naming a real TCP port the host holds for one of its plugins or its own
+	// listeners. Hosts send labels so the heartbeat stays readable by
+	// operators that refuse an unknown protobuf field.
+	hostReservedPortLabelPrefix = "runtime.wasmcloud.dev/reserved-port."
+
 	// reasonPublishedPortNotAllowed marks a Workload that publishes a port
 	// outside the ranges the operator allows its namespace.
 	reasonPublishedPortNotAllowed condition.ConditionReason = "PublishedPortNotAllowed"
@@ -215,16 +221,20 @@ func (r *WorkloadReconciler) releaseHostOnPublishedPortClash(ctx context.Context
 // there. Unavailable replicas go first, and since removing one costs no
 // availability, they are released whatever the budget. A healthy replica is
 // released only while the previous replicas still running plus the new
-// replicas placed are at least the desired count, so that afterwards at most
-// one is missing. If something else takes a freed port, no new replica
-// places and no further healthy replica is released.
+// replicas available are at least the desired count, so that afterwards at
+// most one is missing, as a Deployment's maxUnavailable counts. A new
+// replica that has a host but crashes does not count, so a broken revision
+// takes at most one healthy replica down; and if something else takes a
+// freed port, no new replica comes up and no further healthy replica is
+// released.
 //
 // A release takes two passes. The first marks the replica. A later pass,
 // once the cache shows the mark, scales the previous ReplicaSet down by one,
 // so the scale-down, which removes marked replicas first, cannot choose
 // from a cache that does not show it yet. The previous ReplicaSet records
 // the UID of the replica it was scaled down for, in the same update, so a
-// mark is never counted twice. Reports whether it changed anything.
+// mark is never counted twice. A mark naming another ReplicaSet, left by an
+// abandoned rollout, is not acted on. Reports whether it changed anything.
 func (r *WorkloadDeploymentReconciler) releasePreviousForPublishedPorts(
 	ctx context.Context,
 	deployment *runtimev1alpha1.WorkloadDeployment,
@@ -251,10 +261,12 @@ func (r *WorkloadDeploymentReconciler) releasePreviousForPublishedPorts(
 		return false, err
 	}
 
-	// Second pass: a mark the cache shows, not yet scaled down for.
+	// Second pass: a mark the cache shows, not yet scaled down for. Only a
+	// mark this rollout made counts: one an abandoned rollout left was never
+	// weighed against this rollout's budget.
 	for i := range old {
 		victim := &old[i]
-		if !releasedForPublishedPorts(victim) {
+		if victim.Annotations[publishedPortReleaseAnnotation] != current.Name {
 			continue
 		}
 		if previous.Annotations[publishedPortReleasesAnnotation] == string(victim.UID) {
@@ -265,7 +277,7 @@ func (r *WorkloadDeploymentReconciler) releasePreviousForPublishedPorts(
 	}
 
 	// First pass: choose a replica and mark it.
-	stuck, placed, err := r.publishedPortPlacement(ctx, current)
+	stuck, ready, err := r.publishedPortPlacement(ctx, current)
 	if err != nil || stuck == 0 {
 		return false, err
 	}
@@ -285,7 +297,7 @@ func (r *WorkloadDeploymentReconciler) releasePreviousForPublishedPorts(
 	}
 	// Removing a replica that is not available costs nothing, so only a
 	// healthy one waits for the budget.
-	if victim.Status.IsAvailable() && running+placed < desired {
+	if victim.Status.IsAvailable() && running+ready < desired {
 		return false, nil
 	}
 	if err := r.confirmDeploymentForChildWrite(ctx, deployment); err != nil {
@@ -349,9 +361,9 @@ func (r *WorkloadDeploymentReconciler) liveReplicas(ctx context.Context, rs *run
 }
 
 // publishedPortPlacement counts current's live replicas that found no host
-// because every suitable one publishes a port they need, and those that
-// have a host.
-func (r *WorkloadDeploymentReconciler) publishedPortPlacement(ctx context.Context, current *runtimev1alpha1.WorkloadReplicaSet) (stuck, placed int, err error) {
+// because every suitable one publishes a port they need, and those that are
+// available.
+func (r *WorkloadDeploymentReconciler) publishedPortPlacement(ctx context.Context, current *runtimev1alpha1.WorkloadReplicaSet) (stuck, ready int, err error) {
 	live, err := r.liveReplicas(ctx, current)
 	if err != nil {
 		return 0, 0, err
@@ -360,12 +372,14 @@ func (r *WorkloadDeploymentReconciler) publishedPortPlacement(ctx context.Contex
 		w := &live[i]
 		switch {
 		case w.Status.HostID != "":
-			placed++
+			if w.Status.IsAvailable() {
+				ready++
+			}
 		case w.Status.GetCondition(runtimev1alpha1.WorkloadConditionHostSelection).Reason == reasonPublishedPortsInUse:
 			stuck++
 		}
 	}
-	return stuck, placed, nil
+	return stuck, ready, nil
 }
 
 // soleBlockingReplica picks one of old, previous's live replicas, whose host
@@ -381,6 +395,10 @@ func (r *WorkloadDeploymentReconciler) soleBlockingReplica(
 	spec := &current.Spec.Template.Spec
 	environment, err := hostEnvironmentFilter(r.AllowSharedHosts, current.Namespace, spec)
 	if err != nil {
+		// The template's environment is refused, so its replicas fail host
+		// selection with that reason, not a port clash, and say so on their
+		// own conditions. No host would take them, so there is nothing to
+		// free.
 		return nil, nil
 	}
 	filter := newHostFilter(r.IdentityLeases, current.Namespace, spec, environment)
@@ -459,4 +477,24 @@ func (r *WorkloadDeploymentReconciler) hostByID(ctx context.Context, hostID stri
 // way for a new replica that needs its published port.
 func releasedForPublishedPorts(workload *runtimev1alpha1.Workload) bool {
 	return workload.Annotations[publishedPortReleaseAnnotation] != ""
+}
+
+// reservedPortsFromLabels is the ports a heartbeat's labels say the host
+// holds for its plugins or its own listeners, in ascending order. A label
+// that does not name a port is ignored.
+func reservedPortsFromLabels(labels map[string]string) []uint32 {
+	var ports []uint32
+	for key, value := range labels {
+		suffix, ok := strings.CutPrefix(key, hostReservedPortLabelPrefix)
+		if !ok || value != strconv.FormatBool(true) {
+			continue
+		}
+		port, err := strconv.ParseUint(suffix, 10, 16)
+		if err != nil || port == 0 {
+			continue
+		}
+		ports = append(ports, uint32(port))
+	}
+	slices.Sort(ports)
+	return ports
 }

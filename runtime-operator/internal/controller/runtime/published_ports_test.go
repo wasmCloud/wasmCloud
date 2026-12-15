@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -60,8 +61,15 @@ func holder(name string, uid types.UID, hostID string, started bool, ports ...in
 }
 
 // portSchedulingClient adds the published-port index to schedulingClient.
+// portSchedulingClient serves objs, with every Host in them advertising
+// service ports, which every Workload these tests place publishes.
 func portSchedulingClient(t *testing.T, objs ...client.Object) client.WithWatch {
 	t.Helper()
+	for _, obj := range objs {
+		if host, ok := obj.(*runtimev1alpha1.Host); ok {
+			advertiseFeature(host, runtimev1alpha1.HostFeatureServicePorts)
+		}
+	}
 	indexes := workloadHostIndexes(t)
 	builder := fake.NewClientBuilder().
 		WithScheme(newScaleTestScheme(t)).
@@ -380,7 +388,8 @@ func TestReleasePreviousNeedsAReplicaStuckOnASharedPort(t *testing.T) {
 }
 
 // Releases go one at a time: the next waits until the last has let a new
-// replica place, so at most one replica is missing.
+// replica come up, so at most one replica is missing. A new replica that
+// has a host but is not available, such as one that crashes, does not count.
 func TestReleasePreviousReleasesOneAtATime(t *testing.T) {
 	f := newRolloutFixture(2)
 	oldA := replicaOn(&f.prev, "prev-a", f.hostA.HostID)
@@ -410,13 +419,21 @@ func TestReleasePreviousReleasesOneAtATime(t *testing.T) {
 		t.Fatal("released a second replica before the first release let a new one place")
 	}
 
-	// The first release lets a new replica place on host a.
+	// The first release lets a new replica place on host a, but it is not
+	// serving yet.
 	stuck0.Status.HostID = f.hostA.HostID
 	if err := r.Status().Update(t.Context(), stuck0); err != nil {
 		t.Fatal(err)
 	}
+	if f.release(t, r) {
+		t.Fatal("released a second replica before the new one became available")
+	}
+	stuck0.Status.SetConditions(condition.ReadyCondition(condition.TypeReady))
+	if err := r.Status().Update(t.Context(), stuck0); err != nil {
+		t.Fatal(err)
+	}
 	if !f.release(t, r) || !marked(t, r, oldB) {
-		t.Fatal("did not release the next blocker once a new replica placed")
+		t.Fatal("did not release the next blocker once a new replica was available")
 	}
 }
 
@@ -467,6 +484,21 @@ func TestReleasePreviousGatesHealthyReplicasOnTheBudget(t *testing.T) {
 	}
 }
 
+// A mark an abandoned rollout left names another ReplicaSet. It is not
+// scaled down for, so it cannot release a healthy replica past the budget.
+func TestReleasePreviousIgnoresAnotherRolloutsMark(t *testing.T) {
+	f := newRolloutFixture(2)
+	oldA := replicaOn(&f.prev, "prev-a", f.hostA.HostID)
+	oldA.Annotations = map[string]string{publishedPortReleaseAnnotation: "abandoned"}
+	oldB := replicaOn(&f.prev, "prev-b", f.hostB.HostID)
+	oldB.Status.Conditions = nil // crashed
+	r := f.reconciler(t, oldA, oldB, stuckReplicaOf(&f.cur, reasonPublishedPortsInUse),
+		holder("squatter", "squatter-uid", f.hostB.HostID, true, 31000))
+	if f.release(t, r) || f.previousReplicas(t, r) != 2 {
+		t.Fatal("scaled down for a mark another rollout made")
+	}
+}
+
 // Scale-down removes replicas a rollout released before any other, even
 // available ones.
 func TestReplicaScaleDownRemovesReleasedReplicasFirst(t *testing.T) {
@@ -506,6 +538,22 @@ func TestPublishedPortHoldersRedactOtherNamespaces(t *testing.T) {
 	}
 }
 
+func TestReservedPortsFromLabels(t *testing.T) {
+	on, off := strconv.FormatBool(true), strconv.FormatBool(false)
+	got := reservedPortsFromLabels(map[string]string{
+		hostReservedPortLabelPrefix + "31900": on,
+		hostReservedPortLabelPrefix + "8000":  on,
+		hostReservedPortLabelPrefix + "0":     on,
+		hostReservedPortLabelPrefix + "70000": on,
+		hostReservedPortLabelPrefix + "x":     on,
+		hostReservedPortLabelPrefix + "9000":  off,
+		"tier":                                "31000",
+	})
+	if !slices.Equal(got, []uint32{8000, 31900}) {
+		t.Fatalf("reserved ports = %v, want [8000 31900]", got)
+	}
+}
+
 // The heartbeat's reserved ports land on the Host, follow the host when they
 // change, and clear when the host stops holding any.
 func TestHeartbeatRecordsReservedPorts(t *testing.T) {
@@ -513,8 +561,12 @@ func TestHeartbeatRecordsReservedPorts(t *testing.T) {
 	updater := &hostStatusUpdater{client: c, operatorNamespace: testNamespace, fleet: &fleetWitness{}}
 	send := func(ports ...uint32) []uint32 {
 		t.Helper()
+		labels := map[string]string{}
+		for _, port := range ports {
+			labels[hostReservedPortLabelPrefix+strconv.Itoa(int(port))] = strconv.FormatBool(true)
+		}
 		data, err := protojson.Marshal(&runtimev2.HostHeartbeat{
-			FriendlyName: "ports-host", Id: testHeartbeatHostID, Hostname: "10.9.9.9", ReservedPorts: ports,
+			FriendlyName: "ports-host", Id: testHeartbeatHostID, Hostname: "10.9.9.9", Labels: labels,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -606,6 +658,23 @@ func TestFindFreeHostReportsAClashAheadOfMissingFeatures(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), runtimev1alpha1.HostFeaturePluginSecretRefs) {
 		t.Fatalf("error drops the hosts lacking features: %v", err)
+	}
+}
+
+// A host that predates service ports would refuse a start request carrying
+// them, so a Workload declaring ports is not placed on it.
+func TestFindFreeHostSkipsAHostWithoutServicePorts(t *testing.T) {
+	r := &WorkloadReconciler{
+		Client:            portSchedulingClient(t),
+		OperatorNamespace: testNamespace,
+		AllowSharedHosts:  true,
+	}
+	if err := r.Create(t.Context(), readyHost("older", otherTenant)); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.findFreeHost(t.Context(), publishingWorkload(31000))
+	if err == nil || !strings.Contains(err.Error(), runtimev1alpha1.HostFeatureServicePorts) {
+		t.Fatalf("err = %v, want the host skipped for lacking %s", err, runtimev1alpha1.HostFeatureServicePorts)
 	}
 }
 

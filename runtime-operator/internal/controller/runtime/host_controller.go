@@ -533,7 +533,7 @@ func (h *hostStatusUpdater) handleHeartbeat(ctx context.Context, log logr.Logger
 		Hostname:      req.Hostname,
 		HTTPPort:      req.HttpPort,
 		Environment:   req.GetEnvironment(),
-		ReservedPorts: req.GetReservedPorts(),
+		ReservedPorts: reservedPortsFromLabels(req.GetLabels()),
 	}
 	// Read the current state from the cache to see if the values in the heartbeat changed.
 	existing := &runtimev1alpha1.Host{}

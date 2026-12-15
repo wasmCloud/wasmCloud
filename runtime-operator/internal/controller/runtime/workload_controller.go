@@ -358,6 +358,10 @@ func (r *WorkloadReconciler) findFreeHost(ctx context.Context, workload *runtime
 	if err != nil {
 		return nil, err
 	}
+	// The candidates were shuffled. Sorted, the message stays the same from
+	// one pass to the next, so a stuck Workload does not rewrite its
+	// condition, and requeue, on every pass.
+	slices.Sort(clashes)
 	if len(candidates) == 0 {
 		lackingNote := ""
 		if lacking > 0 {
@@ -670,6 +674,9 @@ func requiredHostFeatures(leases *workloadidentity.Signer, namespace string, spe
 	}
 	if spec.IdentityRef != nil && leases.LimitsPeerTrustDomains(namespace, spec.IdentityRef.Name) {
 		features = append(features, runtimev1alpha1.HostFeatureIdentityPeerTrustDomains)
+	}
+	if spec.Service != nil && len(spec.Service.Ports) > 0 {
+		features = append(features, runtimev1alpha1.HostFeatureServicePorts)
 	}
 	return features
 }

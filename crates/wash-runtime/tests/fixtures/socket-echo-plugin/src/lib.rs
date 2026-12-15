@@ -3,7 +3,7 @@
 //! Its `wasi:cli/run` export binds `127.0.0.1:ECHO_PORT` inside the plugin's own
 //! private virtual loopback and serves an accept loop there forever. Nothing can
 //! reach that listener until the host publishes a real port that splices into
-//! it — which is exactly what the integration test does.
+//! it, which is exactly what the integration test does.
 //!
 //! The accept loop is **awaited from `cli/run`**, not spawned. A loopback accept
 //! stream only delivers when it is driven from the run task, so spawning it
@@ -26,7 +26,7 @@ use bindings::wasi::sockets::types::{
 use wit_bindgen::StreamResult;
 
 /// The port the plugin binds inside its own virtual network. Private to this
-/// plugin, so it cannot collide with anything else on the host — the real port
+/// plugin, so it cannot collide with anything else on the host. The real port
 /// the outside world sees is chosen by the operator, not here.
 const ECHO_PORT: u16 = 50051;
 

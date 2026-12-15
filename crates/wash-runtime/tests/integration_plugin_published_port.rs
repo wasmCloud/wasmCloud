@@ -2,7 +2,7 @@
 //!
 //! The `socket-echo-plugin` fixture binds `127.0.0.1:50051` inside its own
 //! private virtual loopback from `wasi:cli/run` and echoes. Nothing can reach
-//! that listener on its own — the host publishes a real port and splices
+//! that listener on its own. The host publishes a real port and splices
 //! accepted connections into it.
 //!
 //! What these tests pin, beyond "bytes move":
@@ -13,8 +13,8 @@
 //!   - two plugins claiming one real port is a start failure naming both
 //!
 //! That the guest is handed the *real* external peer address is asserted in
-//! `host::ports`'s own tests, where the accepted connection is inspectable —
-//! the echo fixture has no way to report what it saw.
+//! `host::ports`'s own tests, where the accepted connection is inspectable.
+//! The echo fixture has no way to report what it saw.
 
 #![cfg(feature = "host-component-plugins")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -162,7 +162,7 @@ async fn a_plugin_past_its_restart_budget_closes_its_port() -> Result<()> {
 
 /// The plugin's listener is registered from its run loop, so it does not exist
 /// when `start()` returns. A client connecting immediately must be held, not
-/// reset — that interval reopens on every supervised restart, so getting it
+/// reset. That interval reopens on every supervised restart, so getting it
 /// wrong shows up as flaky first requests after every deploy.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_arriving_before_the_accept_loop_is_held_not_reset() -> Result<()> {
@@ -170,7 +170,7 @@ async fn a_client_arriving_before_the_accept_loop_is_held_not_reset() -> Result<
     let table = PortTable::new();
     let host = start_host_with_echo_plugin(vec![published(port)], enabled_config(), table).await;
 
-    // Connect as early as possible — ideally before the plugin's `cli/run` has
+    // Connect as early as possible, ideally before the plugin's `cli/run` has
     // reached its `bind`.
     let real_addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse()?;
     let mut client = TcpStream::connect(real_addr)

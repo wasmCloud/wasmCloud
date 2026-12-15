@@ -92,12 +92,6 @@ pub struct HostHeartbeat {
     /// identity, so the operator does not place such a workload on it.
     #[prost(bool, tag = "19")]
     pub workload_identity: bool,
-    /// Real TCP ports held on this host by anything other than a workload:
-    /// host component plugins and the host's own listeners. The operator does
-    /// not place a workload that publishes one of them here. Workload ports are
-    /// left out, since the operator tracks those itself.
-    #[prost(uint32, repeated, tag = "20")]
-    pub reserved_ports: ::prost::alloc::vec::Vec<u32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HostHeartbeatRequest {

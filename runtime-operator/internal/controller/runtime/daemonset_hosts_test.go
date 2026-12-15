@@ -241,10 +241,13 @@ func TestDaemonSetSchedule_SkipsHostWhosePluginHoldsThePort(t *testing.T) {
 		Image: testServiceImage,
 		Ports: []runtimev1alpha1.ServicePort{{Name: testServicePortName, Port: 8080, Publish: 31000}},
 	}
+	free := hostInEnvironment(dsHostA, testDaemonSetNamespace)
 	held := hostInEnvironment(dsHostB, testDaemonSetNamespace)
 	held.ReservedPorts = []uint32{31000}
-	r := isolatedDaemonSetReconciler(t, ds,
-		hostInEnvironment(dsHostA, testDaemonSetNamespace), held)
+	for _, host := range []*runtimev1alpha1.Host{free, held} {
+		advertiseFeature(host, runtimev1alpha1.HostFeatureServicePorts)
+	}
+	r := isolatedDaemonSetReconciler(t, ds, free, held)
 	schedule(t, r, ds)
 	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostA: 1})
 }

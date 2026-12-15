@@ -61,9 +61,9 @@ message HostHeartbeat {
   // identity, so the operator does not place such a workload on it.
   bool workload_identity = 19;
 
-  // Real TCP ports held on this host by anything other than a workload:
-  // host component plugins and the host's own listeners. The operator does
-  // not place a workload that publishes one of them here. Workload ports are
-  // left out, since the operator tracks those itself.
-  repeated uint32 reserved_ports = 20;
+  // The ports a host holds for its plugins and its own listeners travel as
+  // labels (runtime.wasmcloud.dev/reserved-port.<port>), which operators that
+  // refuse an unknown field still read.
+  reserved 20;
+  reserved "reserved_ports";
 }
