@@ -824,7 +824,7 @@ impl PooledClient {
         use futures::FutureExt as _;
         struct ScopedTls {
             config: Arc<rustls::ClientConfig>,
-            closes: futures::future::Shared<Closes>,
+            closes: futures::future::Shared<ConnectionCloses>,
         }
         impl ClientTlsConfigResolver for ScopedTls {
             fn host_config(&self) -> Arc<rustls::ClientConfig> {
@@ -840,7 +840,7 @@ impl PooledClient {
                 })
             }
         }
-        let closes: Closes = Box::pin(async move {
+        let closes: ConnectionCloses = Box::pin(async move {
             let credential = async move {
                 match tls.closes {
                     Some(closes) => closes.await,
@@ -1257,6 +1257,15 @@ impl ClientTlsConfigResolver for WithoutIdentityResolver {
         let mut dest = self.0.destination_tls(workload_id, host, port)?;
         dest.config = without_identity(&dest.config);
         Some(dest)
+    }
+
+    fn destination_tls_added(
+        &self,
+        workload_id: &str,
+        host: &str,
+        port: u16,
+    ) -> Option<ConnectionCloses> {
+        self.0.destination_tls_added(workload_id, host, port)
     }
 }
 
@@ -1784,6 +1793,14 @@ impl WorkloadClients {
             selection,
         };
         let quota = self.quotas.for_guest(workload_id);
+        let calls = self
+            .call_concurrency
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(workload_id)
+            .copied()
+            .unwrap_or(1);
+        let idle = idle_per_authority(calls, self.quotas.limits().outbound_http);
         self.selected_clients.get_with(cache_key, || {
             PooledClient::bounded(
                 config(),
@@ -1791,7 +1808,7 @@ impl WorkloadClients {
                     workload: Some(Arc::from(workload_id)),
                     quota,
                     permit_wait: self.quotas.http_wait(),
-                    idle_per_authority: 0,
+                    idle_per_authority: idle,
                     policy: ConnectPolicy {
                         gate: Arc::clone(&self.egress),
                         destination_tls,
@@ -5268,5 +5285,57 @@ pub(crate) mod tests {
                 [hostname.to_string(), format!("{hostname}:{port}")]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn selected_pool_reuses_idle_http1_connections() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if stream
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let clients = WorkloadClients::new(default_client_tls_config());
+        clients.install_egress_gate(host_loopback_gate());
+        for _ in 0..2 {
+            let (response, _io) = clients
+                .client_with("plugin", TlsSelection::WithoutIdentity)
+                .unwrap()
+                .send_request(request(&format!("http://{addr}/")), test_options())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let _ = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "sequential HTTP/1.1 requests through selected_pool should reuse the idle connection"
+        );
+        server.abort();
     }
 }

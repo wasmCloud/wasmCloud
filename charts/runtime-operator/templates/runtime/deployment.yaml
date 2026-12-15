@@ -216,6 +216,14 @@ spec:
             # written in decimal so YAML 1.1 and 1.2 parsers agree.
             defaultMode: 256
         {{- end }}
+        {{- if $tlsSecretNames }}
+        {{- /* The TLS material is mounted owner-read-only (0400) and owned by
+               root, so a non-root host reads it through the fsGroup Kubernetes applies. */}}
+        {{- $runAsUser := dig "runAsUser" (dig "runAsUser" nil ($top.Values.runtime.podSecurityContext | default dict)) ($top.Values.runtime.securityContext | default dict) }}
+        {{- if and (not (hasKey ($top.Values.runtime.podSecurityContext | default dict) "fsGroup")) (ne (toString $runAsUser) "0") }}
+        {{- fail (printf "hostGroups[%s] trustBundles/identities mount TLS Secrets readable only through runtime.podSecurityContext.fsGroup; set fsGroup (the default is 65532) or run the host as root" .name) }}
+        {{- end }}
+        {{- end }}
         {{- range $tlsSecretNames }}
         - name: host-plugin-tls-{{ . | sha256sum | trunc 16 }}
           secret:

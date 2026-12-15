@@ -237,6 +237,10 @@ pub(crate) struct ComponentHostPluginState {
     /// in-flight guest task is addressing. Empty for a plugin that only
     /// provides capabilities. See [`workload_call`].
     workload_calls: WorkloadCalls,
+    /// Whether this plugin declares any `identity: { caller: true }` grant, so
+    /// capability calls only capture a [`crate::host::CallerNetwork`] when
+    /// delegation is actually enabled.
+    has_caller_identity: bool,
 }
 
 impl ComponentHostPluginState {
@@ -487,6 +491,9 @@ impl ComponentHostPlugin {
              its own to drive"
         );
 
+        let has_caller_identity = tls_policy
+            .as_deref()
+            .is_some_and(crate::plugin::PluginTlsPolicy::has_caller_identity);
         let state = Arc::new(ComponentHostPluginState {
             id,
             tx: ArcSwapOption::empty(),
@@ -502,6 +509,7 @@ impl ComponentHostPlugin {
             ),
             native_plugins: native_plugins.clone(),
             workload_calls: WorkloadCalls::new(id, workload_imports),
+            has_caller_identity,
         });
 
         let pre = build_plugin_linker(
@@ -513,9 +521,7 @@ impl ComponentHostPlugin {
             &state,
             &native_plugins,
             &config,
-            tls_policy
-                .as_deref()
-                .is_some_and(crate::plugin::PluginTlsPolicy::has_caller_identity),
+            has_caller_identity,
         )
         .await?;
 
@@ -2111,8 +2117,7 @@ async fn route_capability_call(
         |mut access| -> wasmtime::Result<(CallerIdentity, Vec<Relocated>)> {
             let caller = {
                 let shared = access.data_mut();
-                let network = shared
-                    .caller_is_attested()
+                let network = (state.has_caller_identity && shared.caller_is_attested())
                     .then(|| shared.active_ctx.delegated_network())
                     .flatten();
                 let ctx = &shared.active_ctx;
@@ -2740,6 +2745,31 @@ mod tests {
                 policy: Option<Arc<dyn CallerTlsPolicy>>,
             ) -> anyhow::Result<()> {
                 self.0.set_caller_tls(caller, policy)
+            }
+
+            fn destination_tls(&self, caller: &str, uri: &http::Uri) -> TlsSelection {
+                self.0.destination_tls(caller, uri)
+            }
+
+            fn send_request_with(
+                &self,
+                caller: &str,
+                request: hyper::Request<wasmtime_wasi_http::WasiBody>,
+                options: Option<wasmtime_wasi_http::RequestOptions>,
+                fut: crate::host::http::RequestIoFuture,
+                tls: TlsSelection,
+            ) -> crate::host::http::SendFuture {
+                self.0.send_request_with(caller, request, options, fut, tls)
+            }
+
+            fn grpc_transport_with(
+                &self,
+                caller: &str,
+                uri: &http::Uri,
+                tls: TlsSelection,
+            ) -> Result<Option<crate::host::http_client::PooledClient>, wasmtime_wasi_http::Error>
+            {
+                self.0.grpc_transport_with(caller, uri, tls)
             }
         }
 
@@ -3646,6 +3676,7 @@ mod tests {
             lifecycle_timeout_ms: AtomicU64::new(1_000),
             native_plugins: HashMap::new(),
             workload_calls: WorkloadCalls::new(id, Vec::new()),
+            has_caller_identity: false,
         })
     }
 
