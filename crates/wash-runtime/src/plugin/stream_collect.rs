@@ -13,7 +13,9 @@
 //! A per-call `limit` bounds one body, not the sum: a guest that starts many
 //! collections at once holds up to `limit` bytes in each. A caller that needs
 //! the sum bounded passes a shared [`CollectBudget`] to
-//! [`collect_stream_charged`], which charges every byte as it arrives.
+//! [`collect_stream_charged`], which charges every byte as it arrives. A
+//! budget can have a parent ([`CollectBudget::with_parent`]), so one tenant's
+//! share and the host's total are enforced by the same charge.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,8 +30,9 @@ pub(crate) enum CollectError {
     /// memory before the backend's own size limit gets a chance to reject it.
     LimitExceeded { limit: usize },
     /// Taking the next chunk would push the bytes held by every collection
-    /// charged to the same [`CollectBudget`] past its ceiling. Reported without
-    /// buffering the chunk, like [`CollectError::LimitExceeded`].
+    /// charged to the same [`CollectBudget`], or to one of its parents, past
+    /// that budget's ceiling, which `ceiling` names. Reported without buffering
+    /// the chunk, like [`CollectError::LimitExceeded`].
     BudgetExhausted { ceiling: usize },
     /// The collector went away without reporting. Unreachable while `Drop` is
     /// the reporting path, and surfaced rather than silently read as an empty
@@ -49,8 +52,8 @@ impl std::fmt::Display for CollectError {
             CollectError::BudgetExhausted { ceiling } => {
                 write!(
                     f,
-                    "in-progress stream collections on this host already hold \
-                     close to their shared limit of {ceiling} bytes"
+                    "in-progress stream collections already hold close to \
+                     their shared limit of {ceiling} bytes"
                 )
             }
             CollectError::Abandoned => {
@@ -70,10 +73,15 @@ impl std::fmt::Display for CollectError {
 ///
 /// The count is of bytes received, not the capacity the buffers allocated, so
 /// it bounds what a guest delivers and is not an exact reading of the heap.
+///
+/// A budget with a parent charges every byte to both, and refuses it if either
+/// is full. A tenant's share is a child of the host's total, so a tenant can
+/// fill its own share without starving the others.
 #[derive(Debug)]
 pub(crate) struct CollectBudget {
     held: AtomicUsize,
     ceiling: usize,
+    parent: Option<Arc<CollectBudget>>,
 }
 
 impl CollectBudget {
@@ -81,6 +89,17 @@ impl CollectBudget {
         Arc::new(Self {
             held: AtomicUsize::new(0),
             ceiling,
+            parent: None,
+        })
+    }
+
+    /// A budget of `ceiling` bytes whose every charge also counts against
+    /// `parent`.
+    pub(crate) fn with_parent(ceiling: usize, parent: Arc<CollectBudget>) -> Arc<Self> {
+        Arc::new(Self {
+            held: AtomicUsize::new(0),
+            ceiling,
+            parent: Some(parent),
         })
     }
 
@@ -101,22 +120,43 @@ impl CollectBudget {
             budget: Arc::clone(self),
             bytes: 0,
         };
-        charge.grow(bytes).then_some(charge)
+        charge.grow(bytes).is_ok().then_some(charge)
     }
 
-    fn try_take(&self, bytes: usize) -> bool {
+    /// Take `bytes` from this budget and every parent, or none of them.
+    /// On refusal, the ceiling of the budget that refused.
+    fn try_take(&self, bytes: usize) -> Result<(), usize> {
+        self.try_take_here(bytes)?;
+        if let Some(parent) = &self.parent
+            && let Err(ceiling) = parent.try_take(bytes)
+        {
+            self.held.fetch_sub(bytes, Ordering::AcqRel);
+            return Err(ceiling);
+        }
+        Ok(())
+    }
+
+    fn try_take_here(&self, bytes: usize) -> Result<(), usize> {
         let mut held = self.held.load(Ordering::Acquire);
         loop {
             let Some(next) = held.checked_add(bytes).filter(|&next| next <= self.ceiling) else {
-                return false;
+                return Err(self.ceiling);
             };
             match self
                 .held
                 .compare_exchange_weak(held, next, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => return true,
+                Ok(_) => return Ok(()),
                 Err(current) => held = current,
             }
+        }
+    }
+
+    /// Return `bytes` to this budget and every parent.
+    fn release(&self, bytes: usize) {
+        self.held.fetch_sub(bytes, Ordering::AcqRel);
+        if let Some(parent) = &self.parent {
+            parent.release(bytes);
         }
     }
 }
@@ -132,19 +172,18 @@ pub(crate) struct BudgetCharge {
 }
 
 impl BudgetCharge {
-    /// Add `bytes` to this charge if the budget has room for them.
-    fn grow(&mut self, bytes: usize) -> bool {
-        let taken = self.budget.try_take(bytes);
-        if taken {
-            self.bytes += bytes;
-        }
-        taken
+    /// Add `bytes` to this charge if the budget and its parents have room for
+    /// them. On refusal, the ceiling of the budget that refused.
+    fn grow(&mut self, bytes: usize) -> Result<(), usize> {
+        self.budget.try_take(bytes)?;
+        self.bytes += bytes;
+        Ok(())
     }
 }
 
 impl Drop for BudgetCharge {
     fn drop(&mut self) {
-        self.budget.held.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.budget.release(self.bytes);
     }
 }
 
@@ -288,14 +327,12 @@ impl<D> StreamConsumer<D> for CollectConsumer {
             return std::task::Poll::Ready(Ok(StreamResult::Dropped));
         }
         if let Some(charge) = this.charge.as_mut()
-            && !charge.grow(n)
+            && let Err(ceiling) = charge.grow(n)
         {
             // Refused the same way as the per-call limit above, for the same
             // reason: the chunk is never buffered.
             if let Some(tx) = this.done.take() {
-                let _ = tx.send(Err(CollectError::BudgetExhausted {
-                    ceiling: charge.budget.ceiling(),
-                }));
+                let _ = tx.send(Err(CollectError::BudgetExhausted { ceiling }));
             }
             return std::task::Poll::Ready(Ok(StreamResult::Dropped));
         }
@@ -326,9 +363,9 @@ mod tests {
     fn a_refused_growth_leaves_the_charge_as_it_was() {
         let budget = CollectBudget::new(8);
         let mut charge = budget.charge(5).unwrap();
-        assert!(!charge.grow(4));
+        assert_eq!(charge.grow(4), Err(8));
         assert_eq!(budget.held(), 5);
-        assert!(charge.grow(3));
+        assert_eq!(charge.grow(3), Ok(()));
         assert_eq!(budget.held(), 8);
         drop(charge);
         assert_eq!(budget.held(), 0);
@@ -339,5 +376,38 @@ mod tests {
         let budget = CollectBudget::new(usize::MAX);
         let _big = budget.charge(usize::MAX - 1).unwrap();
         assert!(budget.charge(2).is_none());
+    }
+
+    #[test]
+    fn a_child_charge_counts_against_its_parent_too() {
+        let host = CollectBudget::new(10);
+        let tenant = CollectBudget::with_parent(6, Arc::clone(&host));
+        let charge = tenant.charge(4).unwrap();
+        assert_eq!((tenant.held(), host.held()), (4, 4));
+        drop(charge);
+        assert_eq!((tenant.held(), host.held()), (0, 0));
+    }
+
+    #[test]
+    fn a_full_child_refuses_while_its_parent_has_room() {
+        let host = CollectBudget::new(10);
+        let tenant = CollectBudget::with_parent(6, Arc::clone(&host));
+        let mut charge = tenant.charge(6).unwrap();
+        assert_eq!(charge.grow(1), Err(6), "the tenant's share refuses");
+        assert_eq!((tenant.held(), host.held()), (6, 6));
+        drop(charge);
+    }
+
+    #[test]
+    fn a_full_parent_refuses_and_the_child_keeps_nothing() {
+        let host = CollectBudget::new(10);
+        let a = CollectBudget::with_parent(8, Arc::clone(&host));
+        let b = CollectBudget::with_parent(8, Arc::clone(&host));
+        let _a_holds = a.charge(8).unwrap();
+        let mut b_charge = b.charge(0).unwrap();
+        assert_eq!(b_charge.grow(3), Err(10), "the host's total refuses");
+        assert_eq!(b.held(), 0, "the refused bytes left the child as well");
+        assert_eq!(b_charge.grow(2), Ok(()));
+        assert_eq!(host.held(), 10);
     }
 }
