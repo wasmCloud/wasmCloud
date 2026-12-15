@@ -352,12 +352,26 @@ impl SocketPolicy {
         } else {
             names.and_then(|names| names.permitted_until(&self.allowed_hosts, addr))
         };
-        let in_range = self.egress_addrs.permits(addr.ip());
+        let range = self.egress_addrs.refusal(addr.ip());
+        let in_range = range.is_none();
         if named.is_none() {
             self.gate(DenyReason::NotPermitted, addr)?;
         }
-        if !in_range {
-            self.gate(DenyReason::BlockedRange, addr)?;
+        if let Some(refusal) = range {
+            if self.egress_mode == EgressMode::Enforce {
+                crate::host::egress_policy::log_refusal("socket", &addr, &refusal);
+            }
+            self.gate(refusal.reason, addr)?;
+        }
+        // A port the host or a plugin holds on a real address is the host's
+        // own, however the guest reached the address: a private-range grant or
+        // an operator's exemption covering it does not open the listener. This
+        // matches the `wasi:http` gate, which refuses the same ports.
+        let target = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        if let Some(table) = &self.host_owned_ports
+            && table.is_published(protocol, target)
+        {
+            self.gate(DenyReason::HostOwnedPort, addr)?;
         }
         Ok(Route {
             addr,
@@ -754,7 +768,7 @@ mod tests {
         };
         assert_eq!(
             denied(&policy.decide(SocketAddrUse::TcpConnect, addr("169.254.169.254:80"))),
-            Some(DenyReason::BlockedRange)
+            Some(DenyReason::BlockedMetadata)
         );
         assert_eq!(
             plane_of(&policy.decide(SocketAddrUse::TcpConnect, addr("10.0.0.5:5432"))),
@@ -854,6 +868,58 @@ mod tests {
         assert_eq!(
             denied(&policy.decide(SocketAddrUse::TcpConnect, addr("127.255.255.254:8080"))),
             Some(DenyReason::HostOwnedPort)
+        );
+    }
+
+    /// A plugin that binds a real address holds that port for itself. Neither
+    /// a grant covering the address nor an exemption opening its range lets a
+    /// workload's raw socket reach it; other ports on the address stay open.
+    #[test]
+    fn a_plugins_bound_port_is_refused_even_when_its_range_is_exempt() {
+        let table = PortTable::new();
+        let mut held = Vec::new();
+        for bound in ["10.0.0.5:50051", "240.10.0.5:50051"] {
+            held.push(
+                table
+                    .reserve(
+                        Protocol::Tcp,
+                        addr(bound),
+                        crate::host::ports::PortOwner::Plugin("grpc".into()),
+                    )
+                    .unwrap(),
+            );
+        }
+        let policy = SocketPolicy {
+            allowed_hosts: Arc::from([AllowedHost::Any]),
+            egress_addrs: EgressAddressPolicy {
+                exemptions: Arc::from(["240.10.0.0/16".parse().unwrap()]),
+                ..Default::default()
+            },
+            host_owned_ports: Some(table),
+            ..enforcing(GuestKind::Component)
+        };
+        for owned in [
+            "10.0.0.5:50051",
+            "240.10.0.5:50051",
+            "[::ffff:240.10.0.5]:50051",
+        ] {
+            assert_eq!(
+                denied(&policy.decide(SocketAddrUse::TcpConnect, addr(owned))),
+                Some(DenyReason::HostOwnedPort),
+                "{owned}"
+            );
+        }
+        for free in ["10.0.0.5:5432", "240.10.0.5:5432"] {
+            assert_eq!(
+                plane_of(&policy.decide(SocketAddrUse::TcpConnect, addr(free))),
+                Some(Plane::Host),
+                "{free}"
+            );
+        }
+        // UDP is a different port space.
+        assert_eq!(
+            plane_of(&policy.decide(SocketAddrUse::UdpOutgoingDatagram, addr("10.0.0.5:50051"))),
+            Some(Plane::Host)
         );
     }
 
@@ -969,6 +1035,32 @@ mod tests {
         assert_eq!(allowed_addr(&decision), Some(addr("127.0.0.1:53")));
     }
 
+    /// An operator's exemption opens its range to sockets, and refusals say
+    /// which range refused.
+    #[test]
+    fn an_exempted_range_is_reachable_and_its_neighbours_are_not() {
+        let policy = SocketPolicy {
+            allowed_hosts: Arc::from([AllowedHost::Any]),
+            egress_addrs: EgressAddressPolicy {
+                exemptions: Arc::from(["240.10.0.0/16".parse().unwrap()]),
+                ..Default::default()
+            },
+            ..enforcing(GuestKind::Component)
+        };
+        assert_eq!(
+            plane_of(&policy.decide(SocketAddrUse::TcpConnect, addr("240.10.0.5:5432"))),
+            Some(Plane::Host)
+        );
+        assert_eq!(
+            denied(&policy.decide(SocketAddrUse::TcpConnect, addr("240.11.0.5:5432"))),
+            Some(DenyReason::BlockedSpecial)
+        );
+        assert_eq!(
+            denied(&policy.decide(SocketAddrUse::TcpConnect, addr("169.254.169.254:80"))),
+            Some(DenyReason::BlockedMetadata)
+        );
+    }
+
     /// The datagram path runs the *same* policy as connect, so a refusal there
     /// is a refusal here. This is what would break if the two ever split again.
     #[test]
@@ -978,7 +1070,7 @@ mod tests {
             ..enforcing(GuestKind::Component)
         };
         for (reason, target) in [
-            (DenyReason::BlockedRange, "169.254.169.254:53"),
+            (DenyReason::BlockedMetadata, "169.254.169.254:53"),
             (DenyReason::HostLoopbackNotPermitted, "127.255.255.254:53"),
         ] {
             assert_eq!(
@@ -1167,7 +1259,7 @@ mod tests {
                 addr("169.254.169.254:80"),
                 &names
             )),
-            Some(DenyReason::BlockedRange)
+            Some(DenyReason::BlockedMetadata)
         );
     }
 
@@ -1362,7 +1454,7 @@ mod tests {
             Some(Plane::Host)
         );
         assert_eq!(meters.would_deny(DenyReason::NotPermitted), 1);
-        assert_eq!(meters.would_deny(DenyReason::BlockedRange), 1);
+        assert_eq!(meters.would_deny(DenyReason::BlockedMetadata), 1);
 
         // Enforcing, the first refusal is still the answer.
         assert_eq!(

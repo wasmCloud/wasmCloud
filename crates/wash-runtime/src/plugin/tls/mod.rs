@@ -1280,11 +1280,9 @@ impl PluginNetwork {
                 ),
                 "TLS endpoint is not permitted by allowedHostLoopbackPorts"
             );
-        } else {
-            ensure!(
-                self.sockets.egress_addrs.permits(ip),
-                "TLS endpoint is in a denied address range"
-            );
+        } else if let Some(refusal) = self.sockets.egress_addrs.refusal(ip) {
+            crate::host::egress_policy::log_refusal("plugin TLS", &addr, &refusal);
+            anyhow::bail!("TLS endpoint {addr} refused: {refusal}");
         }
         Ok(())
     }

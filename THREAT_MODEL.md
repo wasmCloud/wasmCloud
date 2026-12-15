@@ -114,7 +114,8 @@ A breach of one is a vulnerability unless mentioned in [Known limitations](#know
 2. **Grants.** A component reaches only the hosts, addresses, files, config, secrets and interfaces its spec grants.
 3. **Isolation.** A workload cannot read or modify another workload's memory, files, connections or state unless they are explicitly shared, and reaches another workload's services only through interfaces linked between them.
 4. **Host.** A workload cannot reach the host's own credentials, configuration, kernel filesystems or listeners. It reaches the machine's loopback only when the operator and its spec both allow it, and never a port the host owns that way.
-5. **Egress.** Raw socket and `wasi:http` egress reach only the addresses that the spec and the host's address policy permit, which by default excludes loopback, link-local (including cloud metadata) and multicast.
+5. **Egress.** Raw socket and `wasi:http` egress reach only the addresses that the spec and the host's address policy permit, which by default excludes loopback, link-local, multicast and cloud metadata.
+   Cloud metadata endpoints stay refused unless the operator sets `--allow-metadata-egress`, whatever the range settings and exemptions.
    An exact HTTP or HTTPS loopback URL in `allowedHosts` grants only that host, scheme, and effective port through `wasi:http`, with the operator's loopback enablement.
    Wildcards and arbitrary names resolving to loopback do not grant that exception; host-owned ports stay refused and grants are checked before pooled reuse.
    It grants no raw socket access to the host.
@@ -139,7 +140,9 @@ Private address ranges (RFC 1918, ULA, CGNAT) are reachable unless the operator 
 | `--guest-memory-mode=count` | 6 | Total guest memory is counted, not enforced. |
 | `--guest-memory-mode=growth` | 6 | Up to 2 MiB of each memory's first allocation (an instance's initial memory) is not charged to the budget. `--max-process-memory` refuses new instances and growth once the host is over its limit, but cannot stop admitted instances writing the initial memory they hold. The host is overcommitted by however much of it they come to touch, up to `--max-initial-guest-memory`: four times `--max-guest-memory` unless set, so by default about three times a container limit the budget was derived from. |
 | `--memory-reservation` below 4 GiB, `--memory-guard-size` below 32 MiB | 6 | Reduces hardware defense in depth. The default 4 GiB reservation covers a 32-bit dynamic index, and the 32 MiB guard covers many constant offsets; larger offsets still need bounds checks at the defaults. Smaller layouts rely more on software bounds checks for isolation, whose bugs could expose a sibling's memory. More explicit checks can slow guest memory access. |
-| `--deny-special-ranges=false` | 5 | Loopback, link-local and metadata addresses become reachable. |
+| `--deny-special-ranges=false` | 5 | Loopback, link-local, multicast, documentation and reserved addresses become reachable. Cloud metadata does not. |
+| `--allow-egress-cidr` | 5 | The listed ranges bypass the special and private range checks. Loopback, the unspecified address and cloud metadata cannot be exempted, and ports the host or a plugin holds stay refused. |
+| `--allow-metadata-egress` | 5 | Cloud metadata endpoints become reachable by any workload whose `allowedHosts` permits them, within the range settings. |
 | `--http-local-routing` | 3 | Any workload can claim a hostname and receive its neighbors' requests, in plaintext. |
 | `--wasi-webgpu` | 1 | The GPU and its driver sit outside wasmtime's isolation. |
 | `--allow-insecure-registries` | — | Pulls use plain HTTP, so registry credentials travel unencrypted. |

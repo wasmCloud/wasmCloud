@@ -15,9 +15,18 @@
 //! Private ranges are permitted by default: in-cluster service traffic is the
 //! common case, and denying it would make the policy unusable for the
 //! deployments that need it most.
+//!
+//! Cloud metadata endpoints have a check of their own, separate from the
+//! special ranges, so an operator who opens those ranges for one unusual
+//! network does not open metadata with them. An operator can also exempt
+//! specific CIDRs from the special and private checks, which is narrower still.
 
+use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use core::str::FromStr;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::host::declared_port::Protocol;
 use crate::host::ports::PortTable;
@@ -27,15 +36,31 @@ use crate::sockets::policy::{EgressMode, SocketPolicy};
 
 /// Which address ranges an owner may reach once its `allowedHosts` permitted
 /// the destination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Judged in a fixed order, for the canonical address and again for any IPv4
+/// address an IPv6 transition form embeds:
+///
+/// 1. A cloud metadata endpoint is refused unless `allow_metadata`. No
+///    exemption overrides this.
+/// 2. An address inside one of `exemptions` is permitted past steps 3 and 4.
+/// 3. A special range is refused when `deny_special`.
+/// 4. A private range is refused unless `allow_private`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressAddressPolicy {
-    /// Deny loopback, link-local (including the cloud metadata address),
-    /// unspecified, multicast, and documentation ranges — in every spelling,
+    /// Deny loopback, unspecified, link-local, multicast, broadcast,
+    /// documentation, and reserved (`240.0.0.0/4`) ranges, in every spelling,
     /// including IPv4-mapped IPv6.
     pub deny_special: bool,
     /// Permit RFC1918 / ULA / carrier-grade NAT ranges. On by default: reaching
     /// a sibling service on a private address is the ordinary case.
     pub allow_private: bool,
+    /// Permit the cloud metadata endpoints. Off by default, and independent of
+    /// `deny_special`: turning the special ranges off does not open metadata.
+    /// A metadata endpoint inside a denied range, such as `169.254.169.254` in
+    /// link-local, also needs that range permitted.
+    pub allow_metadata: bool,
+    /// Ranges the operator exempted from the special and private checks.
+    pub exemptions: Arc<[EgressExemption]>,
 }
 
 impl Default for EgressAddressPolicy {
@@ -43,6 +68,8 @@ impl Default for EgressAddressPolicy {
         Self {
             deny_special: true,
             allow_private: true,
+            allow_metadata: false,
+            exemptions: Arc::from([]),
         }
     }
 }
@@ -54,6 +81,8 @@ impl EgressAddressPolicy {
         Self {
             deny_special: false,
             allow_private: true,
+            allow_metadata: true,
+            exemptions: Arc::from([]),
         }
     }
 
@@ -63,17 +92,293 @@ impl EgressAddressPolicy {
     /// including mapped, compatible, well-known NAT64, and 6to4 forms.
     #[must_use]
     pub fn permits(&self, addr: IpAddr) -> bool {
+        self.refusal(addr).is_none()
+    }
+
+    /// Why `addr` may not be dialed, or `None` when it may.
+    #[must_use]
+    pub fn refusal(&self, addr: IpAddr) -> Option<RangeRefusal> {
         let addr = addr.to_canonical();
-        if self.deny_special && is_special(addr) {
-            return false;
+        if !self.allow_metadata && is_metadata(addr) {
+            return Some(RangeRefusal {
+                addr,
+                reason: DenyReason::BlockedMetadata,
+                range: "a cloud metadata endpoint",
+            });
         }
-        if !self.allow_private && is_private(addr) {
-            return false;
+        // No exemption can be parsed covering loopback or the unspecified
+        // address; this holds whatever built the policy.
+        let exempt = !addr.is_loopback()
+            && !addr.is_unspecified()
+            && self.exemptions.iter().any(|e| e.contains(addr));
+        if !exempt {
+            if self.deny_special
+                && let Some(range) = special_range(addr)
+            {
+                return Some(RangeRefusal {
+                    addr,
+                    reason: DenyReason::BlockedSpecial,
+                    range,
+                });
+            }
+            if !self.allow_private
+                && let Some(range) = private_range(addr)
+            {
+                return Some(RangeRefusal {
+                    addr,
+                    reason: DenyReason::BlockedPrivate,
+                    range,
+                });
+            }
         }
         match addr {
-            IpAddr::V6(v6) => embedded_ipv4(v6).is_none_or(|v4| self.permits(v4.into())),
-            IpAddr::V4(_) => true,
+            IpAddr::V6(v6) => embedded_ipv4(v6).and_then(|v4| self.refusal(v4.into())),
+            IpAddr::V4(_) => None,
         }
+    }
+}
+
+/// An address the range policy refused, and why, in terms an operator can act
+/// on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeRefusal {
+    /// The address judged: the canonical form, or the IPv4 address an IPv6
+    /// transition form carried.
+    pub addr: IpAddr,
+    /// One of the range reasons ([`DenyReason::is_range`]).
+    pub reason: DenyReason,
+    /// The range the address fell in, phrased to follow "`addr` is".
+    pub range: &'static str,
+}
+
+impl fmt::Display for RangeRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} is {}, which the host's egress address policy denies",
+            self.addr, self.range
+        )?;
+        if let Some(remedy) = self.reason.remedy() {
+            write!(f, "; {remedy}")?;
+        }
+        Ok(())
+    }
+}
+
+/// How long the same refusal stays quiet after it is logged.
+const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Refusals remembered at once; a guest cycling through addresses cannot grow
+/// this without bound.
+const REFUSAL_LOG_CAPACITY: usize = 1024;
+
+static REFUSAL_LOG: LazyLock<Mutex<HashMap<(IpAddr, DenyReason), Instant>>> =
+    LazyLock::new(Mutex::default);
+
+/// Log an enforced range refusal for the operator, at most once a minute per
+/// address and reason, so a guest retrying in a loop cannot flood the log.
+///
+/// `path` names the egress path; `target` is what was dialed, as the guest or
+/// plugin named it.
+pub(crate) fn log_refusal(path: &str, target: &dyn fmt::Display, refusal: &RangeRefusal) {
+    if !refusal_log_due(refusal, Instant::now()) {
+        return;
+    }
+    tracing::warn!(
+        path,
+        %target,
+        addr = %refusal.addr,
+        range = refusal.range,
+        reason = refusal.reason.as_str(),
+        "egress address policy refused {target}: {refusal}"
+    );
+}
+
+fn refusal_log_due(refusal: &RangeRefusal, now: Instant) -> bool {
+    let key = (refusal.addr, refusal.reason);
+    let Ok(mut seen) = REFUSAL_LOG.lock() else {
+        return true;
+    };
+    if let Some(last) = seen.get(&key)
+        && now.duration_since(*last) < REFUSAL_LOG_INTERVAL
+    {
+        return false;
+    }
+    if seen.len() >= REFUSAL_LOG_CAPACITY {
+        seen.retain(|_, last| now.duration_since(*last) < REFUSAL_LOG_INTERVAL);
+        if seen.len() >= REFUSAL_LOG_CAPACITY {
+            seen.clear();
+        }
+    }
+    seen.insert(key, now);
+    true
+}
+
+/// A range an operator exempted from the special and private checks, written
+/// as CIDR (`240.10.0.0/16`) or as a single address.
+///
+/// Parsing refuses what no exemption may open: loopback, the unspecified
+/// address, and every address at once (`/0`). A range holding a cloud metadata
+/// endpoint parses, but the endpoint stays refused unless metadata is allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EgressExemption {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl EgressExemption {
+    /// Whether `addr` falls inside this range. Families never match each
+    /// other: an IPv4 range is judged against IPv4 addresses, including the
+    /// ones IPv6 transition forms carry.
+    #[must_use]
+    pub fn contains(&self, addr: IpAddr) -> bool {
+        match (self.network, addr) {
+            (IpAddr::V4(net), IpAddr::V4(addr)) => {
+                mask_v4(u32::from(addr), self.prefix) == u32::from(net)
+            }
+            (IpAddr::V6(net), IpAddr::V6(addr)) => {
+                mask_v6(u128::from(addr), self.prefix) == u128::from(net)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this range holds a cloud metadata endpoint, which stays refused
+    /// whatever exempts it.
+    #[must_use]
+    pub fn contains_metadata(&self) -> bool {
+        METADATA_ADDRS.iter().any(|addr| self.contains(*addr))
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.contains(other.network) || other.contains(self.network)
+    }
+}
+
+impl fmt::Display for EgressExemption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.network, self.prefix)
+    }
+}
+
+/// Why an exemption did not parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressExemptionError(String);
+
+impl fmt::Display for EgressExemptionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EgressExemptionError {}
+
+impl FromStr for EgressExemption {
+    type Err = EgressExemptionError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        let err = |message: String| Err(EgressExemptionError(message));
+        let (address, prefix) = match text.split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (text, None),
+        };
+        let Ok(network) = address.parse::<IpAddr>() else {
+            return err(format!(
+                "{text:?} is not an IP address or a CIDR range such as 240.10.0.0/16"
+            ));
+        };
+        if let IpAddr::V6(v6) = network
+            && let Some(v4) = v6.to_ipv4_mapped()
+        {
+            return err(format!(
+                "{text:?} is an IPv4-mapped IPv6 range; write the IPv4 form, such as {v4}, \
+                 which also covers its IPv6 spellings"
+            ));
+        }
+        let max = if network.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            None => max,
+            Some(prefix) => match prefix.parse::<u8>() {
+                Ok(prefix) if prefix <= max => prefix,
+                _ => {
+                    return err(format!(
+                        "{text:?} has an invalid prefix length; it must be 0 to {max}"
+                    ));
+                }
+            },
+        };
+        if prefix == 0 {
+            return err(format!(
+                "{text:?} exempts every address; set --deny-special-ranges=false instead, so the \
+                 choice is explicit"
+            ));
+        }
+        let masked = match network {
+            IpAddr::V4(v4) => IpAddr::V4(mask_v4(u32::from(v4), prefix).into()),
+            IpAddr::V6(v6) => IpAddr::V6(mask_v6(u128::from(v6), prefix).into()),
+        };
+        if masked != network {
+            return err(format!(
+                "{text:?} has bits set past its prefix; did you mean {masked}/{prefix}?"
+            ));
+        }
+        let exemption = Self { network, prefix };
+        for (reserved, what) in NEVER_EXEMPT {
+            if exemption.overlaps(&reserved) {
+                return err(format!(
+                    "{text:?} covers {what}, which no exemption may open; the host's own \
+                     loopback is reached with --allow-host-loopback and a workload grant"
+                ));
+            }
+        }
+        Ok(exemption)
+    }
+}
+
+/// Ranges an exemption may not overlap.
+const NEVER_EXEMPT: [(EgressExemption, &str); 4] = [
+    (
+        EgressExemption {
+            network: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
+            prefix: 8,
+        },
+        "loopback (127.0.0.0/8)",
+    ),
+    (
+        EgressExemption {
+            network: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            prefix: 32,
+        },
+        "the unspecified address (0.0.0.0)",
+    ),
+    (
+        EgressExemption {
+            network: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            prefix: 128,
+        },
+        "loopback (::1)",
+    ),
+    (
+        EgressExemption {
+            network: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            prefix: 128,
+        },
+        "the unspecified address (::)",
+    ),
+];
+
+fn mask_v4(bits: u32, prefix: u8) -> u32 {
+    match prefix {
+        0 => 0,
+        prefix => bits & (u32::MAX << (32 - u32::from(prefix.min(32)))),
+    }
+}
+
+fn mask_v6(bits: u128, prefix: u8) -> u128 {
+    match prefix {
+        0 => 0,
+        prefix => bits & (u128::MAX << (128 - u32::from(prefix.min(128)))),
     }
 }
 
@@ -132,7 +437,7 @@ impl EgressAddressGate {
     pub fn from_socket_policy(policy: &SocketPolicy) -> Self {
         Self {
             peer: None,
-            egress_addrs: policy.egress_addrs,
+            egress_addrs: policy.egress_addrs.clone(),
             egress_mode: policy.egress_mode,
             host_owned_ports: policy.host_owned_ports.clone(),
             host_loopback_enabled: policy.host_loopback_enabled,
@@ -175,7 +480,12 @@ impl EgressAddressGate {
                     if let Some(meters) = &self.meters {
                         meters.record_deny(reason);
                     }
-                    if reason == DenyReason::BlockedRange && addr.ip().to_canonical().is_loopback()
+                    let range = reason
+                        .is_range()
+                        .then(|| self.range_refusal(addr.ip()))
+                        .flatten();
+                    if reason == DenyReason::BlockedSpecial
+                        && addr.ip().to_canonical().is_loopback()
                     {
                         // The usual cause is a backend addressed as
                         // `localhost` or `127.0.0.1` from before the address
@@ -189,6 +499,8 @@ impl EgressAddressGate {
                              shared HTTP and raw socket access, use `host.wasmcloud.internal` \
                              with an `allowedHostLoopbackPorts` grant"
                         );
+                    } else if let Some(refusal) = range {
+                        log_refusal("http", &addr, &refusal);
                     } else {
                         tracing::warn!(
                             %addr,
@@ -223,10 +535,19 @@ impl EgressAddressGate {
         if let Some(peer) = &self.peer {
             peer.judge(addr)?;
         }
-        if !self.egress_addrs.permits(addr.ip()) {
-            return Err(DenyReason::BlockedRange);
+        if let Some(refusal) = self.egress_addrs.refusal(addr.ip()) {
+            return Err(refusal.reason);
         }
         self.check_host_owned_port(addr)
+    }
+
+    /// The range refusal [`Self::judge`] met for `ip`, from whichever policy in
+    /// the intersection refused it first.
+    fn range_refusal(&self, ip: IpAddr) -> Option<RangeRefusal> {
+        self.peer
+            .as_ref()
+            .and_then(|peer| peer.range_refusal(ip))
+            .or_else(|| self.egress_addrs.refusal(ip))
     }
 
     /// The fixed loopback target of `host.wasmcloud.internal`. The store's
@@ -271,59 +592,86 @@ impl EgressAddressGate {
 }
 
 /// Ranges that are never an ordinary egress destination: the machine itself,
-/// its link, its metadata service, and addresses that are not unicast.
-fn is_special(addr: IpAddr) -> bool {
-    // Cloud infrastructure endpoints need explicit denials when their ranges
-    // are otherwise permitted: AWS uses ULA, Alibaba uses CGNAT, and Azure's
-    // WireServer uses a public address.
-    if addr == IpAddr::V6(METADATA_V6) {
-        return true;
-    }
+/// its link, and addresses that are not unicast. The phrase names the range
+/// for an operator reading a refusal.
+fn special_range(addr: IpAddr) -> Option<&'static str> {
     match addr {
         IpAddr::V4(v4) => {
-            v4 == ALIBABA_METADATA_V4
-                || v4 == AZURE_WIRESERVER_V4
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                // 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24
-                || is_v4_documentation(v4)
-                // 240.0.0.0/4
-                || v4.octets()[0] >= 240
+            let o = v4.octets();
+            Some(if v4.is_loopback() {
+                "a loopback address (127.0.0.0/8)"
+            } else if v4.is_unspecified() {
+                "the unspecified address"
+            } else if v4.is_link_local() {
+                "a link-local address (169.254.0.0/16)"
+            } else if v4.is_multicast() {
+                "a multicast address (224.0.0.0/4)"
+            } else if v4.is_broadcast() {
+                "the broadcast address"
+            } else if (o[0], o[1], o[2]) == (192, 0, 2) {
+                "a documentation address (192.0.2.0/24)"
+            } else if (o[0], o[1], o[2]) == (198, 51, 100) {
+                "a documentation address (198.51.100.0/24)"
+            } else if (o[0], o[1], o[2]) == (203, 0, 113) {
+                "a documentation address (203.0.113.0/24)"
+            } else if o[0] >= 240 {
+                "a reserved address (240.0.0.0/4)"
+            } else {
+                return None;
+            })
         }
         IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                // fe80::/10 link-local
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                // 2001:db8::/32 documentation
-                || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
+            let segments = v6.segments();
+            Some(if v6.is_loopback() {
+                "a loopback address (::1)"
+            } else if v6.is_unspecified() {
+                "the unspecified address"
+            } else if v6.is_multicast() {
+                "a multicast address (ff00::/8)"
+            } else if (segments[0] & 0xffc0) == 0xfe80 {
+                "a link-local address (fe80::/10)"
+            } else if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+                "a documentation address (2001:db8::/32)"
+            } else {
+                return None;
+            })
         }
     }
 }
 
-fn is_v4_documentation(v4: Ipv4Addr) -> bool {
-    let o = v4.octets();
-    matches!(
-        (o[0], o[1], o[2]),
-        (192, 0, 2) | (198, 51, 100) | (203, 0, 113)
-    )
-}
-
-fn is_private(addr: IpAddr) -> bool {
+/// RFC 1918, carrier-grade NAT, and unique local ranges.
+fn private_range(addr: IpAddr) -> Option<&'static str> {
     match addr {
         IpAddr::V4(v4) => {
-            v4.is_private()
-                // 100.64.0.0/10 carrier-grade NAT
-                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+            let o = v4.octets();
+            Some(match (o[0], o[1]) {
+                (10, _) => "a private address (10.0.0.0/8)",
+                (172, 16..=31) => "a private address (172.16.0.0/12)",
+                (192, 168) => "a private address (192.168.0.0/16)",
+                (100, 64..=127) => "a carrier-grade NAT address (100.64.0.0/10)",
+                _ => return None,
+            })
         }
-        // fc00::/7 unique local
-        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+        IpAddr::V6(v6) => {
+            ((v6.segments()[0] & 0xfe00) == 0xfc00).then_some("a unique local address (fc00::/7)")
+        }
     }
 }
+
+/// Cloud infrastructure endpoints. They sit in link-local (most providers),
+/// ULA (AWS IPv6), carrier-grade NAT (Alibaba), and public space (Azure's
+/// WireServer), so the range checks alone cannot cover them once a range is
+/// opened.
+fn is_metadata(addr: IpAddr) -> bool {
+    METADATA_ADDRS.contains(&addr)
+}
+
+const METADATA_ADDRS: [IpAddr; 4] = [
+    IpAddr::V4(METADATA_V4),
+    IpAddr::V6(METADATA_V6),
+    IpAddr::V4(ALIBABA_METADATA_V4),
+    IpAddr::V4(AZURE_WIRESERVER_V4),
+];
 
 /// The cloud instance-metadata address, called out because it is the single
 /// most valuable target a guest can reach by resolving a name it controls.
@@ -353,7 +701,7 @@ mod tests {
             egress_mode: EgressMode::Count,
             egress_addrs: EgressAddressPolicy {
                 deny_special: false,
-                allow_private: true,
+                ..Default::default()
             },
             host_loopback_enabled: true,
             ..Default::default()
@@ -384,7 +732,7 @@ mod tests {
         let permissive = EgressAddressGate::from_socket_policy(&SocketPolicy {
             egress_addrs: EgressAddressPolicy {
                 deny_special: false,
-                allow_private: true,
+                ..Default::default()
             },
             ..Default::default()
         });
@@ -393,6 +741,7 @@ mod tests {
             egress_addrs: EgressAddressPolicy {
                 deny_special: false,
                 allow_private: false,
+                ..Default::default()
             },
             ..Default::default()
         });
@@ -447,26 +796,26 @@ mod tests {
         let default = EgressAddressPolicy::default();
         let strict = EgressAddressPolicy {
             allow_private: false,
-            ..default
+            ..default.clone()
         };
         let private_only = EgressAddressPolicy {
             deny_special: false,
-            ..strict
+            ..strict.clone()
         };
-        for (address, special, private) in [
-            ("127.0.0.1", true, false),
-            ("0.0.0.0", true, false),
-            ("169.254.169.254", true, false),
-            ("100.100.100.200", true, true),
-            ("168.63.129.16", true, false),
-            ("224.0.0.1", true, false),
-            ("192.0.2.1", true, false),
-            ("240.0.0.1", true, false),
-            ("10.0.0.1", false, true),
-            ("172.16.0.1", false, true),
-            ("192.168.0.1", false, true),
-            ("100.64.0.1", false, true),
-            ("93.184.216.34", false, false),
+        for (address, special, private, metadata) in [
+            ("127.0.0.1", true, false, false),
+            ("0.0.0.0", true, false, false),
+            ("169.254.169.254", true, false, true),
+            ("100.100.100.200", false, true, true),
+            ("168.63.129.16", false, false, true),
+            ("224.0.0.1", true, false, false),
+            ("192.0.2.1", true, false, false),
+            ("240.0.0.1", true, false, false),
+            ("10.0.0.1", false, true, false),
+            ("172.16.0.1", false, true, false),
+            ("192.168.0.1", false, true, false),
+            ("100.64.0.1", false, true, false),
+            ("93.184.216.34", false, false, false),
         ] {
             let v4: Ipv4Addr = address.parse()?;
             let [first, second, third, fourth] = v4.octets();
@@ -478,13 +827,21 @@ mod tests {
                 Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, high, low),
                 Ipv6Addr::new(0x2002, high, low, 1, 2, 3, 4, 5),
             ] {
-                assert_eq!(default.permits(encoded.into()), !special, "{encoded}");
                 assert_eq!(
-                    strict.permits(encoded.into()),
-                    !(special || private),
+                    default.permits(encoded.into()),
+                    !(special || metadata),
                     "{encoded}"
                 );
-                assert_eq!(private_only.permits(encoded.into()), !private, "{encoded}");
+                assert_eq!(
+                    strict.permits(encoded.into()),
+                    !(special || private || metadata),
+                    "{encoded}"
+                );
+                assert_eq!(
+                    private_only.permits(encoded.into()),
+                    !(private || metadata),
+                    "{encoded}"
+                );
                 assert!(
                     EgressAddressPolicy::permissive().permits(encoded.into()),
                     "{encoded}"
@@ -590,22 +947,23 @@ mod tests {
                 sock("[2606:2800:220:1:248:1893:25c8:1946]:80")
             ]
         );
-        assert_eq!(meters.denied(DenyReason::BlockedRange), 2);
+        assert_eq!(meters.denied(DenyReason::BlockedMetadata), 1);
+        assert_eq!(meters.denied(DenyReason::BlockedSpecial), 1);
     }
 
     #[test]
     fn the_gate_refuses_when_nothing_survives() {
         let (gate, _) = gate(EgressMode::Enforce, EgressAddressPolicy::default(), None);
-        for denied in [
-            "127.0.0.1:80",
-            "[::1]:80",
-            "169.254.169.254:80",
-            "[::ffff:169.254.169.254]:80",
-            "[fd00:ec2::254]:80",
+        for (denied, reason) in [
+            ("127.0.0.1:80", DenyReason::BlockedSpecial),
+            ("[::1]:80", DenyReason::BlockedSpecial),
+            ("169.254.169.254:80", DenyReason::BlockedMetadata),
+            ("[::ffff:169.254.169.254]:80", DenyReason::BlockedMetadata),
+            ("[fd00:ec2::254]:80", DenyReason::BlockedMetadata),
         ] {
             assert_eq!(
                 gate.filter([sock(denied)]),
-                Err(EgressRefused(DenyReason::BlockedRange)),
+                Err(EgressRefused(reason)),
                 "{denied} should be refused"
             );
         }
@@ -618,8 +976,10 @@ mod tests {
         let (gate, meters) = gate(EgressMode::Count, EgressAddressPolicy::default(), None);
         let candidates = [sock("127.0.0.1:80"), sock("169.254.169.254:80")];
         assert_eq!(gate.filter(candidates).unwrap(), candidates);
-        assert_eq!(meters.would_deny(DenyReason::BlockedRange), 2);
-        assert_eq!(meters.denied(DenyReason::BlockedRange), 0);
+        assert_eq!(meters.would_deny(DenyReason::BlockedSpecial), 1);
+        assert_eq!(meters.would_deny(DenyReason::BlockedMetadata), 1);
+        assert_eq!(meters.denied(DenyReason::BlockedSpecial), 0);
+        assert_eq!(meters.denied(DenyReason::BlockedMetadata), 0);
     }
 
     /// With special ranges permitted, the host's own ports still are not:
@@ -701,5 +1061,215 @@ mod tests {
             "{own}:8000 is this machine's ingress"
         );
         assert!(gate.filter([SocketAddr::new(own, 8001)]).is_ok());
+    }
+    fn exemptions(entries: &[&str]) -> Arc<[EgressExemption]> {
+        entries
+            .iter()
+            .map(|e| e.parse().expect("test exemption should parse"))
+            .collect()
+    }
+
+    /// Turning the special ranges off no longer opens metadata with them.
+    #[test]
+    fn metadata_stays_refused_when_special_ranges_are_off() {
+        let open = EgressAddressPolicy {
+            deny_special: false,
+            ..Default::default()
+        };
+        for metadata in METADATA_ADDRS {
+            assert_eq!(
+                open.refusal(metadata).map(|r| r.reason),
+                Some(DenyReason::BlockedMetadata),
+                "{metadata}"
+            );
+        }
+        for spelling in ["::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe"] {
+            assert!(!open.permits(ip(spelling)), "{spelling}");
+        }
+        // The rest of link-local, and the other special ranges, open.
+        for special in ["169.254.1.1", "240.10.0.5", "192.0.2.1", "fe80::1"] {
+            assert!(open.permits(ip(special)), "{special}");
+        }
+    }
+
+    /// Allowing metadata opens only what no denied range still covers.
+    #[test]
+    fn allowing_metadata_leaves_the_ranges_around_it_in_force() {
+        let policy = EgressAddressPolicy {
+            allow_metadata: true,
+            ..Default::default()
+        };
+        // Azure's WireServer is public and Alibaba's is CGNAT, which the
+        // default permits; AWS IPv6 is ULA, likewise.
+        for open in ["168.63.129.16", "100.100.100.200", "fd00:ec2::254"] {
+            assert!(policy.permits(ip(open)), "{open}");
+        }
+        assert_eq!(
+            policy.refusal(ip("169.254.169.254")).map(|r| r.reason),
+            Some(DenyReason::BlockedSpecial)
+        );
+        let exempted = EgressAddressPolicy {
+            exemptions: exemptions(&["169.254.169.254"]),
+            ..policy
+        };
+        assert!(exempted.permits(ip("169.254.169.254")));
+    }
+
+    #[test]
+    fn an_exemption_opens_its_range_and_nothing_else() {
+        let policy = EgressAddressPolicy {
+            allow_private: false,
+            exemptions: exemptions(&["240.10.0.0/16", "169.254.20.0/24", "10.1.0.0/16"]),
+            ..Default::default()
+        };
+        for open in [
+            "240.10.0.5",
+            "240.10.255.255",
+            "169.254.20.7",
+            "10.1.2.3",
+            "::ffff:240.10.0.5",
+            "64:ff9b::f00a:5",
+        ] {
+            assert!(policy.permits(ip(open)), "{open}");
+        }
+        for (closed, reason) in [
+            ("240.11.0.5", DenyReason::BlockedSpecial),
+            ("169.254.21.7", DenyReason::BlockedSpecial),
+            ("10.2.0.1", DenyReason::BlockedPrivate),
+            ("127.0.0.1", DenyReason::BlockedSpecial),
+        ] {
+            assert_eq!(
+                policy.refusal(ip(closed)).map(|r| r.reason),
+                Some(reason),
+                "{closed}"
+            );
+        }
+    }
+
+    /// An exemption that covers a metadata endpoint parses, but never opens it.
+    #[test]
+    fn no_exemption_opens_metadata() {
+        let wide = exemptions(&[
+            "169.254.0.0/16",
+            "168.63.0.0/16",
+            "100.64.0.0/10",
+            "fd00::/8",
+        ]);
+        assert!(wide.iter().all(EgressExemption::contains_metadata));
+        let policy = EgressAddressPolicy {
+            exemptions: wide,
+            ..Default::default()
+        };
+        for metadata in METADATA_ADDRS {
+            assert_eq!(
+                policy.refusal(metadata).map(|r| r.reason),
+                Some(DenyReason::BlockedMetadata),
+                "{metadata}"
+            );
+        }
+        assert!(policy.permits(ip("169.254.1.1")));
+    }
+
+    /// A policy assembled by hand cannot exempt loopback either.
+    #[test]
+    fn loopback_is_never_exempt_whatever_built_the_policy() {
+        let policy = EgressAddressPolicy {
+            exemptions: Arc::from([EgressExemption {
+                network: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
+                prefix: 8,
+            }]),
+            ..Default::default()
+        };
+        assert!(!policy.permits(ip("127.0.0.1")));
+        assert!(!policy.permits(ip("::ffff:127.0.0.1")));
+    }
+
+    #[test]
+    fn exemptions_parse_cidrs_and_single_addresses() {
+        for (text, shown) in [
+            ("240.10.0.0/16", "240.10.0.0/16"),
+            (" 10.1.2.3 ", "10.1.2.3/32"),
+            ("fd12:3456::/32", "fd12:3456::/32"),
+            ("2001:db8::1", "2001:db8::1/128"),
+        ] {
+            let exemption: EgressExemption = text.parse().expect(text);
+            assert_eq!(exemption.to_string(), shown);
+        }
+    }
+
+    #[test]
+    fn exemptions_refuse_what_no_operator_should_open() {
+        for (text, says) in [
+            ("0.0.0.0/0", "every address"),
+            ("::/0", "every address"),
+            ("127.0.0.0/8", "loopback"),
+            ("127.0.0.1", "loopback"),
+            ("64.0.0.0/2", "loopback"),
+            ("0.0.0.0/8", "unspecified"),
+            ("::1", "loopback"),
+            ("::/96", "loopback"),
+            ("::ffff:10.0.0.0/104", "IPv4-mapped"),
+            ("240.10.0.1/16", "did you mean 240.10.0.0/16"),
+            ("10.0.0.0/33", "prefix length"),
+            ("10.0.0.0/x", "prefix length"),
+            ("db.internal", "not an IP address"),
+        ] {
+            let error = text.parse::<EgressExemption>().expect_err(text).to_string();
+            assert!(error.contains(says), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_the_range_and_the_fix() {
+        let policy = EgressAddressPolicy::default();
+        let reserved = policy.refusal(ip("240.10.0.5")).unwrap().to_string();
+        assert!(reserved.contains("240.10.0.5 is a reserved address (240.0.0.0/4)"));
+        assert!(reserved.contains("--allow-egress-cidr"), "{reserved}");
+        let metadata = policy.refusal(ip("169.254.169.254")).unwrap().to_string();
+        assert!(metadata.contains("cloud metadata endpoint"), "{metadata}");
+        assert!(metadata.contains("--allow-metadata-egress"), "{metadata}");
+        // An embedded address is named as the IPv4 address the operator would
+        // exempt.
+        let embedded = policy.refusal(ip("64:ff9b::f00a:5")).unwrap();
+        assert_eq!(embedded.addr, ip("240.10.0.5"));
+    }
+
+    #[test]
+    fn the_same_refusal_is_logged_once_a_minute() {
+        // An address no other test refuses, since the log is process-wide.
+        let refusal = EgressAddressPolicy::default()
+            .refusal(ip("198.51.100.77"))
+            .unwrap();
+        let now = Instant::now();
+        assert!(refusal_log_due(&refusal, now));
+        assert!(!refusal_log_due(&refusal, now + Duration::from_secs(1)));
+        assert!(refusal_log_due(
+            &refusal,
+            now + REFUSAL_LOG_INTERVAL + Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn the_gate_reports_which_range_refused() {
+        let (gate, meters) = gate(
+            EgressMode::Enforce,
+            EgressAddressPolicy {
+                allow_private: false,
+                exemptions: exemptions(&["240.10.0.0/16"]),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(gate.filter([sock("240.10.0.5:5432")]).is_ok());
+        assert_eq!(
+            gate.filter([sock("240.11.0.5:5432")]),
+            Err(EgressRefused(DenyReason::BlockedSpecial))
+        );
+        assert_eq!(
+            gate.filter([sock("10.0.0.5:5432")]),
+            Err(EgressRefused(DenyReason::BlockedPrivate))
+        );
+        assert_eq!(meters.denied(DenyReason::BlockedSpecial), 1);
+        assert_eq!(meters.denied(DenyReason::BlockedPrivate), 1);
     }
 }

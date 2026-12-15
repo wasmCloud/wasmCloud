@@ -423,6 +423,12 @@ spec:
             {{- if .denyPrivateRanges }}
             - "--deny-private-ranges"
             {{- end }}
+            {{- if .allowMetadataEgress }}
+            - "--allow-metadata-egress"
+            {{- end }}
+            {{- range .allowEgressCidrs }}
+            - "--allow-egress-cidr={{ . }}"
+            {{- end }}
             {{- with .maxConnections }}
             - "--max-connections={{ . }}"
             {{- end }}

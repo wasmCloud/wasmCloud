@@ -2,7 +2,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, bail};
 use clap::Args;
-use tracing::info;
+use tracing::{info, warn};
 use wash_runtime::{
     engine::{Engine, WasmProposal, guest_memory::GuestMemoryMode},
     observability::Meters,
@@ -922,9 +922,12 @@ pub struct HostCommand {
     )]
     pub ip_name_lookup_grant_lifetime: std::option::Option<Duration>,
 
-    /// Deny outbound connections to loopback, link-local (including the cloud
-    /// metadata address), multicast, and documentation ranges — including
-    /// whatever DNS returned for a permitted name.
+    /// Deny outbound connections to loopback, link-local, multicast,
+    /// documentation, and reserved (240.0.0.0/4) ranges, including whatever
+    /// DNS returned for a permitted name. Cloud metadata endpoints have their
+    /// own check: turning this off does not open them (see
+    /// `--allow-metadata-egress`). Prefer `--allow-egress-cidr` to exempt one
+    /// range over turning this off.
     //
     // Takes an optional value, unlike the default-off toggles above: presence
     // alone cannot express "off" for something whose default is on. The bare
@@ -943,6 +946,30 @@ pub struct HostCommand {
     /// ordinary in-cluster case.
     #[arg(long = "deny-private-ranges", default_value_t = false)]
     pub deny_private_ranges: bool,
+
+    /// Permit outbound connections to cloud metadata endpoints
+    /// (169.254.169.254, fd00:ec2::254, 168.63.129.16, 100.100.100.200).
+    ///
+    /// Off by default, and independent of `--deny-special-ranges`: turning the
+    /// special ranges off does not open metadata. An endpoint inside a denied
+    /// range, such as 169.254.169.254 in link-local, also needs that range
+    /// permitted. Workloads still need an `allowedHosts` entry for it.
+    #[arg(long = "allow-metadata-egress", default_value_t = false)]
+    pub allow_metadata_egress: bool,
+
+    /// Exempt a range from `--deny-special-ranges` and `--deny-private-ranges`,
+    /// as CIDR (`240.10.0.0/16`) or a single address. Repeatable, or
+    /// comma-separated.
+    ///
+    /// Never opens loopback, the unspecified address, a cloud metadata
+    /// endpoint, or a port the host or a host plugin holds on a real address.
+    /// Workloads still need an `allowedHosts` entry for the destination.
+    #[arg(
+        long = "allow-egress-cidr",
+        env = "WASH_ALLOW_EGRESS_CIDR",
+        value_delimiter = ','
+    )]
+    pub allow_egress_cidr: Vec<wash_runtime::host::egress_policy::EgressExemption>,
 
     /// NATS the `wasmcloud:nats` plugin's bindings dial when the host's own
     /// declaration for a binding names no `servers`.
@@ -1550,10 +1577,7 @@ impl CliCommand for HostCommand {
         let socket_policy = Arc::new(wash_runtime::sockets::policy::SocketPolicy {
             host_loopback_enabled: self.allow_host_loopback,
             egress_mode: self.socket_egress.into(),
-            egress_addrs: wash_runtime::host::egress_policy::EgressAddressPolicy {
-                deny_special: self.deny_special_ranges,
-                allow_private: !self.deny_private_ranges,
-            },
+            egress_addrs: self.egress_address_policy(),
             quotas: Some(Arc::clone(&quotas)),
             // Published as metrics, so the socket policy's would-deny counters
             // can be watched before switching to enforce, and refusals seen.
@@ -1932,6 +1956,45 @@ impl CliCommand for HostCommand {
             "Host exited successfully".to_string(),
             None,
         ))
+    }
+}
+
+impl HostCommand {
+    /// The host's address range policy from its flags, logged once so the
+    /// operator can see what it opened.
+    fn egress_address_policy(&self) -> wash_runtime::host::egress_policy::EgressAddressPolicy {
+        let policy = wash_runtime::host::egress_policy::EgressAddressPolicy {
+            deny_special: self.deny_special_ranges,
+            allow_private: !self.deny_private_ranges,
+            allow_metadata: self.allow_metadata_egress,
+            exemptions: self.allow_egress_cidr.iter().copied().collect(),
+        };
+        for exemption in policy.exemptions.iter() {
+            info!(
+                %exemption,
+                "egress address policy exempts this range from the special and private range \
+                 checks"
+            );
+            if exemption.contains_metadata() && !policy.allow_metadata {
+                warn!(
+                    %exemption,
+                    "this exemption contains a cloud metadata endpoint, which stays refused \
+                     unless --allow-metadata-egress is set"
+                );
+            }
+        }
+        if !policy.deny_special && !policy.allow_metadata {
+            info!(
+                "special ranges are permitted, but cloud metadata endpoints stay refused; set \
+                 --allow-metadata-egress to permit them"
+            );
+        }
+        if policy.allow_metadata {
+            warn!(
+                "cloud metadata endpoints are reachable by any workload whose allowedHosts permits them"
+            );
+        }
+        policy
     }
 }
 
@@ -3149,6 +3212,57 @@ impl From<SocketEgressMode> for wash_runtime::sockets::policy::EgressMode {
         match mode {
             SocketEgressMode::Count => Self::Count,
             SocketEgressMode::Enforce => Self::Enforce,
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod egress_address_policy_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        host: HostCommand,
+    }
+
+    fn parse(args: &[&str]) -> Result<HostCommand, clap::Error> {
+        TestCli::try_parse_from(std::iter::once("wash-host").chain(args.iter().copied()))
+            .map(|cli| cli.host)
+    }
+
+    #[test]
+    fn the_defaults_keep_metadata_closed_and_exempt_nothing() -> anyhow::Result<()> {
+        let policy = parse(&[])?.egress_address_policy();
+        assert_eq!(
+            policy,
+            wash_runtime::host::egress_policy::EgressAddressPolicy::default()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exemptions_repeat_and_split_on_commas() -> anyhow::Result<()> {
+        let host = parse(&[
+            "--allow-egress-cidr",
+            "240.10.0.0/16",
+            "--allow-egress-cidr=169.254.20.0/24,fd12::/16",
+            "--allow-metadata-egress",
+        ])?;
+        let policy = host.egress_address_policy();
+        let shown: Vec<String> = policy.exemptions.iter().map(ToString::to_string).collect();
+        assert_eq!(shown, ["240.10.0.0/16", "169.254.20.0/24", "fd12::/16"]);
+        assert!(policy.allow_metadata);
+        assert!(policy.permits("240.10.0.5".parse()?));
+        Ok(())
+    }
+
+    #[test]
+    fn an_exemption_that_opens_loopback_or_everything_is_refused_at_startup() {
+        for bad in ["127.0.0.0/8", "0.0.0.0/0", "not-a-range"] {
+            assert!(parse(&["--allow-egress-cidr", bad]).is_err(), "{bad}");
         }
     }
 }

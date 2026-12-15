@@ -667,7 +667,7 @@ pub struct PolicyMeters {
     host_path_denied: AtomicU64,
 }
 
-const DENY_REASONS: usize = 6;
+const DENY_REASONS: usize = 8;
 
 fn reason_index(reason: DenyReason) -> usize {
     match reason {
@@ -675,8 +675,10 @@ fn reason_index(reason: DenyReason) -> usize {
         DenyReason::BindNotPermitted => 1,
         DenyReason::HostLoopbackNotPermitted => 2,
         DenyReason::HostOwnedPort => 3,
-        DenyReason::BlockedRange => 4,
-        DenyReason::NoCapacity => 5,
+        DenyReason::BlockedMetadata => 4,
+        DenyReason::BlockedSpecial => 5,
+        DenyReason::BlockedPrivate => 6,
+        DenyReason::NoCapacity => 7,
     }
 }
 
@@ -795,7 +797,9 @@ const ALL_REASONS: [DenyReason; DENY_REASONS] = [
     DenyReason::BindNotPermitted,
     DenyReason::HostLoopbackNotPermitted,
     DenyReason::HostOwnedPort,
-    DenyReason::BlockedRange,
+    DenyReason::BlockedMetadata,
+    DenyReason::BlockedSpecial,
+    DenyReason::BlockedPrivate,
     DenyReason::NoCapacity,
 ];
 
@@ -816,7 +820,7 @@ mod policy_meter_tests {
 
         let meters = Arc::new(PolicyMeters::default());
         meters.record_host_path_denied();
-        meters.record_would_deny(DenyReason::BlockedRange);
+        meters.record_would_deny(DenyReason::BlockedSpecial);
 
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
@@ -846,7 +850,7 @@ mod policy_meter_tests {
         assert_eq!(
             seen[&(
                 "socket_policy.would_deny".to_string(),
-                Some("blocked_range".to_string())
+                Some("blocked_special".to_string())
             )],
             1
         );
@@ -1304,11 +1308,11 @@ mod tests {
         let meters = PolicyMeters::default();
         meters.record_deny(DenyReason::NotPermitted);
         meters.record_deny(DenyReason::NotPermitted);
-        meters.record_would_deny(DenyReason::BlockedRange);
+        meters.record_would_deny(DenyReason::BlockedSpecial);
 
         assert_eq!(meters.denied(DenyReason::NotPermitted), 2);
         assert_eq!(meters.would_deny(DenyReason::NotPermitted), 0);
-        assert_eq!(meters.would_deny(DenyReason::BlockedRange), 1);
+        assert_eq!(meters.would_deny(DenyReason::BlockedSpecial), 1);
         assert_eq!(meters.nonzero().len(), 2);
     }
 }
