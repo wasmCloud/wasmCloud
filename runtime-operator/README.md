@@ -58,7 +58,7 @@ When signing is disabled, the existing identity-ref forwarding behavior is retai
 
 The signed lease covers identity assignment only.
 Workloads without `spec.identityRef` receive no lease and retain the existing trust in control-plane NATS publishers.
-Config, secret grants, `allowedHosts`, volumes, JWT audiences, ingress hosts and mTLS destinations stay unsigned, including on identity-bearing starts.
+Config, secret grants, `allowedHosts`, volumes, JWT audiences, ingress hosts, mTLS destinations and peer trust domains stay unsigned, including on identity-bearing starts.
 The lease contains no digest of those fields; it is not proof that the complete start specification is unchanged.
 Continue protecting NATS publishing credentials and enforcing RBAC and admission policy for these grants.
 
