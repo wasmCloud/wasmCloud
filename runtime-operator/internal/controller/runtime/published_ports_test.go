@@ -336,6 +336,66 @@ func TestReleasePreviousReleasesOnlyTheSoleBlocker(t *testing.T) {
 	}
 }
 
+// The pass that would scale down for a mark checks it again first. A mark
+// that is not this rollout's, or no longer justified, is cleared and the
+// previous ReplicaSet keeps its replicas.
+func TestReleasePreviousClearsAMarkItCannotStandBehind(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(f *rolloutFixture, oldA *runtimev1alpha1.Workload) []client.Object
+	}{
+		{
+			name: "left by another rollout",
+			setup: func(f *rolloutFixture, oldA *runtimev1alpha1.Workload) []client.Object {
+				oldA.Annotations = map[string]string{publishedPortReleaseAnnotation: "older-rollout"}
+				return []client.Object{stuckReplicaOf(&f.cur, reasonPublishedPortsInUse)}
+			},
+		},
+		{
+			name: "no new replica stuck any more",
+			setup: func(f *rolloutFixture, oldA *runtimev1alpha1.Workload) []client.Object {
+				oldA.Annotations = map[string]string{publishedPortReleaseAnnotation: f.cur.Name}
+				return []client.Object{replicaOn(&f.cur, "cur-placed", "elsewhere")}
+			},
+		},
+		{
+			name: "no longer alone on its host",
+			setup: func(f *rolloutFixture, oldA *runtimev1alpha1.Workload) []client.Object {
+				oldA.Annotations = map[string]string{publishedPortReleaseAnnotation: f.cur.Name}
+				return []client.Object{
+					stuckReplicaOf(&f.cur, reasonPublishedPortsInUse),
+					holder("squatter", "squatter-uid", f.hostA.HostID, true, 31000),
+				}
+			},
+		},
+		{
+			name: "over the budget for a healthy replica",
+			setup: func(f *rolloutFixture, oldA *runtimev1alpha1.Workload) []client.Object {
+				oldA.Annotations = map[string]string{publishedPortReleaseAnnotation: f.cur.Name}
+				f.cur.Spec.Replicas = new(int32(3))
+				return []client.Object{stuckReplicaOf(&f.cur, reasonPublishedPortsInUse)}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRolloutFixture(2)
+			oldA := replicaOn(&f.prev, "prev-a", f.hostA.HostID)
+			oldB := replicaOn(&f.prev, "prev-b", f.hostB.HostID)
+			objs := append([]client.Object{oldA, oldB}, tc.setup(f, oldA)...)
+			r := f.reconciler(t, objs...)
+			if !f.release(t, r) {
+				t.Fatal("left the mark in place")
+			}
+			if marked(t, r, oldA) {
+				t.Fatal("did not clear the mark")
+			}
+			if got := f.previousReplicas(t, r); got != 2 {
+				t.Fatalf("scaled the previous ReplicaSet down to %d for a mark it cannot stand behind", got)
+			}
+		})
+	}
+}
+
 // Nothing is released when every previous replica shares its host's port
 // with something else: another Workload, or the host's own plugin.
 func TestReleasePreviousKeepsReplicasThatDoNotAloneBlock(t *testing.T) {
@@ -484,9 +544,10 @@ func TestReleasePreviousGatesHealthyReplicasOnTheBudget(t *testing.T) {
 	}
 }
 
-// A mark an abandoned rollout left names another ReplicaSet. It is not
-// scaled down for, so it cannot release a healthy replica past the budget.
-func TestReleasePreviousIgnoresAnotherRolloutsMark(t *testing.T) {
+// A mark an abandoned rollout left names another ReplicaSet. It is cleared,
+// not scaled down for, so it cannot release a healthy replica past the
+// budget.
+func TestReleasePreviousClearsAnotherRolloutsMark(t *testing.T) {
 	f := newRolloutFixture(2)
 	oldA := replicaOn(&f.prev, "prev-a", f.hostA.HostID)
 	oldA.Annotations = map[string]string{publishedPortReleaseAnnotation: "abandoned"}
@@ -494,8 +555,12 @@ func TestReleasePreviousIgnoresAnotherRolloutsMark(t *testing.T) {
 	oldB.Status.Conditions = nil // crashed
 	r := f.reconciler(t, oldA, oldB, stuckReplicaOf(&f.cur, reasonPublishedPortsInUse),
 		holder("squatter", "squatter-uid", f.hostB.HostID, true, 31000))
-	if f.release(t, r) || f.previousReplicas(t, r) != 2 {
+	f.release(t, r)
+	if f.previousReplicas(t, r) != 2 {
 		t.Fatal("scaled down for a mark another rollout made")
+	}
+	if marked(t, r, oldA) {
+		t.Fatal("kept a mark another rollout made")
 	}
 }
 
