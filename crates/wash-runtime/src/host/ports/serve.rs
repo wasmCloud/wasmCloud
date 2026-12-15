@@ -4,12 +4,14 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use bytes::{BufMut as _, BytesMut};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::time::Instant;
 use tracing::{debug, trace, warn};
 
 use crate::host::quota::GuestConnectionQuota;
@@ -38,6 +40,7 @@ pub(super) async fn accept_loop(
     permits: Arc<Semaphore>,
     quota: Option<GuestConnectionQuota>,
     readiness_timeout: Duration,
+    idle_timeout: Duration,
     owner: PortOwner,
     name: Arc<str>,
 ) {
@@ -101,7 +104,16 @@ pub(super) async fn accept_loop(
         connections.spawn(async move {
             let _permit = permit;
             let _inbound = inbound;
-            if let Err(err) = serve_one(stream, peer, target, network, readiness_timeout).await {
+            if let Err(err) = serve_one(
+                stream,
+                peer,
+                target,
+                network,
+                readiness_timeout,
+                idle_timeout,
+            )
+            .await
+            {
                 debug!(%owner, port = %name, %peer, %err, "published connection ended");
             }
         });
@@ -116,6 +128,7 @@ async fn serve_one(
     target: SocketAddr,
     network: NetworkHandle,
     readiness_timeout: Duration,
+    idle_timeout: Duration,
 ) -> Result<()> {
     // Nagle interacts badly with the request/response traffic that dominates
     // here, and the guest cannot set this itself — it never sees the real
@@ -132,7 +145,70 @@ async fn serve_one(
     let (host_side, guest_side) = loopback::TcpConn::pair(peer, target);
     admission.send(guest_side);
 
-    splice(stream, host_side).await
+    splice(stream, host_side, idle_timeout).await
+}
+
+/// When a splice last moved a byte in either direction.
+///
+/// Both directions record into it and the idle watchdog reads it, so a
+/// connection that is busy one way only is not idle.
+struct LastActivity {
+    start: Instant,
+    elapsed_ms: AtomicU64,
+}
+
+impl LastActivity {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            elapsed_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let elapsed = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.elapsed_ms.store(elapsed, Ordering::Relaxed);
+    }
+
+    fn at(&self) -> Instant {
+        self.start + Duration::from_millis(self.elapsed_ms.load(Ordering::Relaxed))
+    }
+
+    /// Resolve once `timeout` passes with no activity and `busy` reports no
+    /// work outstanding. Never resolves for a zero `timeout`.
+    async fn idle_for(&self, timeout: Duration, busy: impl Fn() -> bool) {
+        if timeout.is_zero() {
+            return core::future::pending().await;
+        }
+        loop {
+            let deadline = self.at() + timeout;
+            if deadline > Instant::now() {
+                tokio::time::sleep_until(deadline).await;
+            } else if busy() {
+                self.touch();
+            } else {
+                return;
+            }
+        }
+    }
+}
+
+/// Marks the inbound loop as holding a permit for a read it has not yet handed
+/// to the guest, until dropped. A guard rather than a store before each exit,
+/// so a failed read clears it too.
+struct ReaderHolds<'a>(&'a AtomicBool);
+
+impl<'a> ReaderHolds<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Relaxed);
+        Self(flag)
+    }
+}
+
+impl Drop for ReaderHolds<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Reserve space on the guest listener at `target` within one readiness window.
@@ -188,7 +264,14 @@ async fn wait_for_listener(
     })?
 }
 
-/// Pump bytes until both directions close or either fails.
+/// Pump bytes until both directions close, either fails, or nothing moves in
+/// either direction for `idle_timeout`.
+///
+/// The idle timeout is what returns a quiet connection's per-port permit and
+/// `inbound` quota slot. Both are held for the splice's lifetime, so without
+/// it a peer could pin them by connecting and sending nothing. A write stalled
+/// on a peer that stopped reading counts as idle too. Bytes handed to the
+/// guest that it has not finished with do not: that wait is the guest's.
 ///
 /// Both directions are bounded, and it matters that they are bounded
 /// differently:
@@ -209,11 +292,23 @@ async fn wait_for_listener(
 /// chunk is read, before the real write; this hands the guest the read buffer
 /// without copying, holds the permit until the write completes, and stops
 /// reading an idle peer as soon as the guest drops its receiving half.
-async fn splice(stream: TcpStream, conn: loopback::TcpConn) -> Result<()> {
+async fn splice(stream: TcpStream, conn: loopback::TcpConn, idle_timeout: Duration) -> Result<()> {
     let (mut from_guest, to_guest) = conn.into_channels()?;
+    let activity = LastActivity::new();
+    let activity = &activity;
 
     let (mut read_half, mut write_half) = stream.into_split();
     let permits = Arc::new(Semaphore::new(MAX_INFLIGHT_CHUNKS));
+    // The inbound loop takes a permit before each read, so one permit can be
+    // out while it waits on an idle peer. Only the rest are chunks the guest
+    // has not finished with.
+    let reading = AtomicBool::new(false);
+    let reading = &reading;
+    let undelivered = Arc::clone(&permits);
+    let guest_has_unread_data = move || {
+        let out = MAX_INFLIGHT_CHUNKS - undelivered.available_permits();
+        out > usize::from(reading.load(Ordering::Relaxed))
+    };
 
     let inbound = async move {
         let mut buf = BytesMut::with_capacity(CHUNK_SIZE);
@@ -224,6 +319,7 @@ async fn splice(stream: TcpStream, conn: loopback::TcpConn) -> Result<()> {
             let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
                 return Ok::<(), anyhow::Error>(());
             };
+            let held_for_read = ReaderHolds::new(reading);
             buf.reserve(CHUNK_SIZE);
             // One permit covers one chunk however large it is, so the read is
             // capped: `MAX_INFLIGHT_CHUNKS * CHUNK_SIZE` is only a real memory
@@ -242,10 +338,12 @@ async fn splice(stream: TcpStream, conn: loopback::TcpConn) -> Result<()> {
                 drop(to_guest);
                 return Ok(());
             }
+            activity.touch();
             // Hands the guest the bytes just read without copying them: the
             // `Bytes` shares this allocation and releases its share when the
             // guest is done, which is also when the permit returns.
             let chunk = buf.split().freeze();
+            drop(held_for_read);
             if to_guest.send((chunk, permit)).is_err() {
                 // Guest dropped its receive half.
                 return Ok(());
@@ -260,6 +358,7 @@ async fn splice(stream: TcpStream, conn: loopback::TcpConn) -> Result<()> {
             // gone, so its next send waits on the external peer.
             drop::<OwnedSemaphorePermit>(permit);
             result?;
+            activity.touch();
         }
         // Guest closed its side: half-close ours so the peer sees EOF.
         let _ = write_half.shutdown().await;
@@ -270,8 +369,18 @@ async fn splice(stream: TcpStream, conn: loopback::TcpConn) -> Result<()> {
     // first would discard the guest's reply whenever a peer half-closes its
     // write side and waits for an answer — the ordinary shape of a
     // FIN-delimited request.
-    tokio::try_join!(inbound, outbound)?;
-    Ok(())
+    //
+    // Dropping both directions on timeout closes the real socket and ends the
+    // guest's channels, which the guest observes as end-of-input.
+    tokio::select! {
+        result = async { tokio::try_join!(inbound, outbound) } => {
+            result?;
+            Ok(())
+        }
+        () = activity.idle_for(idle_timeout, guest_has_unread_data) => {
+            bail!("no data moved in either direction for {idle_timeout:?}; closed as idle")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -280,7 +389,7 @@ mod tests {
     use super::*;
     use crate::host::declared_port::Protocol;
     use crate::host::ports::tests::{addr, quota, test_config, wait_for_available_slots};
-    use crate::host::ports::{PortTable, PublishRequest, publish};
+    use crate::host::ports::{PortTable, PublishConfig, PublishRequest, publish};
     use std::sync::Mutex;
 
     /// Stand in for a guest registering a virtual listener from its run loop.
@@ -491,6 +600,181 @@ mod tests {
         let mut buf = [0u8; 4];
         client.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"pong");
+    }
+
+    /// A peer that connects and goes quiet must not hold the owner's inbound
+    /// slot forever: the splice closes it, toward the peer and toward the guest.
+    #[tokio::test]
+    async fn an_idle_spliced_connection_is_closed_and_frees_its_slot() {
+        let network = NetworkHandle::new();
+        let current = network.replace();
+        let target = addr("127.0.0.1:50053");
+        let mut accepts = register_listener(&current, target);
+
+        let quota = quota(1);
+        let table = PortTable::new();
+        let published = publish(
+            &PublishConfig {
+                idle_timeout: Duration::from_millis(150),
+                ..test_config()
+            },
+            &table,
+            PublishRequest::new(
+                Protocol::Tcp,
+                PortOwner::Plugin("gateway".into()),
+                "idle",
+                0,
+                target,
+                network,
+            )
+            .with_quota(Some(quota.clone())),
+        )
+        .await
+        .unwrap();
+
+        let mut client = TcpStream::connect(published.local_addr()).await.unwrap();
+        let guest = accepts.recv().await.unwrap();
+        let mut guest_rx = guest.rx.expect("accepted conn has a receiver");
+        let _guest_tx = guest.tx.expect("accepted conn has a sender");
+        assert_eq!(quota.inbound_sockets_available(), 0);
+
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("an idle connection should be closed, not held open");
+        match read {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!("expected a closed connection, read {n} bytes"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), guest_rx.recv())
+                .await
+                .expect("the guest should see end-of-input")
+                .is_none()
+        );
+        wait_for_available_slots(&quota, 1).await;
+    }
+
+    /// A guest that has not yet read what the peer sent is busy, not idle: the
+    /// wait is on the guest's side, and closing would lose the request.
+    #[tokio::test]
+    async fn unread_data_at_the_guest_is_not_idle() {
+        let network = NetworkHandle::new();
+        let current = network.replace();
+        let target = addr("127.0.0.1:50056");
+        let mut accepts = register_listener(&current, target);
+
+        let idle_timeout = Duration::from_millis(150);
+        let table = PortTable::new();
+        let published = publish(
+            &PublishConfig {
+                idle_timeout,
+                ..test_config()
+            },
+            &table,
+            PublishRequest::new(
+                Protocol::Tcp,
+                PortOwner::Plugin("gateway".into()),
+                "slow-guest",
+                0,
+                target,
+                network,
+            ),
+        )
+        .await
+        .unwrap();
+
+        let mut client = TcpStream::connect(published.local_addr()).await.unwrap();
+        let guest = accepts.recv().await.unwrap();
+        let mut guest_rx = guest.rx.expect("accepted conn has a receiver");
+        let guest_tx = guest.tx.expect("accepted conn has a sender");
+
+        client.write_all(b"request").await.unwrap();
+        let (chunk, permit) = guest_rx.recv().await.expect("guest should receive");
+        // The guest sits on the request well past the idle timeout.
+        tokio::time::sleep(idle_timeout * 4).await;
+        assert_eq!(&chunk[..], b"request");
+        drop(permit);
+
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = permits.acquire_owned().await.unwrap();
+        guest_tx
+            .send((bytes::Bytes::from_static(b"reply"), permit))
+            .expect("the splice should still be open");
+        let mut buf = [0u8; 5];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"reply");
+    }
+
+    /// A zero idle timeout disables the timeout rather than closing every
+    /// connection on arrival.
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_idle_timeout_never_fires() {
+        let activity = LastActivity::new();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(3600),
+                activity.idle_for(Duration::ZERO, || false)
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    /// Traffic in either direction keeps a connection alive past the idle
+    /// timeout; only silence ends it.
+    #[tokio::test]
+    async fn a_spliced_connection_with_traffic_outlives_the_idle_timeout() {
+        let network = NetworkHandle::new();
+        let current = network.replace();
+        let target = addr("127.0.0.1:50054");
+        let mut accepts = register_listener(&current, target);
+
+        let idle_timeout = Duration::from_millis(300);
+        let table = PortTable::new();
+        let published = publish(
+            &PublishConfig {
+                idle_timeout,
+                ..test_config()
+            },
+            &table,
+            PublishRequest::new(
+                Protocol::Tcp,
+                PortOwner::Plugin("gateway".into()),
+                "busy",
+                0,
+                target,
+                network,
+            ),
+        )
+        .await
+        .unwrap();
+
+        let mut client = TcpStream::connect(published.local_addr()).await.unwrap();
+        let guest = accepts.recv().await.unwrap();
+        let mut guest_rx = guest.rx.expect("accepted conn has a receiver");
+        let guest_tx = guest.tx.expect("accepted conn has a sender");
+
+        // Alternate directions so each one alone stays quieter than the
+        // timeout, while the connection as a whole never does.
+        let permits = Arc::new(Semaphore::new(1));
+        for round in 0..6 {
+            tokio::time::sleep(idle_timeout / 3).await;
+            if round % 2 == 0 {
+                client.write_all(b"x").await.unwrap();
+                let (chunk, permit) = guest_rx.recv().await.expect("guest should receive");
+                assert_eq!(&chunk[..], b"x");
+                drop(permit);
+            } else {
+                let permit = Arc::clone(&permits).acquire_owned().await.unwrap();
+                guest_tx
+                    .send((bytes::Bytes::from_static(b"y"), permit))
+                    .unwrap();
+                let mut buf = [0u8; 1];
+                client.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"y");
+            }
+        }
     }
 
     /// A guest that stops reading must stop the splice from reading, so an
