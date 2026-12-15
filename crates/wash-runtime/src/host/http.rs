@@ -6814,6 +6814,7 @@ mod tests {
                 match request.uri.host() {
                     Some("selected.internal") => TlsSelection::Selected {
                         key: "k".into(),
+                        rotation: 0,
                         config: crate::host::http_client::default_client_tls_config(),
                     },
                     Some("refused.internal") => TlsSelection::Refused("no".into()),
@@ -6919,6 +6920,7 @@ mod tests {
                 if request.uri.scheme() == Some(&http::uri::Scheme::HTTPS) {
                     TlsSelection::Selected {
                         key: "k".into(),
+                        rotation: 0,
                         config: crate::host::http_client::default_client_tls_config(),
                     }
                 } else {
