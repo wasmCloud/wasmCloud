@@ -170,15 +170,20 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: runtime-operator/go.mod
-          cache: false
-      # Fetched through the Go module proxy and verified against the Go
-      # checksum database, like any other module.
+      # Installs the prebuilt binary from the GitHub release rather than
+      # building it with go install, which makes hundreds of module proxy and
+      # checksum database requests and fails when any one of them does. Bump
+      # both values together from the release's osv-scanner_SHA256SUMS.
       - name: Install osv-scanner
-        run: GOBIN="$RUNNER_TEMP" go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.0
+        env:
+          OSV_SCANNER_VERSION: 2.7.0
+          OSV_SCANNER_SHA256: 160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b
+        run: |
+          binary="${RUNNER_TEMP}/osv-scanner"
+          curl -fsSL --retry 3 -o "${binary}" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  ${binary}" | sha256sum --check --strict
+          chmod +x "${binary}"
       - name: Scan every lockfile
         run: |
           # osv-scanner exits 1 when it has findings, which osv-gate.mjs
