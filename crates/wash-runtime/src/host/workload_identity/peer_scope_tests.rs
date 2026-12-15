@@ -315,6 +315,8 @@ async fn a_peer_one_replica_accepts_completes_the_handshake_but_is_passed_only_t
     let issuer = FakeIssuer::new(Duration::from_secs(3600));
     let (peer_ca, peer_der) = ca();
     let (other_ca, other_der) = ca();
+    let local_key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let local_token = jwt_svid(&local_key, CALLER, SPIFFE_ID);
     // Which replica's SVID is served follows map order, so try several stores.
     for _ in 0..8 {
         let credentials = store(Arc::clone(&issuer));
@@ -340,7 +342,7 @@ async fn a_peer_one_replica_accepts_completes_the_handshake_but_is_passed_only_t
             .trust_bundles()
             .replace(
                 [
-                    bundle("acme.test", &issuer.ca_der, None),
+                    bundle("acme.test", &issuer.ca_der, Some(&local_key)),
                     bundle("peer.test", &peer_der, None),
                     bundle("other.test", &other_der, None),
                 ],
@@ -354,6 +356,11 @@ async fn a_peer_one_replica_accepts_completes_the_handshake_but_is_passed_only_t
             .expect("a peer some replica accepts completes the handshake");
         assert_eq!(peer(&accepted, "new", None).as_deref(), Some(PEER_CALLER));
         assert_eq!(peer(&accepted, "old", None), None);
+        assert_eq!(
+            peer(&accepted, "old", Some(&local_token)),
+            None,
+            "a connection whose client certificate is rejected does not fall back to a bearer token"
+        );
         assert!(
             listener
                 .dial(&credentials, Some(svid(&other_ca, OTHER_CALLER)))

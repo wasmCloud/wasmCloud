@@ -38,7 +38,9 @@ pub(super) async fn renew(
         let trust_changed = Arc::clone(&inner.x509_trust_changed);
         let retrusted = trust_changed.notified();
         tokio::pin!(retrusted);
-        retrusted.as_mut().enable();
+        if matches!(credential, Credential::X509) {
+            retrusted.as_mut().enable();
+        }
         let Some(parts) = held.request_parts() else {
             if !lease_warned {
                 warn!(
