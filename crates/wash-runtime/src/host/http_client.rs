@@ -4568,16 +4568,40 @@ pub(crate) mod tests {
         let opened = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicUsize::new(0));
         let (server_opened, server_closed) = (Arc::clone(&opened), Arc::clone(&closed));
+        // Each response body stays open until the test releases it, so both
+        // RPCs are in flight when the second one starts. A body that had
+        // already ended would release the origin pool early and let the
+        // second RPC open a new connection.
+        let (release, released) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 server_opened.fetch_add(1, Ordering::SeqCst);
                 let closed = Arc::clone(&server_closed);
+                let released = released.clone();
                 tokio::spawn(async move {
                     let service = hyper::service::service_fn(
-                        |_req: hyper::Request<hyper::body::Incoming>| async {
-                            Ok::<_, std::convert::Infallible>(hyper::Response::new(
-                                http_body_util::Full::new(Bytes::from_static(b"ok")),
-                            ))
+                        move |_req: hyper::Request<hyper::body::Incoming>| {
+                            let released = released.clone();
+                            async move {
+                                let frames = futures::stream::unfold(
+                                    (false, released),
+                                    |(sent, mut released)| async move {
+                                        if sent {
+                                            let _ = released.wait_for(|&r| r).await;
+                                            return None;
+                                        }
+                                        let frame =
+                                            hyper::body::Frame::data(Bytes::from_static(b"ok"));
+                                        Some((
+                                            Ok::<_, std::convert::Infallible>(frame),
+                                            (true, released),
+                                        ))
+                                    },
+                                );
+                                Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                    http_body_util::StreamBody::new(frames),
+                                ))
+                            }
                         },
                     );
                     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
@@ -4609,6 +4633,7 @@ pub(crate) mod tests {
         );
         assert_eq!(closed.load(Ordering::SeqCst), 0);
 
+        release.send(true).unwrap();
         assert_eq!(first.into_body().collect().await.unwrap().to_bytes(), "ok");
         assert_eq!(second.into_body().collect().await.unwrap().to_bytes(), "ok");
         tokio::time::timeout(Duration::from_secs(5), async {
