@@ -9,7 +9,7 @@ mod async_p3;
 mod conversions {
     use super::bindings::wasmcloud::postgres0_1_1_draft::query::{PgValue, ResultRow};
     use super::bindings::wasmcloud::postgres0_1_1_draft::types::{
-        Date, HashableF64, MacAddressEui48, MacAddressEui64, Numeric, Offset, ResultRowEntry, Time,
+        Date, HashableF64, MacAddressEui48, MacAddressEui64, Offset, ResultRowEntry, Time,
         Timestamp, TimestampTz,
     };
 
@@ -17,20 +17,22 @@ mod conversions {
     ///
     /// A column that does not decode is an error for the guest, not a panic:
     /// `Row::get` panics on any decode failure.
+    ///
+    /// The row is sized to its column count up front: collecting through a
+    /// fallible iterator starts at a capacity of four, which would hold
+    /// several entries per row more than the result ceiling charges for.
     pub(super) fn into_result_row(r: Row) -> Result<ResultRow, String> {
-        r.columns()
-            .iter()
-            .enumerate()
-            .map(|(idx, col)| {
-                let value = r
-                    .try_get(idx)
-                    .map_err(|e| format!("column {idx} ({}): {e}", col.name()))?;
-                Ok(ResultRowEntry {
-                    column_name: col.name().into(),
-                    value,
-                })
-            })
-            .collect()
+        let mut entries = Vec::with_capacity(r.columns().len());
+        for (idx, col) in r.columns().iter().enumerate() {
+            let value = r
+                .try_get(idx)
+                .map_err(|e| format!("column {idx} ({}): {e}", col.name()))?;
+            entries.push(ResultRowEntry {
+                column_name: col.name().into(),
+                value,
+            });
+        }
+        Ok(entries)
     }
 
     include!("conversions.rs");
@@ -807,6 +809,9 @@ enum Layout {
     Points(usize),
     /// Its struct plus text formatted from a binary value, at most this long.
     Formatted(usize, usize),
+    /// Its struct plus the text of a `numeric`, whose length its header bounds:
+    /// a handful of wire bytes can state a weight of thousands of digits.
+    Numeric(usize),
 }
 
 impl Layout {
@@ -839,6 +844,11 @@ impl Layout {
             PgType::BIT | PgType::CHAR => Self::Copied(size_of::<(u32, Vec<u8>)>()),
             PgType::VARBIT | PgType::VARCHAR => Self::Copied(size_of::<(Option<u32>, Vec<u8>)>()),
             PgType::BYTEA | PgType::INT2_VECTOR => Self::Copied(size_of::<Vec<u8>>()),
+            PgType::TEXT | PgType::NAME | PgType::XML | PgType::JSON | PgType::JSONB => {
+                Self::Copied(size_of::<String>())
+            }
+            PgType::NUMERIC => Self::Numeric(size_of::<String>()),
+            PgType::MONEY => Self::Formatted(size_of::<String>(), conversions::MONEY_TEXT_LEN),
             _ => Self::Copied(size_of::<PgValue>()),
         }
     }
@@ -850,30 +860,34 @@ impl Layout {
 /// Arrays and `hstore` values count a struct for each element or entry they
 /// state they hold. Those structs are where a result outgrows its wire size:
 /// an empty `text` element is 4 bytes on the wire and a 24-byte `String` once
-/// decoded. A count that does not parse leaves the value to fail conversion.
+/// decoded. A count that does not parse, or that states more elements or
+/// entries than the value's bytes could hold, is not charged: the value fails
+/// conversion instead of being reported as an oversized result.
 fn decoded_len(ty: &PgType, raw: &[u8]) -> usize {
     let heap = |layout: &Layout, count: usize| match *layout {
         Layout::Inline(_) => 0,
         Layout::Copied(_) => raw.len(),
         Layout::Points(_) => raw.len().saturating_mul(2),
         Layout::Formatted(_, text) => text.saturating_mul(count),
+        Layout::Numeric(_) => numeric_text_len(ty, raw),
     };
     let decoded = match ty.kind() {
         postgres_types::Kind::Array(element) => {
-            let count = conversions::array_count(ty, raw).map_or(0, |(count, _)| count);
+            let Ok((count, elements)) = conversions::check_array_count(ty, raw) else {
+                return raw.len();
+            };
             let layout = Layout::of(element);
-            let each = match layout {
+            let (each, heap) = match layout {
+                Layout::Numeric(size) => (size, numeric_elements_len(element, elements, count)),
                 Layout::Inline(size)
                 | Layout::Copied(size)
                 | Layout::Points(size)
-                | Layout::Formatted(size, _) => size,
+                | Layout::Formatted(size, _) => (size, heap(&layout, count)),
             };
-            count
-                .saturating_mul(each)
-                .saturating_add(heap(&layout, count))
+            count.saturating_mul(each).saturating_add(heap)
         }
         postgres_types::Kind::Simple if ty.name() == "hstore" => {
-            let count = conversions::hstore_count(ty, raw).map_or(0, |(count, _)| count);
+            let count = conversions::check_hstore_count(ty, raw).unwrap_or(0);
             count
                 .saturating_mul(std::mem::size_of::<(String, Option<String>)>())
                 .saturating_add(raw.len())
@@ -881,6 +895,37 @@ fn decoded_len(ty: &PgType, raw: &[u8]) -> usize {
         _ => heap(&Layout::of(ty), 1),
     };
     decoded.max(raw.len())
+}
+
+/// The longest text a binary `numeric` formats to, or 0 if it is malformed
+/// (it then fails conversion).
+fn numeric_text_len(ty: &PgType, raw: &[u8]) -> usize {
+    conversions::NumericParts::parse(ty, raw).map_or(0, |parts| parts.text_len())
+}
+
+/// The summed text length of up to `count` `numeric` elements laid out in
+/// `elements`, each an `i32` length (`-1` for null) and its bytes.
+///
+/// Stops at the first element that runs past the value; such an array fails
+/// conversion.
+fn numeric_elements_len(element: &PgType, mut elements: &[u8], count: usize) -> usize {
+    let mut total = 0usize;
+    for _ in 0..count {
+        let Some((len, rest)) = elements.split_first_chunk::<4>() else {
+            break;
+        };
+        let Ok(len) = usize::try_from(i32::from_be_bytes(*len)) else {
+            // A null element.
+            elements = rest;
+            continue;
+        };
+        let Some((value, rest)) = rest.split_at_checked(len) else {
+            break;
+        };
+        total = total.saturating_add(numeric_text_len(element, value));
+        elements = rest;
+    }
+    total
 }
 
 /// The bytes `row` contributes to a result: the host row and entry structs plus
@@ -1475,12 +1520,47 @@ mod tests {
         assert!(decoded_len(&ty, &raw) >= 1000 * std::mem::size_of::<(String, Option<String>)>());
     }
 
-    /// A malformed array header does not panic or inflate the estimate; the
-    /// value is left to fail conversion.
+    /// A `numeric` of a few wire bytes can state a weight that prints as
+    /// 131072 digits. The cap charges the printed text, element by element.
+    #[test]
+    fn numeric_is_charged_its_printed_text() {
+        // ndigits 0, weight 32767, positive, scale 0: prints as "0" padded
+        // through 32768 base-10000 groups.
+        let huge = [0, 0, 0x7f, 0xff, 0, 0, 0, 0];
+        let ty = PgType::NUMERIC;
+        let charged = decoded_len(&ty, &huge);
+        let PgValue::Numeric(text) =
+            <PgValue as postgres_types::FromSql>::from_sql(&ty, &huge).unwrap()
+        else {
+            panic!()
+        };
+        assert!(text.len() >= 131_000, "{}", text.len());
+        assert!(charged >= text.len(), "{charged} < {}", text.len());
+
+        // The same value, 1000 times in an array, with a null among them.
+        let mut raw = vec![
+            0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0x06, 0xa4, 0, 0, 0x03, 0xe9, 0, 0, 0, 1,
+        ];
+        raw.extend_from_slice(&[0xff; 4]);
+        for _ in 0..1000 {
+            raw.extend_from_slice(&8i32.to_be_bytes());
+            raw.extend_from_slice(&huge);
+        }
+        let ty = PgType::NUMERIC_ARRAY;
+        assert!(decoded_len(&ty, &raw) >= 1000 * text.len());
+    }
+
+    /// A malformed array header, or one stating more elements than it holds,
+    /// does not panic or inflate the estimate; the value is left to fail
+    /// conversion.
     #[test]
     fn malformed_array_is_charged_its_wire_size() {
         let ty = PgType::TEXT_ARRAY;
-        for raw in [&[][..], &[0, 0, 0, 1][..], &[0xff; 12][..]] {
+        // The last states i32::MAX elements in a single dimension and holds none.
+        let overstated = [
+            0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 25, 0x7f, 0xff, 0xff, 0xff, 0, 0, 0, 1,
+        ];
+        for raw in [&[][..], &[0, 0, 0, 1][..], &[0xff; 12][..], &overstated[..]] {
             assert_eq!(decoded_len(&ty, raw), raw.len());
         }
     }
@@ -1558,6 +1638,44 @@ mod tests {
             }
             other => panic!("expected zero-column result to be refused, got {other:?}"),
         }
+
+        // 100000 empty text elements are about 400 KB on the wire and 2.4 MB
+        // of `String`s decoded, so a 1 MiB ceiling refuses them.
+        let empty_texts = "SELECT array_fill(''::text, ARRAY[100000]) AS v";
+        match execute_query(pool.get().await?, empty_texts, &[], 1 << 20).await {
+            Err(QueryError::Unexpected(msg)) => {
+                assert!(msg.contains("exceeds the host limit"), "{msg}")
+            }
+            other => panic!("expected the empty-text array to be refused, got {other:?}"),
+        }
+
+        // numeric, money and jsonb decode to the text PostgreSQL prints.
+        let sql = "SELECT 1.50::numeric AS n, '-12345.6789'::numeric AS m, \
+                   ARRAY[0.001, 1e20]::numeric[] AS na, 'NaN'::numeric AS nan, \
+                   '12.34'::money AS cash, '{\"b\": 1, \"a\": 2}'::jsonb AS j";
+        let rows = execute_query(pool.get().await?, sql, &[], 1 << 20)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let values: Vec<_> = rows[0].iter().map(|e| e.value.clone()).collect();
+        assert!(
+            matches!(
+                values.as_slice(),
+                [
+                    PgValue::Numeric(n),
+                    PgValue::Numeric(m),
+                    PgValue::NumericArray(na),
+                    PgValue::Numeric(nan),
+                    PgValue::Money(cash),
+                    PgValue::Jsonb(j),
+                ] if n == "1.50"
+                    && m == "-12345.6789"
+                    && na == &["0.001", "100000000000000000000"]
+                    && nan == "NaN"
+                    && cash == "12.34"
+                    && j == r#"{"a": 2, "b": 1}"#
+            ),
+            "{values:?}"
+        );
         Ok(())
     }
 
