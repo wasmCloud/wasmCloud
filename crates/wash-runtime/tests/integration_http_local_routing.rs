@@ -305,6 +305,7 @@ impl OutgoingHandler for SelectExampleCom {
                 self.decisions.fetch_add(1, Ordering::SeqCst);
                 TlsSelection::Selected {
                     key: "test-selection".into(),
+                    rotation: 0,
                     config: wash_runtime::host::http_client::default_client_tls_config(),
                 }
             }

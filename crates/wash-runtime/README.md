@@ -794,11 +794,14 @@ an endpoint without a TLS grant
 verifies the server as the host does and presents no certificate, whether or
 not the plugin declared `tls` anywhere.
 
-What an identity's expiry reaches depends on the path:
+What an identity's expiry and rotation reach depends on the path:
 
 - `wasi:http`: every request is checked when it is dispatched, so while a
   granted identity has expired its requests are refused, even on a pooled
-  connection opened earlier. A request already sent completes.
+  connection opened earlier. Connections are pooled per rotation of the
+  identity: once it rotates, no request reuses a connection that presented
+  the replaced certificate, and the first request under the new one closes
+  those left idle. A request already sent completes.
 - `wasi:tls/client`: expiry and rotation reach the
   plugin's next handshake. A session already established stays authenticated
   until the plugin or the peer closes it.

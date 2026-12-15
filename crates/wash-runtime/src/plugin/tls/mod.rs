@@ -794,6 +794,21 @@ impl TlsTrust {
             .map(|(name, _)| name.as_str())
     }
 
+    /// How a request selects this trust for `wasi:http`. With an identity,
+    /// connections pool per rotation of it, so once it rotates no request
+    /// reuses a connection that presented the replaced certificate, and the
+    /// pools holding those connections are dropped.
+    fn selection(&self) -> crate::host::http_client::TlsSelection {
+        crate::host::http_client::TlsSelection::Selected {
+            key: Arc::clone(&self.pool_key),
+            rotation: self
+                .identity
+                .as_ref()
+                .map_or(0, |(_, identity)| identity.rotation()),
+            config: self.client_config(),
+        }
+    }
+
     /// The `tls` block this was built from.
     #[must_use]
     pub fn grant(&self) -> &TlsGrant {
@@ -1070,10 +1085,7 @@ impl crate::host::http_client::CallerTlsPolicy for PluginTlsPolicy {
                     format!("identity '{name}' has expired, and this request must present it")
                         .into(),
                 ),
-                None => TlsSelection::Selected {
-                    key: Arc::clone(&trust.pool_key),
-                    config: trust.client_config(),
-                },
+                None => trust.selection(),
             },
             Ok(None) => TlsSelection::WithoutIdentity,
             Err(err) => TlsSelection::Refused(format!("{err:#}").into()),

@@ -1170,12 +1170,22 @@ pub enum TlsSelection {
     /// certificate even when its usual configuration holds one. For a caller
     /// whose policy grants it no identity toward this destination.
     WithoutIdentity,
-    /// Connect with `config`. Connections are pooled apart per caller and
-    /// `key`, so two selections never share a connection or a session — and a
-    /// replaced policy, carrying new keys, never reuses one its predecessor
-    /// authenticated.
+    /// Connect with `config`. Connections are pooled apart per caller, `key`
+    /// and `rotation`, so two selections never share a connection or a
+    /// session. A replaced policy carries new keys, so it never reuses a
+    /// connection its predecessor authenticated.
     Selected {
         key: Arc<str>,
+        /// The credential `config` presents now, such as
+        /// [`RotatingClientIdentity::rotation`]; `0` for one that never
+        /// rotates. When a caller's first request under a higher rotation of
+        /// `key` builds its pool, the caller's pools for lower rotations of
+        /// `key` are dropped: no later request reuses a connection that
+        /// presented the replaced credential, idle ones close, and requests
+        /// already sent on them complete first.
+        ///
+        /// [`RotatingClientIdentity::rotation`]: crate::host::client_identity::RotatingClientIdentity::rotation
+        rotation: u64,
         config: Arc<rustls::ClientConfig>,
     },
     /// Refuse the request, for the reason given.
@@ -1285,7 +1295,7 @@ const MAX_SELECTED_CLIENTS: u64 = 1024;
 enum SelectedPoolKey {
     WithoutIdentity,
     WithoutIdentitySecret,
-    Selected(Arc<str>),
+    Selected(Arc<str>, u64),
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -1703,9 +1713,15 @@ impl WorkloadClients {
                 SelectedPoolKey::WithoutIdentity,
                 || without_identity(&self.tls.config_for(workload_id)),
             )),
-            TlsSelection::Selected { key, config } => {
-                Ok(self.selected_pool(workload_id, SelectedPoolKey::Selected(key), || config))
-            }
+            TlsSelection::Selected {
+                key,
+                rotation,
+                config,
+            } => Ok(self.selected_pool(
+                workload_id,
+                SelectedPoolKey::Selected(key, rotation),
+                || config,
+            )),
             TlsSelection::Refused(reason) => Err(reason),
         }
     }
@@ -1733,9 +1749,15 @@ impl WorkloadClients {
                 SelectedPoolKey::WithoutIdentitySecret,
                 || without_identity(&self.tls.host_config()),
             )),
-            TlsSelection::Selected { key, config } => {
-                Ok(self.selected_pool(workload_id, SelectedPoolKey::Selected(key), || config))
-            }
+            TlsSelection::Selected {
+                key,
+                rotation,
+                config,
+            } => Ok(self.selected_pool(
+                workload_id,
+                SelectedPoolKey::Selected(key, rotation),
+                || config,
+            )),
             TlsSelection::Refused(reason) => Err(reason),
         }
     }
@@ -1785,7 +1807,13 @@ impl WorkloadClients {
                 Some(Arc::new(WithoutIdentityResolver(Arc::clone(&self.tls)))
                     as Arc<dyn ClientTlsConfigResolver>)
             }
-            SelectedPoolKey::WithoutIdentitySecret | SelectedPoolKey::Selected(_) => None,
+            SelectedPoolKey::WithoutIdentitySecret | SelectedPoolKey::Selected(..) => None,
+        };
+        let retires = match &selection {
+            SelectedPoolKey::Selected(key, rotation) if *rotation > 0 => {
+                Some((Arc::clone(key), *rotation))
+            }
+            _ => None,
         };
         let cache_key = SelectedCacheKey {
             caller: Arc::from(workload_id),
@@ -1801,7 +1829,8 @@ impl WorkloadClients {
             .copied()
             .unwrap_or(1);
         let idle = idle_per_authority(calls, self.quotas.limits().outbound_http);
-        self.selected_clients.get_with(cache_key, || {
+        let caller = Arc::clone(&cache_key.caller);
+        let entry = self.selected_clients.entry(cache_key).or_insert_with(|| {
             PooledClient::bounded(
                 config(),
                 ClientBounds {
@@ -1815,7 +1844,27 @@ impl WorkloadClients {
                     },
                 },
             )
-        })
+        });
+        // A new rotation's first pool retires the earlier rotations' pools, so
+        // connections that presented a replaced credential are not kept idle
+        // until they time out. Dropping a pool closes its idle connections;
+        // a request already sent holds its own and completes.
+        if let Some((key, rotation)) = retires.filter(|_| entry.is_fresh()) {
+            // Only fails when the cache was built without closure support,
+            // which this one never is.
+            let _ = self
+                .selected_clients
+                .invalidate_entries_if(move |cached, _| {
+                    cached.caller == caller
+                        && matches!(
+                            &cached.selection,
+                            SelectedPoolKey::Selected(other, earlier)
+                                if *other == key && *earlier < rotation
+                        )
+                });
+            drop(self.release_invalidated());
+        }
+        entry.into_value()
     }
 
     /// Drop `workload_id`'s pooled client — call when the workload stops.
@@ -4327,6 +4376,7 @@ pub(crate) mod tests {
             TlsSelection::WithoutIdentity,
             TlsSelection::Selected {
                 key: "plugin-grant".into(),
+                rotation: 0,
                 config: plain,
             },
         ] {
@@ -4947,6 +4997,7 @@ pub(crate) mod tests {
             TlsSelection::WithoutIdentity,
             TlsSelection::Selected {
                 key: "grant".into(),
+                rotation: 0,
                 config: default_client_tls_config(),
             },
         ] {
@@ -5360,6 +5411,95 @@ pub(crate) mod tests {
             accepts.load(Ordering::SeqCst),
             1,
             "sequential HTTP/1.1 requests through selected_pool should reuse the idle connection"
+        );
+        server.abort();
+    }
+
+    /// A rotated credential's first request pools apart from the replaced
+    /// one's connections and closes those left idle, rather than leaving them
+    /// open, still authenticated by the earlier certificate, until they time out.
+    #[tokio::test]
+    async fn a_new_rotation_closes_idle_connections_of_the_previous_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+        let (closed_tx, mut closed) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let id = accepts_server.fetch_add(1, Ordering::SeqCst);
+                let closed_tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if stream
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    let _ = closed_tx.send(id);
+                });
+            }
+        });
+
+        let clients = WorkloadClients::new(default_client_tls_config());
+        clients.install_egress_gate(host_loopback_gate());
+        let send = |rotation| {
+            let client = clients
+                .client_with(
+                    "plugin",
+                    TlsSelection::Selected {
+                        key: "tls-0".into(),
+                        rotation,
+                        config: default_client_tls_config(),
+                    },
+                )
+                .unwrap();
+            async move {
+                let (response, _io) = client
+                    .send_request(request(&format!("http://{addr}/")), test_options())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                let _ = http_body_util::BodyExt::collect(response.into_body())
+                    .await
+                    .unwrap();
+            }
+        };
+
+        send(0).await;
+        send(0).await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "one rotation reuses its idle connection"
+        );
+
+        send(1).await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "a new rotation never reuses a connection the previous one opened"
+        );
+        let first_closed = tokio::time::timeout(Duration::from_secs(5), closed.recv())
+            .await
+            .expect("the previous rotation's idle connection closes");
+        assert_eq!(first_closed, Some(0));
+
+        send(1).await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "the current rotation keeps its pool"
         );
         server.abort();
     }
