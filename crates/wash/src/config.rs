@@ -747,21 +747,34 @@ impl HostPluginConfig {
         self.source.file.is_some() || self.source.image.is_some()
     }
 
-    /// The host resources this entry grants its plugin beyond running code:
-    /// host directories, secrets, and network reach. Empty for an entry that
-    /// asks for none of them.
+    /// What this entry gives its plugin beyond running code, for a person
+    /// deciding whether to load it: host directories, secrets, values from the
+    /// `configs:` catalog (which can read environment variables), inline
+    /// config (which reaches the native plugins it imports), listeners, and
+    /// network reach. Empty for an entry that sets none of them.
+    ///
+    /// Descriptive only. Whether to ask is not decided from this list:
+    /// `wash host` asks about every component plugin a project declares.
     pub fn requested_grants(&self) -> Vec<&'static str> {
+        let layers = || {
+            std::iter::once(&self.environment)
+                .chain(self.bindings.values().map(|binding| &binding.environment))
+        };
         let mut grants = Vec::new();
         if !self.volumes.is_empty() || !self.volume_mounts.is_empty() {
             grants.push("hostPath volumes");
         }
-        if !self.environment.secret_from.is_empty()
-            || self
-                .bindings
-                .values()
-                .any(|binding| !binding.environment.secret_from.is_empty())
-        {
+        if layers().any(|layer| !layer.secret_from.is_empty()) {
             grants.push("secrets");
+        }
+        if layers().any(|layer| !layer.config_from.is_empty()) {
+            grants.push("configs");
+        }
+        if layers().any(|layer| !layer.config.is_empty()) {
+            grants.push("inline config");
+        }
+        if !self.ports.is_empty() {
+            grants.push("listening ports");
         }
         if !self.allowed_hosts.is_empty()
             || !self.allowed_ip_name_lookups.is_empty()
