@@ -1914,14 +1914,6 @@ fn image_pull_secret_to_oci_config(
     oci_config
 }
 
-/// Build the runtime's component from the one on the wire, once its image has
-/// been pulled and its resources parsed.
-///
-/// Every field the wire carries has to land here: one dropped in this
-/// conversion is unreachable from a deployed workload while looking wired
-/// everywhere else. Split out from the pull loop so that stays true under test
-/// without an image pull. The instance limits travel verbatim — the runtime
-/// decodes them once, in [`crate::engine::InstancePolicy`].
 /// Convert a wire [`Port`](types::v2::Port) into a
 /// [`DeclaredPort`](crate::host::declared_port::DeclaredPort).
 ///
@@ -1955,6 +1947,14 @@ fn declared_port_from_wire(
     })
 }
 
+/// Build the runtime's component from the one on the wire, once its image has
+/// been pulled and its resources parsed.
+///
+/// Every field the wire carries has to land here: one dropped in this
+/// conversion is unreachable from a deployed workload while looking wired
+/// everywhere else. Split out from the pull loop so that stays true under test
+/// without an image pull. The instance limits travel verbatim — the runtime
+/// decodes them once, in [`crate::engine::InstancePolicy`].
 fn component_from_wire(
     wire: &types::v2::Component,
     loaded: LoadedComponent,
@@ -2541,6 +2541,12 @@ const ACCEPTS_WORKLOAD_IDENTITY_LABEL: &str = "runtime.wasmcloud.dev/accepts-wor
 /// unknown protobuf field.
 pub const HOST_FEATURE_LABEL_PREFIX: &str = "runtime.wasmcloud.dev/feature.";
 
+/// Heartbeat label prefix naming, one label per port, a real TCP port the
+/// host holds for one of its plugins or its own listeners. The operator does
+/// not place a workload that publishes one of them here. Labels keep the
+/// heartbeat readable by operators that refuse an unknown protobuf field.
+pub const RESERVED_PORT_LABEL_PREFIX: &str = "runtime.wasmcloud.dev/reserved-port.";
+
 impl From<crate::types::HostHeartbeat> for types::v2::HostHeartbeat {
     fn from(hb: crate::types::HostHeartbeat) -> Self {
         let mut labels = hb.labels;
@@ -2551,6 +2557,9 @@ impl From<crate::types::HostHeartbeat> for types::v2::HostHeartbeat {
                 format!("{HOST_FEATURE_LABEL_PREFIX}{feature}"),
                 "true".into(),
             );
+        }
+        for port in hb.reserved_ports {
+            labels.insert(format!("{RESERVED_PORT_LABEL_PREFIX}{port}"), "true".into());
         }
         types::v2::HostHeartbeat {
             id: hb.id,
@@ -2573,7 +2582,6 @@ impl From<crate::types::HostHeartbeat> for types::v2::HostHeartbeat {
             environment: hb.environment,
             // Leave the legacy field out of protobuf JSON for strict older readers.
             workload_identity: false,
-            reserved_ports: hb.reserved_ports.into_iter().map(u32::from).collect(),
         }
     }
 }
@@ -2719,6 +2727,20 @@ mod tests {
             crate::types::FEATURE_IDENTITY_PEER_TRUST_DOMAINS
         );
         assert_eq!(wire["labels"][peers_label.as_str()], "true");
+        let ports_label = format!(
+            "{HOST_FEATURE_LABEL_PREFIX}{}",
+            crate::types::FEATURE_SERVICE_PORTS
+        );
+        assert_eq!(wire["labels"][ports_label.as_str()], "true");
+        // A reserved port travels as a label, not a field older operators refuse.
+        let mut held = host.heartbeat().await?;
+        held.reserved_ports = vec![31900];
+        let held = serde_json::to_value(types::v2::HostHeartbeat::from(held))?;
+        assert_eq!(
+            held["labels"][format!("{RESERVED_PORT_LABEL_PREFIX}31900").as_str()],
+            "true"
+        );
+        assert!(held.get("reservedPorts").is_none());
         let feature_label = format!(
             "{HOST_FEATURE_LABEL_PREFIX}{}",
             crate::types::FEATURE_PLUGIN_SECRET_REFS

@@ -399,9 +399,6 @@ impl serde::Serialize for HostHeartbeat {
         if self.workload_identity {
             len += 1;
         }
-        if !self.reserved_ports.is_empty() {
-            len += 1;
-        }
         let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.HostHeartbeat", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -468,9 +465,6 @@ impl serde::Serialize for HostHeartbeat {
         if self.workload_identity {
             struct_ser.serialize_field("workloadIdentity", &self.workload_identity)?;
         }
-        if !self.reserved_ports.is_empty() {
-            struct_ser.serialize_field("reservedPorts", &self.reserved_ports)?;
-        }
         struct_ser.end()
     }
 }
@@ -512,8 +506,6 @@ impl<'de> serde::Deserialize<'de> for HostHeartbeat {
             "environment",
             "workload_identity",
             "workloadIdentity",
-            "reserved_ports",
-            "reservedPorts",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -537,7 +529,6 @@ impl<'de> serde::Deserialize<'de> for HostHeartbeat {
             HttpPort,
             Environment,
             WorkloadIdentity,
-            ReservedPorts,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -578,7 +569,6 @@ impl<'de> serde::Deserialize<'de> for HostHeartbeat {
                             "httpPort" | "http_port" => Ok(GeneratedField::HttpPort),
                             "environment" => Ok(GeneratedField::Environment),
                             "workloadIdentity" | "workload_identity" => Ok(GeneratedField::WorkloadIdentity),
-                            "reservedPorts" | "reserved_ports" => Ok(GeneratedField::ReservedPorts),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -617,7 +607,6 @@ impl<'de> serde::Deserialize<'de> for HostHeartbeat {
                 let mut http_port__ = None;
                 let mut environment__ = None;
                 let mut workload_identity__ = None;
-                let mut reserved_ports__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -748,15 +737,6 @@ impl<'de> serde::Deserialize<'de> for HostHeartbeat {
                             }
                             workload_identity__ = Some(map_.next_value()?);
                         }
-                        GeneratedField::ReservedPorts => {
-                            if reserved_ports__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("reservedPorts"));
-                            }
-                            reserved_ports__ = 
-                                Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
-                                    .into_iter().map(|x| x.0).collect())
-                            ;
-                        }
                     }
                 }
                 Ok(HostHeartbeat {
@@ -779,7 +759,6 @@ impl<'de> serde::Deserialize<'de> for HostHeartbeat {
                     http_port: http_port__.unwrap_or_default(),
                     environment: environment__.unwrap_or_default(),
                     workload_identity: workload_identity__.unwrap_or_default(),
-                    reserved_ports: reserved_ports__.unwrap_or_default(),
                 })
             }
         }

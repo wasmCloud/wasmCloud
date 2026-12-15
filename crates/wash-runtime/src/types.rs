@@ -321,10 +321,15 @@ pub const FEATURE_PLUGIN_SECRET_REFS: &str = "plugin-secret-refs";
 /// accepts. An older host refuses the start for an unknown field.
 pub const FEATURE_IDENTITY_PEER_TRUST_DOMAINS: &str = "identity-peer-trust-domains";
 
+/// A start request whose service declares `ports`. An older host refuses the
+/// start for an unknown field.
+pub const FEATURE_SERVICE_PORTS: &str = "service-ports";
+
 /// The features a host of this build may advertise in its heartbeat labels.
 pub const HOST_FEATURES: &[&str] = &[
     FEATURE_PLUGIN_SECRET_REFS,
     FEATURE_IDENTITY_PEER_TRUST_DOMAINS,
+    FEATURE_SERVICE_PORTS,
 ];
 
 /// Status information about a workload including its ID, state, and any messages.

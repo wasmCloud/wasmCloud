@@ -1773,8 +1773,6 @@ impl ResolvedWorkload {
         Ok(Some(handle))
     }
 
-    /// Remove this workload's `emptyDir` volumes. Called on release, not left
-    /// to whichever clone of this workload happens to drop last.
     /// The workload's virtual network, if it has a service to own one.
     ///
     /// Shared by the service and every component, which is what lets a
@@ -1815,6 +1813,8 @@ impl ResolvedWorkload {
         crate::host::ports::close_all(ports).await;
     }
 
+    /// Remove this workload's `emptyDir` volumes. Called on release, not left
+    /// to whichever clone of this workload happens to drop last.
     pub(crate) async fn remove_scratch(&self) {
         if let Some(scratch) = &self.scratch {
             scratch.remove_on_blocking_pool().await;

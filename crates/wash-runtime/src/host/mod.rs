@@ -1309,7 +1309,14 @@ impl Host {
         resolved_workload.set_published_ports(published);
 
         // The caller commits successful starts or releases their journal on failure.
-        start_resolved(&workload_id, &mut resolved_workload, service_present).await?;
+        // The journal does not hold the published ports, so a failed start
+        // closes them here rather than leaving them to whichever clone of the
+        // workload drops last; a retry on this host can then bind them again.
+        if let Err(e) = start_resolved(&workload_id, &mut resolved_workload, service_present).await
+        {
+            resolved_workload.close_published_ports_and_wait().await;
+            return Err(e);
+        }
 
         cleanup.resolved(&resolved_workload);
         Ok(resolved_workload)
@@ -1478,8 +1485,10 @@ impl HostApi for Host {
             imports,
             exports,
             features: {
-                let mut features =
-                    vec![crate::types::FEATURE_IDENTITY_PEER_TRUST_DOMAINS.to_string()];
+                let mut features = vec![
+                    crate::types::FEATURE_IDENTITY_PEER_TRUST_DOMAINS.to_string(),
+                    crate::types::FEATURE_SERVICE_PORTS.to_string(),
+                ];
                 if self
                     .plugins
                     .values()

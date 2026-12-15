@@ -75,6 +75,11 @@ const HostFeaturePluginSecretRefs = "plugin-secret-refs"
 // rejects the start request for an unknown field.
 const HostFeatureIdentityPeerTrustDomains = "identity-peer-trust-domains"
 
+// HostFeatureServicePorts is the feature of a host that acts on a Workload's
+// service.ports, binding the ports it publishes. An older host rejects the
+// start request for an unknown field.
+const HostFeatureServicePorts = "service-ports"
+
 // HostFeatureLabelPrefix prefixes the heartbeat label, copied onto the
 // Host, that marks each start-request feature the host acts on.
 const HostFeatureLabelPrefix = "runtime.wasmcloud.dev/feature."
