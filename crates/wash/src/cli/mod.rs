@@ -521,6 +521,26 @@ impl CliContext {
             .interact()
             .context("failed to read user confirmation")
     }
+
+    /// Prompt the user for a yes/no confirmation that defaults to no, and
+    /// answers no without prompting in non-interactive mode. For a choice that
+    /// widens what untrusted input can do.
+    pub fn request_confirmation_defaulting_to_no<S>(&self, prompt: S) -> anyhow::Result<bool>
+    where
+        S: Into<String>,
+    {
+        if self.non_interactive {
+            return Ok(false);
+        }
+
+        restore_cursor_on_interrupt();
+
+        Confirm::with_theme(&ColorfulTheme::default())
+            .with_prompt(prompt)
+            .default(false)
+            .interact()
+            .context("failed to read user confirmation")
+    }
 }
 
 /// Leaves a terminal usable when a prompt is interrupted: dialoguer hides the
@@ -573,6 +593,10 @@ mod tests {
         // error with "not a terminal", which is exactly the bug fix we're locking in.
         assert!(
             ctx.request_confirmation("would prompt the user")
+                .expect("non-interactive path should not read stdin")
+        );
+        assert!(
+            !ctx.request_confirmation_defaulting_to_no("would prompt the user")
                 .expect("non-interactive path should not read stdin")
         );
     }

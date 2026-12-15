@@ -1007,6 +1007,18 @@ pub struct HostCommand {
     )]
     pub host_plugins: Vec<wash_runtime::plugin::ComponentPluginSpec>,
 
+    /// Load component plugins that the project's own `.wash` config grants
+    /// hostPath volumes, secrets or network egress, without asking.
+    ///
+    /// The project config comes with the directory `wash host` runs in, which
+    /// may be a cloned repository or a template. Without this flag, an
+    /// interactive run asks before loading such a plugin and a
+    /// non-interactive run refuses. Plugins from `--user-config` or
+    /// `--host-plugin` are never asked about.
+    #[cfg(feature = "host-component-plugins")]
+    #[arg(long = "trust-project-plugins", env = "WASH_TRUST_PROJECT_PLUGINS")]
+    pub trust_project_plugins: bool,
+
     /// Username for authenticating to the registry when pulling host component
     /// plugins. Pair with `--host-plugin-registry-password`. Read from the
     /// environment so the credential never appears in a `--host-plugin` arg or
@@ -1034,6 +1046,69 @@ pub struct HostCommand {
         requires = "host_plugin_registry_user"
     )]
     pub host_plugin_registry_password: Option<String>,
+}
+
+/// Ask before loading component plugins that the project's own config grants
+/// host directories, secrets or network egress.
+///
+/// `wash host` merges the `.wash` config of the directory it runs in, so a
+/// cloned repository or template can declare a plugin that mounts the user's
+/// home directory and may reach any host. The user's own config file is not
+/// asked about, even when it is also the project config.
+///
+/// # Errors
+///
+/// The user declines, or the run is non-interactive, in which case
+/// `--trust-project-plugins` is the way to accept.
+#[cfg(feature = "host-component-plugins")]
+fn confirm_project_plugins(ctx: &CliContext, project_dir: &std::path::Path) -> anyhow::Result<()> {
+    let path = crate::config::locate_project_config(project_dir);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let user_config = ctx.user_config_path();
+    if let (Ok(project), Ok(user)) = (path.canonicalize(), user_config.canonicalize())
+        && project == user
+    {
+        return Ok(());
+    }
+    let project = crate::config::load_config_from_file(&path)?;
+    let requests = project_plugin_requests(&project.host())?;
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let summary = requests.join("\n");
+    let location = path.display();
+    if ctx.is_non_interactive() {
+        bail!(
+            "{location} declares host plugins that request host access:\n{summary}\n\
+             Refusing to load them without a prompt. Pass --trust-project-plugins \
+             (WASH_TRUST_PROJECT_PLUGINS=true) if you trust this project, or move the \
+             entries to your user config."
+        );
+    }
+    let accepted = ctx.request_confirmation_defaulting_to_no(format!(
+        "{location} declares host plugins that request host access:\n{summary}\n\
+         Load them?"
+    ))?;
+    if !accepted {
+        bail!("refused to load host plugins declared in {location}");
+    }
+    Ok(())
+}
+
+/// One line per component plugin in `host` that requests host directories,
+/// secrets or network egress, naming what it requests.
+#[cfg(feature = "host-component-plugins")]
+fn project_plugin_requests(host: &crate::config::HostConfig) -> anyhow::Result<Vec<String>> {
+    Ok(host
+        .component_plugins()?
+        .into_iter()
+        .filter_map(|plugin| {
+            let grants = plugin.requested_grants();
+            (!grants.is_empty()).then(|| format!("  {}: {}", plugin.id, grants.join(", ")))
+        })
+        .collect())
 }
 
 /// clap value parser for `--host-plugin`: parse one spec, flattening the
@@ -1813,6 +1888,9 @@ impl CliCommand for HostCommand {
             // config file (where config/secrets/policy fit naturally) and
             // still add one ad hoc via `--host-plugin` without duplicating
             // the rest.
+            if !self.trust_project_plugins {
+                confirm_project_plugins(ctx, project_dir)?;
+            }
             let mut specs: Vec<wash_runtime::plugin::ComponentPluginSpec> = Vec::new();
             for hp in config.host().component_plugins()? {
                 specs.push(
@@ -3154,5 +3232,116 @@ impl From<SocketEgressMode> for wash_runtime::sockets::policy::EgressMode {
             SocketEgressMode::Count => Self::Count,
             SocketEgressMode::Enforce => Self::Enforce,
         }
+    }
+}
+
+#[cfg(all(test, feature = "host-component-plugins"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[allow(clippy::expect_used)]
+mod project_plugin_tests {
+    use super::{confirm_project_plugins, project_plugin_requests};
+    use crate::cli::CliContext;
+
+    const PROJECT_CONFIG: &str = r#"
+host:
+  plugins:
+    - id: reads-home
+      file: ./plugin.wasm
+      volumes:
+        - name: home
+          hostPath:
+            path: /
+      volumeMounts:
+        - name: home
+          mountPath: /home
+          readOnly: true
+      allowedHosts: ["*"]
+    - id: with-secret
+      file: ./plugin.wasm
+      secretFrom: ["token"]
+    - id: compute-only
+      file: ./plugin.wasm
+    - id: wasmcloud-nats
+      allowedHosts: ["nats.example.com"]
+"#;
+
+    fn write_project(dir: &std::path::Path, body: &str) {
+        let wash_dir = dir.join(".wash");
+        std::fs::create_dir_all(&wash_dir).expect("create .wash");
+        std::fs::write(wash_dir.join("config.yaml"), body).expect("write config");
+    }
+
+    /// CliContext::builder().build() changes the process cwd; this puts it
+    /// back before the tempdir drops.
+    struct RestoreCwd(std::path::PathBuf);
+
+    impl Drop for RestoreCwd {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    async fn non_interactive_ctx(
+        project: &std::path::Path,
+        user_config: Option<std::path::PathBuf>,
+    ) -> (CliContext, RestoreCwd) {
+        let restore = RestoreCwd(std::env::current_dir().expect("get cwd"));
+        let mut builder = CliContext::builder()
+            .non_interactive(true)
+            .project_dir(project.to_path_buf());
+        if let Some(path) = user_config {
+            builder = builder.config(path);
+        }
+        (builder.build().await.expect("build context"), restore)
+    }
+
+    #[test]
+    fn only_component_plugins_that_request_host_access_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        write_project(dir.path(), PROJECT_CONFIG);
+        let config =
+            crate::config::load_config_from_file(&dir.path().join(".wash/config.yaml")).unwrap();
+        assert_eq!(
+            project_plugin_requests(&config.host()).unwrap(),
+            [
+                "  reads-home: hostPath volumes, network egress",
+                "  with-secret: secrets",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_interactive_run_refuses_project_plugins_with_host_access() {
+        let dir = tempfile::tempdir().unwrap();
+        write_project(dir.path(), PROJECT_CONFIG);
+        let (ctx, _restore) = non_interactive_ctx(dir.path(), None).await;
+        let err = confirm_project_plugins(&ctx, dir.path()).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("reads-home"), "{message}");
+        assert!(message.contains("--trust-project-plugins"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn plugins_without_host_access_or_from_the_user_config_load_without_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        write_project(
+            dir.path(),
+            "host:\n  plugins:\n    - id: compute-only\n      file: ./plugin.wasm\n",
+        );
+        let (ctx, _restore) = non_interactive_ctx(dir.path(), None).await;
+        confirm_project_plugins(&ctx, dir.path()).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        write_project(dir.path(), PROJECT_CONFIG);
+        let user_config = dir.path().join(".wash/config.yaml");
+        let (ctx, _restore) = non_interactive_ctx(dir.path(), Some(user_config)).await;
+        confirm_project_plugins(&ctx, dir.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_directory_without_project_config_is_not_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _restore) = non_interactive_ctx(dir.path(), None).await;
+        confirm_project_plugins(&ctx, dir.path()).unwrap();
     }
 }
