@@ -2277,5 +2277,26 @@ async fn a_renewed_svid_raises_the_rotation() {
     tokio::time::advance(Duration::from_secs(301)).await;
     eventually(|| issuer.x509_calls.load(Ordering::SeqCst) >= 2).await;
     eventually(|| resolver.rotation("w1") > issued).await;
+    let renewed = resolver.rotation("w1");
+
+    // Released and bound again under the same id, a workload's first SVID
+    // still ranks above every one its earlier binding installed, so a client
+    // cached under those is replaced.
+    credentials.release("w1");
+    assert_eq!(resolver.rotation("w1"), 0, "a released workload has none");
+    credentials
+        .bind(
+            "w1",
+            grant(vec![MtlsDestination::new("127.0.0.1", 8443).unwrap()], &[]),
+        )
+        .unwrap();
+    credentials.admit("w1", &app()).unwrap();
+    eventually(|| resolver.rotation("w1") > renewed).await;
+
+    // Revocation closes the SVID's connections itself, so it leaves the
+    // workload's other pooled connections alone.
+    let before = resolver.rotation("w1");
+    credentials.revoke("w1");
+    assert_eq!(resolver.rotation("w1"), before);
     credentials.release_all();
 }

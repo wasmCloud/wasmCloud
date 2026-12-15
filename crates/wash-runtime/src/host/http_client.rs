@@ -1104,7 +1104,9 @@ pub trait ClientTlsConfigResolver: Send + Sync + 'static {
     /// When it rises, [`WorkloadClients`] replaces the workload's pooled
     /// clients, so no later request reuses a connection that presented the
     /// replaced certificate. Dropping the replaced clients closes their idle
-    /// connections; requests already sent complete first.
+    /// connections; requests already sent complete first. That is every pooled
+    /// connection the workload holds, including ones that presented no
+    /// certificate, so a rotation costs a reconnect per idle connection.
     ///
     /// Asked on every request, so it must be as cheap as
     /// [`Self::config_for`] and must not block. Only a rise matters: a
