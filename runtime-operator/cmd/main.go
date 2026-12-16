@@ -41,7 +41,6 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	runtime_controllers "go.wasmcloud.dev/runtime-operator/v2/internal/controller/runtime"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/logging"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/natsclient"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/wasmbus"
@@ -201,7 +200,7 @@ func run(ctx context.Context, fs *flag.FlagSet, args []string, getConfig func() 
 		replicaBatchSize < 1 || replicaConcurrency < 1 || readyRequeueInterval < 0 {
 		return errors.New("scaling concurrency and batch sizes must be positive; ready requeue interval must be nonnegative")
 	}
-	portRanges, err := runtime_controllers.ParsePublishedPortRanges(publishedPortRanges)
+	portRanges, err := runtime_operator.ParsePublishedPortRanges(publishedPortRanges)
 	if err != nil {
 		return fmt.Errorf("invalid -published-port-ranges: %w", err)
 	}
