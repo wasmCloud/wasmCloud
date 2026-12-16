@@ -11,8 +11,7 @@ type PortRange = runtime_controllers.PortRange
 // publish. A namespace it does not list may publish no port, so an empty map
 // allows none. The key AnyNamespace grants its ranges to every namespace.
 // Build one with ParsePublishedPortRanges, or as a map literal of PortRange
-// values; NewEmbeddedOperator does not check a literal, so its ranges must
-// satisfy the rules ParsePublishedPortRanges enforces.
+// values. NewEmbeddedOperator refuses a map whose Validate fails.
 type PublishedPortRanges = runtime_controllers.PublishedPortRanges
 
 // AnyNamespace is the PublishedPortRanges key whose ranges every namespace
