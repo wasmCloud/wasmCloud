@@ -81,7 +81,7 @@ type EmbeddedOperatorConfig struct {
 	AllowSharedHosts bool
 	// PublishedPortRanges lists the real ports each namespace's Workloads
 	// may publish. A namespace it does not list may publish none.
-	PublishedPortRanges runtime_controllers.PublishedPortRanges
+	PublishedPortRanges PublishedPortRanges
 }
 
 // CacheOptions returns the cache settings for a manager hosting the operator.
