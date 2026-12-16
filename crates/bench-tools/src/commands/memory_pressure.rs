@@ -63,6 +63,10 @@ impl Cancel {
     }
 }
 
+/// Bounds each git query of the workspace. `--docker-timeout` does not apply:
+/// `git status` over a cold checkout can outlast a short Docker deadline.
+const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
 struct Commands {
     directory: PathBuf,
     cancel: Cancel,
@@ -87,6 +91,15 @@ impl Commands {
     }
 
     fn bytes(&self, name: &str, command: &mut Command) -> Result<Vec<u8>> {
+        self.bytes_within(name, command, self.timeout)
+    }
+
+    fn bytes_within(
+        &self,
+        name: &str,
+        command: &mut Command,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
         self.cancel.check()?;
         let stdout = self.directory.join(format!("{name}.stdout.log"));
         let stderr = self.directory.join(format!("{name}.stderr.log"));
@@ -97,8 +110,7 @@ impl Commands {
                 .stderr(File::create(&stderr)?)
                 .spawn()?,
         );
-        let Completion::Exited(status) = process.wait(Some(&self.cancel), Some(self.timeout))?
-        else {
+        let Completion::Exited(status) = process.wait(Some(&self.cancel), Some(timeout))? else {
             anyhow::bail!("{name} timed out");
         };
         ensure!(
@@ -458,15 +470,21 @@ pub fn run(mut args: Args) -> Result<()> {
     let (image, binary) = build(&args, &root, &artifacts, &commands)?;
     fs::write(
         artifacts.join("source.patch"),
-        commands.bytes(
+        commands.bytes_within(
             "git-diff",
             Command::new("git")
                 .args(["diff", "--binary", "HEAD"])
                 .current_dir(&root),
+            GIT_TIMEOUT,
         )?,
     )?;
-    let git = |name, args: &[&str]| {
-        commands.output(name, Command::new("git").args(args).current_dir(&root))
+    let git = |name, args: &[&str]| -> Result<String> {
+        let bytes = commands.bytes_within(
+            name,
+            Command::new("git").args(args).current_dir(&root),
+            GIT_TIMEOUT,
+        )?;
+        Ok(String::from_utf8(bytes)?.trim().to_owned())
     };
     fs::write(
         artifacts.join("manifest.json"),

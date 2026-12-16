@@ -485,6 +485,33 @@ fn stalled_docker_control_commands_time_out_and_clean_up() -> Result<()> {
     Ok(())
 }
 
+// `--docker-timeout` bounds Docker calls only, not the workspace's git queries.
+#[test]
+fn slow_git_outlasts_the_docker_timeout() -> Result<()> {
+    let fixture = Fixture::new(Shape::Sparse, "growth", false)?;
+    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("git"))
+        .find(|path| path.is_file())
+        .context("git is not on PATH")?;
+    let shim = fixture.path().join("git");
+    fs::write(
+        &shim,
+        format!("#!/bin/sh\nsleep 1.5\nexec '{}' \"$@\"\n", git.display()),
+    )?;
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))?;
+    let mut command = fixture.command(Shape::Sparse, "growth")?;
+    command
+        .args(["--docker-timeout", "1"])
+        .env("HANG_COMMANDS", "inspect");
+    let mut child = fixture.spawn(&mut command)?;
+    fixture.finished(&mut child)?;
+    assert!(!child.0.wait()?.success());
+    let log = fs::read_to_string(fixture.path().join("driver.log"))?;
+    assert!(log.contains("inspect timed out"), "{log}");
+    fixture.no_stalled_processes()?;
+    Ok(())
+}
+
 #[test]
 fn sigterm_during_stalled_removal_is_bounded() -> Result<()> {
     for event in ["build-remove", "remove"] {
