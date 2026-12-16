@@ -273,3 +273,26 @@ pub async fn checked_request(
     );
     Ok(())
 }
+
+/// `wasi:http` hooks for the raw-wasmtime baselines. Their fixtures never send
+/// a request, so outbound HTTP is refused rather than pulling in
+/// wasmtime-wasi-http's ring-backed `default-send-request` transport.
+pub struct NoEgress;
+
+impl wasmtime_wasi_http::WasiHttpHooks for NoEgress {
+    fn send_request(
+        &mut self,
+        _request: hyper::Request<wasmtime_wasi_http::WasiBody>,
+        _options: Option<wasmtime_wasi_http::RequestOptions>,
+        _fut: Box<dyn std::future::Future<Output = wasmtime_wasi_http::Result<()>> + Send>,
+    ) -> Box<
+        dyn std::future::Future<
+                Output = wasmtime_wasi_http::Result<(
+                    hyper::Response<wasmtime_wasi_http::WasiBody>,
+                    Box<dyn std::future::Future<Output = wasmtime_wasi_http::Result<()>> + Send>,
+                )>,
+            > + Send,
+    > {
+        Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) })
+    }
+}

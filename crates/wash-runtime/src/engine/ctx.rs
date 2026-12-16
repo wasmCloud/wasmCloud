@@ -63,7 +63,7 @@ impl SharedTlsProvider {
 /// upstream alias (`BoxFutureTlsStream`) is `pub(crate)`, so we re-declare an
 /// equivalent here to keep the impl signature readable.
 #[cfg(feature = "wasi-tls")]
-type TlsConnectFuture = std::pin::Pin<
+pub(crate) type TlsConnectFuture = std::pin::Pin<
     Box<
         dyn std::future::Future<
                 Output = Result<Box<dyn wasmtime_wasi_tls::TlsStream>, wasmtime_wasi_tls::Error>,
@@ -1225,14 +1225,15 @@ impl CtxBuilder {
             sockets,
             #[cfg(feature = "wasi-tls")]
             tls: {
-                // EngineBuilder::build already warns once if no provider was
-                // set; just fall through to the wasmtime-wasi-tls default
-                // here when none is provided.
-                let mut builder = WasiTlsCtxBuilder::new();
-                if let Some(provider) = self.tls_provider {
-                    builder = builder.provider(Box::new(provider));
+                // Without an embedder-supplied provider, use wash-runtime's
+                // own rustls provider rather than wasmtime-wasi-tls' default,
+                // which would need its ring-backed `rustls` feature.
+                let builder = WasiTlsCtxBuilder::new();
+                match self.tls_provider {
+                    Some(provider) => builder.provider(Box::new(provider)),
+                    None => builder.provider(Box::new(super::tls::DefaultTlsProvider::default())),
                 }
-                builder.build()
+                .build()
             },
             plugins,
             http_hooks,

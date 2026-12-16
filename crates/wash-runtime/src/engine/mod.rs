@@ -228,6 +228,8 @@ pub mod process_memory;
 mod scratch;
 pub(crate) mod store;
 pub(crate) mod store_settings;
+#[cfg(feature = "wasi-tls")]
+pub(crate) mod tls;
 pub(crate) mod trap_remediation;
 mod value;
 pub(crate) mod volumes;
@@ -2476,7 +2478,7 @@ impl EngineBuilder {
             if self.tls_provider.is_none() {
                 tracing::warn!(
                     "wasi-tls is enabled but no TLS provider was set; \
-                     falling back to wasmtime-wasi-tls default — \
+                     falling back to the default rustls provider with the public webpki roots; \
                      set one via EngineBuilder::with_tls_provider"
                 );
             }
