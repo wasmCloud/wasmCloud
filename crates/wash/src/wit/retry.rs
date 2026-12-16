@@ -30,7 +30,7 @@ fn wit_fetch_retry_delay(failed_attempt: u32) -> Duration {
 const _: () = {
     use wasm_pkg_client::oci::client::{Client, ClientConfig};
     let _: fn(<Client as TryFrom<ClientConfig>>::Error) -> OciDistributionError = |error| error;
-    let _: fn(reqwest_oci::Error) -> OciDistributionError = OciDistributionError::RequestError;
+    let _: fn(reqwest::Error) -> OciDistributionError = OciDistributionError::RequestError;
 };
 
 pub(super) fn is_transient_registry_fetch_error(error: &anyhow::Error) -> bool {
@@ -53,7 +53,7 @@ pub(super) fn is_transient_registry_fetch_error(error: &anyhow::Error) -> bool {
             };
         }
 
-        if let Some(error) = cause.downcast_ref::<reqwest_oci::Error>() {
+        if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
             return is_transient_reqwest_error(error);
         }
 
@@ -63,7 +63,7 @@ pub(super) fn is_transient_registry_fetch_error(error: &anyhow::Error) -> bool {
     })
 }
 
-fn is_transient_reqwest_error(error: &reqwest_oci::Error) -> bool {
+fn is_transient_reqwest_error(error: &reqwest::Error) -> bool {
     error.is_timeout()
         || error.is_connect()
         || error.is_body()
@@ -162,11 +162,11 @@ mod tests {
 
     #[tokio::test]
     async fn wit_fetch_retries_truncated_response_bodies() {
-        let body = reqwest_oci::Body::wrap_stream(futures::stream::iter([
+        let body = reqwest::Body::wrap_stream(futures::stream::iter([
             Ok(bytes::Bytes::from_static(b"partial")),
             Err(std::io::Error::from(ErrorKind::ConnectionReset)),
         ]));
-        let response = reqwest_oci::Response::from(http::Response::new(body));
+        let response = reqwest::Response::from(http::Response::new(body));
         let error = response.bytes().await.unwrap_err();
 
         let error = anyhow::Error::new(std::io::Error::other(error));

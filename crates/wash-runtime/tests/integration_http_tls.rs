@@ -26,8 +26,9 @@ const HTTP_COUNTER_WASM: &[u8] = include_bytes!("wasm/http_counter.wasm");
 fn generate_test_certs() -> Result<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)> {
     let dir = tempfile::TempDir::new()?;
 
-    let certified_key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
-        .context("failed to generate self-signed certificate")?;
+    let certified_key =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "foo".to_string()])
+            .context("failed to generate self-signed certificate")?;
 
     let cert_path = dir.path().join("server.crt");
     let key_path = dir.path().join("server.key");
@@ -38,12 +39,16 @@ fn generate_test_certs() -> Result<(tempfile::TempDir, std::path::PathBuf, std::
     Ok((dir, cert_path, key_path))
 }
 
-/// Build a `reqwest::Client` that trusts the given self-signed certificate.
+/// A `reqwest::Client` that trusts only the given self-signed certificate.
+///
+/// It stays on HTTP/1.1 so the `Host` header, not `:authority`, picks the
+/// route; [`test_https_routes_http2_by_authority`] covers HTTP/2.
 fn build_tls_client(cert_path: &Path) -> Result<reqwest::Client> {
     let cert_pem = std::fs::read(cert_path)?;
     let cert = reqwest::Certificate::from_pem(&cert_pem)?;
     reqwest::Client::builder()
-        .add_root_certificate(cert)
+        .tls_certs_only([cert])
+        .http1_only()
         .build()
         .context("failed to build TLS client")
 }
@@ -132,6 +137,43 @@ async fn test_https_request_succeeds() -> Result<()> {
         second_count >= 1,
         "Second request should return counter >= 1, got {second_count}"
     );
+
+    Ok(())
+}
+
+/// Over HTTP/2 the route comes from `:authority`, so the client resolves the
+/// routed host name to the listener rather than overriding `Host`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_https_routes_http2_by_authority() -> Result<()> {
+    let (_dir, cert_path, key_path) = generate_test_certs()?;
+    let (addr, host) = start_host_with_tls(&cert_path, &key_path).await?;
+
+    host.workload_start(http_counter_request("foo"))
+        .await
+        .context("Failed to start http-counter workload")?;
+
+    let cert = reqwest::Certificate::from_pem(&std::fs::read(&cert_path)?)?;
+    let client = reqwest::Client::builder()
+        .tls_certs_only([cert])
+        .resolve("foo", addr)
+        .build()
+        .context("failed to build TLS client")?;
+
+    let response = timeout(
+        Duration::from_secs(10),
+        client.get(format!("https://foo:{}/", addr.port())).send(),
+    )
+    .await
+    .context("HTTP/2 request timed out")?
+    .context("Failed to make HTTP/2 request")?;
+
+    assert_eq!(response.version(), reqwest::Version::HTTP_2);
+    assert!(
+        response.status().is_success(),
+        "HTTP/2 request failed with status {}",
+        response.status(),
+    );
+    assert_eq!(response.text().await?.trim(), "1");
 
     Ok(())
 }

@@ -1495,9 +1495,7 @@ async fn download_and_extract_http(url: &str) -> Result<PathBuf> {
 
     let output_path = tempdir.join("unpacked");
 
-    // Use reqwest to download the archive with rustls-tls
-    let client = reqwest::ClientBuilder::new()
-        .use_rustls_tls()
+    let client = crate::http_client::client_builder()?
         .build()
         .context("failed to build HTTP client")?;
     let response = client

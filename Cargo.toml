@@ -110,7 +110,7 @@ prost = { version = "0.14", default-features = false }
 rand = { version = "0.10.1", default-features = false }
 rcgen = { version = "0.14.7", default-features = false }
 redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
-reqwest = { version = "0.12.20", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 rustls-native-certs = { version = "0.8", default-features = false }
 tower-service = { version = "0.3", default-features = false }
@@ -167,7 +167,7 @@ geo-types = { version = "0.7", default-features = false }
 pg_bigdecimal = { version = "0.1", default-features = false }
 postgres-types = { version = "0.2", default-features = false }
 tokio-postgres = { version = "0.7", default-features = false }
-tokio-postgres-rustls = { version = "0.13", default-features = false }
+tokio-postgres-rustls = { version = "0.14", default-features = false }
 ulid = { version = "1", default-features = false }
 webpki-roots = { version = "1.0", default-features = false }
 
