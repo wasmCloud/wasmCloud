@@ -5,11 +5,14 @@ on:
     branches:
       - main
   merge_group:
+  # No tag trigger: release-tag.yml promotes the canary build from the
+  # release commit's main push, and pushes the v* tag after that. A tag
+  # run would only repeat check/lint/allocators on code that already
+  # passed, and as the newest successful run on the commit it would hide
+  # the canary-binaries run from a release-tag recovery dispatch.
   push:
     branches:
       - main
-    tags:
-      - "v*"
   workflow_dispatch:
 
 defaults:
