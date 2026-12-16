@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 package.edition = "2024"
-package.authors = ["The wasmCloud Team"]
 members = ["service-leet", "http-api"]
 
 [workspace.lints.rust]
