@@ -36,6 +36,12 @@ const MAX_LOG_DEPTH: usize = 16;
 /// span or data point, not of a whole export, which can hold many.
 const MAX_ATTRIBUTE_ARRAY_BYTES: usize = 64 * 1024;
 
+/// How many bytes of attribute keys and values the host keeps per span, with
+/// its events and links, or per metric data point. Spans wait in an export
+/// queue shared by every workload, so one guest's oversized text would crowd
+/// out the others' spans.
+const MAX_ATTRIBUTE_BYTES: usize = 128 * 1024;
+
 /// Decodes the body and attributes of one log record, which share a budget
 /// for arrays and objects.
 pub(super) struct LogDecoder {
@@ -121,45 +127,88 @@ fn decode_bytes(string: &str) -> Option<Vec<u8>> {
 }
 
 /// Decodes the attributes of one span, with its events and links, or of one
-/// metric data point, which share a budget for arrays.
+/// metric data point, which share a budget for arrays and one for all keys and
+/// values.
 pub(super) struct AttributeDecoder {
     array_bytes_left: usize,
+    bytes_left: usize,
 }
 
 impl Default for AttributeDecoder {
     fn default() -> Self {
         Self {
             array_bytes_left: MAX_ATTRIBUTE_ARRAY_BYTES,
+            bytes_left: MAX_ATTRIBUTE_BYTES,
         }
     }
 }
 
 impl AttributeDecoder {
-    /// Decode a span, event, link or metric attribute.
-    pub(super) fn attribute(&mut self, key: String, encoded: &str) -> KeyValue {
-        KeyValue::new(key, self.value(encoded))
+    /// Decode a span, event, link or metric attribute. `None` when its key no
+    /// longer fits the budget; a value that does not fit is cut short.
+    pub(super) fn attribute(&mut self, key: &str, encoded: &str) -> Option<KeyValue> {
+        self.bytes_left = self.bytes_left.checked_sub(key.len())?;
+        Some(KeyValue::new(key.to_owned(), self.value(encoded)))
+    }
+
+    /// Guest text kept as it is, such as a span or event name, cut to fit the
+    /// budget.
+    pub(super) fn text(&mut self, text: &str) -> String {
+        let kept = self.take_text_bytes(text);
+        text[..kept].to_owned()
     }
 
     /// Objects are not parsed, since [`Value`] cannot hold them. Arrays past
-    /// the budget stay strings.
+    /// either budget stay strings.
     fn value(&mut self, encoded: &str) -> Value {
-        let as_text = || Value::String(encoded.to_owned().into());
-
         let start = encoded.trim_start();
-        if start.starts_with('{') {
-            return as_text();
-        }
-        if start.starts_with('[') {
-            let Some(left) = self.array_bytes_left.checked_sub(encoded.len()) else {
-                return as_text();
-            };
-            self.array_bytes_left = left;
-        }
+        let json = if start.starts_with('{') {
+            None
+        } else if start.starts_with('[') {
+            self.take_array_bytes(encoded.len())
+                .then(|| serde_json::from_str(encoded).ok())
+                .flatten()
+        } else {
+            serde_json::from_str(encoded).ok()
+        };
 
-        serde_json::from_str(encoded)
-            .ok()
-            .and_then(scalar_or_array)
-            .unwrap_or_else(as_text)
+        match json {
+            Some(Json::String(mut string)) => {
+                string.truncate(self.take_text_bytes(&string));
+                Value::String(string.into())
+            }
+            Some(json) => match scalar_or_array(json) {
+                Some(Value::Array(array)) => {
+                    self.bytes_left -= encoded.len();
+                    Value::Array(array)
+                }
+                Some(scalar) => scalar,
+                None => self.encoded_text(encoded),
+            },
+            None => self.encoded_text(encoded),
+        }
+    }
+
+    /// Whether an encoded array of `bytes` fits both budgets, taking it from
+    /// the array budget if so. The other budget is charged once it decodes.
+    fn take_array_bytes(&mut self, bytes: usize) -> bool {
+        let fits = bytes <= self.array_bytes_left && bytes <= self.bytes_left;
+        if fits {
+            self.array_bytes_left -= bytes;
+        }
+        fits
+    }
+
+    /// How much of `text` fits the budget, ending on a character boundary.
+    fn take_text_bytes(&mut self, text: &str) -> usize {
+        let kept = text.floor_char_boundary(self.bytes_left);
+        self.bytes_left -= kept;
+        kept
+    }
+
+    /// `encoded` kept as its text, cut to fit the budget.
+    fn encoded_text(&mut self, encoded: &str) -> Value {
+        Value::String(self.text(encoded).into())
     }
 }
 
@@ -233,7 +282,8 @@ mod tests {
 
     fn decoded(encoded: &str) -> Value {
         AttributeDecoder::default()
-            .attribute("key".into(), encoded)
+            .attribute("key", encoded)
+            .unwrap()
             .value
     }
 
@@ -377,7 +427,7 @@ mod tests {
 
     #[test]
     fn long_strings_are_decoded_and_long_arrays_are_not() {
-        let long = "a".repeat(MAX_ATTRIBUTE_ARRAY_BYTES * 2);
+        let long = "a".repeat(MAX_ATTRIBUTE_ARRAY_BYTES + 1);
         let encoded = format!("\"{long}\"");
         assert_eq!(log_value(&encoded), text(&long));
         assert_eq!(decoded(&encoded), Value::String(long.into()));
@@ -392,13 +442,49 @@ mod tests {
         let mut decoder = AttributeDecoder::default();
 
         assert!(matches!(
-            decoder.attribute("first".into(), &list).value,
+            decoder.attribute("first", &list).unwrap().value,
             Value::Array(Array::I64(_))
         ));
         assert_eq!(
-            decoder.attribute("second".into(), &list).value,
+            decoder.attribute("second", &list).unwrap().value,
             Value::String(list.clone().into())
         );
-        assert_eq!(decoder.attribute("scalar".into(), "1").value, Value::I64(1));
+        assert_eq!(
+            decoder.attribute("scalar", "1").unwrap().value,
+            Value::I64(1)
+        );
+    }
+
+    #[test]
+    fn text_past_the_budget_is_cut_and_keys_past_it_are_dropped() {
+        let mut decoder = AttributeDecoder::default();
+        // Leaves one byte, too few for the two-byte `é`.
+        let filler = "a".repeat(MAX_ATTRIBUTE_BYTES - "first".len() - "second".len() - 1);
+        assert_eq!(
+            decoder
+                .attribute("first", &format!("\"{filler}\""))
+                .unwrap()
+                .value,
+            Value::String(filler.into())
+        );
+        assert_eq!(
+            decoder.attribute("second", "\"é\"").unwrap().value,
+            Value::String("".into())
+        );
+        assert_eq!(decoder.attribute("k", "1").unwrap().value, Value::I64(1));
+        assert!(decoder.attribute("k", "1").is_none());
+    }
+
+    #[test]
+    fn arrays_past_the_budget_for_all_text_stay_cut_strings() {
+        let mut decoder = AttributeDecoder::default();
+        let filler = "a".repeat(MAX_ATTRIBUTE_BYTES - "first".len() - "second".len() - 8);
+        decoder.attribute("first", &format!("\"{filler}\""));
+
+        let list = "[1,2,3,4,5]";
+        assert_eq!(
+            decoder.attribute("second", list).unwrap().value,
+            Value::String(list[..8].to_owned().into())
+        );
     }
 }
