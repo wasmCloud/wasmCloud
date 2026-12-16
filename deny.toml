@@ -77,3 +77,16 @@ exceptions = [
 # bench-tools and xtask are unpublished and carry no license.
 [licenses.private]
 ignore = true
+
+# `cargo deny check bans` (audit.yml) runs over the root and fuzz workspaces.
+[bans]
+# Only the explicit `deny` list below is enforced.
+multiple-versions = "allow"
+deny = [
+    # wasmCloud standardizes on aws-lc-rs as its rustls provider; see
+    # `wash_runtime::init_crypto`. Cargo.lock still names ring under
+    # rustls-webpki and quinn-proto (weak `ring?/...` features and a
+    # wasm32-unknown-unknown-only dependency), but neither is ever built, and
+    # this check follows the resolved build graph.
+    { crate = "ring", reason = "wasmCloud uses aws-lc-rs as its only rustls crypto provider" },
+]
