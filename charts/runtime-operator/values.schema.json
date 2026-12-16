@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$comment": "Closes each runtime.hostGroups[] entry over the keys the chart reads, so a misspelled block is refused instead of dropped. Everything else stays open; templates check the values inside each block. A key the templates start reading must be added here.",
+  "$comment": "Closes each runtime.hostGroups[] entry over the keys the chart reads, so a misspelled block is refused instead of dropped. `pluginSecrets`, `trustBundles` and `identities` are checked inside too, by the rules the host parses them with, since a value the host refuses stops every host in the group from starting. Other blocks stay open; templates check the values inside them. A key the templates start reading must be added here.",
   "type": "object",
   "properties": {
     "runtime": {
@@ -20,7 +20,15 @@
               "http": {},
               "httpClientCaPaths": {},
               "httpClientTrustRoots": {},
-              "identities": {},
+              "identities": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": {
+                  "$ref": "#/definitions/identity"
+                }
+              },
               "image": {},
               "logLevel": {},
               "name": {},
@@ -29,7 +37,15 @@
               "nodeSelector": {},
               "ociCaPaths": {},
               "pluginHostPaths": {},
-              "pluginSecrets": {},
+              "pluginSecrets": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": {
+                  "$ref": "#/definitions/pluginSecret"
+                }
+              },
               "plugins": {},
               "ports": {},
               "probes": {},
@@ -39,7 +55,15 @@
               "scratchRoot": {},
               "service": {},
               "tolerations": {},
-              "trustBundles": {},
+              "trustBundles": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": {
+                  "$ref": "#/definitions/trustBundle"
+                }
+              },
               "volumeMounts": {},
               "volumes": {},
               "wasiTls": {},
@@ -52,6 +76,272 @@
           }
         }
       }
+    }
+  },
+  "definitions": {
+    "workloadSelector": {
+      "$comment": "wash_runtime's WorkloadSelector. A YAML null reads as an absent field.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "namespace"
+      ],
+      "properties": {
+        "namespace": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "uid": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      },
+      "allOf": [
+        {
+          "$comment": "A `kind` selects an owner, so it needs the owner's `name`.",
+          "if": {
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "$comment": "A `uid` pins an owner, so it needs the owner's `kind`.",
+          "if": {
+            "required": [
+              "uid"
+            ],
+            "properties": {
+              "uid": {
+                "type": "string"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "pluginSecret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "plugin",
+        "keys",
+        "workloads"
+      ],
+      "properties": {
+        "plugin": {
+          "$comment": "The id of the host plugin that serves the secret.",
+          "type": "string",
+          "minLength": 1
+        },
+        "keys": {
+          "$comment": "Each config key, mapped to the key the plugin is asked for.",
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "workloads": {
+          "oneOf": [
+            {
+              "const": "all"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/definitions/workloadSelector"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "trustBundle": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "secretName": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "caKey": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "ca": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "roots": {
+          "enum": [
+            "add",
+            "replace",
+            null
+          ]
+        }
+      },
+      "$comment": "A CA from a Secret, or `ca`, a path already in the image.",
+      "anyOf": [
+        {
+          "required": [
+            "secretName"
+          ],
+          "properties": {
+            "secretName": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "required": [
+            "ca"
+          ],
+          "properties": {
+            "ca": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "secretName": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "certKey": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "keyKey": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "cert": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "refresh": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      },
+      "$comment": "A certificate and key from a Secret, or `cert` and `key`, paths already in the image.",
+      "anyOf": [
+        {
+          "required": [
+            "secretName"
+          ],
+          "properties": {
+            "secretName": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "allOf": [
+            {
+              "required": [
+                "cert"
+              ],
+              "properties": {
+                "cert": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "required": [
+                "key"
+              ],
+              "properties": {
+                "key": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        }
+      ]
     }
   }
 }
