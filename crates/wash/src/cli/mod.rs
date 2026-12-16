@@ -573,17 +573,10 @@ mod tests {
 
     #[tokio::test]
     async fn request_confirmation_returns_true_in_non_interactive_mode() {
-        // CliContext::builder().build() mutates the process cwd; restore it before
-        // the tempdir drops so other parallel tests that read std::env::current_dir()
-        // don't see a deleted path.
-        let orig_cwd = std::env::current_dir().expect("get cwd");
-        let _restore = std::mem::DropGuard::new(orig_cwd, |cwd| {
-            let _ = std::env::set_current_dir(cwd);
-        });
-
         let tempdir = tempfile::tempdir().unwrap();
         let ctx = CliContext::builder()
             .non_interactive(true)
+            .keep_working_dir()
             .project_dir(tempdir.path().to_path_buf())
             .build()
             .await
