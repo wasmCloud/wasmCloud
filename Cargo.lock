@@ -7421,15 +7421,12 @@ dependencies = [
  "http-body-util",
  "hyper",
  "pin-project-lite",
- "rustls",
  "tokio",
- "tokio-rustls",
  "tokio-util",
  "tracing",
  "wasmtime",
  "wasmtime-wasi",
  "wasmtime-wasi-io",
- "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -7452,13 +7449,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "152992fed52f2606f4bcbeb15d70c61bcc8174d810f8501a4b817516a3e6c1ce"
 dependencies = [
  "bytes",
- "rustls",
  "tokio",
- "tokio-rustls",
  "tracing",
  "wasmtime",
  "wasmtime-wasi",
- "webpki-roots 1.0.10",
 ]
 
 [[package]]

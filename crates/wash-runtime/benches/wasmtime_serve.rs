@@ -74,6 +74,7 @@ type ServeBody = WasiBody;
 struct Ctx {
     wasi: WasiCtx,
     http: WasiHttpCtx,
+    hooks: common::NoEgress,
     table: ResourceTable,
 }
 
@@ -82,6 +83,7 @@ impl Ctx {
         Self {
             wasi: WasiCtxBuilder::new().build(),
             http: WasiHttpCtx::new(),
+            hooks: common::NoEgress,
             table: ResourceTable::new(),
         }
     }
@@ -101,7 +103,7 @@ impl WasiHttpView for Ctx {
         WasiHttpCtxView {
             ctx: &mut self.http,
             table: &mut self.table,
-            hooks: wasmtime_wasi_http::default_hooks(),
+            hooks: &mut self.hooks,
         }
     }
 }
