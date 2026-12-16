@@ -119,8 +119,8 @@ wasmtime = { workspace = true, features = ["addr2line", "anyhow", "backtrace", "
 wasmparser = { workspace = true, features = ["std", "component-model", "simd"] }
 wasmtime-wasi = { workspace = true, features = ["p3"] }
 wasmtime-wasi-io = { workspace = true }
-wasmtime-wasi-http = { workspace = true, features = ["default-send-request", "p2", "p3", "component-model-async"] }
-wasmtime-wasi-tls = { workspace = true, optional = true, features = ["p3", "rustls"] }
+wasmtime-wasi-http = { workspace = true, features = ["p2", "p3", "component-model-async"] }
+wasmtime-wasi-tls = { workspace = true, optional = true, features = ["p3"] }
 io-lifetimes = { workspace = true }
 cap-primitives = { workspace = true }
 rustix = { workspace = true, features = ["param", "process"] }

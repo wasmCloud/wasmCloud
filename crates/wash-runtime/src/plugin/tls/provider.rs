@@ -72,8 +72,8 @@ impl TlsProvider for PluginTlsProvider {
             let stream = connector
                 .connect(name, transport)
                 .await
-                .map_err(Error::from)?;
-            Ok(Box::new(stream) as Box<dyn TlsStream>)
+                .map_err(crate::engine::tls::rustls_to_wasi_error)?;
+            Ok(Box::new(crate::engine::tls::RustlsTlsStream::from(stream)) as Box<dyn TlsStream>)
         })
     }
 }

@@ -63,6 +63,7 @@ use wasmtime_wasi_http::{
 struct Ctx {
     wasi: WasiCtx,
     http: WasiHttpCtx,
+    hooks: common::NoEgress,
     table: ResourceTable,
 }
 
@@ -71,6 +72,7 @@ impl Ctx {
         Self {
             wasi: WasiCtxBuilder::new().build(),
             http: WasiHttpCtx::new(),
+            hooks: common::NoEgress,
             table: ResourceTable::new(),
         }
     }
@@ -90,7 +92,7 @@ impl wasmtime_wasi_http::WasiHttpView for Ctx {
         wasmtime_wasi_http::WasiHttpCtxView {
             ctx: &mut self.http,
             table: &mut self.table,
-            hooks: wasmtime_wasi_http::default_hooks(),
+            hooks: &mut self.hooks,
         }
     }
 }
@@ -181,8 +183,7 @@ async fn handle_p3(
     let mut store = Store::new(pre.component().engine(), Ctx::new());
     let service_pre = ServicePre::new(pre)?;
 
-    let (wasi_req, req_io) =
-        wasmtime_wasi_http::p3::Request::from_http(wasmtime_wasi_http::default_hooks(), req);
+    let (wasi_req, req_io) = wasmtime_wasi_http::p3::Request::from_http(&mut common::NoEgress, req);
 
     let service = service_pre.instantiate_async(&mut store).await?;
 
