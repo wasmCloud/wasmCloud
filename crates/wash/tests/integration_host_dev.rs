@@ -202,7 +202,7 @@ async fn dev_serves_https_with_filesystem_plugins_and_sidecars() -> Result<()> {
     let ca = reqwest::Certificate::from_pem(&std::fs::read(&cert)?)?;
     let response = reqwest::Client::builder()
         .no_proxy()
-        .add_root_certificate(ca)
+        .tls_certs_only([ca])
         .build()?
         .get(format!("https://{address}/"))
         .timeout(Duration::from_secs(5))
@@ -385,7 +385,7 @@ async fn host_serves_https_with_outbound_identity_refresh() -> Result<()> {
     let ca = reqwest::Certificate::from_pem(&std::fs::read(cert)?)?;
     let response = reqwest::Client::builder()
         .no_proxy()
-        .add_root_certificate(ca)
+        .tls_certs_only([ca])
         .build()?
         .get(format!("https://{ingress}/"))
         .timeout(Duration::from_secs(5))
