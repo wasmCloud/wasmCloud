@@ -8,6 +8,8 @@ import (
 	runtime_operator "go.wasmcloud.dev/runtime-operator/v2"
 )
 
+const tenantA = "tenant-a"
+
 // An embedder outside this module builds the config from exported names only.
 func TestPublishedPortRangesBuildableByEmbedders(t *testing.T) {
 	parsed, err := runtime_operator.ParsePublishedPortRanges(" tenant-a=31000-31099, tenant-a=31200 ,*=30000")
@@ -15,7 +17,7 @@ func TestPublishedPortRangesBuildableByEmbedders(t *testing.T) {
 		t.Fatal(err)
 	}
 	literal := runtime_operator.PublishedPortRanges{
-		"tenant-a":                    {{First: 31000, Last: 31099}, {First: 31200, Last: 31200}},
+		tenantA:                       {{First: 31000, Last: 31099}, {First: 31200, Last: 31200}},
 		runtime_operator.AnyNamespace: {{First: 30000, Last: 30000}},
 	}
 	if !maps.EqualFunc(parsed, literal, slices.Equal) {
@@ -58,6 +60,57 @@ func TestParsePublishedPortRangesErrors(t *testing.T) {
 		}
 		if err.Error() != tc.want {
 			t.Errorf("%q: error %q, want %q", tc.in, err, tc.want)
+		}
+	}
+}
+
+func TestPublishedPortRangesValidate(t *testing.T) {
+	parsed, err := runtime_operator.ParsePublishedPortRanges("tenant-a=31000-31099,tenant-a=31050,*=30000-30999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ok := range []runtime_operator.PublishedPortRanges{nil, {}, parsed} {
+		if err := ok.Validate(); err != nil {
+			t.Errorf("%v: %v", ok, err)
+		}
+	}
+	for _, tc := range []struct {
+		ranges runtime_operator.PublishedPortRanges
+		want   string
+	}{
+		{
+			runtime_operator.PublishedPortRanges{"": {{First: 31000, Last: 31000}}},
+			"published port ranges name an empty namespace",
+		},
+		{
+			runtime_operator.PublishedPortRanges{tenantA: {{First: 0, Last: 10}}},
+			"published port range 0-10 for namespace tenant-a: want ports between 1 and 65535, first at most last",
+		},
+		{
+			runtime_operator.PublishedPortRanges{tenantA: {{First: 31000, Last: 65536}}},
+			"published port range 31000-65536 for namespace tenant-a: want ports between 1 and 65535, first at most last",
+		},
+		{
+			runtime_operator.PublishedPortRanges{tenantA: {{First: 31099, Last: 31000}}},
+			"published port range 31099-31000 for namespace tenant-a: want ports between 1 and 65535, first at most last",
+		},
+		{
+			runtime_operator.PublishedPortRanges{
+				tenantA:    {{First: 31000, Last: 31099}},
+				"tenant-b": {{First: 31050, Last: 31050}},
+			},
+			"published port range 31050 for namespace tenant-b overlaps 31000-31099 for namespace tenant-a",
+		},
+		{
+			runtime_operator.PublishedPortRanges{
+				tenantA:                       {{First: 30500, Last: 30500}},
+				runtime_operator.AnyNamespace: {{First: 30000, Last: 30999}},
+			},
+			"published port range 30500 for namespace tenant-a overlaps 30000-30999 for namespace *",
+		},
+	} {
+		if err := tc.ranges.Validate(); err == nil || err.Error() != tc.want {
+			t.Errorf("%v: error %v, want %q", tc.ranges, err, tc.want)
 		}
 	}
 }
