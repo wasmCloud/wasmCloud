@@ -3398,28 +3398,20 @@ host:
         std::fs::write(wash_dir.join("config.yaml"), body).expect("write config");
     }
 
-    /// CliContext::builder().build() changes the process cwd; this puts it
-    /// back before the tempdir drops.
-    struct RestoreCwd(std::path::PathBuf);
-
-    impl Drop for RestoreCwd {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.0);
-        }
-    }
-
+    /// Builds a context without moving the process cwd: tests run in parallel
+    /// and share one cwd, so changing it races with every other test.
     async fn non_interactive_ctx(
         project: &std::path::Path,
         user_config: Option<std::path::PathBuf>,
-    ) -> (CliContext, RestoreCwd) {
-        let restore = RestoreCwd(std::env::current_dir().expect("get cwd"));
+    ) -> CliContext {
         let mut builder = CliContext::builder()
             .non_interactive(true)
+            .keep_working_dir()
             .project_dir(project.to_path_buf());
         if let Some(path) = user_config {
             builder = builder.config(path);
         }
-        (builder.build().await.expect("build context"), restore)
+        builder.build().await.expect("build context")
     }
 
     #[test]
@@ -3444,7 +3436,7 @@ host:
     async fn a_non_interactive_run_refuses_project_plugins_with_host_access() {
         let dir = tempfile::tempdir().unwrap();
         write_project(dir.path(), PROJECT_CONFIG);
-        let (ctx, _restore) = non_interactive_ctx(dir.path(), None).await;
+        let ctx = non_interactive_ctx(dir.path(), None).await;
         let err = confirm_project_plugins(&ctx, dir.path()).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("reads-home"), "{message}");
@@ -3458,7 +3450,7 @@ host:
             dir.path(),
             "host:\n  plugins:\n    - id: compute-only\n      file: ./plugin.wasm\n",
         );
-        let (ctx, _restore) = non_interactive_ctx(dir.path(), None).await;
+        let ctx = non_interactive_ctx(dir.path(), None).await;
         let err = confirm_project_plugins(&ctx, dir.path()).unwrap_err();
         assert!(format!("{err:#}").contains("compute-only"), "{err:#}");
     }
@@ -3470,7 +3462,7 @@ host:
             dir.path(),
             "host:\n  plugins:\n    - id: wasmcloud-nats\n      allowedHosts: [\"nats.example.com\"]\n",
         );
-        let (ctx, _restore) = non_interactive_ctx(dir.path(), None).await;
+        let ctx = non_interactive_ctx(dir.path(), None).await;
         confirm_project_plugins(&ctx, dir.path()).unwrap();
     }
 
@@ -3479,14 +3471,14 @@ host:
         let dir = tempfile::tempdir().unwrap();
         write_project(dir.path(), PROJECT_CONFIG);
         let user_config = dir.path().join(".wash/config.yaml");
-        let (ctx, _restore) = non_interactive_ctx(dir.path(), Some(user_config)).await;
+        let ctx = non_interactive_ctx(dir.path(), Some(user_config)).await;
         confirm_project_plugins(&ctx, dir.path()).unwrap();
     }
 
     #[tokio::test]
     async fn a_directory_without_project_config_is_not_asked_about() {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, _restore) = non_interactive_ctx(dir.path(), None).await;
+        let ctx = non_interactive_ctx(dir.path(), None).await;
         confirm_project_plugins(&ctx, dir.path()).unwrap();
     }
 }
