@@ -705,6 +705,8 @@ runtime:
   # value under `drainDelaySeconds` + 5s cuts the shutdown short and leaves the
   # unbinding to the operator's unreachable-host path instead.
   terminationGracePeriodSeconds: 15
+  # -- Host groups, one Deployment each. values.schema.json refuses a key on an
+  # entry that the chart does not read, such as a misspelled `pluginSecret`.
   hostGroups:
     - name: default
       # -- Namespace to deploy this host group's Deployment, Service, generated
