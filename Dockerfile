@@ -23,8 +23,9 @@ USER nonroot
 COPY --chown=nonroot:nonroot . .
 
 # Optional comma-separated cargo feature list for opt-in extras (e.g.
-# "wasi-tls", "wasi-webgpu"). WASI Preview 3 is already compiled into the
-# default wash build, so it needs no feature flag here.
+# "mimalloc"). WASI Preview 3, wasi:tls and wasi:webgpu are already compiled
+# into the default wash build, so they need no feature flag here; turn the
+# latter two on at runtime with `--wasi-tls` and `--wasi-webgpu`.
 ARG CARGO_FEATURES=""
 
 # build static binary
