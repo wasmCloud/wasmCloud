@@ -1,7 +1,8 @@
 //! Warns when an outbound TLS client-certificate request cannot be satisfied.
 //!
-//! Reports an absent identity, a declined identity, or a key that cannot sign
-//! with the peer's offered schemes.
+//! Warns about an absent identity or a key that cannot sign with the peer's
+//! offered schemes. A resolver that declines reports its own reason, so that
+//! case is only noted at debug.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -13,7 +14,7 @@ use rustls::client::ResolvesClientCert;
 use rustls::pki_types::SubjectPublicKeyInfoDer;
 use rustls::sign::{CertifiedKey, Signer, SigningKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// Shortest gap between two reports about the same peer.
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
@@ -119,15 +120,14 @@ impl ReportClientAuth {
             reported
                 .peers
                 .retain(|_, at| now.duration_since(*at) < REPORT_INTERVAL);
-            if reported.peers.len() >= MAX_REPORTED_PEERS {
-                if let Some(oldest) = reported
+            if reported.peers.len() >= MAX_REPORTED_PEERS
+                && let Some(oldest) = reported
                     .peers
                     .iter()
                     .min_by_key(|(_, at)| *at)
                     .map(|(peer, _)| *peer)
-                {
-                    reported.peers.remove(&oldest);
-                }
+            {
+                reported.peers.remove(&oldest);
             }
         }
         reported.peers.insert(peer, now);
@@ -168,10 +168,11 @@ impl ResolvesClientCert for ReportClientAuth {
         };
 
         let Some(key) = inner.resolve(root_hint_subjects, sigschemes) else {
-            // The inner resolver declined on its own terms — an expired
-            // rotating credential, say.
+            // The inner resolver declined on its own terms, and it knows why:
+            // `RotatingClientIdentity` reports an expired chain itself. A
+            // warning here would repeat that report without its reason.
             if self.due(peer_key(root_hint_subjects)) {
-                warn!(
+                debug!(
                     acceptable_issuers = root_hint_subjects.len(),
                     "peer requested a client certificate and this host declined to present one; \
                      the call proceeds unauthenticated if the peer allows it"

@@ -76,7 +76,7 @@ use sysinfo::SystemMonitor;
 pub mod allowed_hosts;
 pub mod allowed_ip_name;
 pub mod aws_sts;
-pub mod client_auth_report;
+pub(crate) mod client_auth_report;
 pub mod client_identity;
 pub mod dpop;
 pub mod egress_credential;

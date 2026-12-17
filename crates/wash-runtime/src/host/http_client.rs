@@ -360,10 +360,8 @@ impl ClientTlsOptions {
     /// [`Self::client_identity`]. Session resumption is disabled so each new
     /// connection consults the resolver.
     ///
-    /// The resolver is wrapped in
-    /// [`ReportClientAuth`](crate::host::client_auth_report::ReportClientAuth),
-    /// so a peer whose request it cannot satisfy is reported rather than
-    /// declined in silence.
+    /// The resolver is wrapped so that a peer whose certificate request it
+    /// cannot satisfy is reported rather than declined in silence.
     pub fn build_with_resolver(
         &self,
         resolver: Arc<dyn rustls::client::ResolvesClientCert>,
