@@ -842,8 +842,9 @@ impl Layout {
             PgType::PATH | PgType::POLYGON => Self::Points(size_of::<Vec<types::Point>>()),
             // "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
             PgType::UUID => Self::Formatted(size_of::<String>(), 36),
-            // "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128"
-            PgType::INET | PgType::CIDR => Self::Formatted(size_of::<String>(), 49),
+            PgType::INET | PgType::CIDR => {
+                Self::Formatted(size_of::<String>(), conversions::IP_TEXT_LEN)
+            }
             PgType::BIT | PgType::CHAR => Self::Copied(size_of::<(u32, Vec<u8>)>()),
             PgType::VARBIT | PgType::VARCHAR => Self::Copied(size_of::<(Option<u32>, Vec<u8>)>()),
             PgType::BYTEA | PgType::INT2_VECTOR => Self::Copied(size_of::<Vec<u8>>()),
