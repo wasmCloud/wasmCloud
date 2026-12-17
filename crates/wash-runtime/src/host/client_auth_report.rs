@@ -14,7 +14,7 @@ use rustls::client::ResolvesClientCert;
 use rustls::pki_types::SubjectPublicKeyInfoDer;
 use rustls::sign::{CertifiedKey, Signer, SigningKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// Shortest gap between two reports about the same peer.
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
@@ -65,10 +65,10 @@ impl SigningKey for PreselectedSigningKey {
 /// Reports a peer's client-certificate request that this host cannot satisfy.
 ///
 /// Installed by
-/// [`ClientTlsOptions::build`](crate::host::http_client::ClientTlsOptions::build)
-/// and
-/// [`build_with_resolver`](crate::host::http_client::ClientTlsOptions::build_with_resolver),
-/// so a host gets this without asking. Wrapping is transparent: the inner
+/// [`ClientTlsOptions::build`](crate::host::http_client::ClientTlsOptions::build),
+/// [`build_with_resolver`](crate::host::http_client::ClientTlsOptions::build_with_resolver)
+/// and the OTLP/HTTP exporters. Plugin identities and workload X.509-SVIDs
+/// install their own resolvers and are not covered. Wrapping is transparent: the inner
 /// resolver decides what is presented, and this only observes and reports.
 #[derive(Debug)]
 pub struct ReportClientAuth {
@@ -136,16 +136,18 @@ impl ReportClientAuth {
     }
 }
 
-/// Identifies a peer by the certificate issuers it advertises.
+/// Identifies a peer by what its certificate request advertises: the
+/// acceptable issuers and the signature schemes it accepts.
 ///
-/// rustls passes no server name to this callback, so the acceptable-issuer
-/// list is the only thing distinguishing one peer from another here. A peer
-/// that advertises none collapses with every other such peer, which costs a
-/// report rather than correctness.
-fn peer_key(root_hint_subjects: &[&[u8]]) -> u64 {
+/// rustls passes no server name to this callback, so the request itself is
+/// the only thing distinguishing one peer from another here. Peers whose
+/// requests are identical still share a key, which can cost a report, not
+/// correctness.
+fn peer_key(root_hint_subjects: &[&[u8]], sigschemes: &[SignatureScheme]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    for subject in root_hint_subjects {
-        subject.hash(&mut hasher);
+    root_hint_subjects.hash(&mut hasher);
+    for scheme in sigschemes {
+        u16::from(*scheme).hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -157,8 +159,12 @@ impl ResolvesClientCert for ReportClientAuth {
         sigschemes: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
         let Some(inner) = &self.inner else {
-            if self.due(peer_key(root_hint_subjects)) {
-                warn!(
+            // Info, not warn: a host that configured no identity is working as
+            // configured, and plenty of servers request a certificate they do
+            // not require. What this says is only worth reading when that peer
+            // then turns the call away.
+            if self.due(peer_key(root_hint_subjects, sigschemes)) {
+                info!(
                     acceptable_issuers = root_hint_subjects.len(),
                     "peer requested a client certificate for outbound TLS and this host presents \
                      none; the call proceeds unauthenticated if the peer allows it"
@@ -170,14 +176,14 @@ impl ResolvesClientCert for ReportClientAuth {
         let Some(key) = inner.resolve(root_hint_subjects, sigschemes) else {
             // The inner resolver declined on its own terms, and it knows why:
             // `RotatingClientIdentity` reports an expired chain itself. A
-            // warning here would repeat that report without its reason.
-            if self.due(peer_key(root_hint_subjects)) {
-                debug!(
-                    acceptable_issuers = root_hint_subjects.len(),
-                    "peer requested a client certificate and this host declined to present one; \
-                     the call proceeds unauthenticated if the peer allows it"
-                );
-            }
+            // warning here would repeat that report without its reason, and
+            // throttling this note would spend the peer's slot on a line
+            // nobody sees at the default level, hiding a later warning.
+            debug!(
+                acceptable_issuers = root_hint_subjects.len(),
+                "peer requested a client certificate and this host declined to present one; \
+                 the call proceeds unauthenticated if the peer allows it"
+            );
             return None;
         };
 
@@ -192,7 +198,7 @@ impl ResolvesClientCert for ReportClientAuth {
             });
             return Some(Arc::new(selected));
         }
-        if self.due(peer_key(root_hint_subjects)) {
+        if self.due(peer_key(root_hint_subjects, sigschemes)) {
             warn!(
                 acceptable_issuers = root_hint_subjects.len(),
                 offered_schemes = ?sigschemes,
@@ -381,12 +387,31 @@ mod tests {
         let resolver = ReportClientAuth::absent();
         let a = [b"issuer-a".as_slice()];
         let b = [b"issuer-b".as_slice()];
-        assert!(resolver.due(peer_key(&a)), "first sighting of a");
-        assert!(!resolver.due(peer_key(&a)), "a is throttled");
+        assert!(resolver.due(peer_key(&a, &[])), "first sighting of a");
+        assert!(!resolver.due(peer_key(&a, &[])), "a is throttled");
         assert!(
-            resolver.due(peer_key(&b)),
+            resolver.due(peer_key(&b, &[])),
             "a holding the throttle must not silence b"
         );
+    }
+
+    /// Two peers that advertise no issuers still differ in what they accept.
+    #[test]
+    fn peers_with_the_same_issuers_differ_by_offered_schemes() {
+        let resolver = ReportClientAuth::absent();
+        assert!(resolver.due(peer_key(&[], &[SignatureScheme::ED25519])));
+        assert!(resolver.due(peer_key(&[], &[SignatureScheme::ECDSA_NISTP256_SHA256])));
+    }
+
+    /// A decline is the inner resolver's to report, so it must not spend the
+    /// throttle slot a later warning for the same peer needs.
+    #[test]
+    fn a_decline_leaves_the_peer_due_a_report() {
+        let resolver = ReportClientAuth::wrapping(Arc::new(Declines));
+        let issuers = [b"issuer".as_slice()];
+        let schemes = [SignatureScheme::ED25519];
+        assert!(resolver.resolve(&issuers, &schemes).is_none());
+        assert!(resolver.due(peer_key(&issuers, &schemes)));
     }
 
     #[test]
@@ -401,7 +426,10 @@ mod tests {
         );
 
         let mut reported = resolver.reported.lock().unwrap();
-        reported.peers.insert(0, Instant::now() - REPORT_INTERVAL);
+        let Some(expired) = Instant::now().checked_sub(REPORT_INTERVAL) else {
+            return;
+        };
+        reported.peers.insert(0, expired);
         drop(reported);
         assert!(resolver.due(MAX_REPORTED_PEERS as u64));
         let reported = resolver.reported.lock().unwrap();
@@ -416,9 +444,10 @@ mod tests {
             assert!(resolver.due(peer));
         }
         let mut reported = resolver.reported.lock().unwrap();
-        reported
-            .peers
-            .insert(0, Instant::now() - Duration::from_secs(30));
+        let Some(recent) = Instant::now().checked_sub(Duration::from_secs(30)) else {
+            return;
+        };
+        reported.peers.insert(0, recent);
         drop(reported);
 
         assert!(resolver.due(MAX_REPORTED_PEERS as u64));
