@@ -1098,9 +1098,10 @@ impl Host {
             "wasi:random/insecure-seed,insecure,random@0.2.0".into(),
             "wasi:sockets/instance-network,ip-name-lookup,network,tcp-create-socket,tcp,udp-create-socket,udp@0.2.0".into(),
             "wasi:http/types,handler@0.3.0".into(),
-            #[cfg(feature = "wasi-tls")]
-            "wasi:tls/client,types@0.3.0-draft".into(),
         ]);
+        if self.engine.wasi_tls_enabled() {
+            exports.insert("wasi:tls/client,types@0.3.0-draft".into());
+        }
 
         // Include imports and exports that plugins specify
         imports.extend(

@@ -149,12 +149,14 @@ impl TestHost {
             },
             Some(16),
         );
-        let engine = Engine::builder()
-            .with_socket_policy(Arc::new(SocketPolicy {
-                quotas: Some(quotas.clone()),
-                ..(*loopback_policy()).clone()
-            }))
-            .build()?;
+        let engine = Engine::builder().with_socket_policy(Arc::new(SocketPolicy {
+            quotas: Some(quotas.clone()),
+            ..(*loopback_policy()).clone()
+        }));
+        // The delegating plugin imports `wasi:tls`.
+        #[cfg(feature = "wasi-tls")]
+        let engine = engine.with_wasi_tls(true);
+        let engine = engine.build()?;
         let ingress = Ingress::builder(
             wash_runtime::host::http::DynamicRouter::default(),
             "127.0.0.1:0".parse()?,
