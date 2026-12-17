@@ -64,6 +64,8 @@ use rustls::pki_types::pem::PemObject as _;
 use tracing_subscriber::Layer;
 use tracing_subscriber::registry::LookupSpan;
 
+use crate::host::client_auth_report::ReportClientAuth;
+
 /// Flushes the OTel exporters, if [`install_providers`] installed any.
 ///
 /// **Blocks** for up to five seconds per provider. This is the SDK's own timeout
@@ -882,7 +884,9 @@ fn otlp_client_config(
     let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
 
     let Some((certificate, key)) = identity else {
-        return Ok(Arc::new(builder.with_no_client_auth()));
+        let mut config = builder.with_no_client_auth();
+        config.client_auth_cert_resolver = Arc::new(ReportClientAuth::absent());
+        return Ok(Arc::new(config));
     };
     let chain = rustls::pki_types::CertificateDer::pem_file_iter(certificate)
         .with_context(|| format!("failed to read {}", certificate.display()))?
@@ -890,11 +894,13 @@ fn otlp_client_config(
         .with_context(|| format!("failed to parse PEM in {}", certificate.display()))?;
     let key = rustls::pki_types::PrivateKeyDer::from_pem_file(key)
         .with_context(|| format!("failed to read client key {}", key.display()))?;
-    Ok(Arc::new(
-        builder
-            .with_client_auth_cert(chain, key)
-            .context("failed to build the OTLP client certificate")?,
-    ))
+    let mut config = builder
+        .with_client_auth_cert(chain, key)
+        .context("failed to build the OTLP client certificate")?;
+    config.client_auth_cert_resolver = Arc::new(ReportClientAuth::wrapping(Arc::clone(
+        &config.client_auth_cert_resolver,
+    )));
+    Ok(Arc::new(config))
 }
 
 /// The gRPC exporters' TLS configuration.
