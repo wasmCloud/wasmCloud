@@ -1453,8 +1453,11 @@ impl HostCommand {
             self.http_client_identity_refresh,
             options.client_identity.clone(),
         ) else {
-            return DefaultOutgoingHandler::from_tls_options(options)
-                .context("failed to load --http-client-ca-path CA certificates");
+            // Loads the CA bundles and, when set, the client identity.
+            return DefaultOutgoingHandler::from_tls_options(options).context(
+                "failed to load outbound TLS from --http-client-ca-path and \
+                 --http-client-cert-path",
+            );
         };
 
         let rotating = RotatingClientIdentity::load(&identity)
@@ -2205,7 +2208,7 @@ mod tls_tests {
         assert!(
             error
                 .to_string()
-                .contains("failed to load --http-client-ca-path CA certificates"),
+                .contains("failed to load outbound TLS from --http-client-ca-path"),
             "{error:#}"
         );
         Ok(())
