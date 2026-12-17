@@ -1,0 +1,56 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$comment": "Closes each runtime.hostGroups[] entry over the keys the chart reads, so a misspelled block is refused instead of dropped. Everything else stays open; templates check the values inside each block. A key the templates start reading must be added here.",
+  "type": "object",
+  "properties": {
+    "runtime": {
+      "properties": {
+        "hostGroups": {
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "clientIdentity": {},
+              "dataNatsUrl": {},
+              "env": {},
+              "envFrom": {},
+              "extraArgs": {},
+              "hostPaths": {},
+              "hostPlugins": {},
+              "http": {},
+              "httpClientCaPaths": {},
+              "httpClientTrustRoots": {},
+              "identities": {},
+              "image": {},
+              "logLevel": {},
+              "name": {},
+              "namespace": {},
+              "networking": {},
+              "nodeSelector": {},
+              "ociCaPaths": {},
+              "pluginHostPaths": {},
+              "pluginSecrets": {},
+              "plugins": {},
+              "ports": {},
+              "probes": {},
+              "replicas": {},
+              "resources": {},
+              "schedulerNatsUrl": {},
+              "scratchRoot": {},
+              "service": {},
+              "tolerations": {},
+              "trustBundles": {},
+              "volumeMounts": {},
+              "volumes": {},
+              "wasmProposals": {},
+              "wasmcloudNats": {},
+              "wasmcloudNatsUrl": {},
+              "wasmcloudNatsWorkloadConfig": {},
+              "webgpu": {}
+            }
+          }
+        }
+      }
+    }
+  }
+}
