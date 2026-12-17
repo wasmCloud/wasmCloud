@@ -1592,6 +1592,10 @@ pub struct DevConfig {
     #[serde(default)]
     pub wasi_webgpu: bool,
 
+    /// Enable WASI TLS support (`wasi:tls/client`) in the dev environment.
+    #[serde(default)]
+    pub wasi_tls: bool,
+
     /// Shared NATS connection URL for the data-plane plugins
     /// blobstore, keyvalue, and messaging. Mirroring the `wash host`
     /// with `--data-nats-url`. When set, all three use NATS unless a per-plugin
@@ -1880,6 +1884,9 @@ impl DevConfig {
         }
         if cfg!(target_arch = "s390x") && self.wasi_webgpu {
             errors.push("dev.wasi_webgpu is not supported on s390x".to_string());
+        }
+        if !cfg!(feature = "wasi-tls") && self.wasi_tls {
+            errors.push("dev.wasi_tls needs a wash built with the `wasi-tls` feature".to_string());
         }
 
         for proposal in &self.wasm_proposals {

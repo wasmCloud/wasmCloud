@@ -502,6 +502,9 @@ spec:
             {{- if and (.webgpu) (.webgpu.enabled) }}
             - "--wasi-webgpu"
             {{- end }}
+            {{- if and (.wasiTls) (.wasiTls.enabled) }}
+            - "--wasi-tls"
+            {{- end }}
             {{- range .wasmProposals }}
             - "--wasm-proposal={{ . }}"
             {{- end }}

@@ -825,6 +825,12 @@ runtime:
         type: ClusterIP
       webgpu:
         enabled: false
+      # -- Link `wasi:tls` (client connections) for this host group's
+      # components and host component plugins (`--wasi-tls`). Off by default:
+      # calls to a component importing it fail, and a plugin importing it
+      # fails to load.
+      wasiTls:
+        enabled: false
       # -- Additional wasm proposals to enable on this host group's engine,
       # rendered as `--wasm-proposal=<name>` args. Accepted names:
       # component-model-async, gc, exception-handling, wide-arithmetic,
