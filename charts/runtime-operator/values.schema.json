@@ -42,6 +42,7 @@
               "trustBundles": {},
               "volumeMounts": {},
               "volumes": {},
+              "wasiTls": {},
               "wasmProposals": {},
               "wasmcloudNats": {},
               "wasmcloudNatsUrl": {},

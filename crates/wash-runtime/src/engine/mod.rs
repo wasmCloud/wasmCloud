@@ -172,10 +172,6 @@ fn add_wasi_to_linker(linker: &mut Linker<SharedCtx>) -> anyhow::Result<()> {
     )?;
     wasmtime_wasi::p3::random::add_to_linker(linker)?;
 
-    // wasi:tls@0.3.0-draft (p3).
-    #[cfg(feature = "wasi-tls")]
-    wasmtime_wasi_tls::p3::add_to_linker(linker)?;
-
     Ok(())
 }
 
@@ -408,6 +404,9 @@ pub struct Engine {
     /// TLS provider override for `wasi:tls` client connections.
     #[cfg(feature = "wasi-tls")]
     pub(crate) tls_provider: Option<SharedTlsProvider>,
+    /// Whether this engine links `wasi:tls`. See [`EngineBuilder::with_wasi_tls`].
+    #[cfg(feature = "wasi-tls")]
+    wasi_tls: bool,
     /// Linear memory the pooling allocator actually admits per memory, read
     /// back from the installed [`PoolingAllocationConfig`]. `None` when
     /// pooling is off, i.e. when no ceiling is enforced.
@@ -451,7 +450,8 @@ impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Engine");
         #[cfg(feature = "wasi-tls")]
-        s.field("tls_provider", &self.tls_provider.is_some());
+        s.field("tls_provider", &self.tls_provider.is_some())
+            .field("wasi_tls", &self.wasi_tls);
         s.finish_non_exhaustive()
     }
 }
@@ -1282,7 +1282,8 @@ impl Engine {
         .with_annotations(&annotations_arc)
         .with_owner(owner)
         .with_plugin_secrets(plugin_secrets)
-        .with_stream_payloads(Arc::clone(&self.stream_payloads));
+        .with_stream_payloads(Arc::clone(&self.stream_payloads))
+        .with_wasi_tls(self.wasi_tls_enabled());
 
         #[cfg(feature = "wasi-tls")]
         let workload = workload.maybe_with_tls_provider(self.tls_provider.clone());
@@ -1801,7 +1802,8 @@ impl Engine {
             return Ok(Arc::clone(linker));
         }
         let mut linker: Linker<SharedCtx> = Linker::new(&self.inner);
-        add_wasi_to_linker(&mut linker).context("failed to add WASI to linker")?;
+        self.add_wasi(&mut linker)
+            .context("failed to add WASI to linker")?;
         if with_http {
             wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
                 .map_err(anyhow::Error::from)
@@ -1834,9 +1836,11 @@ impl Engine {
             .await
             .context("failed to compile host component plugin")?
             .component;
+        self.refuse_disabled_wasi_tls(&component)?;
 
         let mut linker: Linker<SharedCtx> = Linker::new(&self.inner);
-        add_wasi_to_linker(&mut linker).context("failed to add WASI to plugin linker")?;
+        self.add_wasi(&mut linker)
+            .context("failed to add WASI to plugin linker")?;
         if uses_wasi_http(&component) {
             wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
                 .map_err(anyhow::Error::from)
@@ -1847,6 +1851,56 @@ impl Engine {
         }
 
         Ok((component, linker))
+    }
+
+    /// Whether this engine links `wasi:tls` into component and plugin stores.
+    #[cfg(feature = "wasi-tls")]
+    pub(crate) fn wasi_tls_enabled(&self) -> bool {
+        self.wasi_tls
+    }
+
+    /// Whether this engine links `wasi:tls` into component and plugin stores:
+    /// never, in a build without the `wasi-tls` feature.
+    #[cfg(not(feature = "wasi-tls"))]
+    pub(crate) fn wasi_tls_enabled(&self) -> bool {
+        false
+    }
+
+    /// Adds WASI to `linker`, including `wasi:tls` when this engine enables it.
+    fn add_wasi(&self, linker: &mut Linker<SharedCtx>) -> anyhow::Result<()> {
+        add_wasi_to_linker(linker)?;
+
+        // wasi:tls@0.3.0-draft (p3).
+        #[cfg(feature = "wasi-tls")]
+        if self.wasi_tls {
+            wasmtime_wasi_tls::p3::add_to_linker(linker)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a host component plugin importing a `wasi:tls` version this
+    /// build links while the engine has `wasi:tls` turned off. The plugin
+    /// would fail to instantiate anyway; this names the setting to change.
+    ///
+    /// Workload components are not checked: like any import nothing serves,
+    /// theirs leaves the component unlinked and the workload running.
+    fn refuse_disabled_wasi_tls(&self, component: &Component) -> anyhow::Result<()> {
+        if self.wasi_tls_enabled() {
+            return Ok(());
+        }
+        // Checked by prefix first, so only a `wasi:tls` import is parsed.
+        let ty = component.component_type();
+        let Some((import, _)) = ty.imports(&self.inner).find(|(import, _)| {
+            import.starts_with("wasi:tls/")
+                && crate::wit::WitInterface::from(*import).is_host_builtin()
+        }) else {
+            return Ok(());
+        };
+        bail!(
+            "component imports `{import}`, but wasi:tls is not enabled on this host; \
+             enable it with `wash host --wasi-tls`, `dev.wasi_tls` for `wash dev`, \
+             `wasiTls.enabled` on a Helm host group, or `EngineBuilder::with_wasi_tls`"
+        )
     }
 }
 
@@ -2018,6 +2072,9 @@ pub struct EngineBuilder {
     /// Optional TLS provider override for wasi:tls client connections.
     #[cfg(feature = "wasi-tls")]
     tls_provider: Option<SharedTlsProvider>,
+    /// Whether to link `wasi:tls`. Off unless enabled.
+    #[cfg(feature = "wasi-tls")]
+    wasi_tls: bool,
 }
 
 /// The memory count [`EngineBuilder`] was given, and how.
@@ -2447,7 +2504,19 @@ impl EngineBuilder {
         self
     }
 
-    /// Override the TLS provider used for `wasi:tls` client connections.
+    /// Link `wasi:tls` into component and host component plugin stores.
+    ///
+    /// Off by default. While off, a host component plugin importing
+    /// `wasi:tls` is refused when it loads, and a workload component
+    /// importing it is left unlinked, as for any import nothing serves.
+    #[cfg(feature = "wasi-tls")]
+    pub fn with_wasi_tls(mut self, enabled: bool) -> Self {
+        self.wasi_tls = enabled;
+        self
+    }
+
+    /// Override the TLS provider used for `wasi:tls` client connections, and
+    /// link `wasi:tls` (see [`with_wasi_tls`](Self::with_wasi_tls)).
     ///
     /// Use this to plug in an alternative TLS backend, install a custom root
     /// certificate store (corporate CAs, certificate pinning), or integrate
@@ -2455,6 +2524,7 @@ impl EngineBuilder {
     #[cfg(feature = "wasi-tls")]
     pub fn with_tls_provider(mut self, provider: SharedTlsProvider) -> Self {
         self.tls_provider = Some(provider);
+        self.wasi_tls = true;
         self
     }
 }
@@ -2475,11 +2545,12 @@ impl EngineBuilder {
         #[cfg(feature = "wasi-tls")]
         {
             crate::init_crypto();
-            if self.tls_provider.is_none() {
-                tracing::warn!(
-                    "wasi-tls is enabled but no TLS provider was set; \
-                     falling back to the default rustls provider with the public webpki roots; \
-                     set one via EngineBuilder::with_tls_provider"
+            // The usual case for `wash host --wasi-tls`, which sets no
+            // provider, so not worth a warning on every start.
+            if self.wasi_tls && self.tls_provider.is_none() {
+                tracing::debug!(
+                    "wasi:tls is enabled with no TLS provider set; \
+                     using the default rustls provider with the public webpki roots"
                 );
             }
         }
@@ -2955,6 +3026,8 @@ impl EngineBuilder {
             process_memory,
             #[cfg(feature = "wasi-tls")]
             tls_provider: self.tls_provider,
+            #[cfg(feature = "wasi-tls")]
+            wasi_tls: self.wasi_tls,
             installed_heap_memory,
             pool_totals,
         })
@@ -4352,6 +4425,56 @@ mod tests {
         };
         assert!(format!("{err:#}").contains("max-process-memory"), "{err:#}");
         assert_eq!(guard.refused_starts(), refused + 1);
+    }
+
+    /// `wasi:tls` is linked only when the engine turns it on. Off, a plugin
+    /// importing it is refused with the flag to set, while a workload
+    /// importing it still starts, and a plugin importing an unrelated `tls`
+    /// package is left to the linker.
+    #[cfg(feature = "wasi-tls")]
+    #[tokio::test]
+    async fn wasi_tls_imports_need_the_engine_to_enable_it() {
+        let importing = |name: &str| {
+            wat::parse_str(format!(r#"(component (import "{name}" (instance)))"#))
+                .expect("component should assemble")
+        };
+        let tls = importing("wasi:tls/client@0.3.0-draft");
+
+        let disabled = Engine::builder().build().expect("engine should build");
+        assert!(!disabled.wasi_tls_enabled());
+        let workload = Workload {
+            components: vec![crate::types::Component {
+                name: "c".into(),
+                bytes: tls.clone().into(),
+                ..Default::default()
+            }],
+            ..volume_only_workload(vec![])
+        };
+        disabled
+            .initialize_workload("tls-off", workload)
+            .await
+            .map(drop)
+            .expect("a workload importing wasi:tls starts, with that component unlinked");
+        let Err(err) = disabled.prepare_host_component(&tls).await else {
+            panic!("a wasi:tls import should be refused while wasi:tls is off");
+        };
+        assert!(format!("{err:#}").contains("--wasi-tls"), "{err:#}");
+        disabled
+            .prepare_host_component(&importing("other:tls/client@0.3.0-draft"))
+            .await
+            .map(drop)
+            .expect("only wasi:tls is refused");
+
+        let enabled = Engine::builder()
+            .with_wasi_tls(true)
+            .build()
+            .expect("engine should build");
+        assert!(enabled.wasi_tls_enabled());
+        enabled
+            .prepare_host_component(&tls)
+            .await
+            .map(drop)
+            .expect("an engine with wasi:tls on accepts the import");
     }
 
     /// Starts of one digest share a compile, and with it the admission check

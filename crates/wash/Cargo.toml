@@ -12,7 +12,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [features]
-default = ["wasi-webgpu", "wasm_component_model_implements", "host-component-plugins"]
+default = ["wasi-tls", "wasi-webgpu", "wasm_component_model_implements", "host-component-plugins"]
 wasi-tls = ["wash-runtime/wasi-tls"]
 # Route component-model `(implements ..)` named imports to per-import backends.
 # On by default: `wash host`/`wash dev` register the multiplexed keyvalue plugin

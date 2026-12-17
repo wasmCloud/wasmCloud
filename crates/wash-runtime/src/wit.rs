@@ -365,6 +365,13 @@ fn canonical_version(v: &semver::Version) -> Option<(u64, u64)> {
 }
 
 /// WASI packages the host links into every component and plugin store.
+///
+/// `tls` is listed whenever the `wasi-tls` feature is built in, but an engine
+/// links it only when
+/// [`EngineBuilder::with_wasi_tls`](crate::engine::EngineBuilder::with_wasi_tls)
+/// turns it on. On an engine with it off, a `wasi:tls` entry still counts as
+/// host-served here; a component importing it is left unlinked, and a host
+/// component plugin importing it is refused when it loads.
 pub(crate) const WASI_BASE_PACKAGES: &[&str] = &[
     "io",
     "filesystem",
