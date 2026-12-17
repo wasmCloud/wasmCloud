@@ -200,8 +200,8 @@ pub struct HostCommand {
     #[arg(long = "tls-key-path", requires = "tls_cert_path")]
     pub tls_key_path: Option<PathBuf>,
 
-    /// CA (PEM) that verifies client certificates presented *to* the
-    /// component HTTP server.
+    /// CA (PEM) that verifies client certificates presented to the component
+    /// HTTP server.
     ///
     /// Inbound only: it grants this host no identity for the outbound calls
     /// components make. That is `--http-client-cert-path`.
@@ -1454,10 +1454,13 @@ impl HostCommand {
             options.client_identity.clone(),
         ) else {
             // Loads the CA bundles and, when set, the client identity.
-            return DefaultOutgoingHandler::from_tls_options(options).context(
-                "failed to load outbound TLS from --http-client-ca-path and \
-                 --http-client-cert-path",
-            );
+            let flags = if options.client_identity.is_some() {
+                "--http-client-ca-path and --http-client-cert-path"
+            } else {
+                "--http-client-ca-path"
+            };
+            return DefaultOutgoingHandler::from_tls_options(options)
+                .with_context(|| format!("failed to load outbound TLS from {flags}"));
         };
 
         let rotating = RotatingClientIdentity::load(&identity)
@@ -2210,6 +2213,10 @@ mod tls_tests {
                 .to_string()
                 .contains("failed to load outbound TLS from --http-client-ca-path"),
             "{error:#}"
+        );
+        assert!(
+            !error.to_string().contains("--http-client-cert-path"),
+            "names only the flags that were passed: {error:#}"
         );
         Ok(())
     }
