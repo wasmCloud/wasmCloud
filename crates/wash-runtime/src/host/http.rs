@@ -5950,7 +5950,7 @@ async fn send_grpc_request(
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use opentelemetry::trace::{SpanKind, TracerProvider as _};
     use opentelemetry_sdk::{
@@ -7228,7 +7228,7 @@ mod tests {
 
     /// Writes everything every span and event formats, at every level.
     #[derive(Clone, Default)]
-    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+    pub(crate) struct CapturedLogs(pub(crate) Arc<Mutex<Vec<u8>>>);
 
     impl std::io::Write for CapturedLogs {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
