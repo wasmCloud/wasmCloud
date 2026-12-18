@@ -19,11 +19,12 @@
 //! than TLS. The `wasi-tls` feature is still required, because the Service
 //! imports `wasi:tls` whether or not it is configured to use it.
 //!
-//! Requires Docker and `wash`. Marked `#[ignore]` so the default suite never
-//! pays the cost.
+//! Requires Docker and `wash`. Marked `#[ignore]`, and it also returns early
+//! unless `PG_BENCH=1` is set, because CI runs every ignored test and this
+//! one only measures.
 //!
 //! Run with:
-//!   cargo test --features wasi-tls --test integration_postgres_bench -- --ignored --nocapture
+//!   PG_BENCH=1 cargo test --features wasi-tls --test integration_postgres_bench -- --ignored --nocapture
 
 #![cfg(feature = "wasi-tls")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -179,6 +180,7 @@ fn workload(
                 bytes: service.into(),
                 local_resources: local_resources(svc_env),
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             components: vec![
                 Component {
@@ -430,6 +432,10 @@ fn row(concurrency: usize, s: &Stats) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Docker + wash; run with --ignored"]
 async fn bench_postgres_shared_pool() -> Result<()> {
+    if std::env::var_os("PG_BENCH").is_none() {
+        eprintln!("skipping the shared-pool bench; set PG_BENCH=1 to run it");
+        return Ok(());
+    }
     let (service_wasm, users_wasm, todos_wasm) = build_template()?;
 
     let postgres = GenericImage::new("postgres", "17-alpine")
