@@ -131,7 +131,6 @@ impl AccessorTask<SharedCtx> for HttpTask {
             accessor.with(|mut access| crate::host::http::p3_request(access.get(), req));
 
         let mut resp_tx = Some(resp_tx);
-        let slot = pool_slot.as_ref();
 
         let handler_fut = async move {
             let response = match exchange(&service, accessor, wasi_req).await {
@@ -169,9 +168,6 @@ impl AccessorTask<SharedCtx> for HttpTask {
                     if let Some(tx) = resp_tx.take() {
                         tx.end(StoreEnd::Faulted(&e));
                     }
-                    if let Some(slot) = slot {
-                        slot.note_store_fault();
-                    }
                     return Err(e.context("service HTTP handler trapped"));
                 }
             };
@@ -207,39 +203,75 @@ impl AccessorTask<SharedCtx> for HttpTask {
             let _ = req_io.await;
         };
 
-        // Bound the whole exchange so a stalled client (connected but not reading)
-        // can't park this task on its body's delivery for the life of the
-        // connection. A response still streaming past this bound is truncated:
-        // dropping its `Delivery` cuts the body.
-        //
-        // That bound is far longer than the abandonment grace, so keeping a
-        // slow guest away from the epoch callback is `watch_until_abandoned`'s
-        // job, not this one's.
-        match tokio::time::timeout(
+        let exchange = crate::engine::abandon::watch_until_abandoned(
+            &calls,
+            abandoned,
+            serve(handler_fut, io_fut),
+        );
+        settle(
+            exchange,
             crate::timeouts::http_response(),
-            crate::engine::abandon::watch_until_abandoned(
-                &calls,
-                abandoned,
-                futures::future::join(handler_fut, io_fut),
-            ),
+            pool_slot.as_ref(),
         )
         .await
-        {
-            // The handler's error faults the store; see the type's docs.
-            Ok((handler_result, ())) => handler_result?,
-            // The guest work behind the timed-out exchange cannot be cancelled
-            // from the host. On a pooled instance the remedy is retirement:
-            // stop admitting, drain, and let the store's teardown end the
-            // stalled work. A service has no such remedy — its singleton
-            // instance keeps serving, with the stalled task still on it — so
-            // the timeout only bounds how long the client waits.
-            //
-            // TODO: both arms want per-task cancellation
-            // (bytecodealliance/wasmtime#11833). With it, a pooled instance
-            // would cancel the one bad call instead of being condemned, and a
-            // service would shed its stalled task instead of carrying it for
-            // the rest of its life.
-            Err(_) => match &pool_slot {
+    }
+}
+
+/// Runs the handler alongside the request body's delivery to the guest. A
+/// handler that fails stops the wait at once: the store is faulting, and a
+/// client still sending its body must not hold the error back until the
+/// response timeout swallows it.
+async fn serve(
+    handler: impl Future<Output = wasmtime::Result<()>>,
+    io: impl Future<Output = ()>,
+) -> wasmtime::Result<()> {
+    futures::future::try_join(handler, async {
+        io.await;
+        Ok(())
+    })
+    .await
+    .map(|((), ())| ())
+}
+
+/// Bounds one exchange and settles how it ended.
+///
+/// The bound keeps a stalled client (connected but not reading) from parking
+/// the task on its body's delivery for the life of the connection. A response
+/// still streaming past it is truncated: dropping its `Delivery` cuts the
+/// body. That bound is far longer than the abandonment grace, so keeping a
+/// slow guest away from the epoch callback is `watch_until_abandoned`'s job,
+/// not this one's.
+async fn settle(
+    exchange: impl Future<Output = wasmtime::Result<()>>,
+    bound: std::time::Duration,
+    pool_slot: Option<&crate::engine::instance_driver::PoolSlot>,
+) -> wasmtime::Result<()> {
+    match tokio::time::timeout(bound, exchange).await {
+        // The handler's error faults the store; see [`HttpTask`]. Noted only
+        // here, where the task returns it, so the note never names a fault
+        // the task did not report.
+        Ok(result) => {
+            if result.is_err()
+                && let Some(slot) = pool_slot
+            {
+                slot.note_store_fault();
+            }
+            result
+        }
+        // The guest work behind the timed-out exchange cannot be cancelled
+        // from the host. On a pooled instance the remedy is retirement: stop
+        // admitting, drain, and let the store's teardown end the stalled work.
+        // A service has no such remedy (its singleton instance keeps serving,
+        // with the stalled task still on it), so the timeout only bounds how
+        // long the client waits.
+        //
+        // TODO: both arms want per-task cancellation
+        // (bytecodealliance/wasmtime#11833). With it, a pooled instance would
+        // cancel the one bad call instead of being condemned, and a service
+        // would shed its stalled task instead of carrying it for the rest of
+        // its life.
+        Err(_) => {
+            match pool_slot {
                 Some(slot) => {
                     slot.retire_instance();
                     tracing::error!(
@@ -247,8 +279,90 @@ impl AccessorTask<SharedCtx> for HttpTask {
                     );
                 }
                 None => tracing::error!("service HTTP response timed out"),
-            },
+            }
+            Ok(())
         }
-        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::engine::instance_driver::InstanceDriver;
+
+    /// Long enough that reaching it means the exchange waited on the body.
+    const BOUND: Duration = Duration::from_secs(30);
+
+    /// A handler that fails while the request body is still being read ends
+    /// the exchange at once, with its error. Waiting on the body instead let
+    /// the response timeout return `Ok`, so the store never faulted and the
+    /// cause never reached the host log.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_handler_does_not_wait_on_the_request_body() {
+        let (driver, _rx) = InstanceDriver::stub(4, None);
+        let slot = driver.slot_for_test();
+        let started = tokio::time::Instant::now();
+
+        let result = settle(
+            serve(
+                async { Err(wasmtime::format_err!("guest failed")) },
+                std::future::pending(),
+            ),
+            BOUND,
+            Some(&slot),
+        )
+        .await;
+
+        assert!(result.is_err(), "the handler's error must fault the store");
+        assert!(
+            started.elapsed() < BOUND,
+            "the error must not wait for the response timeout"
+        );
+        assert!(driver.faulted_by_call(), "the returned fault is noted");
+        assert!(!driver.is_retired(), "a fault is not a timeout");
+    }
+
+    /// A timed-out exchange returns `Ok` and retires the pooled instance. It
+    /// reports no fault, so it notes none: a stale note would make the driver
+    /// count one call fewer on the store and treat another call's clean
+    /// `wasi:cli/exit(0)` as a fault.
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_notes_no_fault() {
+        let (driver, _rx) = InstanceDriver::stub(4, None);
+        let slot = driver.slot_for_test();
+
+        let result = settle(
+            serve(std::future::pending(), std::future::pending()),
+            BOUND,
+            Some(&slot),
+        )
+        .await;
+
+        assert!(result.is_ok(), "a timeout does not fault the store");
+        assert!(!driver.faulted_by_call(), "a timeout must not note a fault");
+        assert!(driver.is_retired(), "a timeout retires the pooled instance");
+    }
+
+    /// A handler that succeeds still waits for the request body to finish.
+    #[tokio::test(start_paused = true)]
+    async fn a_successful_handler_waits_for_the_request_body() {
+        let (driver, _rx) = InstanceDriver::stub(4, None);
+        let slot = driver.slot_for_test();
+        let body = Duration::from_secs(1);
+        let started = tokio::time::Instant::now();
+
+        let result = settle(
+            serve(async { Ok(()) }, tokio::time::sleep(body)),
+            BOUND,
+            Some(&slot),
+        )
+        .await;
+
+        assert!(result.is_ok());
+        assert!(started.elapsed() >= body, "the body is read to its end");
+        assert!(!driver.faulted_by_call());
+        assert!(!driver.is_retired());
     }
 }
