@@ -387,6 +387,24 @@ func TestNewEmbeddedOperatorRequiresNamespaceBeforeConnecting(t *testing.T) {
 	}
 }
 
+func TestNewEmbeddedOperatorRefusesInvalidPublishedPortRangesBeforeConnecting(t *testing.T) {
+	s := startNats(t)
+	cfg := operatorConfig(s.ClientURL())
+	cfg.PublishedPortRanges = PublishedPortRanges{
+		"tenant-a": {{First: 31000, Last: 31099}},
+		"tenant-b": {{First: 31050, Last: 31050}},
+	}
+
+	op, err := NewEmbeddedOperator(context.Background(), nil, cfg)
+	const want = "EmbeddedOperatorConfig.PublishedPortRanges: published port range 31050"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("NewEmbeddedOperator() = %v, %v; want an overlapping range error", op, err)
+	}
+	if clients := s.NumClients(); clients != 0 {
+		t.Errorf("NATS saw %d clients; validation must come before connecting", clients)
+	}
+}
+
 func TestNewEmbeddedOperatorReportsNATSFailure(t *testing.T) {
 	cfg, _ := sharedEnvtest(t)
 	ctx, cancel := context.WithCancel(context.Background())
