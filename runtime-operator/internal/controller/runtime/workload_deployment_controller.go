@@ -119,6 +119,7 @@ func (r *WorkloadDeploymentReconciler) reconcileSync(ctx context.Context, deploy
 
 	digest := currentReplica.Spec.Template.Digest()
 	if want := templateCopy.Digest(); want != digest {
+		markRolloutUnready(ctx, deployment, "template changed, new ReplicaSet not yet deployed")
 		return fmt.Errorf("template hash mismatch: want %s, got %s", want, digest)
 	}
 
@@ -205,6 +206,9 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 	if err != nil {
 		return err
 	}
+	if current := deployment.Status.CurrentReplicaSet; current == nil || current.Name != replicaSetName {
+		markRolloutUnready(ctx, deployment, "new ReplicaSet not yet scaled")
+	}
 
 	if current := deployment.Status.CurrentReplicaSet; (current == nil || current.Name != replicaSetName) &&
 		deployment.Spec.DeployPolicy != runtimev1alpha1.WorkloadDeployPolicyRecreate {
@@ -225,6 +229,17 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 	// Skip remaining reconciliation steps & update API Server because we touched a '.Status' field
 	condition.ForceStatusUpdate(ctx)
 	return condition.ErrSkipReconciliation()
+}
+
+// markRolloutUnready takes Ready and Scale off True while the current
+// ReplicaSet is changing, so neither keeps the previous set's True through the
+// rollout. The pass is recorded even when the rest of it stops early.
+func markRolloutUnready(ctx context.Context, deployment *runtimev1alpha1.WorkloadDeployment, reason string) {
+	deployment.Status.SetConditions(
+		condition.UnknownCondition(runtimev1alpha1.WorkloadDeploymentConditionScale, "Reconcile", reason),
+		condition.UnknownCondition(condition.TypeReady, "Reconcile", reason),
+	)
+	condition.ForceStatusUpdate(ctx)
 }
 
 // deploymentReplicaSetName names deployment's ReplicaSet for a template. The UID

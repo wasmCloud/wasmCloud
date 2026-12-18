@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -408,5 +409,74 @@ func TestRetiringPreviousReplicaSetRequeuesForReadyStamp(t *testing.T) {
 	if !got.Status.IsAvailable() || readyGeneration(got) != got.Generation {
 		t.Fatalf("Ready = %v for generation %d, want true for %d",
 			got.Status.IsAvailable(), readyGeneration(got), got.Generation)
+	}
+}
+
+// A new Artifact version rolls out under an unchanged spec, so the generation
+// never moves. Ready must still leave True in the first pass that sees the new
+// version, and return only once the new set is available.
+func TestDeploymentReadyLeavesTrueWhenArtifactRollsOut(t *testing.T) {
+	replicas := testReplicas
+	artifact := &runtimev1alpha1.Artifact{
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "app-artifact"},
+		Status:     runtimev1alpha1.ArtifactStatus{ArtifactURL: "oci://example/app:v1"},
+	}
+	artifact.Status.SetConditions(condition.ReadyCondition(runtimev1alpha1.ArtifactConditionPublished))
+	wd := &runtimev1alpha1.WorkloadDeployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testDeploymentName, UID: testDeploymentUID, Generation: 1},
+		Spec: runtimev1alpha1.WorkloadDeploymentSpec{
+			WorkloadReplicaSetSpec: runtimev1alpha1.WorkloadReplicaSetSpec{
+				Replicas: &replicas,
+				Template: runtimev1alpha1.WorkloadReplicaTemplate{Spec: runtimev1alpha1.WorkloadSpec{
+					Components: []runtimev1alpha1.WorkloadComponent{{Name: "app", Image: "artifact://app"}},
+				}},
+			},
+			DeployPolicy: runtimev1alpha1.WorkloadDeployPolicyRollingUpdate,
+			Artifacts: []runtimev1alpha1.WorkloadDeploymentArtifact{{
+				Name:         "app",
+				ArtifactFrom: corev1.LocalObjectReference{Name: artifact.Name},
+			}},
+		},
+	}
+	r := newPipelineReconciler(t, wd, artifact)
+	key := client.ObjectKeyFromObject(wd)
+
+	var got *runtimev1alpha1.WorkloadDeployment
+	for range 8 {
+		got = reconcilePass(t, r, key)
+		markReplicaSetAvailable(t, r, got)
+	}
+	if !got.Status.IsAvailable() {
+		t.Fatalf("after the first rollout: ready=%s, want True", got.Status.GetCondition(condition.TypeReady).Status)
+	}
+	firstSet := got.Status.CurrentReplicaSet.Name
+
+	if err := r.Get(t.Context(), client.ObjectKeyFromObject(artifact), artifact); err != nil {
+		t.Fatal(err)
+	}
+	artifact.Status.ArtifactURL = "oci://example/app:v2"
+	if err := r.Update(t.Context(), artifact); err != nil {
+		t.Fatal(err)
+	}
+
+	for pass := range 6 {
+		got = reconcilePass(t, r, key)
+		if ready := got.Status.GetCondition(condition.TypeReady); ready.Status == condition.ConditionTrue {
+			t.Fatalf("pass %d: Ready stayed True while the new artifact version rolls out (generation %d)", pass, got.Generation)
+		}
+		if got.Status.CurrentReplicaSet.Name != firstSet {
+			markReplicaSetStarted(t, r, got)
+		}
+	}
+	if got.Status.CurrentReplicaSet.Name == firstSet {
+		t.Fatal("the new artifact version made no new ReplicaSet")
+	}
+
+	for range 6 {
+		got = reconcilePass(t, r, key)
+		markReplicaSetAvailable(t, r, got)
+	}
+	if !got.Status.IsAvailable() {
+		t.Fatalf("after the new set became available: ready=%s, want True", got.Status.GetCondition(condition.TypeReady).Status)
 	}
 }
