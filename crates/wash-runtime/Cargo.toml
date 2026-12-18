@@ -31,7 +31,7 @@ path = "src/lib.rs"
 workspace = true
 
 [features]
-default = ["wasi-config", "wasi-logging", "wasi-blobstore", "wasi-keyvalue", "wasmcloud-postgres", "washlet", "wasi-otel", "wasi-webgpu", "wasm_component_model_implements", "wasmcloud-nats", "host-component-plugins"]
+default = ["wasi-config", "wasi-logging", "wasi-blobstore", "wasi-keyvalue", "wasmcloud-postgres", "washlet", "wasi-otel", "wasi-tls", "wasi-webgpu", "wasm_component_model_implements", "wasmcloud-nats", "host-component-plugins"]
 oci = ["dep:oci-client", "dep:oci-wasm", "dep:docker_credential", "dep:wit-component"]
 wasi-otel = []
 washlet = ["oci", "dep:nkeys", "dep:pbjson", "dep:pbjson-types", "dep:prost", "dep:tonic-prost"]
@@ -47,7 +47,8 @@ wasm_component_model_implements = []
 # long-lived, supervised store, serving cross-store capability calls.
 # See `plugin::component_host` for the adapter and how it wires up. On by
 # default; it brings in `oci`. A plugin importing `wasi:tls` also needs the
-# `wasi-tls` feature. Disable with
+# `wasi-tls` feature and an engine built with `EngineBuilder::with_wasi_tls`.
+# Disable with
 # `--no-default-features` for a build that rejects component plugins.
 host-component-plugins = ["oci"]
 # NATS-native capability: core pub/sub, JetStream, and KV.
@@ -59,6 +60,8 @@ wasmcloud-postgres = [
     "dep:bigdecimal", "dep:pg_bigdecimal",
     "dep:bit-vec", "dep:cidr", "dep:geo-types", "time/large-dates",
 ]
+# On by default: the `wasi:tls` client host. Linked only into engines built
+# with `EngineBuilder::with_wasi_tls`.
 wasi-tls = ["dep:wasmtime-wasi-tls"]
 # Internal and unstable: global allocator for this crate's benches only, so
 # `scale_density` measures the allocator a `wash` built with `mimalloc` or

@@ -3367,6 +3367,9 @@ pub struct UnresolvedWorkload {
     /// TLS provider override for `wasi:tls` client connections in this workload.
     #[cfg(feature = "wasi-tls")]
     tls_provider: Option<SharedTlsProvider>,
+    /// Whether the engine links `wasi:tls`, so that the host serves a
+    /// `wasi:tls` entry itself. See [`host_links`].
+    wasi_tls: bool,
     /// Where this workload's `emptyDir` volumes live, if it has any.
     scratch: Option<Arc<crate::engine::scratch::ScratchDir>>,
     /// The name the orchestrator gave its replicas, if any. See
@@ -3605,6 +3608,10 @@ impl UnresolvedWorkload {
             host_interfaces,
             #[cfg(feature = "wasi-tls")]
             tls_provider: None,
+            // `EngineBuilder`'s default. `Engine::initialize_workload` sets the
+            // engine's own; a workload built directly sets it with
+            // `with_wasi_tls`.
+            wasi_tls: false,
             scratch: None,
             replica_group: None,
             plugin_bindings: Vec::new(),
@@ -3631,6 +3638,19 @@ impl UnresolvedWorkload {
         scratch: Option<Arc<crate::engine::scratch::ScratchDir>>,
     ) -> Self {
         self.scratch = scratch;
+        self
+    }
+
+    /// Whether the engine this workload runs on links `wasi:tls`, which
+    /// decides whether the host or a plugin serves a declared `wasi:tls`
+    /// interface.
+    ///
+    /// [`super::Engine::initialize_workload`] sets this automatically. It is
+    /// off by default, as on an [`EngineBuilder`](super::EngineBuilder), so a
+    /// workload built directly for an engine that links `wasi:tls` (through
+    /// `with_wasi_tls(true)` or a TLS provider) must pass `true` here.
+    pub fn with_wasi_tls(mut self, enabled: bool) -> Self {
+        self.wasi_tls = enabled;
         self
     }
 
@@ -3785,6 +3805,19 @@ impl UnresolvedWorkload {
 
         let service_world = self.service.as_ref().map(|service| service.world());
 
+        let items = self
+            .service
+            .as_ref()
+            .zip(service_world.as_ref())
+            .map(|(service, world)| (service.id(), world))
+            .into_iter()
+            .chain(
+                component_worlds
+                    .iter()
+                    .map(|(id, _, world)| (id.as_ref(), world)),
+            );
+        warn_disabled_capabilities(&self.id, items, plugins, self.wasi_tls);
+
         if !self.plugin_secrets.is_empty() {
             synthesize_workload_secrets_interfaces(
                 &mut host_interfaces,
@@ -3833,7 +3866,7 @@ impl UnresolvedWorkload {
             let required_interfaces: HashSet<WitInterface> = host_interfaces
                 .iter()
                 .filter(|wit_interface| world.uses(wit_interface))
-                .filter(|wit_interface| !served_by_host(wit_interface, world))
+                .filter(|wit_interface| !served_by_host(wit_interface, world, self.wasi_tls))
                 .filter(|wit_interface| {
                     !served_within_workload(wit_interface, service.id(), world, &component_worlds)
                 })
@@ -3853,7 +3886,7 @@ impl UnresolvedWorkload {
             let required_interfaces: HashSet<WitInterface> = host_interfaces
                 .iter()
                 .filter(|wit_interface| world.uses(wit_interface))
-                .filter(|wit_interface| !served_by_host(wit_interface, world))
+                .filter(|wit_interface| !served_by_host(wit_interface, world, self.wasi_tls))
                 .filter(|wit_interface| {
                     !served_within_workload(wit_interface, id, world, &component_worlds)
                 })
@@ -3915,7 +3948,7 @@ impl UnresolvedWorkload {
         // say) binds through that item.
         let mut declared_only: HashSet<WitInterface> = host_interfaces
             .iter()
-            .filter(|entry| entry.name.is_some() || !entry.is_host_builtin())
+            .filter(|entry| entry.name.is_some() || !host_links(entry, self.wasi_tls))
             .filter(|entry| {
                 !service_world
                     .iter()
@@ -5080,9 +5113,9 @@ fn synthesize_workload_secrets_interfaces(
 /// An entry naming only `wasi:cli/run` is never the host's: a component
 /// exports `run`, so declaring it asks for whichever plugin calls into that
 /// export (see [`asks_for_a_run_caller`]).
-fn served_by_host(entry: &WitInterface, world: &WitWorld) -> bool {
+fn served_by_host(entry: &WitInterface, world: &WitWorld, wasi_tls: bool) -> bool {
     entry.name.is_none()
-        && entry.is_host_builtin()
+        && host_links(entry, wasi_tls)
         && !asks_for_a_run_caller(entry)
         && world
             .imports
@@ -5093,7 +5126,112 @@ fn served_by_host(entry: &WitInterface, world: &WitWorld) -> bool {
                     && (entry.interfaces.is_empty()
                         || entry.interfaces.iter().any(|i| used.interfaces.contains(i)))
             })
-            .all(|used| used.name.is_none() && used.is_host_builtin())
+            .all(|used| used.name.is_none() && host_links(used, wasi_tls))
+}
+
+/// Whether the host links `interface` itself: a WASI base package, counting
+/// `wasi:tls` only when the engine links it (`wasi_tls`). An engine with it
+/// off leaves a `wasi:tls` entry to plugins, so one nothing serves goes
+/// unmatched, as any other unserved entry does.
+fn host_links(interface: &WitInterface, wasi_tls: bool) -> bool {
+    interface.is_host_builtin() && (wasi_tls || interface.package != "tls")
+}
+
+/// Warns about each workload item importing a host capability this host has
+/// turned off with nothing else serving it (see [`unserved_disabled_imports`]).
+/// Like any import nothing serves, it leaves the item unlinked rather than
+/// refusing the workload, so every call into a component fails and a service
+/// fails to start; without this the error never names the setting to change.
+///
+/// Runs on every start, so a workload with several replicas logs it once
+/// for each.
+fn warn_disabled_capabilities<'a>(
+    workload_id: &str,
+    items: impl IntoIterator<Item = (&'a str, &'a WitWorld)>,
+    plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
+    wasi_tls: bool,
+) {
+    let items: Vec<(&str, &WitWorld)> = items.into_iter().collect();
+    for (item, package, enable) in unserved_disabled_imports(&items, plugins, wasi_tls) {
+        warn!(
+            workload_id,
+            item,
+            "imports wasi:{package}, which this host has not enabled, so the item \
+             does not link: every call into it fails, and a service fails to start; \
+             {enable}"
+        );
+    }
+}
+
+/// Each item importing a host capability this host has turned off, with no
+/// plugin and no other item of the workload exporting it: the item, the WASI
+/// package, and how to turn it on.
+fn unserved_disabled_imports<'a>(
+    items: &[(&'a str, &WitWorld)],
+    plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
+    wasi_tls: bool,
+) -> Vec<(&'a str, &'static str, &'static str)> {
+    // WebGPU only where `wash` has the flag to turn it on.
+    let webgpu_available = cfg!(all(
+        feature = "wasi-webgpu",
+        not(target_os = "windows"),
+        not(target_arch = "s390x")
+    ));
+    let capabilities = [
+        (
+            "tls",
+            !wasi_tls,
+            "start the host with `--wasi-tls` (`dev.wasi_tls` for `wash dev`, \
+             `wasiTls.enabled` on a Helm host group)",
+        ),
+        (
+            "webgpu",
+            webgpu_available,
+            "start the host with `--wasi-webgpu` (`dev.wasi_webgpu` for `wash dev`, \
+             `webgpu.enabled` on a Helm host group)",
+        ),
+    ];
+    let is_package = |interface: &WitInterface, package: &str| {
+        interface.namespace == "wasi" && interface.package == package
+    };
+
+    let mut unserved = Vec::new();
+    for (package, off, enable) in capabilities {
+        if !off {
+            continue;
+        }
+        // Either side, as plugin matching reads them (`includes_bidirectional`).
+        let served_by_plugin = || {
+            plugins.values().any(|plugin| {
+                let world = plugin.world();
+                world
+                    .imports
+                    .iter()
+                    .chain(&world.exports)
+                    .any(|interface| is_package(interface, package))
+            })
+        };
+        for (item, world) in items {
+            if !world
+                .imports
+                .iter()
+                .any(|import| is_package(import, package))
+            {
+                continue;
+            }
+            let served_within = items.iter().any(|(other, other_world)| {
+                other != item
+                    && other_world
+                        .exports
+                        .iter()
+                        .any(|export| is_package(export, package))
+            });
+            if !served_within && !served_by_plugin() {
+                unserved.push((*item, package, enable));
+            }
+        }
+    }
+    unserved
 }
 
 /// Whether `entry` is an unnamed `wasi:cli/run` entry alone, which binds a
@@ -7214,6 +7352,110 @@ mod tests {
         assert!(
             err.contains("not available on this host"),
             "expected an unmatched-interface refusal, got: {err}"
+        );
+    }
+
+    /// A declared `wasi:tls` entry is the host's only on an engine linking
+    /// it. Otherwise it goes unmatched like any entry nothing serves, so the
+    /// workload is refused at deploy rather than failing at its first call.
+    #[cfg(feature = "wasi-tls")]
+    #[tokio::test]
+    async fn a_declared_wasi_tls_entry_needs_the_engine_to_link_it() {
+        const TLS: &str = "wasi:tls/client@0.3.0-draft";
+        let workload = |wasi_tls| {
+            UnresolvedWorkload::new(
+                "tls",
+                "tls",
+                "test-namespace",
+                None,
+                vec![component_from_wat(
+                    "importer",
+                    &format!(r#"(component (import "{TLS}" (instance)))"#),
+                )],
+                vec![WitInterface::from(TLS)],
+            )
+            .with_wasi_tls(wasi_tls)
+        };
+        let bindings = crate::plugin::PluginBindings::new();
+
+        let err = match workload(false)
+            .bind_plugins(&HashMap::new(), &bindings)
+            .await
+        {
+            Ok(_) => panic!("wasi:tls is not the host's while the engine leaves it off"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("not available on this host"),
+            "expected an unmatched-interface refusal, got: {err}"
+        );
+
+        workload(true)
+            .bind_plugins(&HashMap::new(), &bindings)
+            .await
+            .expect("the host serves wasi:tls when the engine links it");
+    }
+
+    /// Only an import of a turned-off capability that nothing else serves is
+    /// warned about: not when the host links it, a plugin serves it, or
+    /// another item of the workload exports it.
+    #[test]
+    fn only_unserved_imports_of_disabled_capabilities_are_warned_about() {
+        let tls = WitInterface::from("wasi:tls/client@0.3.0-draft");
+        let importer = WitWorld {
+            imports: HashSet::from([tls.clone()]),
+            ..Default::default()
+        };
+        let exporter = WitWorld {
+            exports: HashSet::from([tls.clone()]),
+            ..Default::default()
+        };
+        let no_plugins = HashMap::new();
+        let tls_of = |unserved: Vec<(&str, &str, &str)>| -> Vec<String> {
+            unserved
+                .into_iter()
+                .filter(|(_, package, enable)| *package == "tls" && enable.contains("--wasi-tls"))
+                .map(|(item, ..)| item.to_string())
+                .collect()
+        };
+
+        assert_eq!(
+            tls_of(unserved_disabled_imports(
+                &[("a", &importer)],
+                &no_plugins,
+                false
+            )),
+            ["a"]
+        );
+        assert!(
+            tls_of(unserved_disabled_imports(
+                &[("a", &importer)],
+                &no_plugins,
+                true
+            ))
+            .is_empty(),
+            "the host links it"
+        );
+        assert!(
+            tls_of(unserved_disabled_imports(
+                &[("a", &importer), ("b", &exporter)],
+                &no_plugins,
+                false
+            ))
+            .is_empty(),
+            "another item exports it"
+        );
+
+        let plugin = Arc::new(MockPlugin::new("tls-plugin", vec![tls], vec![]));
+        let plugins = HashMap::from([(plugin.id(), plugin as Arc<dyn HostPlugin>)]);
+        assert!(
+            tls_of(unserved_disabled_imports(
+                &[("a", &importer)],
+                &plugins,
+                false
+            ))
+            .is_empty(),
+            "a plugin serves it"
         );
     }
 

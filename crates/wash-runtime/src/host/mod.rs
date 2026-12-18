@@ -1098,9 +1098,10 @@ impl Host {
             "wasi:random/insecure-seed,insecure,random@0.2.0".into(),
             "wasi:sockets/instance-network,ip-name-lookup,network,tcp-create-socket,tcp,udp-create-socket,udp@0.2.0".into(),
             "wasi:http/types,handler@0.3.0".into(),
-            #[cfg(feature = "wasi-tls")]
-            "wasi:tls/client,types@0.3.0-draft".into(),
         ]);
+        if self.engine.wasi_tls_enabled() {
+            exports.insert("wasi:tls/client,types@0.3.0-draft".into());
+        }
 
         // Include imports and exports that plugins specify
         imports.extend(
@@ -3040,6 +3041,62 @@ mod tests {
                 volumes: vec![],
             },
         }
+    }
+
+    /// With `wasi:tls` off, a workload importing it still starts, as with
+    /// any import nothing serves, but the importing component does not link.
+    #[cfg(feature = "wasi-tls")]
+    #[tokio::test]
+    async fn a_workload_importing_disabled_wasi_tls_starts_unlinked() {
+        const TLS: &str = "wasi:tls/client@0.3.0-draft";
+        let engine = Engine::builder()
+            .with_wasi_tls(false)
+            .build()
+            .expect("engine should build");
+        let host = Host::builder()
+            .with_engine(engine)
+            .build()
+            .expect("host should build");
+        let mut request = empty_workload_start_request("tls-off");
+        request.workload.components = vec![Component {
+            name: "importer".to_string(),
+            // An import with nothing in it links against anything, so this
+            // one needs a function from the instance.
+            bytes: wat::parse_str(format!(
+                r#"(component (import "{TLS}" (instance (export "f" (func)))))"#
+            ))
+            .expect("component should assemble")
+            .into(),
+            ..Default::default()
+        }];
+
+        let started = host
+            .workload_start(request)
+            .await
+            .expect("workload_start should report rather than error");
+        assert_eq!(
+            started.workload_status.workload_state,
+            WorkloadState::Running,
+            "{}",
+            started.workload_status.message
+        );
+
+        let resolved = match host
+            .workloads
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get("tls-off")
+        {
+            Some(HostWorkload::Running(resolved)) => resolved.as_ref().clone(),
+            _ => panic!("the workload should be running"),
+        };
+        let components = resolved.components();
+        let components = components.read().await;
+        let importer = components.values().next().expect("one component");
+        let Err(err) = importer.pre_instantiate() else {
+            panic!("a wasi:tls import should not link while wasi:tls is off");
+        };
+        assert!(format!("{err:#}").contains(TLS), "{err:#}");
     }
 
     /// `Host::stop`'s per-plugin timeout must outlast the plugin-stop budget.

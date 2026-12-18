@@ -731,6 +731,14 @@ pub struct HostCommand {
     #[arg(long = "wasi-webgpu", default_value_t = false)]
     pub wasi_webgpu: bool,
 
+    /// Enable WASI TLS support (`wasi:tls`, client connections) for components
+    /// and host component plugins. Without a plugin `tls` grant, handshakes
+    /// trust the public webpki roots only, not `--http-client-ca-path` or
+    /// `--http-client-trust-roots`
+    #[cfg(feature = "wasi-tls")]
+    #[arg(long = "wasi-tls", default_value_t = false)]
+    pub wasi_tls: bool,
+
     /// PostgreSQL connection URL for the wasmcloud:postgres plugin
     /// (e.g. postgres://user:pass@bouncer:6432?sslmode=require&pool_size=10&max_result_bytes=67108864)
     #[arg(
@@ -1700,6 +1708,14 @@ impl CliCommand for HostCommand {
         }
         for proposal in &self.wasm_proposals {
             engine_builder = engine_builder.with_wasm_proposal(*proposal);
+        }
+        // Off unless `--wasi-tls` asks for it.
+        #[cfg(feature = "wasi-tls")]
+        {
+            engine_builder = engine_builder.with_wasi_tls(self.wasi_tls);
+            if self.wasi_tls {
+                tracing::info!("WASI TLS support enabled");
+            }
         }
         // One registry for the whole host: a workload's HTTP pool, its raw
         // sockets, and its inbound published ports all draw on the allowance
