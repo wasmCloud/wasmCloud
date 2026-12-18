@@ -203,6 +203,7 @@ fn workload(
                 bytes: service.into(),
                 local_resources: local_resources(svc_env),
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             components: vec![
                 Component {
