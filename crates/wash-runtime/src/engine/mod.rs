@@ -1882,8 +1882,10 @@ impl Engine {
     /// build links while the engine has `wasi:tls` turned off. The plugin
     /// would fail to instantiate anyway; this names the setting to change.
     ///
-    /// Workload components are not checked: like any import nothing serves,
-    /// theirs leaves the component unlinked and the workload running.
+    /// Workload items are not checked, since a plugin or another component
+    /// may serve their import. One nothing serves does not link, as for any
+    /// import: every call into a component fails, a service fails to start,
+    /// and binding warns with the setting to change.
     fn refuse_disabled_wasi_tls(&self, component: &Component) -> anyhow::Result<()> {
         if self.wasi_tls_enabled() {
             return Ok(());
@@ -2072,9 +2074,10 @@ pub struct EngineBuilder {
     /// Optional TLS provider override for wasi:tls client connections.
     #[cfg(feature = "wasi-tls")]
     tls_provider: Option<SharedTlsProvider>,
-    /// Whether to link `wasi:tls`. Off unless enabled.
+    /// Whether to link `wasi:tls`, if the caller said. When unset, linked
+    /// only if a TLS provider is set.
     #[cfg(feature = "wasi-tls")]
-    wasi_tls: bool,
+    wasi_tls: Option<bool>,
 }
 
 /// The memory count [`EngineBuilder`] was given, and how.
@@ -2504,27 +2507,32 @@ impl EngineBuilder {
         self
     }
 
-    /// Link `wasi:tls` into component and host component plugin stores.
+    /// Whether to link `wasi:tls` into component and host component plugin
+    /// stores.
     ///
-    /// Off by default. While off, a host component plugin importing
-    /// `wasi:tls` is refused when it loads, and a workload component
-    /// importing it is left unlinked, as for any import nothing serves.
+    /// Off by default, unless [`with_tls_provider`](Self::with_tls_provider)
+    /// sets a provider. While off, a host component plugin importing
+    /// `wasi:tls` is refused when it loads. A workload item importing it
+    /// does not link, as for any import nothing serves: every call into a
+    /// component fails, and a service fails to start. A declared
+    /// `wasi:tls` host interface is left for a plugin to serve.
     #[cfg(feature = "wasi-tls")]
     pub fn with_wasi_tls(mut self, enabled: bool) -> Self {
-        self.wasi_tls = enabled;
+        self.wasi_tls = Some(enabled);
         self
     }
 
-    /// Override the TLS provider used for `wasi:tls` client connections, and
-    /// link `wasi:tls` (see [`with_wasi_tls`](Self::with_wasi_tls)).
+    /// Override the TLS provider used for `wasi:tls` client connections.
     ///
     /// Use this to plug in an alternative TLS backend, install a custom root
     /// certificate store (corporate CAs, certificate pinning), or integrate
-    /// with HSM-backed key material.
+    /// with HSM-backed key material. Setting one links `wasi:tls` unless
+    /// [`with_wasi_tls(false)`](Self::with_wasi_tls) turns it off, a
+    /// combination [`build`](Self::build) refuses since nothing would use
+    /// the provider.
     #[cfg(feature = "wasi-tls")]
     pub fn with_tls_provider(mut self, provider: SharedTlsProvider) -> Self {
         self.tls_provider = Some(provider);
-        self.wasi_tls = true;
         self
     }
 }
@@ -2540,20 +2548,29 @@ impl EngineBuilder {
     /// A new `Engine` instance configured with the builder's settings.
     ///
     /// # Errors
-    /// Returns an error if the wasmtime engine creation fails.
+    /// Returns an error if the wasmtime engine creation fails, or if a TLS
+    /// provider is set while `wasi:tls` is turned off.
     pub fn build(mut self) -> anyhow::Result<Engine> {
         #[cfg(feature = "wasi-tls")]
-        {
+        let wasi_tls = {
             crate::init_crypto();
+            let has_provider = self.tls_provider.is_some();
+            anyhow::ensure!(
+                self.wasi_tls != Some(false) || !has_provider,
+                "a TLS provider was set with `EngineBuilder::with_tls_provider`, but \
+                 `with_wasi_tls(false)` turns off the wasi:tls connections it is for"
+            );
+            let enabled = self.wasi_tls.unwrap_or(has_provider);
             // The usual case for `wash host --wasi-tls`, which sets no
             // provider, so not worth a warning on every start.
-            if self.wasi_tls && self.tls_provider.is_none() {
+            if enabled && !has_provider {
                 tracing::debug!(
                     "wasi:tls is enabled with no TLS provider set; \
                      using the default rustls provider with the public webpki roots"
                 );
             }
-        }
+            enabled
+        };
 
         // Start from the caller-supplied base config (or wasmtime's default) and
         // layer the builder-managed settings on top of it.
@@ -3027,7 +3044,7 @@ impl EngineBuilder {
             #[cfg(feature = "wasi-tls")]
             tls_provider: self.tls_provider,
             #[cfg(feature = "wasi-tls")]
-            wasi_tls: self.wasi_tls,
+            wasi_tls,
             installed_heap_memory,
             pool_totals,
         })
@@ -4428,12 +4445,11 @@ mod tests {
     }
 
     /// `wasi:tls` is linked only when the engine turns it on. Off, a plugin
-    /// importing it is refused with the flag to set, while a workload
-    /// importing it still starts, and a plugin importing an unrelated `tls`
-    /// package is left to the linker.
+    /// importing it is refused with the flag to set, and a plugin importing
+    /// an unrelated `tls` package is left to the linker.
     #[cfg(feature = "wasi-tls")]
     #[tokio::test]
-    async fn wasi_tls_imports_need_the_engine_to_enable_it() {
+    async fn wasi_tls_plugin_imports_need_the_engine_to_link_it() {
         let importing = |name: &str| {
             wat::parse_str(format!(r#"(component (import "{name}" (instance)))"#))
                 .expect("component should assemble")
@@ -4441,20 +4457,7 @@ mod tests {
         let tls = importing("wasi:tls/client@0.3.0-draft");
 
         let disabled = Engine::builder().build().expect("engine should build");
-        assert!(!disabled.wasi_tls_enabled());
-        let workload = Workload {
-            components: vec![crate::types::Component {
-                name: "c".into(),
-                bytes: tls.clone().into(),
-                ..Default::default()
-            }],
-            ..volume_only_workload(vec![])
-        };
-        disabled
-            .initialize_workload("tls-off", workload)
-            .await
-            .map(drop)
-            .expect("a workload importing wasi:tls starts, with that component unlinked");
+        assert!(!disabled.wasi_tls_enabled(), "off by default");
         let Err(err) = disabled.prepare_host_component(&tls).await else {
             panic!("a wasi:tls import should be refused while wasi:tls is off");
         };
@@ -4475,6 +4478,37 @@ mod tests {
             .await
             .map(drop)
             .expect("an engine with wasi:tls on accepts the import");
+    }
+
+    /// A provider is only for `wasi:tls`, so one set while `wasi:tls` is
+    /// turned off is refused, whichever order the two were set in.
+    #[cfg(feature = "wasi-tls")]
+    #[test]
+    fn a_tls_provider_with_wasi_tls_off_is_refused() {
+        let provider = || ctx::SharedTlsProvider::new(tls::DefaultTlsProvider::default());
+        for builder in [
+            Engine::builder()
+                .with_tls_provider(provider())
+                .with_wasi_tls(false),
+            Engine::builder()
+                .with_wasi_tls(false)
+                .with_tls_provider(provider()),
+        ] {
+            let Err(err) = builder.build() else {
+                panic!("a provider with wasi:tls off should be refused");
+            };
+            assert!(
+                format!("{err:#}").contains("with_wasi_tls(false)"),
+                "{err:#}"
+            );
+        }
+        assert!(
+            Engine::builder()
+                .with_tls_provider(provider())
+                .build()
+                .expect("a provider alone builds")
+                .wasi_tls_enabled()
+        );
     }
 
     /// Starts of one digest share a compile, and with it the admission check
