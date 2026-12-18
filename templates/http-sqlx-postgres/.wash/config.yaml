@@ -43,7 +43,6 @@ wit:
     "wasi:tls": "./wit-vendor/wasi-tls-0.3.0-draft"
 
 dev:
-  wasip3: true
   # Make the Service the long-lived wasi:cli/run service.
   service: true
   # Bind the Service's labeled `upstream-password` secret import. The binding

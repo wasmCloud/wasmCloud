@@ -110,6 +110,11 @@ const MAX_MESSAGE_LEN: i32 = 1 << 30;
 /// messages than the reset is waiting for.
 const RESET_TIMEOUT_NS: u64 = 30_000_000_000;
 
+/// How long dialing one upstream session may take, from the TCP connect
+/// through TLS and authentication. A server that accepts the connection but
+/// never answers would otherwise hold the dial's capacity slot forever.
+const DIAL_TIMEOUT_NS: u64 = 10_000_000_000;
+
 /// Upper bound on a request body the router buffers for a backend.
 const MAX_BODY_LEN: usize = 1024 * 1024;
 
@@ -529,9 +534,21 @@ impl Pool {
         }
     }
 
+    /// Dial an upstream session within [`DIAL_TIMEOUT_NS`]. The caller holds
+    /// a capacity slot for the dial and gives it back on error.
+    async fn dial(&self) -> Result<Session, String> {
+        let attempt = self.dial_session();
+        let timeout = wait_for(DIAL_TIMEOUT_NS);
+        futures::pin_mut!(attempt, timeout);
+        match futures::future::select(attempt, timeout).await {
+            futures::future::Either::Left((result, _)) => result,
+            futures::future::Either::Right(_) => Err("timed out dialing the upstream".to_string()),
+        }
+    }
+
     /// Dial the upstream and run the Postgres startup + authentication
     /// handshake with the pool's credentials.
-    async fn dial(&self) -> Result<Session, String> {
+    async fn dial_session(&self) -> Result<Session, String> {
         let mut session = Session::connect(
             IpSocketAddress::Ipv4(self.upstream.addr),
             self.upstream.tls_server_name.as_deref(),
@@ -780,7 +797,10 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
     // be fooled by a client that sent `DISCARD ALL` itself just before going
     // away, returning the session with the reset's responses still in flight.
     let owed = Cell::new(0u64);
-    // Wakes the reset deadline below once the client has gone away.
+    // Set when the session side stops, whatever the reason.
+    let session_done = Cell::new(false);
+    // Wakes the watch below once the client has gone away or the session side
+    // has stopped.
     let reset_waker: RefCell<Option<Waker>> = RefCell::new(None);
     let Session {
         _sock: client_sock,
@@ -830,6 +850,12 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
                 None => break, // client dropped without Terminate
             }
         }
+        // Count the replies the reset will produce before the session side
+        // sees the reset start. The writes below can yield, and if the count
+        // were raised after them, the session side could drain the replies
+        // the client was owed, find nothing left owing, and return the session
+        // with the reset's own replies still to come.
+        owed.set(owed.get() + 3); // the reset's Sync, ROLLBACK, DISCARD ALL
         end.set(ClientEnd::Resetting);
         if let Some(waker) = reset_waker.borrow_mut().take() {
             waker.wake();
@@ -849,7 +875,6 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
             execute.extend_from_slice(&0i32.to_be_bytes());
             session_tx.write_all(pg_msg(b'E', &execute)).await;
         }
-        owed.set(owed.get() + 3); // the reset's Sync, ROLLBACK, DISCARD ALL
         session_tx.write_all(pg_msg(b'S', &[])).await; // Sync
         session_tx.write_all(query_message("ROLLBACK")).await;
         session_tx.write_all(query_message("DISCARD ALL")).await;
@@ -932,32 +957,50 @@ async fn serve_client(client_sock: TcpSocket, pool: Rc<Pool>) {
                 }
             }
         }
+        session_done.set(true);
+        if let Some(waker) = reset_waker.borrow_mut().take() {
+            waker.wake();
+        }
     };
 
-    // Once the client is gone, bound the rest of the splice. Without this, a
-    // reset waiting for a `ReadyForQuery` that never comes, or a forward
-    // blocked on a client that stopped reading, would hold the session's
-    // capacity slot forever.
+    // Watch the splice so it cannot hold the session's capacity slot forever.
+    //
+    // If the session side stops while the client is still connected, the
+    // upstream is gone. Nothing would otherwise end the client side until a
+    // warm backend happened to send its next query, so the splice ends at
+    // once and the session is closed along with the idle ones.
+    //
+    // Once the client is gone, the reset gets [`RESET_TIMEOUT_NS`]. Without
+    // that, a reset waiting for a `ReadyForQuery` that never comes, or a
+    // forward blocked on a client that stopped reading, would never finish.
     let timed_out = {
         let splice = async {
             futures::join!(client_to_session, session_to_client);
         };
-        let deadline = async {
-            futures::future::poll_fn(|cx| {
+        let watch = async {
+            let upstream_gone = futures::future::poll_fn(|cx| {
                 if end.get() == ClientEnd::Resetting {
-                    return Poll::Ready(());
+                    return Poll::Ready(false);
+                }
+                if session_done.get() {
+                    return Poll::Ready(true);
                 }
                 *reset_waker.borrow_mut() = Some(cx.waker().clone());
                 Poll::Pending
             })
             .await;
-            wait_for(RESET_TIMEOUT_NS).await;
+            if !upstream_gone {
+                wait_for(RESET_TIMEOUT_NS).await;
+            }
+            upstream_gone
         };
-        futures::pin_mut!(splice, deadline);
-        matches!(
-            futures::future::select(splice, deadline).await,
-            futures::future::Either::Right(_)
-        )
+        futures::pin_mut!(splice, watch);
+        match futures::future::select(splice, watch).await {
+            futures::future::Either::Left(_) => false,
+            // The session side already chose the fate (`Close`).
+            futures::future::Either::Right((true, _)) => false,
+            futures::future::Either::Right((false, _)) => true,
+        }
     };
     if timed_out {
         eprintln!("service: session reset timed out; discarding session");

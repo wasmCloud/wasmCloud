@@ -57,9 +57,9 @@ flowchart TB
 
 ## Prerequisites
 
-- A `wash` built with WASI 0.3 support (the `wasip3` feature) and the
-  `wash-runtime/wasi-tls` feature. The Service imports `wasi:tls` even when TLS
-  is off, so a `wash` without it cannot link the component.
+- A `wash` built with the `wash-runtime/wasi-tls` feature, which is not on by
+  default. The Service imports `wasi:tls` even when TLS is off, so a `wash`
+  without it cannot link the component.
 - The `wasm32-wasip2` Rust target: `rustup target add wasm32-wasip2`.
 - Docker (for the local Postgres).
 
@@ -129,7 +129,8 @@ flowchart TB
   splices the client onto that session. Sessions are dialed and authenticated
   (cleartext password, matching `POSTGRES_HOST_AUTH_METHOD=password` in
   `docker-compose.yml`) up to a cap of 16, with 4 pre-warmed at startup;
-  checkouts past the cap wait for a return. When a session fails mid-use the
+  checkouts past the cap wait for a return. A dial that has not authenticated
+  within 10 seconds gives up and frees its slot. When a session fails mid-use the
   idle ones are discarded with it: they were dialed to the same upstream, and
   nothing else is watching them, so this turns a database failover into one
   failed request instead of one per parked session.
@@ -244,8 +245,10 @@ sends Postgres's `SSLRequest`, runs the TLS handshake over `wasi:tls` on the
 same connection, and only then authenticates, so the password never crosses
 the network in the clear. The server's certificate must match the name you
 set. It is verified against the host's `wasi:tls` trust roots, which are the
-public web PKI roots by default, so a server with a private CA needs a host
-configured to trust it. Configure Postgres to require TLS too (`hostssl` in
+public web PKI roots. `wash dev` has no setting to add a private CA yet, so a
+server whose certificate chains to one (as with RDS or Cloud SQL) fails the
+handshake. Only an embedder that supplies its own `wasi:tls` provider can
+trust one today. Configure Postgres to require TLS too (`hostssl` in
 `pg_hba.conf`), so a misconfigured client fails instead of falling back to
 plaintext. The local `docker-compose.yml` runs without TLS.
 
