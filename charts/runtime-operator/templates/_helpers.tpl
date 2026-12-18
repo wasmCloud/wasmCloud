@@ -294,6 +294,12 @@ in place.
 {{- $trustSecretNames := list }}
 {{- $trustBundles := dict }}
 {{- range $name, $bundle := (default dict .trustBundles) }}
+{{- with omit $bundle "secretName" "caKey" "ca" "roots" }}
+{{- fail (printf "trustBundles.%s sets %s; an entry takes only `secretName` and `caKey`, or `ca`, and `roots`" $name (keys . | sortAlpha | join ", ")) }}
+{{- end }}
+{{- if not (or (kindIs "invalid" $bundle.roots) (has $bundle.roots (list "add" "replace"))) }}
+{{- fail (printf "trustBundles.%s: `roots` must be `add` or `replace`, got %v" $name $bundle.roots) }}
+{{- end }}
 {{- $out := omit $bundle "secretName" "caKey" }}
 {{- if $bundle.secretName }}
 {{- if or (gt (len $bundle.secretName) 253) (contains ".." $bundle.secretName) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $bundle.secretName)) }}
@@ -313,11 +319,16 @@ in place.
 {{- $trustSecretNames = append $trustSecretNames $bundle.secretName }}
 {{- else if $bundle.caKey }}
 {{- fail (printf "trustBundles.%s: `caKey` requires `secretName`" $name) }}
+{{- else if not $bundle.ca }}
+{{- fail (printf "trustBundles.%s needs `secretName` and `caKey`, or `ca`, a CA bundle path in the image" $name) }}
 {{- end }}
 {{- $_ := set $trustBundles $name $out }}
 {{- end }}
 {{- $identities := dict }}
 {{- range $name, $identity := (default dict .identities) }}
+{{- with omit $identity "secretName" "certKey" "keyKey" "cert" "key" "refresh" }}
+{{- fail (printf "identities.%s sets %s; an entry takes only `secretName`, `certKey` and `keyKey`, or `cert` and `key`, and `refresh`" $name (keys . | sortAlpha | join ", ")) }}
+{{- end }}
 {{- $out := omit $identity "secretName" "certKey" "keyKey" }}
 {{- if $identity.secretName }}
 {{- if or (gt (len $identity.secretName) 253) (contains ".." $identity.secretName) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $identity.secretName)) }}
@@ -343,6 +354,8 @@ in place.
 {{- $tlsSecretNames = append $tlsSecretNames $identity.secretName }}
 {{- else if or $identity.certKey $identity.keyKey }}
 {{- fail (printf "identities.%s: `certKey` and `keyKey` require `secretName`" $name) }}
+{{- else if not (and $identity.cert $identity.key) }}
+{{- fail (printf "identities.%s needs `secretName`, `certKey` and `keyKey`, or `cert` and `key`, paths in the image" $name) }}
 {{- end }}
 {{- $_ := set $identities $name $out }}
 {{- end }}
@@ -363,6 +376,7 @@ in place.
 {{- end }}
 {{- end }}
 {{- $pluginSecrets := default dict .pluginSecrets }}
+{{- include "runtime-operator.checkPluginSecrets" $pluginSecrets }}
 {{- $mountedSecretNames := list }}
 {{- range ($secretFromNames | uniq) }}
 {{- if not (hasKey $pluginSecrets .) }}
@@ -370,6 +384,65 @@ in place.
 {{- end }}
 {{- end }}
 {{- dict "fileBacked" $fileBacked "cli" $cli "configFromNames" ($configFromNames | uniq) "secretFromNames" $mountedSecretNames "pluginSecrets" $pluginSecrets "pluginVolumes" $pluginVolumes "trustBundles" $trustBundles "identities" $identities "tlsSecretNames" ($tlsSecretNames | uniq) "trustSecretNames" ($trustSecretNames | uniq) "needsConfigFile" (or (gt (len $fileBacked) 0) (gt (len $pluginSecrets) 0)) | toJson }}
+{{- end }}
+
+{{/*
+Refuses a host group's `pluginSecrets` the host would refuse at start, by the
+rules of wash_runtime's `secrets:` entry and `WorkloadSelector`. Without this
+the chart renders the entry into every host's config file, and each host in
+the group fails to start; a key the chart does not render would instead be
+dropped without a word.
+*/}}
+{{- define "runtime-operator.checkPluginSecrets" -}}
+{{- range $name, $entry := . }}
+{{- if not (kindIs "map" $entry) }}
+{{- fail (printf "pluginSecrets.%s must be a map with `plugin`, `keys` and `workloads`" $name) }}
+{{- end }}
+{{- with omit $entry "plugin" "keys" "workloads" }}
+{{- fail (printf "pluginSecrets.%s sets %s; an entry takes only `plugin`, `keys` and `workloads`" $name (keys . | sortAlpha | join ", ")) }}
+{{- end }}
+{{- if not (and (kindIs "string" $entry.plugin) $entry.plugin) }}
+{{- fail (printf "pluginSecrets.%s needs a `plugin`, the id of the host plugin that serves it" $name) }}
+{{- end }}
+{{- if not (and (kindIs "map" $entry.keys) $entry.keys) }}
+{{- fail (printf "pluginSecrets.%s needs `keys`, a map of each config key to the key the plugin is asked for" $name) }}
+{{- end }}
+{{- range $key, $asked := $entry.keys }}
+{{- if not (and (kindIs "string" $asked) $asked) }}
+{{- fail (printf "pluginSecrets.%s: `keys.%s` must name the key the plugin is asked for" $name $key) }}
+{{- end }}
+{{- end }}
+{{- $workloads := $entry.workloads }}
+{{- if not (or (eq (toString $workloads) "all") (and (kindIs "slice" $workloads) $workloads)) }}
+{{- fail (printf "pluginSecrets.%s needs `workloads`: `all`, or a list of selectors with a `namespace` (and optionally `kind`, `name` and `uid`)" $name) }}
+{{- end }}
+{{- if kindIs "slice" $workloads }}
+{{- range $workloads }}
+{{- if not (kindIs "map" .) }}
+{{- fail (printf "pluginSecrets.%s: each `workloads` selector must be a map with a `namespace`, got %s" $name (toJson .)) }}
+{{- end }}
+{{- with omit . "namespace" "name" "kind" "uid" }}
+{{- fail (printf "pluginSecrets.%s: a `workloads` selector sets %s; it takes only `namespace`, `name`, `kind` and `uid`" $name (keys . | sortAlpha | join ", ")) }}
+{{- end }}
+{{- $selector := . }}
+{{- range list "namespace" "name" "kind" "uid" }}
+{{- $part := index $selector . }}
+{{- if not (or (kindIs "invalid" $part) (and (kindIs "string" $part) $part)) }}
+{{- fail (printf "pluginSecrets.%s: a `workloads` selector's `%s` must be a nonempty string" $name .) }}
+{{- end }}
+{{- end }}
+{{- if not .namespace }}
+{{- fail (printf "pluginSecrets.%s: each `workloads` selector needs a `namespace`" $name) }}
+{{- end }}
+{{- if and .kind (not .name) }}
+{{- fail (printf "pluginSecrets.%s: a `workloads` selector with a `kind` needs the owner's `name` too" $name) }}
+{{- end }}
+{{- if and .uid (not .kind) }}
+{{- fail (printf "pluginSecrets.%s: a `workloads` selector with a `uid` needs the owner's `kind` and `name`" $name) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
 
 {{/*
