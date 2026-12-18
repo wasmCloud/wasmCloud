@@ -64,6 +64,8 @@ use rustls::pki_types::pem::PemObject as _;
 use tracing_subscriber::Layer;
 use tracing_subscriber::registry::LookupSpan;
 
+use crate::host::client_auth_report::ReportClientAuth;
+
 /// Flushes the OTel exporters, if [`install_providers`] installed any.
 ///
 /// **Blocks** for up to five seconds per provider. This is the SDK's own timeout
@@ -882,7 +884,9 @@ fn otlp_client_config(
     let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
 
     let Some((certificate, key)) = identity else {
-        return Ok(Arc::new(builder.with_no_client_auth()));
+        let mut config = builder.with_no_client_auth();
+        config.client_auth_cert_resolver = Arc::new(ReportClientAuth::absent());
+        return Ok(Arc::new(config));
     };
     let chain = rustls::pki_types::CertificateDer::pem_file_iter(certificate)
         .with_context(|| format!("failed to read {}", certificate.display()))?
@@ -890,11 +894,13 @@ fn otlp_client_config(
         .with_context(|| format!("failed to parse PEM in {}", certificate.display()))?;
     let key = rustls::pki_types::PrivateKeyDer::from_pem_file(key)
         .with_context(|| format!("failed to read client key {}", key.display()))?;
-    Ok(Arc::new(
-        builder
-            .with_client_auth_cert(chain, key)
-            .context("failed to build the OTLP client certificate")?,
-    ))
+    let mut config = builder
+        .with_client_auth_cert(chain, key)
+        .context("failed to build the OTLP client certificate")?;
+    config.client_auth_cert_resolver = Arc::new(ReportClientAuth::wrapping(Arc::clone(
+        &config.client_auth_cert_resolver,
+    )));
+    Ok(Arc::new(config))
 }
 
 /// The gRPC exporters' TLS configuration.
@@ -1011,25 +1017,35 @@ impl opentelemetry_http::HttpClient for OtlpHttpClient {
         request: http::Request<bytes::Bytes>,
     ) -> Result<http::Response<bytes::Bytes>, opentelemetry_http::HttpError> {
         use http_body_util::BodyExt as _;
+        use opentelemetry::context::FutureExt as _;
 
         let timeout = self.timeout;
+        // Suppressed: anything the exchange logs (a TLS report, say) would
+        // otherwise become telemetry sent over this same exporter. The SDK
+        // suppresses its own export thread, but not a task spawned from it.
+        let suppressed = opentelemetry::Context::current().with_telemetry_suppressed();
         self.handle
-            .spawn(async move {
-                let (parts, body) = request.into_parts();
-                let request = http::Request::from_parts(parts, http_body_util::Full::new(body));
-                // The whole exchange, not just the head: a collector that
-                // answers and then stalls mid-body would otherwise wedge the
-                // SDK's export thread for good, and this is the only timeout in
-                // the path — `opentelemetry-otlp` ignores the one it resolves
-                // whenever a client is supplied.
-                tokio::time::timeout(timeout, async {
-                    let response = otlp_pool().request(request).await?;
-                    let (parts, body) = response.into_parts();
-                    let body = body.collect().await?.to_bytes();
-                    Ok::<_, opentelemetry_http::HttpError>(http::Response::from_parts(parts, body))
-                })
-                .await?
-            })
+            .spawn(
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let request = http::Request::from_parts(parts, http_body_util::Full::new(body));
+                    // The whole exchange, not just the head: a collector that
+                    // answers and then stalls mid-body would otherwise wedge the
+                    // SDK's export thread for good, and this is the only timeout in
+                    // the path — `opentelemetry-otlp` ignores the one it resolves
+                    // whenever a client is supplied.
+                    tokio::time::timeout(timeout, async {
+                        let response = otlp_pool().request(request).await?;
+                        let (parts, body) = response.into_parts();
+                        let body = body.collect().await?.to_bytes();
+                        Ok::<_, opentelemetry_http::HttpError>(http::Response::from_parts(
+                            parts, body,
+                        ))
+                    })
+                    .await?
+                }
+                .with_context(suppressed),
+            )
             .await
             .map_err(|e| Box::new(e) as opentelemetry_http::HttpError)?
     }
