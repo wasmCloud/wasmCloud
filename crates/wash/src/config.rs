@@ -1592,7 +1592,8 @@ pub struct DevConfig {
     #[serde(default)]
     pub wasi_webgpu: bool,
 
-    /// Enable WASI TLS support (`wasi:tls/client`) in the dev environment.
+    /// Enable WASI TLS support (`wasi:tls`, client connections) in the dev
+    /// environment. Handshakes trust the public webpki roots only.
     #[serde(default)]
     pub wasi_tls: bool,
 

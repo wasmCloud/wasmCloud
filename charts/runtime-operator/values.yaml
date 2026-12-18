@@ -826,9 +826,13 @@ runtime:
       webgpu:
         enabled: false
       # -- Link `wasi:tls` (client connections) for this host group's
-      # components and host component plugins (`--wasi-tls`). Off by default:
-      # calls to a component importing it fail, and a plugin importing it
-      # fails to load.
+      # components and host component plugins (`--wasi-tls`). Handshakes
+      # trust the public webpki roots only (a plugin `tls` grant sets its
+      # own): `httpClientCaPaths`, `httpClientTrustRoots` and `trustBundles`
+      # do not apply. Off by default: a component importing it does not
+      # link, so calls into it fail and a service fails to start; a declared
+      # `wasi:tls` host interface is refused at deploy; and a plugin
+      # importing it fails to load.
       wasiTls:
         enabled: false
       # -- Additional wasm proposals to enable on this host group's engine,
