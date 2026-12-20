@@ -21,7 +21,7 @@ use wasmtime::component::Resource;
 const LIST_KEYS_BATCH_SIZE: usize = 1000;
 
 /// Upper bound on compare-and-set attempts for a contended `increment`.
-const INCREMENT_MAX_ATTEMPTS: usize = 16;
+const INCREMENT_MAX_ATTEMPTS: usize = 64;
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -114,7 +114,10 @@ impl BucketHandle {
             match revision {
                 Some(rev) => match self.kv.update(key, bytes, rev).await {
                     Ok(_) => return Ok(new_value),
-                    Err(e) if e.kind() == UpdateErrorKind::WrongLastRevision => continue,
+                    Err(e) if e.kind() == UpdateErrorKind::WrongLastRevision => {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                     Err(e) => {
                         tracing::error!("JetStream error updating key: {e}");
                         return Err(StoreError::Other(format!("JetStream error: {e}")));
@@ -124,7 +127,10 @@ impl BucketHandle {
                 // retried instead of clobbered.
                 None => match self.kv.create(key.to_string(), bytes).await {
                     Ok(_) => return Ok(new_value),
-                    Err(e) if e.kind() == CreateErrorKind::AlreadyExists => continue,
+                    Err(e) if e.kind() == CreateErrorKind::AlreadyExists => {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                     Err(e) => {
                         tracing::error!("JetStream error creating key: {e}");
                         return Err(StoreError::Other(format!("JetStream error: {e}")));
