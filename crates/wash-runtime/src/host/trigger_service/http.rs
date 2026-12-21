@@ -203,15 +203,17 @@ impl AccessorTask<SharedCtx> for HttpTask {
             let _ = req_io.await;
         };
 
+        let responded = std::sync::atomic::AtomicBool::new(false);
         let exchange = crate::engine::abandon::watch_until_abandoned(
             &calls,
             abandoned,
-            serve(handler_fut, io_fut),
+            serve(handler_fut, io_fut, &responded),
         );
         settle(
             exchange,
             crate::timeouts::http_response(),
             pool_slot.as_ref(),
+            &responded,
         )
         .await
     }
@@ -221,14 +223,25 @@ impl AccessorTask<SharedCtx> for HttpTask {
 /// handler that fails stops the wait at once: the store is faulting, and a
 /// client still sending its body must not hold the error back until the
 /// response timeout swallows it.
+///
+/// A handler that succeeds sets `responded`: the response has been delivered,
+/// and whatever is left is the guest still reading the request body.
 async fn serve(
     handler: impl Future<Output = wasmtime::Result<()>>,
     io: impl Future<Output = ()>,
+    responded: &std::sync::atomic::AtomicBool,
 ) -> wasmtime::Result<()> {
-    futures::future::try_join(handler, async {
-        io.await;
-        Ok(())
-    })
+    futures::future::try_join(
+        async {
+            handler.await?;
+            responded.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        },
+        async {
+            io.await;
+            Ok(())
+        },
+    )
     .await
     .map(|((), ())| ())
 }
@@ -245,6 +258,7 @@ async fn settle(
     exchange: impl Future<Output = wasmtime::Result<()>>,
     bound: std::time::Duration,
     pool_slot: Option<&crate::engine::instance_driver::PoolSlot>,
+    responded: &std::sync::atomic::AtomicBool,
 ) -> wasmtime::Result<()> {
     match tokio::time::timeout(bound, exchange).await {
         // The handler's error faults the store; see [`HttpTask`]. Noted only
@@ -265,20 +279,32 @@ async fn settle(
         // with the stalled task still on it), so the timeout only bounds how
         // long the client waits.
         //
+        // That holds after the response has gone out too. The request body's
+        // delivery ends only when the guest drops the body or settles the
+        // future it passed to `consume-body`, so a guest still reading a body
+        // that trickles in past the bound is still working on this call. The
+        // log says which of the two stalled.
+        //
         // TODO: both arms want per-task cancellation
         // (bytecodealliance/wasmtime#11833). With it, a pooled instance would
         // cancel the one bad call instead of being condemned, and a service
         // would shed its stalled task instead of carrying it for the rest of
         // its life.
         Err(_) => {
+            let stalled = if responded.load(std::sync::atomic::Ordering::Relaxed) {
+                "reading the request body"
+            } else {
+                "producing the response"
+            };
             match pool_slot {
                 Some(slot) => {
                     slot.retire_instance();
                     tracing::error!(
+                        stalled,
                         "HTTP call timed out; retiring its pooled instance to end the stalled work"
                     );
                 }
-                None => tracing::error!("service HTTP response timed out"),
+                None => tracing::error!(stalled, "service HTTP response timed out"),
             }
             Ok(())
         }
@@ -286,7 +312,9 @@ async fn settle(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use super::*;
@@ -303,15 +331,18 @@ mod tests {
     async fn a_failed_handler_does_not_wait_on_the_request_body() {
         let (driver, _rx) = InstanceDriver::stub(4, None);
         let slot = driver.slot_for_test();
+        let responded = AtomicBool::new(false);
         let started = tokio::time::Instant::now();
 
         let result = settle(
             serve(
                 async { Err(wasmtime::format_err!("guest failed")) },
                 std::future::pending(),
+                &responded,
             ),
             BOUND,
             Some(&slot),
+            &responded,
         )
         .await;
 
@@ -322,6 +353,10 @@ mod tests {
         );
         assert!(driver.faulted_by_call(), "the returned fault is noted");
         assert!(!driver.is_retired(), "a fault is not a timeout");
+        assert!(
+            !responded.load(Ordering::Relaxed),
+            "a failed handler did not respond"
+        );
     }
 
     /// A timed-out exchange returns `Ok` and retires the pooled instance. It
@@ -332,17 +367,23 @@ mod tests {
     async fn a_timeout_notes_no_fault() {
         let (driver, _rx) = InstanceDriver::stub(4, None);
         let slot = driver.slot_for_test();
+        let responded = AtomicBool::new(false);
 
         let result = settle(
-            serve(std::future::pending(), std::future::pending()),
+            serve(std::future::pending(), std::future::pending(), &responded),
             BOUND,
             Some(&slot),
+            &responded,
         )
         .await;
 
         assert!(result.is_ok(), "a timeout does not fault the store");
         assert!(!driver.faulted_by_call(), "a timeout must not note a fault");
         assert!(driver.is_retired(), "a timeout retires the pooled instance");
+        assert!(
+            !responded.load(Ordering::Relaxed),
+            "the handler never answered"
+        );
     }
 
     /// A handler that succeeds still waits for the request body to finish.
@@ -350,13 +391,15 @@ mod tests {
     async fn a_successful_handler_waits_for_the_request_body() {
         let (driver, _rx) = InstanceDriver::stub(4, None);
         let slot = driver.slot_for_test();
+        let responded = AtomicBool::new(false);
         let body = Duration::from_secs(1);
         let started = tokio::time::Instant::now();
 
         let result = settle(
-            serve(async { Ok(()) }, tokio::time::sleep(body)),
+            serve(async { Ok(()) }, tokio::time::sleep(body), &responded),
             BOUND,
             Some(&slot),
+            &responded,
         )
         .await;
 
@@ -364,5 +407,36 @@ mod tests {
         assert!(started.elapsed() >= body, "the body is read to its end");
         assert!(!driver.faulted_by_call());
         assert!(!driver.is_retired());
+        assert!(responded.load(Ordering::Relaxed));
+    }
+
+    /// A guest still reading the request body when the bound runs out is
+    /// still working on this call, even though its response has gone out. The
+    /// pooled instance is retired all the same, since that work cannot be
+    /// cancelled, and the stall is reported as the body's, not the response's.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_read_past_the_bound_retires_after_the_response() {
+        let (driver, _rx) = InstanceDriver::stub(4, None);
+        let slot = driver.slot_for_test();
+        let responded = AtomicBool::new(false);
+
+        let result = settle(
+            serve(async { Ok(()) }, std::future::pending(), &responded),
+            BOUND,
+            Some(&slot),
+            &responded,
+        )
+        .await;
+
+        assert!(result.is_ok(), "a timeout does not fault the store");
+        assert!(
+            responded.load(Ordering::Relaxed),
+            "the response went out before the bound"
+        );
+        assert!(!driver.faulted_by_call(), "a timeout must not note a fault");
+        assert!(
+            driver.is_retired(),
+            "the guest's work on the body still retires the instance"
+        );
     }
 }
