@@ -45,6 +45,9 @@ wit:
 dev:
   # Make the Service the long-lived wasi:cli/run service.
   service: true
+  # Link wasi:tls, which is off by default. The Service imports it even when
+  # UPSTREAM_TLS_SERVER_NAME is unset, so it cannot start without this.
+  wasi_tls: true
   # Bind the Service's labeled `upstream-password` secret import. The binding
   # name is the import's label, and the secret's key must match it too.
   plugins:
