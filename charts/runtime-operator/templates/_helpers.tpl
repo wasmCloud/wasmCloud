@@ -596,19 +596,19 @@ e.g. `wasmcloud:secrets`'s `get`.
 {{- if $configNames }}
 configs:
   {{- range $configNames }}
-  {{ . }}:
+  {{ . | quote }}:
     dir: /etc/wasmcloud/host-plugin-config/{{ . }}
   {{- end }}
 {{- end }}
 {{- if or $secretNames $pluginSecrets }}
 secrets:
   {{- range $secretNames }}
-  {{ . }}:
+  {{ . | quote }}:
     dir: /etc/wasmcloud/host-plugin-secrets/{{ . }}
   {{- end }}
   {{- range $name, $source := $pluginSecrets }}
-  {{ $name }}:
-    plugin: {{ required (printf "pluginSecrets.%s needs a `plugin`" $name) $source.plugin }}
+  {{ $name | quote }}:
+    plugin: {{ required (printf "pluginSecrets.%s needs a `plugin`" $name) $source.plugin | quote }}
     keys:
       {{- required (printf "pluginSecrets.%s needs `keys`" $name) $source.keys | toYaml | nindent 6 }}
     workloads:

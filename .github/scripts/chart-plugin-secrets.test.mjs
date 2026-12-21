@@ -114,6 +114,24 @@ describe('host plugin secrets render', () => {
       baked: { cert: '/etc/tls/c.pem', key: '/etc/tls/k.pem', refresh: '5m' },
     });
   });
+  // The host re-reads the config file as YAML, where an unquoted `true` or
+  // `123` would be a bool or a number rather than the string it was given.
+  it('keeps names and plugin ids that look like YAML scalars as strings', () => {
+    const config = hostConfig({
+      pluginSecrets: { true: { plugin: '123', keys: { token: 'apps/token' }, workloads: 'all' } },
+    });
+    assert.deepEqual(Object.keys(config.secrets), ['true']);
+    assert.equal(config.secrets.true.plugin, '123');
+  });
+
+  it('accepts each refresh duration form the host reads', () => {
+    for (const refresh of ['30s', '1m30s', '1.5h', '500ms', '1 hour, 30 minutes', '1d 01:30:00', '01:30:00', '1w 2d']) {
+      const config = hostConfig({
+        identities: { i: { secretName: 'c', certKey: 'tls.crt', keyKey: 'tls.key', refresh } },
+      });
+      assert.equal(config.identities.i.refresh, refresh);
+    }
+  });
 });
 
 describe('host plugin secrets the schema refuses', () => {
@@ -150,6 +168,12 @@ describe('host plugin secrets the schema refuses', () => {
       { identities: { i: { secretName: 'c', certKey: 'tls.crt', keyKey: 'tls.key', refesh: '1m' } } },
       'identities.i', UNKNOWN('refesh')],
     ['an identity without a key', { identities: { i: { cert: '/c.pem' } } }, 'identities.i', /anyOf/i],
+    ...['five minutes', '5', '0', '0s', '0m 0s', '1h 30h', '30s 1m', '1y', '1.5ns', '-5s'].map((refresh) => [
+      `a refresh of ${JSON.stringify(refresh)}`,
+      { identities: { i: { cert: '/c.pem', key: '/k.pem', refresh } } },
+      'identities.i.refresh',
+      /pattern|does not match|'not' failed|must not validate/i,
+    ]),
   ];
   for (const [what, group, path, why] of cases) {
     it(`refuses ${what}`, () => assertRefused(group, path, why));
