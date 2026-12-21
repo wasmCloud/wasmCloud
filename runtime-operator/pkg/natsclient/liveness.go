@@ -83,8 +83,10 @@ func (l *Liveness) Check(_ *http.Request) error {
 	if l.conn.IsClosed() {
 		return errors.New("nats connection permanently closed")
 	}
-	// Only a reconnect ends a run of refusals (see connected): the client
-	// stays connected after a refusal until the server closes the socket.
+	// A connected status does not end a run of refusals: the client stays
+	// connected after a refusal until the server closes the socket. Only a
+	// reconnect (see connected) or a gap longer than the grace (see
+	// refused) ends one.
 	if l.conn.IsConnected() {
 		return nil
 	}
