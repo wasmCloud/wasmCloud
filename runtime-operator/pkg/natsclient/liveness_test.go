@@ -197,6 +197,31 @@ func TestNatsReconnectEndsTheRun(t *testing.T) {
 	}
 }
 
+// The server refuses a credential on the open connection before closing it.
+// A probe in between still sees the connection up, which is not a reconnect,
+// so the run of refusals goes on.
+func TestNatsProbeBeforeTheCloseKeepsTheRun(t *testing.T) {
+	url := startNats(t, func(*server.Options) {})
+	liveness, clock := newTestLiveness(time.Minute)
+	nc, err := nats.Connect(url, liveness.Option())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(nc.Close)
+	liveness.Watch(nc)
+
+	refusedAt := clock.Now()
+	liveness.refused(nats.ErrAuthorization)
+	if err := liveness.Check(nil); err != nil {
+		t.Fatalf("connected: %v", err)
+	}
+	liveness.mu.Lock()
+	defer liveness.mu.Unlock()
+	if !liveness.refusedSince.Equal(refusedAt) {
+		t.Fatalf("a probe of the open connection ended the run: refused since %v, want %v", liveness.refusedSince, refusedAt)
+	}
+}
+
 // Option keeps the handlers set before it.
 func TestNatsLivenessOptionWrapsHandlers(t *testing.T) {
 	var errored, reconnected bool
