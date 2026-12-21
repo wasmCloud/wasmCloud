@@ -3767,7 +3767,7 @@ impl UnresolvedWorkload {
     ) -> anyhow::Result<Vec<(Arc<dyn HostPlugin>, Vec<String>)>> {
         // Before anything binds, so there is nothing to unbind: two plugins
         // overriding one WASI interface is a host misconfiguration.
-        crate::plugin::check_wasi_overrides(plugins)?;
+        crate::plugin::check_wasi_overrides(plugins, self.wasi_tls)?;
         // Track bound plugins with their matched interfaces for cleanup on failure
         let mut bound_plugins_with_interfaces: Vec<BoundPluginWithInterfaces> = Vec::new();
         let mut bound_plugins: Vec<(Arc<dyn HostPlugin + 'static>, Vec<String>)> = Vec::new();
@@ -7098,7 +7098,7 @@ mod tests {
             .overriding("wasi:filesystem/preopens,types@0.2.0"),
         );
         let plugins: HashMap<&'static str, Arc<dyn HostPlugin>> = plugin_map(&[&a, &b]);
-        let error = crate::plugin::check_wasi_overrides(&plugins)
+        let error = crate::plugin::check_wasi_overrides(&plugins, false)
             .unwrap_err()
             .to_string();
         assert!(
@@ -7128,7 +7128,37 @@ mod tests {
             (a.id(), a.clone() as Arc<dyn HostPlugin>),
             (c.id(), c as Arc<dyn HostPlugin>),
         ]);
-        crate::plugin::check_wasi_overrides(&plugins).unwrap();
+        crate::plugin::check_wasi_overrides(&plugins, false).unwrap();
+    }
+
+    /// With `wasi:tls` off the host has no instance to override, so a plugin
+    /// declaring one is refused, naming the flag, before it can bind a
+    /// partial `wasi:tls` in its place.
+    #[cfg(feature = "wasi-tls")]
+    #[tokio::test]
+    async fn a_wasi_tls_override_needs_the_engine_to_link_it() {
+        let tls = Arc::new(
+            MockPlugin::new("tls-view", vec![WitInterface::from(MARKER)], vec![])
+                .overriding("wasi:tls/client@0.3.0-draft"),
+        );
+        let plugins: HashMap<&'static str, Arc<dyn HostPlugin>> =
+            HashMap::from([(tls.id(), tls.clone() as Arc<dyn HostPlugin>)]);
+
+        let error = crate::plugin::check_wasi_overrides(&plugins, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("tls-view") && error.contains("--wasi-tls"),
+            "{error}"
+        );
+        let mut workload = marker_workload(vec![marker_importer("importer")]);
+        let refused = workload
+            .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
+            .await;
+        assert!(refused.is_err(), "binding refuses it too");
+        assert_eq!(tls.get_call_count("on_workload_item_bind"), 0);
+
+        crate::plugin::check_wasi_overrides(&plugins, true).unwrap();
     }
 
     /// Two components exporting the same interface is the ambiguity
