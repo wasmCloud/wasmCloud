@@ -43,12 +43,9 @@ jobs:
     permissions:
       contents: read # The scanner reads this repo through the job token.
       id-token: write # Trusted publishing to the hub and the Sigstore signing identity.
-      # The called workflow's report job declares it, and GitHub checks every
-      # called job at startup, even one that is skipped.
-      security-events: write
     # By tag, not SHA: the hub compares the signing certificate's workflow
     # ref to this exact tag. .github/zizmor.yml allows it.
-    uses: revanite-io/pvtr-publish-results/.github/workflows/publish.yml@v1
+    uses: revanite-io/pvtr-publish-results/.github/workflows/publish.yml@v2
     with:
       target: wasmcloud/wasmcloud@${{ needs.version.outputs.version }}
       license: CC0-1.0
