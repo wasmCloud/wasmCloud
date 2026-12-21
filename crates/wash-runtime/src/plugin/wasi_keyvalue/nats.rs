@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 
@@ -82,11 +83,15 @@ impl BucketHandle {
     /// Atomic increment: read the value and its revision, then write with a
     /// compare-and-set (`update` with the revision we read, or `create` for a
     /// new key). A conflict means a concurrent writer won the race, so re-read
-    /// and retry instead of failing the guest — `atomics.increment` is defined
-    /// to be atomic, so contention must serialize, not fail.
+    /// and retry after a short capped exponential backoff with jitter (1 ms,
+    /// doubling to 50 ms) so racing writers spread out instead of retrying in
+    /// lockstep. After `INCREMENT_MAX_ATTEMPTS` attempts — reachable only
+    /// under very heavy contention — this returns an error instead of
+    /// silently losing an update.
     async fn increment(&self, key: &str, delta: u64) -> Result<u64, StoreError> {
         use async_nats::jetstream::kv::{CreateErrorKind, UpdateErrorKind};
 
+        let mut backoff = Duration::from_millis(1);
         for _ in 0..INCREMENT_MAX_ATTEMPTS {
             let (revision, current) = match self.kv.entry(key).await {
                 Ok(Some(mut e)) => {
@@ -115,7 +120,9 @@ impl BucketHandle {
                 Some(rev) => match self.kv.update(key, bytes, rev).await {
                     Ok(_) => return Ok(new_value),
                     Err(e) if e.kind() == UpdateErrorKind::WrongLastRevision => {
-                        tokio::task::yield_now().await;
+                        let jitter = rand::random::<u64>() % (backoff.as_millis() as u64 + 1);
+                        tokio::time::sleep(Duration::from_millis(jitter)).await;
+                        backoff = (backoff * 2).min(Duration::from_millis(50));
                         continue;
                     }
                     Err(e) => {
@@ -128,7 +135,9 @@ impl BucketHandle {
                 None => match self.kv.create(key.to_string(), bytes).await {
                     Ok(_) => return Ok(new_value),
                     Err(e) if e.kind() == CreateErrorKind::AlreadyExists => {
-                        tokio::task::yield_now().await;
+                        let jitter = rand::random::<u64>() % (backoff.as_millis() as u64 + 1);
+                        tokio::time::sleep(Duration::from_millis(jitter)).await;
+                        backoff = (backoff * 2).min(Duration::from_millis(50));
                         continue;
                     }
                     Err(e) => {
@@ -797,17 +806,16 @@ mod tests {
         // Same on an existing key starting at 100: must end at 120.
         bucket
             .kv
-            .put(
-                "existing_key",
-                Bytes::from(100u64.to_be_bytes().to_vec()),
-            )
+            .put("existing_key", Bytes::from(100u64.to_be_bytes().to_vec()))
             .await
             .map_err(|e| anyhow::anyhow!("put failed: {e}"))?;
 
         let mut handles = Vec::new();
         for _ in 0..20 {
             let b = bucket.clone();
-            handles.push(tokio::spawn(async move { b.increment("existing_key", 1).await }));
+            handles.push(tokio::spawn(
+                async move { b.increment("existing_key", 1).await },
+            ));
         }
         for h in handles {
             h.await.unwrap().expect("increment must not fail");
