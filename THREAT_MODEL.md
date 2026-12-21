@@ -142,6 +142,7 @@ Private address ranges (RFC 1918, ULA, CGNAT) are reachable unless the operator 
 | `--deny-special-ranges=false` | 5 | Loopback, link-local and metadata addresses become reachable. |
 | `--http-local-routing` | 3 | Any workload can claim a hostname and receive its neighbors' requests, in plaintext. |
 | `--wasi-webgpu` | 1 | The GPU and its driver sit outside wasmtime's isolation. |
+| `--wasi-tls` | 5 | Guest `wasi:tls` connections trust the public webpki roots, not `--http-client-ca-path`, `--http-client-trust-roots` or a host group's `trustBundles`, unless a plugin `tls` grant supplies a provider. The addresses they reach stay under the socket policy. |
 | `--allow-insecure-registries` | — | Pulls use plain HTTP, so registry credentials travel unencrypted. |
 
 The following are enforced in every mode:
