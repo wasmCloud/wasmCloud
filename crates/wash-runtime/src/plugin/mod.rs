@@ -321,7 +321,9 @@ fn entry_matches(
 ///
 /// Keys, never values: once bindings resolve, an entry's config carries
 /// whatever `secretFrom` produced.
-fn entry_order(interface: &crate::wit::WitInterface) -> (Option<&str>, String, String, String) {
+pub(crate) fn entry_order(
+    interface: &crate::wit::WitInterface,
+) -> (Option<&str>, String, String, String) {
     let sorted = |mut items: Vec<&str>| {
         items.sort_unstable();
         items.join(",")
