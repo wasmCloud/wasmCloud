@@ -57,9 +57,10 @@ flowchart TB
 
 ## Prerequisites
 
-- A `wash` built with the `wash-runtime/wasi-tls` feature, which is not on by
-  default. The Service imports `wasi:tls` even when TLS is off, so a `wash`
-  without it cannot link the component.
+- `wasi:tls` turned on in the host, which is off by default.
+  `.wash/config.yaml` turns it on for `wash dev` with `dev.wasi_tls: true`;
+  pass `--wasi-tls` to `wash host`. The Service imports `wasi:tls` even when
+  TLS is off, so a host without it cannot link the component.
 - The `wasm32-wasip2` Rust target: `rustup target add wasm32-wasip2`.
 - Docker (for the local Postgres).
 
