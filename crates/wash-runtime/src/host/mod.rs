@@ -2260,8 +2260,11 @@ impl HostBuilder {
 
         self.plugins.insert(plugin_id, plugin);
         // Two plugins redefining one WASI interface cannot both take effect;
-        // refuse the host rather than let whichever binds last win.
-        crate::plugin::check_wasi_overrides(&self.plugins)?;
+        // refuse the host rather than let whichever binds last win. Overrides
+        // of `wasi:tls` are checked against the engine here if it is set, and
+        // in `build` otherwise.
+        let wasi_tls = self.engine.as_ref().is_none_or(Engine::wasi_tls_enabled);
+        crate::plugin::check_wasi_overrides(&self.plugins, wasi_tls)?;
         Ok(self)
     }
 
@@ -2456,6 +2459,9 @@ impl HostBuilder {
             (None, Some(cache)) => Engine::builder().with_cache(cache).build()?,
             (None, None) => Engine::builder().build()?,
         };
+        // Now that the engine is known, a plugin overriding `wasi:tls` it
+        // does not link is refused here rather than at the first bind.
+        crate::plugin::check_wasi_overrides(&self.plugins, engine.wasi_tls_enabled())?;
 
         // An explicit OCI backend owns its storage, so a directory set beside
         // it would be silently unused: no artifact written, nothing expired,
