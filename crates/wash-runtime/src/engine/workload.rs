@@ -3805,19 +3805,6 @@ impl UnresolvedWorkload {
 
         let service_world = self.service.as_ref().map(|service| service.world());
 
-        let items = self
-            .service
-            .as_ref()
-            .zip(service_world.as_ref())
-            .map(|(service, world)| (service.id(), world))
-            .into_iter()
-            .chain(
-                component_worlds
-                    .iter()
-                    .map(|(id, _, world)| (id.as_ref(), world)),
-            );
-        warn_disabled_capabilities(&self.id, items, plugins, self.wasi_tls);
-
         if !self.plugin_secrets.is_empty() {
             synthesize_workload_secrets_interfaces(
                 &mut host_interfaces,
@@ -4438,6 +4425,34 @@ impl UnresolvedWorkload {
                 ));
             }
         }
+
+        // After binding, so an import a plugin bound is not warned about, and
+        // before the unmatched check, so a refused workload is warned about too.
+        let service_item =
+            self.service
+                .as_ref()
+                .zip(service_world.as_ref())
+                .map(|(service, world)| {
+                    (
+                        service.id(),
+                        world,
+                        &service.metadata.plugin_bound_instances,
+                    )
+                });
+        let component_items = component_worlds.iter().filter_map(|(id, _, world)| {
+            let component = self.components.get(id)?;
+            Some((
+                id.as_ref(),
+                world,
+                &component.metadata.plugin_bound_instances,
+            ))
+        });
+        warn_disabled_capabilities(
+            &self.id,
+            service_item.into_iter().chain(component_items),
+            plugins,
+            self.wasi_tls,
+        );
 
         // A workload naming plugin secrets with no `wasmcloud-secrets` binding
         // would receive none of them.
@@ -5170,11 +5185,11 @@ fn host_links(interface: &WitInterface, wasi_tls: bool) -> bool {
 /// for each.
 fn warn_disabled_capabilities<'a>(
     workload_id: &str,
-    items: impl IntoIterator<Item = (&'a str, &'a WitWorld)>,
+    items: impl IntoIterator<Item = DisabledCapabilityItem<'a>>,
     plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
     wasi_tls: bool,
 ) {
-    let items: Vec<(&str, &WitWorld)> = items.into_iter().collect();
+    let items: Vec<DisabledCapabilityItem<'a>> = items.into_iter().collect();
     for (item, package, enable) in unserved_disabled_imports(&items, plugins, wasi_tls) {
         warn!(
             workload_id,
@@ -5186,70 +5201,96 @@ fn warn_disabled_capabilities<'a>(
     }
 }
 
-/// Each item importing a host capability this host has turned off, with no
-/// plugin and no other item of the workload exporting it: the item, the WASI
-/// package, and how to turn it on.
+/// A workload item as [`unserved_disabled_imports`] reads it: its id, its
+/// world, and the import names plugins bound for it
+/// (`WorkloadMetadata::plugin_bound_instances`).
+type DisabledCapabilityItem<'a> = (&'a str, &'a WitWorld, &'a HashSet<String>);
+
+/// Each item importing a host capability this host has turned off, at a
+/// version enabling it would link, that neither a plugin bound for it nor
+/// another item of the workload exports: the item, the WASI package, and how
+/// to turn it on.
 fn unserved_disabled_imports<'a>(
-    items: &[(&'a str, &WitWorld)],
+    items: &[DisabledCapabilityItem<'a>],
     plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
     wasi_tls: bool,
 ) -> Vec<(&'a str, &'static str, &'static str)> {
-    // WebGPU only where `wash` has the flag to turn it on.
-    let webgpu_available = cfg!(all(
+    // WebGPU is off where `wash` has the flag to turn it on and the flag did
+    // not register the built-in plugin.
+    #[cfg(all(
         feature = "wasi-webgpu",
         not(target_os = "windows"),
         not(target_arch = "s390x")
-    ));
+    ))]
+    let webgpu_off = !plugins.contains_key(crate::plugin::wasi_webgpu::WASI_WEBGPU_ID);
+    #[cfg(not(all(
+        feature = "wasi-webgpu",
+        not(target_os = "windows"),
+        not(target_arch = "s390x")
+    )))]
+    let webgpu_off = {
+        let _ = plugins;
+        false
+    };
+    struct Capability {
+        package: &'static str,
+        off: bool,
+        /// Whether enabling the capability would link an import: a `wasi:tls`
+        /// version the host does not link stays unlinked with the flag on,
+        /// so the flag is no answer.
+        enabling_links: fn(&WitInterface) -> bool,
+        enable: &'static str,
+    }
     let capabilities = [
-        (
-            "tls",
-            !wasi_tls,
-            "start the host with `--wasi-tls` (`dev.wasi_tls` for `wash dev`, \
-             `wasiTls.enabled` on a Helm host group)",
-        ),
-        (
-            "webgpu",
-            webgpu_available,
-            "start the host with `--wasi-webgpu` (`dev.wasi_webgpu` for `wash dev`, \
-             `webgpu.enabled` on a Helm host group)",
-        ),
+        Capability {
+            package: "tls",
+            off: !wasi_tls,
+            enabling_links: WitInterface::is_host_builtin,
+            enable: "start the host with `--wasi-tls` (`dev.wasi_tls` for `wash dev`, \
+                     `wasiTls.enabled` on a Helm host group)",
+        },
+        Capability {
+            package: "webgpu",
+            off: webgpu_off,
+            enabling_links: |_| true,
+            enable: "start the host with `--wasi-webgpu` (`dev.wasi_webgpu` for `wash dev`, \
+                     `webgpu.enabled` on a Helm host group)",
+        },
     ];
     let is_package = |interface: &WitInterface, package: &str| {
         interface.namespace == "wasi" && interface.package == package
     };
 
     let mut unserved = Vec::new();
-    for (package, off, enable) in capabilities {
+    for Capability {
+        package,
+        off,
+        enabling_links,
+        enable,
+    } in capabilities
+    {
         if !off {
             continue;
         }
-        // Either side, as plugin matching reads them (`includes_bidirectional`).
-        let served_by_plugin = || {
-            plugins.values().any(|plugin| {
-                let world = plugin.world();
-                world
-                    .imports
-                    .iter()
-                    .chain(&world.exports)
-                    .any(|interface| is_package(interface, package))
-            })
-        };
-        for (item, world) in items {
-            if !world
-                .imports
-                .iter()
-                .any(|import| is_package(import, package))
-            {
+        for (item, world, plugin_bound) in items {
+            let unbound = world.imports.iter().any(|import| {
+                is_package(import, package)
+                    && enabling_links(import)
+                    && plugin_bound_instance_names(import)
+                        .iter()
+                        .any(|name| !plugin_bound.contains(name))
+            });
+            if !unbound {
                 continue;
             }
-            let served_within = items.iter().any(|(other, other_world)| {
+            let served_within = items.iter().any(|(other, other_world, _)| {
                 other != item
                     && other_world
                         .exports
                         .iter()
                         .any(|export| is_package(export, package))
             });
-            if !served_within && !served_by_plugin() {
+            if !served_within {
                 unserved.push((*item, package, enable));
             }
         }
@@ -7573,19 +7614,23 @@ mod tests {
     }
 
     /// Only an import of a turned-off capability that nothing else serves is
-    /// warned about: not when the host links it, a plugin serves it, or
-    /// another item of the workload exports it.
+    /// warned about: not when the host links it, a plugin bound it, or another
+    /// item of the workload exports it. A plugin that is registered but did
+    /// not bind the import does not count, and a `wasi:tls` version the host
+    /// would not link with the flag on is not told to turn the flag on.
+    #[cfg(feature = "wasi-tls")]
     #[test]
     fn only_unserved_imports_of_disabled_capabilities_are_warned_about() {
         let tls = WitInterface::from("wasi:tls/client@0.3.0-draft");
-        let importer = WitWorld {
-            imports: HashSet::from([tls.clone()]),
-            ..Default::default()
+        let world_with = |imports: &[&str], exports: &[&str]| WitWorld {
+            imports: imports.iter().map(|i| WitInterface::from(*i)).collect(),
+            exports: exports.iter().map(|e| WitInterface::from(*e)).collect(),
         };
-        let exporter = WitWorld {
-            exports: HashSet::from([tls.clone()]),
-            ..Default::default()
-        };
+        let importer = world_with(&["wasi:tls/client@0.3.0-draft"], &[]);
+        let exporter = world_with(&[], &["wasi:tls/client@0.3.0-draft"]);
+        let old_draft = world_with(&["wasi:tls/client@0.2.0-draft"], &[]);
+        let none_bound = HashSet::new();
+        let tls_bound = HashSet::from(["wasi:tls/client@0.3.0-draft".to_string()]);
         let no_plugins = HashMap::new();
         let tls_of = |unserved: Vec<(&str, &str, &str)>| -> Vec<String> {
             unserved
@@ -7597,7 +7642,7 @@ mod tests {
 
         assert_eq!(
             tls_of(unserved_disabled_imports(
-                &[("a", &importer)],
+                &[("a", &importer, &none_bound)],
                 &no_plugins,
                 false
             )),
@@ -7605,7 +7650,7 @@ mod tests {
         );
         assert!(
             tls_of(unserved_disabled_imports(
-                &[("a", &importer)],
+                &[("a", &importer, &none_bound)],
                 &no_plugins,
                 true
             ))
@@ -7614,24 +7659,77 @@ mod tests {
         );
         assert!(
             tls_of(unserved_disabled_imports(
-                &[("a", &importer), ("b", &exporter)],
+                &[("a", &importer, &none_bound), ("b", &exporter, &none_bound)],
                 &no_plugins,
                 false
             ))
             .is_empty(),
             "another item exports it"
         );
-
-        let plugin = Arc::new(MockPlugin::new("tls-plugin", vec![tls], vec![]));
-        let plugins = HashMap::from([(plugin.id(), plugin as Arc<dyn HostPlugin>)]);
         assert!(
             tls_of(unserved_disabled_imports(
-                &[("a", &importer)],
-                &plugins,
+                &[("a", &importer, &tls_bound)],
+                &no_plugins,
                 false
             ))
             .is_empty(),
-            "a plugin serves it"
+            "a plugin bound it"
+        );
+
+        let plugin = Arc::new(MockPlugin::new("tls-plugin", vec![tls], vec![]));
+        let plugins = HashMap::from([(plugin.id(), plugin as Arc<dyn HostPlugin>)]);
+        assert_eq!(
+            tls_of(unserved_disabled_imports(
+                &[("a", &importer, &none_bound)],
+                &plugins,
+                false
+            )),
+            ["a"],
+            "a plugin that did not bind it does not serve it"
+        );
+        assert!(
+            tls_of(unserved_disabled_imports(
+                &[("a", &old_draft, &none_bound)],
+                &no_plugins,
+                false
+            ))
+            .is_empty(),
+            "the flag would not link this version"
+        );
+    }
+
+    /// With `--wasi-webgpu` the built-in plugin is registered, so an import
+    /// it did not bind is not told to turn on a flag that is already on.
+    #[cfg(all(
+        feature = "wasi-webgpu",
+        not(target_os = "windows"),
+        not(target_arch = "s390x")
+    ))]
+    #[test]
+    fn webgpu_is_off_only_without_the_built_in_plugin() {
+        let importer = WitWorld {
+            imports: HashSet::from([WitInterface::from("wasi:webgpu/webgpu")]),
+            ..Default::default()
+        };
+        let none_bound = HashSet::new();
+        let webgpu_of = |plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>| {
+            unserved_disabled_imports(&[("a", &importer, &none_bound)], plugins, true)
+                .into_iter()
+                .filter(|(_, package, _)| *package == "webgpu")
+                .count()
+        };
+        assert_eq!(webgpu_of(&HashMap::new()), 1);
+        let built_in = Arc::new(MockPlugin::new(
+            crate::plugin::wasi_webgpu::WASI_WEBGPU_ID,
+            vec![],
+            vec![],
+        ));
+        assert_eq!(
+            webgpu_of(&HashMap::from([(
+                built_in.id(),
+                built_in as Arc<dyn HostPlugin>
+            )])),
+            0
         );
     }
 

@@ -1480,8 +1480,11 @@ async fn link_native_imports(
     let component_id: Arc<str> = Arc::from(id);
     plugin_component.metadata.id = Arc::clone(&component_id);
 
+    // The engine's `wasi:tls` setting, which this plugin's store links by, so
+    // its imports are not warned about as a capability the host turned off.
     let mut synthetic =
-        UnresolvedWorkload::new(id, id, id, None, [plugin_component], native_imports);
+        UnresolvedWorkload::new(id, id, id, None, [plugin_component], native_imports)
+            .with_wasi_tls(engine.wasi_tls_enabled());
     // No operator bindings: a plugin's own native imports are configured by the
     // plugin entry's `config`, delivered through `on-workload-bind`, not by a
     // workload naming a binding. That config is the operator's, so it may set
