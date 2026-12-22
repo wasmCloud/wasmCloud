@@ -206,7 +206,7 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 	if err != nil {
 		return err
 	}
-	if current := deployment.Status.CurrentReplicaSet; current == nil || current.Name != replicaSetName {
+	if current := deployment.Status.CurrentReplicaSet; current == nil || current.Name != created.Name {
 		markRolloutUnready(ctx, deployment, "new ReplicaSet not yet scaled")
 	}
 
