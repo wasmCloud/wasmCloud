@@ -480,3 +480,44 @@ func TestDeploymentReadyLeavesTrueWhenArtifactRollsOut(t *testing.T) {
 		t.Fatalf("after the new set became available: ready=%s, want True", got.Status.GetCondition(condition.TypeReady).Status)
 	}
 }
+
+// When the recorded current set is deleted, its replacement gets a new name.
+// Ready must still leave True while the replacement is only partly scaled.
+func TestDeploymentReadyLeavesTrueWhenCurrentReplicaSetIsReplaced(t *testing.T) {
+	r, key, got := rolledOut(t)
+	deleted := currentReplicaSet(t, r, got)
+	// The fake client assigns no UID. The deployment records one, as the API
+	// server would, so the deleted set is matched by its recorded identity.
+	deleted.UID = "deleted-set-uid"
+	if err := r.Update(t.Context(), deleted); err != nil {
+		t.Fatal(err)
+	}
+	got.Status.CurrentReplicaSet.UID = deleted.UID
+	if err := r.Status().Update(t.Context(), got); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delete(t.Context(), deleted); err != nil {
+		t.Fatal(err)
+	}
+
+	for pass := range 6 {
+		got = reconcilePass(t, r, key)
+		if ready := got.Status.GetCondition(condition.TypeReady); ready.Status == condition.ConditionTrue {
+			t.Fatalf("pass %d: Ready stayed True while the replacement ReplicaSet is starting", pass)
+		}
+		if got.Status.CurrentReplicaSet.Name != deleted.Name {
+			markReplicaSetStarted(t, r, got)
+		}
+	}
+	if got.Status.CurrentReplicaSet.Name == deleted.Name {
+		t.Fatal("the deleted ReplicaSet was not replaced")
+	}
+
+	for range 6 {
+		got = reconcilePass(t, r, key)
+		markReplicaSetAvailable(t, r, got)
+	}
+	if !got.Status.IsAvailable() {
+		t.Fatalf("after the replacement became available: ready=%s, want True", got.Status.GetCondition(condition.TypeReady).Status)
+	}
+}
