@@ -197,6 +197,45 @@ func TestNatsReconnectEndsTheRun(t *testing.T) {
 	}
 }
 
+// The server refuses a credential on the open connection before closing it.
+// A probe in between still sees the connection up, which is not a reconnect,
+// so the run of refusals goes on.
+func TestNatsProbeBeforeTheCloseKeepsTheRun(t *testing.T) {
+	url := startNats(t, func(*server.Options) {})
+	const grace = time.Minute
+	liveness, clock := newTestLiveness(grace)
+	nc, err := nats.Connect(url, liveness.Option())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(nc.Close)
+	liveness.Watch(nc)
+
+	refusedAt := clock.Now()
+	liveness.refused(nats.ErrAuthorization)
+	if err := liveness.Check(nil); err != nil {
+		t.Fatalf("connected: %v", err)
+	}
+	liveness.mu.Lock()
+	since := liveness.refusedSince
+	liveness.mu.Unlock()
+	if !since.Equal(refusedAt) {
+		t.Fatalf("a probe of the open connection ended the run: refused since %v, want %v", since, refusedAt)
+	}
+
+	// Later refusals carry the run on past the grace.
+	clock.Add(grace / 2)
+	liveness.refused(nats.ErrAuthorization)
+	clock.Add(grace/2 + time.Second)
+	liveness.refused(nats.ErrAuthorization)
+	liveness.mu.Lock()
+	err = liveness.refusedTooLong()
+	liveness.mu.Unlock()
+	if !isAuthError(err) {
+		t.Fatalf("refused past the grace since before the probe: got %v, want an auth error", err)
+	}
+}
+
 // Option keeps the handlers set before it.
 func TestNatsLivenessOptionWrapsHandlers(t *testing.T) {
 	var errored, reconnected bool

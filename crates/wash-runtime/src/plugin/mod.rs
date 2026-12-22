@@ -321,7 +321,9 @@ fn entry_matches(
 ///
 /// Keys, never values: once bindings resolve, an entry's config carries
 /// whatever `secretFrom` produced.
-fn entry_order(interface: &crate::wit::WitInterface) -> (Option<&str>, String, String, String) {
+pub(crate) fn entry_order(
+    interface: &crate::wit::WitInterface,
+) -> (Option<&str>, String, String, String) {
     let sorted = |mut items: Vec<&str>| {
         items.sort_unstable();
         items.join(",")
@@ -792,12 +794,18 @@ pub trait HostPlugin: std::any::Any + Send + Sync + 'static {
 /// Refuses overrides ([`HostPlugin::wasi_overrides`]) of interfaces the host
 /// does not link itself, or two plugins overriding the same WASI interface.
 ///
+/// `wasi_tls` is whether the engine links `wasi:tls`
+/// ([`crate::engine::Engine::wasi_tls_enabled`]): with it off there is no
+/// host instance to override, and the plugin would define a partial one in
+/// its place.
+///
 /// Two redefinitions of one interface cannot both take effect: whichever
 /// bound last would silently win. Until the host can compose such plugins,
 /// the conflict is an error, raised when plugins are registered and again
 /// before a workload binds, so it is never discovered by a guest.
 pub fn check_wasi_overrides(
     plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
+    wasi_tls: bool,
 ) -> anyhow::Result<()> {
     let mut declared: Vec<(&'static str, WitInterface)> = Vec::new();
     let mut ids: Vec<&&'static str> = plugins.keys().collect();
@@ -813,6 +821,13 @@ pub fn check_wasi_overrides(
                  host-linked WASI interface at a supported version; plugin-served \
                  interfaces must be replaced by another plugin serving them through \
                  plugin precedence, not wasi_overrides()"
+            );
+            anyhow::ensure!(
+                wasi_tls || interface.package != "tls",
+                "plugin '{id}' declares WASI override '{interface}', but wasi:tls is not \
+                 enabled on this host, so there is no host instance to override; enable it \
+                 with `wash host --wasi-tls`, `dev.wasi_tls` for `wash dev`, \
+                 `wasiTls.enabled` on a Helm host group, or `EngineBuilder::with_wasi_tls`"
             );
             if let Some((other, theirs)) = declared
                 .iter()

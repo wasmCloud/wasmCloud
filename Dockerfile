@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1-labs
 
-FROM cgr.dev/chainguard/rust:latest-dev@sha256:fa15bd29c20cc043da7fc6b31f4152e532a7c46e248ee72d0435970fd4baa0bb AS builder
+FROM cgr.dev/chainguard/rust:latest-dev@sha256:9b5e618bd23bb225e03e3ade60b862e843ec7cd0d29448facf7fe1a28f9ffbd5 AS builder
 WORKDIR /src
 ENV RUST_BACKTRACE=1
 
@@ -23,15 +23,16 @@ USER nonroot
 COPY --chown=nonroot:nonroot . .
 
 # Optional comma-separated cargo feature list for opt-in extras (e.g.
-# "wasi-tls", "wasi-webgpu"). WASI Preview 3 is already compiled into the
-# default wash build, so it needs no feature flag here.
+# "mimalloc"). WASI Preview 3, wasi:tls and wasi:webgpu are already compiled
+# into the default wash build, so they need no feature flag here; turn the
+# latter two on at runtime with `--wasi-tls` and `--wasi-webgpu`.
 ARG CARGO_FEATURES=""
 
 # build static binary
 RUN cargo build --release --bin wash ${CARGO_FEATURES:+--features ${CARGO_FEATURES}}
 
 # Release image
-FROM cgr.dev/chainguard/wolfi-base:latest@sha256:b703df354bf5476e0acc2480d13de2fd91515d2fb817820ccadc7bc5585917d0
+FROM cgr.dev/chainguard/wolfi-base:latest@sha256:a3d83c66a74e1b56efd55040a69a92e1f7b6d23176636e404379be291b7902f2
 RUN attempt=1; delay=2; \
     until apk update && apk add --no-cache git; do \
         if [ "$attempt" -ge 5 ]; then \

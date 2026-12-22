@@ -261,9 +261,11 @@ async fn start_host_with_plugin(
     caller_wasm: &'static [u8],
     interface: WitInterface,
 ) -> Result<(SocketAddr, impl HostApi)> {
-    let engine = Engine::builder()
-        .with_socket_policy(loopback_policy())
-        .build()?;
+    let engine = Engine::builder().with_socket_policy(loopback_policy());
+    // `tls-plugin-p3` imports `wasi:tls/client`.
+    #[cfg(feature = "wasi-tls")]
+    let engine = engine.with_wasi_tls(true);
+    let engine = engine.build()?;
     let ingress = Ingress::builder(DevRouter::default(), "127.0.0.1:0".parse()?)
         .build()
         .await?;

@@ -573,7 +573,10 @@ The crate supports the following cargo features:
 - `wasi-keyvalue` (default): Key-value storage interface
 - `wasi-logging` (default): Logging interface
 - `wasi-otel` (default): OpenTelemetry interface
-- `wasi-webgpu` WebGPU interface
+- `wasi-tls` (default): `wasi:tls/client` interface, linked only into engines
+  built with `EngineBuilder::with_wasi_tls` (`wash host --wasi-tls`)
+- `wasi-webgpu` (default): WebGPU interface, served only when the `WebGpu`
+  plugin is registered (`wash host --wasi-webgpu`)
 
 ### Architecture
 
@@ -836,6 +839,10 @@ stolen key can open new connections; it does not end connections already made
 with it.
 
 ### Upgrading a plugin that already imports `wasi:tls`
+
+The host links `wasi:tls` only when it is started with `--wasi-tls`
+(`EngineBuilder::with_wasi_tls`); without it, a plugin importing `wasi:tls`
+fails to load.
 
 Before plugin TLS grants, a component plugin's `wasi:tls` import (in a build
 with the `wasi-tls` feature) trusted the host's default roots. It now takes

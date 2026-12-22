@@ -5952,6 +5952,7 @@ async fn send_grpc_request(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::captured_logs::capture;
     use opentelemetry::trace::{SpanKind, TracerProvider as _};
     use opentelemetry_sdk::{
         error::OTelSdkResult,
@@ -7226,39 +7227,11 @@ mod tests {
         );
     }
 
-    /// Writes everything every span and event formats, at every level.
-    #[derive(Clone, Default)]
-    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLogs {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-        type Writer = Self;
-        fn make_writer(&'a self) -> Self {
-            self.clone()
-        }
-    }
-
     /// The host logs requests and transport errors, but never a header value
     /// or a URL after substitution, which is where a secret sits.
     #[tokio::test]
     async fn no_log_line_or_error_shows_a_secret() {
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
+        let (logs, _guard) = capture(tracing::Level::TRACE);
 
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = closed.local_addr().unwrap().port();
@@ -7333,7 +7306,7 @@ mod tests {
             3,
             "the first two requests must substitute before failing at transport"
         );
-        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let logged = logs.text();
         assert!(logged.contains("outgoing request denied"), "{logged}");
         assert!(!logged.contains("private credential provider diagnostic"));
         for shown in [logged.as_str(), &errors.join("\n")] {
@@ -7476,14 +7449,7 @@ mod tests {
     /// the secret.
     #[tokio::test]
     async fn a_successful_send_logs_no_secret() {
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
+        let (logs, _guard) = capture(tracing::Level::TRACE);
 
         let (port, ca_pem) = crate::host::http_client::tests::private_ca_tls_server().await;
         let dir = tempfile::tempdir().unwrap();
@@ -7535,7 +7501,7 @@ mod tests {
         assert_eq!(response.status(), 200);
         let _ = response.into_body().collect().await;
 
-        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let logged = logs.text();
         assert!(!logged.contains("host-secret"), "{logged}");
     }
 
@@ -7893,14 +7859,7 @@ mod tests {
             }
         }
 
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
+        let (logs, _guard) = capture(tracing::Level::TRACE);
         let query_secret = EgressSecret::new(
             PLACEHOLDER,
             Arc::new(crate::host::egress_credential::tests::Fixed(Some(
@@ -7947,7 +7906,7 @@ mod tests {
             Err(wasmtime_wasi_http::Error::HttpRequestDenied)
         ));
         assert!(spy.sent.lock().unwrap().is_empty());
-        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let output = logs.text();
         assert!(output.contains("cannot present the workload"));
         assert!(!output.contains("host-secret-0123456789"));
 

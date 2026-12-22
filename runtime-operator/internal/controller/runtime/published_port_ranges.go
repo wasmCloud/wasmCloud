@@ -1,7 +1,9 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -72,14 +74,43 @@ func ParsePublishedPortRanges(s string) (PublishedPortRanges, error) {
 			}
 			for _, o := range theirs {
 				if r.overlaps(o) {
-					return nil, fmt.Errorf("published port range %s for namespace %s overlaps %s for namespace %s",
-						r, namespace, o, other)
+					return nil, overlapError(r, namespace, o, other)
 				}
 			}
 		}
 		ranges[namespace] = append(ranges[namespace], r)
 	}
 	return ranges, nil
+}
+
+// Validate applies the rules ParsePublishedPortRanges enforces to ranges
+// built some other way: each namespace is named, each range runs from 1 to
+// 65535 with First at most Last, and no two namespaces share a port.
+func (p PublishedPortRanges) Validate() error {
+	namespaces := slices.Sorted(maps.Keys(p))
+	for i, namespace := range namespaces {
+		if namespace == "" {
+			return errors.New("published port ranges name an empty namespace")
+		}
+		for _, r := range p[namespace] {
+			if r.First < 1 || r.Last > 65535 || r.First > r.Last {
+				return fmt.Errorf("published port range %d-%d for namespace %s: want ports between 1 and 65535, first at most last",
+					r.First, r.Last, namespace)
+			}
+			for _, other := range namespaces[:i] {
+				for _, o := range p[other] {
+					if r.overlaps(o) {
+						return overlapError(r, namespace, o, other)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func overlapError(r PortRange, namespace string, o PortRange, other string) error {
+	return fmt.Errorf("published port range %s for namespace %s overlaps %s for namespace %s", r, namespace, o, other)
 }
 
 func parsePortRange(s string) (PortRange, error) {

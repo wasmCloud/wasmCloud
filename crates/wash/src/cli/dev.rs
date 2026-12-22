@@ -147,6 +147,14 @@ impl CliCommand for DevCommand {
                 .with_context(|| format!("invalid dev.wasm_proposals entry {name:?}"))?;
             engine_builder = engine_builder.with_wasm_proposal(proposal);
         }
+        // Off unless `dev.wasi_tls` asks for it.
+        #[cfg(feature = "wasi-tls")]
+        {
+            engine_builder = engine_builder.with_wasi_tls(dev_config.wasi_tls);
+            if dev_config.wasi_tls {
+                debug!("WASI TLS enabled");
+            }
+        }
         if let Some(fuel) = wash_runtime::engine::host_memory::parse_hostcall_fuel(
             dev_config.hostcall_fuel.as_deref(),
         )

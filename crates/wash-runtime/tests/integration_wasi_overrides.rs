@@ -152,7 +152,7 @@ fn overlapping_declarations() -> Arc<dyn HostPlugin> {
 #[test]
 fn compatible_overlapping_declarations_from_one_plugin_are_allowed() -> Result<()> {
     let plugin = overlapping_declarations();
-    wash_runtime::plugin::check_wasi_overrides(&HashMap::from([(plugin.id(), plugin)]))
+    wash_runtime::plugin::check_wasi_overrides(&HashMap::from([(plugin.id(), plugin)]), false)
 }
 
 #[test]
@@ -162,9 +162,10 @@ fn overlapping_declarations_still_conflict_with_another_plugin() -> Result<()> {
         "clock-b",
         vec!["wasi:clocks/wall-clock@0.2.0"],
     ));
-    let Err(error) =
-        wash_runtime::plugin::check_wasi_overrides(&HashMap::from([(a.id(), a), (b.id(), b)]))
-    else {
+    let Err(error) = wash_runtime::plugin::check_wasi_overrides(
+        &HashMap::from([(a.id(), a), (b.id(), b)]),
+        false,
+    ) else {
         anyhow::bail!("conflicting plugins were accepted");
     };
     let message = error.to_string();
@@ -256,5 +257,43 @@ async fn host_builtin_wasi_overrides_are_allowed_at_bind() -> Result<()> {
             .bind_plugins(&HashMap::from([(plugin.id(), plugin)]), &Default::default())
             .await?;
     }
+    Ok(())
+}
+
+/// An engine with `wasi:tls` off has no instance to override, so a plugin
+/// declaring one is refused, naming the flag, whichever of engine and plugin
+/// the builder is given first.
+#[cfg(feature = "wasi-tls")]
+#[test]
+fn a_wasi_tls_override_needs_the_engine_to_link_it() -> Result<()> {
+    let plugin = || {
+        Arc::new(Declarations(
+            "tls-view",
+            vec!["wasi:tls/client@0.3.0-draft"],
+        ))
+    };
+    let engine = |enabled| Engine::builder().with_wasi_tls(enabled).build();
+
+    let Err(error) = HostBuilder::new()
+        .with_engine(engine(false)?)
+        .with_plugin(plugin())
+    else {
+        anyhow::bail!("registration accepted a wasi:tls override with wasi:tls off");
+    };
+    assert!(error.to_string().contains("--wasi-tls"), "{error}");
+
+    let Err(error) = HostBuilder::new()
+        .with_plugin(plugin())?
+        .with_engine(engine(false)?)
+        .build()
+    else {
+        anyhow::bail!("build accepted a wasi:tls override with wasi:tls off");
+    };
+    assert!(error.to_string().contains("--wasi-tls"), "{error}");
+
+    HostBuilder::new()
+        .with_plugin(plugin())?
+        .with_engine(engine(true)?)
+        .build()?;
     Ok(())
 }

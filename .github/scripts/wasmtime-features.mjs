@@ -4,8 +4,8 @@
 //
 // Cargo features are additive and unify across the whole graph, so a
 // dependency that takes `wasmtime` with default features turns those defaults
-// on for everyone. `wasi-webgpu-wasmtime` does exactly that — and it is
-// target-gated off Windows and s390x (wgpu-hal does not build there), so any
+// on for everyone. `wasi-webgpu-wasmtime` did exactly that before 0.8.0, and it
+// is target-gated off Windows and s390x (wgpu-hal does not build there), so any
 // feature only it supplies is present in six release binaries and missing from
 // two. That is invisible in a normal build: the host still compiles and runs,
 // it just compiles Wasm on one thread, or picks the null garbage collector
@@ -19,8 +19,8 @@
 //   2. Everything in REQUIRED actually resolves on every release target. This
 //      catches target-gating and any other resolution surprise.
 //
-// Features a target picks up beyond REQUIRED are reported, not failed —
-// webgpu legitimately adds a dozen on the targets it builds for.
+// Features a target picks up beyond REQUIRED are reported, not failed, so a
+// dependency that starts adding some again shows up in the log.
 //
 // Adding a feature to the manifest means adding it here with its reason.
 

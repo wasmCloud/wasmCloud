@@ -10,6 +10,10 @@ use mimalloc as _;
 use tikv_jemallocator as _;
 
 pub mod cache;
+/// Catching what a test logs, so it can assert on the lines.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod captured_logs;
 pub mod duration;
 pub mod engine;
 /// Setting a named environment variable in a test without racing the others.

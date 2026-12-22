@@ -64,16 +64,27 @@ case "$1" in
 esac
 "#;
 
+/// Stands in for git so the driver's workspace queries never scan the real
+/// checkout, which on a cold CI runner can outlast the test deadline.
+const GIT: &str = r#"#!/bin/sh
+set -eu
+sleep "${GIT_DELAY:-0}"
+case "$1" in
+  rev-parse) printf '%040d\n' 0;;
+  diff|status) ;;
+  *) exit 25;;
+esac
+"#;
+
 struct Fixture(tempfile::TempDir);
 
 impl Fixture {
     fn new(shape: Shape, mode: &str, oom: bool) -> Result<Self> {
         let fixture = Self(tempfile::tempdir()?);
-        fs::write(fixture.path().join("docker"), DOCKER)?;
-        fs::set_permissions(
-            fixture.path().join("docker"),
-            fs::Permissions::from_mode(0o755),
-        )?;
+        for (name, script) in [("docker", DOCKER), ("git", GIT)] {
+            fs::write(fixture.path().join(name), script)?;
+            fs::set_permissions(fixture.path().join(name), fs::Permissions::from_mode(0o755))?;
+        }
         let mode = <Mode as clap::ValueEnum>::from_str(mode, false).map_err(anyhow::Error::msg)?;
         let growth = mode == Mode::Growth;
         let admitted = if growth { 2304 } else { 576 };
@@ -276,8 +287,12 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Generous because it only bounds a hang: passing tests return as soon as the
+/// condition holds, and parallel tests on a loaded runner can be slow to start.
+const TEST_DEADLINE: Duration = Duration::from_secs(60);
+
 fn wait_until(mut condition: impl FnMut() -> Result<bool>, message: &str) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + TEST_DEADLINE;
     while !condition()? {
         ensure!(Instant::now() < deadline, "{message}");
         std::thread::park_timeout(Duration::from_millis(10));
@@ -489,19 +504,10 @@ fn stalled_docker_control_commands_time_out_and_clean_up() -> Result<()> {
 #[test]
 fn slow_git_outlasts_the_docker_timeout() -> Result<()> {
     let fixture = Fixture::new(Shape::Sparse, "growth", false)?;
-    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|dir| dir.join("git"))
-        .find(|path| path.is_file())
-        .context("git is not on PATH")?;
-    let shim = fixture.path().join("git");
-    fs::write(
-        &shim,
-        format!("#!/bin/sh\nsleep 1.5\nexec '{}' \"$@\"\n", git.display()),
-    )?;
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))?;
     let mut command = fixture.command(Shape::Sparse, "growth")?;
     command
         .args(["--docker-timeout", "1"])
+        .env("GIT_DELAY", "1.5")
         .env("HANG_COMMANDS", "inspect");
     let mut child = fixture.spawn(&mut command)?;
     fixture.finished(&mut child)?;

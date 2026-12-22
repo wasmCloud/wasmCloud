@@ -5,6 +5,7 @@ package runtime_operator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"time"
 
@@ -150,6 +151,9 @@ func NewEmbeddedOperator(
 	// namespaced Role for Host CRUD binds there.
 	if cfg.Namespace == "" {
 		return nil, errors.New("EmbeddedOperatorConfig.Namespace is required")
+	}
+	if err := cfg.PublishedPortRanges.Validate(); err != nil {
+		return nil, fmt.Errorf("EmbeddedOperatorConfig.PublishedPortRanges: %w", err)
 	}
 
 	switch {

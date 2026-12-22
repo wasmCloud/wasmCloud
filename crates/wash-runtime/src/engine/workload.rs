@@ -3367,6 +3367,9 @@ pub struct UnresolvedWorkload {
     /// TLS provider override for `wasi:tls` client connections in this workload.
     #[cfg(feature = "wasi-tls")]
     tls_provider: Option<SharedTlsProvider>,
+    /// Whether the engine links `wasi:tls`, so that the host serves a
+    /// `wasi:tls` entry itself. See [`host_links`].
+    wasi_tls: bool,
     /// Where this workload's `emptyDir` volumes live, if it has any.
     scratch: Option<Arc<crate::engine::scratch::ScratchDir>>,
     /// The name the orchestrator gave its replicas, if any. See
@@ -3605,6 +3608,10 @@ impl UnresolvedWorkload {
             host_interfaces,
             #[cfg(feature = "wasi-tls")]
             tls_provider: None,
+            // `EngineBuilder`'s default. `Engine::initialize_workload` sets the
+            // engine's own; a workload built directly sets it with
+            // `with_wasi_tls`.
+            wasi_tls: false,
             scratch: None,
             replica_group: None,
             plugin_bindings: Vec::new(),
@@ -3631,6 +3638,19 @@ impl UnresolvedWorkload {
         scratch: Option<Arc<crate::engine::scratch::ScratchDir>>,
     ) -> Self {
         self.scratch = scratch;
+        self
+    }
+
+    /// Whether the engine this workload runs on links `wasi:tls`, which
+    /// decides whether the host or a plugin serves a declared `wasi:tls`
+    /// interface.
+    ///
+    /// [`super::Engine::initialize_workload`] sets this automatically. It is
+    /// off by default, as on an [`EngineBuilder`](super::EngineBuilder), so a
+    /// workload built directly for an engine that links `wasi:tls` (through
+    /// `with_wasi_tls(true)` or a TLS provider) must pass `true` here.
+    pub fn with_wasi_tls(mut self, enabled: bool) -> Self {
+        self.wasi_tls = enabled;
         self
     }
 
@@ -3747,7 +3767,7 @@ impl UnresolvedWorkload {
     ) -> anyhow::Result<Vec<(Arc<dyn HostPlugin>, Vec<String>)>> {
         // Before anything binds, so there is nothing to unbind: two plugins
         // overriding one WASI interface is a host misconfiguration.
-        crate::plugin::check_wasi_overrides(plugins)?;
+        crate::plugin::check_wasi_overrides(plugins, self.wasi_tls)?;
         // Track bound plugins with their matched interfaces for cleanup on failure
         let mut bound_plugins_with_interfaces: Vec<BoundPluginWithInterfaces> = Vec::new();
         let mut bound_plugins: Vec<(Arc<dyn HostPlugin + 'static>, Vec<String>)> = Vec::new();
@@ -3833,7 +3853,7 @@ impl UnresolvedWorkload {
             let required_interfaces: HashSet<WitInterface> = host_interfaces
                 .iter()
                 .filter(|wit_interface| world.uses(wit_interface))
-                .filter(|wit_interface| !served_by_host(wit_interface, world))
+                .filter(|wit_interface| !served_by_host(wit_interface, world, self.wasi_tls))
                 .filter(|wit_interface| {
                     !served_within_workload(wit_interface, service.id(), world, &component_worlds)
                 })
@@ -3853,7 +3873,7 @@ impl UnresolvedWorkload {
             let required_interfaces: HashSet<WitInterface> = host_interfaces
                 .iter()
                 .filter(|wit_interface| world.uses(wit_interface))
-                .filter(|wit_interface| !served_by_host(wit_interface, world))
+                .filter(|wit_interface| !served_by_host(wit_interface, world, self.wasi_tls))
                 .filter(|wit_interface| {
                     !served_within_workload(wit_interface, id, world, &component_worlds)
                 })
@@ -3915,7 +3935,7 @@ impl UnresolvedWorkload {
         // say) binds through that item.
         let mut declared_only: HashSet<WitInterface> = host_interfaces
             .iter()
-            .filter(|entry| entry.name.is_some() || !entry.is_host_builtin())
+            .filter(|entry| entry.name.is_some() || !host_links(entry, self.wasi_tls))
             .filter(|entry| {
                 !service_world
                     .iter()
@@ -3936,6 +3956,8 @@ impl UnresolvedWorkload {
             "resolving unmatched interfaces"
         );
 
+        let plugin_worlds: Vec<(&'static str, WitWorld)> =
+            plugins.iter().map(|(id, p)| (*id, p.world())).collect();
         // Iterate through each plugin first, then check every component for matching worlds.
         //
         // In plugin-id order, not `HashMap` order: where two plugins both match
@@ -3953,6 +3975,9 @@ impl UnresolvedWorkload {
         // Resolve plain-import routes before any plugin binds, keeping
         // compatible entries together: see [`plain_default_routes`].
         let plain_routes = plain_default_routes(plugins, plugin_bindings, &host_interfaces);
+        // The plugin that bound each entry, and the items it bound it for, so
+        // the duplicate-provider check runs once per entry after binding.
+        let mut claimed: HashMap<WitInterface, (&'static str, Vec<String>)> = HashMap::new();
         for (plugin_id, p) in plugins_in_order {
             let plugin_interfaces = p.world();
             trace!(plugin_id = plugin_id, plugin_interfaces = ?plugin_interfaces, "checking plugin interfaces");
@@ -3961,58 +3986,15 @@ impl UnresolvedWorkload {
             // rules whether a workload item uses the entry or only the spec
             // declares it.
             let plugin_matches = |wit_interface: &WitInterface| -> bool {
-                // A named binding whose name matches a registered plugin
-                // id directly routes to exactly that plugin — the id IS
-                // the routing key, so this bypasses the
-                // named/unnamed `supports_named_instances()` deferral
-                // below entirely (that deferral is for the closed,
-                // native-only multiplexer's own `(implements ..)`
-                // labels, a separate routing axis). A plugin still has to
-                // actually serve the interface to be matched; a name that
-                // doesn't resolve to any registered plugin id falls
-                // through to the existing world-matching path unchanged
-                // (e.g. a `(implements ..)` multiplex label).
-                if let Some(name) = &wit_interface.name
-                    && plugins.contains_key(name.as_str())
-                {
-                    return name.as_str() == *plugin_id
-                        && plugin_interfaces.includes_bidirectional(wit_interface)
-                        && p.claims(wit_interface);
-                }
-                // Check if plugin supports this interface. `claims` is the
-                // plugin's own veto over a world match it cannot serve
-                // (e.g. an entry that pins no version, which matches every
-                // revision); a refusal leaves the interface unmatched so a
-                // sibling plugin gets it.
-                if !plugin_interfaces.includes_bidirectional(wit_interface)
-                    || !p.claims(wit_interface)
-                {
-                    return false;
-                }
-                // An `(implements ..)` label routes to the plugin
-                // whose `host.plugins` entry declares it; failing
-                // that, to one that supports named instances. A plain
-                // import routes to the plugin holding this workload's
-                // default route for it; failing that, it stays with a
-                // plugin that serves it plainly.
-                let defer_to_other = if let Some(label) = wit_interface.name.as_deref() {
-                    match declaring_plugin(plugins, plugin_bindings, label, wit_interface) {
-                        Some(owner) => owner != *plugin_id,
-                        None => {
-                            !p.supports_named_instances()
-                                && other_plugin_serves(plugins, plugin_id, wit_interface, true)
-                        }
-                    }
-                } else {
-                    match plain_routes.get(wit_interface) {
-                        Some(owner) => *owner != *plugin_id,
-                        None => {
-                            p.defers_unnamed_instances()
-                                && other_plugin_serves(plugins, plugin_id, wit_interface, false)
-                        }
-                    }
-                };
-                !defer_to_other
+                plugin_qualifies(
+                    plugins,
+                    plugin_bindings,
+                    &plain_routes,
+                    plugin_id,
+                    p,
+                    &plugin_interfaces,
+                    wit_interface,
+                )
             };
 
             // Collect bindings for this plugin across all components
@@ -4411,6 +4393,14 @@ impl UnresolvedWorkload {
                                 unmatched.remove(interface);
                             }
                         }
+
+                        for interface in requested_interfaces.iter() {
+                            claimed
+                                .entry(interface.clone())
+                                .or_insert_with(|| (*plugin_id, Vec::new()))
+                                .1
+                                .push(workload_item.id().to_string());
+                        }
                     }
                 }
 
@@ -4418,6 +4408,9 @@ impl UnresolvedWorkload {
                 // item's bind claims an interface it uses.
                 for interface in &declared_matches {
                     declared_only.remove(interface);
+                    claimed
+                        .entry(interface.clone())
+                        .or_insert_with(|| (*plugin_id, Vec::new()));
                 }
 
                 if binds_workload_secrets {
@@ -4432,6 +4425,34 @@ impl UnresolvedWorkload {
                 ));
             }
         }
+
+        // After binding, so an import a plugin bound is not warned about, and
+        // before the unmatched check, so a refused workload is warned about too.
+        let service_item =
+            self.service
+                .as_ref()
+                .zip(service_world.as_ref())
+                .map(|(service, world)| {
+                    (
+                        service.id(),
+                        world,
+                        &service.metadata.plugin_bound_instances,
+                    )
+                });
+        let component_items = component_worlds.iter().filter_map(|(id, _, world)| {
+            let component = self.components.get(id)?;
+            Some((
+                id.as_ref(),
+                world,
+                &component.metadata.plugin_bound_instances,
+            ))
+        });
+        warn_disabled_capabilities(
+            &self.id,
+            service_item.into_iter().chain(component_items),
+            plugins,
+            self.wasi_tls,
+        );
 
         // A workload naming plugin secrets with no `wasmcloud-secrets` binding
         // would receive none of them.
@@ -4490,6 +4511,56 @@ impl UnresolvedWorkload {
                     "workload component {component_id} requested interfaces that are not available on this host: {unmatched:?}",
                 )
             }
+        }
+
+        // One report per entry another plugin would also have served, asked
+        // once per entry and only for a workload that binds.
+        let mut reports = Vec::new();
+        for (interface, (selected, components)) in claimed {
+            // Only a plugin other than the selected one that serves the entry
+            // can be reported, and most entries have none; this only spares
+            // them the routing questions.
+            if !plugin_worlds
+                .iter()
+                .any(|(id, world)| *id != selected && serves(world, &interface))
+            {
+                continue;
+            }
+            let ignored: Vec<&str> = providers_for(
+                plugins,
+                plugin_bindings,
+                &plain_routes,
+                &plugin_worlds,
+                &interface,
+            )
+            .into_iter()
+            .filter(|other| *other != selected)
+            .collect();
+            if !ignored.is_empty() {
+                reports.push((interface, selected, ignored, components));
+            }
+        }
+        // Sorted, so a manifest logs the same lines in the same order on
+        // every start.
+        reports.sort_by(|a, b| {
+            crate::plugin::entry_order(&a.0).cmp(&crate::plugin::entry_order(&b.0))
+        });
+        for (interface, selected, ignored, mut components) in reports {
+            components.sort_unstable();
+            components.dedup();
+            warn!(
+                workload_id = self.id(),
+                interface = %interface,
+                selected,
+                ?ignored,
+                ?components,
+                "multiple plugins serve an interface this workload uses; binding the \
+                 selected plugin and ignoring the rest. Remove the plugins you do not \
+                 want, or route the import to the one you do: label it with that plugin's \
+                 id or with a binding declared only under that plugin's `host.plugins` \
+                 entry, and give an unlabeled import a default route on one plugin only. \
+                 This becomes an error in the next minor release"
+            );
         }
 
         self.plugin_bindings = bound_plugins_with_interfaces
@@ -4841,7 +4912,7 @@ fn resolve_import<'a>(
 /// matching a registered plugin id routes straight to that plugin because "the
 /// id IS the routing key". The component analogue is the same shape and needs
 /// no manifest change. An operator-declared binding tier can layer on top later
-/// exactly as `declaring_plugin` does for plugins, without disturbing this.
+/// exactly as `declaring_plugins` does for plugins, without disturbing this.
 fn labelled_exporter<'a>(
     exporters: &'a HashMap<String, Vec<ComponentExporter>>,
     interface: &str,
@@ -5080,9 +5151,9 @@ fn synthesize_workload_secrets_interfaces(
 /// An entry naming only `wasi:cli/run` is never the host's: a component
 /// exports `run`, so declaring it asks for whichever plugin calls into that
 /// export (see [`asks_for_a_run_caller`]).
-fn served_by_host(entry: &WitInterface, world: &WitWorld) -> bool {
+fn served_by_host(entry: &WitInterface, world: &WitWorld, wasi_tls: bool) -> bool {
     entry.name.is_none()
-        && entry.is_host_builtin()
+        && host_links(entry, wasi_tls)
         && !asks_for_a_run_caller(entry)
         && world
             .imports
@@ -5093,7 +5164,138 @@ fn served_by_host(entry: &WitInterface, world: &WitWorld) -> bool {
                     && (entry.interfaces.is_empty()
                         || entry.interfaces.iter().any(|i| used.interfaces.contains(i)))
             })
-            .all(|used| used.name.is_none() && used.is_host_builtin())
+            .all(|used| used.name.is_none() && host_links(used, wasi_tls))
+}
+
+/// Whether the host links `interface` itself: a WASI base package, counting
+/// `wasi:tls` only when the engine links it (`wasi_tls`). An engine with it
+/// off leaves a `wasi:tls` entry to plugins, so one nothing serves goes
+/// unmatched, as any other unserved entry does.
+fn host_links(interface: &WitInterface, wasi_tls: bool) -> bool {
+    interface.is_host_builtin() && (wasi_tls || interface.package != "tls")
+}
+
+/// Warns about each workload item importing a host capability this host has
+/// turned off with nothing else serving it (see [`unserved_disabled_imports`]).
+/// Like any import nothing serves, it leaves the item unlinked rather than
+/// refusing the workload, so every call into a component fails and a service
+/// fails to start; without this the error never names the setting to change.
+///
+/// Runs on every start, so a workload with several replicas logs it once
+/// for each.
+fn warn_disabled_capabilities<'a>(
+    workload_id: &str,
+    items: impl IntoIterator<Item = DisabledCapabilityItem<'a>>,
+    plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
+    wasi_tls: bool,
+) {
+    let items: Vec<DisabledCapabilityItem<'a>> = items.into_iter().collect();
+    for (item, package, enable) in unserved_disabled_imports(&items, plugins, wasi_tls) {
+        warn!(
+            workload_id,
+            item,
+            "imports wasi:{package}, which this host has not enabled, so the item \
+             does not link: every call into it fails, and a service fails to start; \
+             {enable}"
+        );
+    }
+}
+
+/// A workload item as [`unserved_disabled_imports`] reads it: its id, its
+/// world, and the import names plugins bound for it
+/// (`WorkloadMetadata::plugin_bound_instances`).
+type DisabledCapabilityItem<'a> = (&'a str, &'a WitWorld, &'a HashSet<String>);
+
+/// Each item importing a host capability this host has turned off, at a
+/// version enabling it would link, that neither a plugin bound for it nor
+/// another item of the workload exports: the item, the WASI package, and how
+/// to turn it on.
+fn unserved_disabled_imports<'a>(
+    items: &[DisabledCapabilityItem<'a>],
+    plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
+    wasi_tls: bool,
+) -> Vec<(&'a str, &'static str, &'static str)> {
+    // WebGPU is off where `wash` has the flag to turn it on and the flag did
+    // not register the built-in plugin.
+    #[cfg(all(
+        feature = "wasi-webgpu",
+        not(target_os = "windows"),
+        not(target_arch = "s390x")
+    ))]
+    let webgpu_off = !plugins.contains_key(crate::plugin::wasi_webgpu::WASI_WEBGPU_ID);
+    #[cfg(not(all(
+        feature = "wasi-webgpu",
+        not(target_os = "windows"),
+        not(target_arch = "s390x")
+    )))]
+    let webgpu_off = {
+        let _ = plugins;
+        false
+    };
+    struct Capability {
+        package: &'static str,
+        off: bool,
+        /// Whether enabling the capability would link an import: a `wasi:tls`
+        /// version the host does not link stays unlinked with the flag on,
+        /// so the flag is no answer.
+        enabling_links: fn(&WitInterface) -> bool,
+        enable: &'static str,
+    }
+    let capabilities = [
+        Capability {
+            package: "tls",
+            off: !wasi_tls,
+            enabling_links: WitInterface::is_host_builtin,
+            enable: "start the host with `--wasi-tls` (`dev.wasi_tls` for `wash dev`, \
+                     `wasiTls.enabled` on a Helm host group)",
+        },
+        Capability {
+            package: "webgpu",
+            off: webgpu_off,
+            enabling_links: |_| true,
+            enable: "start the host with `--wasi-webgpu` (`dev.wasi_webgpu` for `wash dev`, \
+                     `webgpu.enabled` on a Helm host group)",
+        },
+    ];
+    let is_package = |interface: &WitInterface, package: &str| {
+        interface.namespace == "wasi" && interface.package == package
+    };
+
+    let mut unserved = Vec::new();
+    for Capability {
+        package,
+        off,
+        enabling_links,
+        enable,
+    } in capabilities
+    {
+        if !off {
+            continue;
+        }
+        for (item, world, plugin_bound) in items {
+            let unbound = world.imports.iter().any(|import| {
+                is_package(import, package)
+                    && enabling_links(import)
+                    && plugin_bound_instance_names(import)
+                        .iter()
+                        .any(|name| !plugin_bound.contains(name))
+            });
+            if !unbound {
+                continue;
+            }
+            let served_within = items.iter().any(|(other, other_world, _)| {
+                other != item
+                    && other_world
+                        .exports
+                        .iter()
+                        .any(|export| is_package(export, package))
+            });
+            if !served_within {
+                unserved.push((*item, package, enable));
+            }
+        }
+    }
+    unserved
 }
 
 /// Whether `entry` is an unnamed `wasi:cli/run` entry alone, which binds a
@@ -5141,6 +5343,127 @@ async fn unbind_all(
     }
 }
 
+/// The plugins that serve `wit_interface` for this workload and compete for
+/// it, sorted by id: those [`plugin_qualifies`] lets bind it, plus every
+/// plugin holding the routing claim that settled it. Two plugins declaring the
+/// entry's label under `host.plugins`, or both holding the default route for a
+/// plain import, are as much a tie as two plugins with no routing at all: only
+/// the first binds, and the rest are passed over.
+///
+/// A provider also has to serve part of the entry itself (see [`serves`]),
+/// a filter the bind loop does not apply: there a plugin that only calls
+/// into an entry, as a messaging plugin calls `handler`, may still bind it.
+/// Such a plugin is not counted here, so if it binds an entry that another
+/// plugin serves, the report names it as selected and the server as ignored.
+fn providers_for(
+    plugins: &HashMap<&'static str, Arc<dyn HostPlugin + 'static>>,
+    plugin_bindings: &crate::plugin::PluginBindings,
+    plain_routes: &HashMap<&WitInterface, Vec<&'static str>>,
+    plugin_worlds: &[(&'static str, WitWorld)],
+    wit_interface: &WitInterface,
+) -> Vec<&'static str> {
+    // Every plugin holding the entry's routing claim, from the same routing
+    // the bind used. A label naming a plugin id picks that one plugin, so it
+    // never ties.
+    let claimants: Vec<&'static str> = match wit_interface.name.as_deref() {
+        Some(label) if plugins.contains_key(label) => Vec::new(),
+        Some(label) => declaring_plugins(plugins, plugin_bindings, label, wit_interface).collect(),
+        None => plain_routes.get(wit_interface).cloned().unwrap_or_default(),
+    };
+    let mut ids: Vec<&'static str> = plugin_worlds
+        .iter()
+        .filter(|(id, world)| {
+            serves(world, wit_interface)
+                && (claimants.contains(id)
+                    || plugins.get(id).is_some_and(|p| {
+                        plugin_qualifies(
+                            plugins,
+                            plugin_bindings,
+                            plain_routes,
+                            id,
+                            p,
+                            world,
+                            wit_interface,
+                        )
+                    }))
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Whether `world` serves part of `wit_interface` itself: it imports one of
+/// the interfaces the entry names, or any interface of its package for an
+/// entry naming none. [`plugin_qualifies`] already requires the world to cover
+/// the whole entry in either direction, so a messaging plugin that serves
+/// `consumer` and calls `handler` provides `consumer,handler`, while a plugin
+/// that only calls into the entry does not.
+fn serves(world: &WitWorld, wit_interface: &WitInterface) -> bool {
+    world.imports.iter().any(|im| {
+        wit_interface.same_package(im)
+            && (wit_interface.interfaces.is_empty()
+                || wit_interface
+                    .interfaces
+                    .iter()
+                    .any(|interface| im.interfaces.contains(interface)))
+    })
+}
+
+/// Whether plugin `plugin_id` takes `wit_interface` under the binding rules:
+/// a binding named for a plugin id goes to that plugin; otherwise the plugin
+/// must serve and claim the entry, then an `(implements ..)` label goes to
+/// the plugin whose `host.plugins` entry declares it (failing that, one that
+/// supports named instances), and a plain import goes to the plugin holding
+/// the workload's default route for it (failing that, one that serves it
+/// plainly). The bind loop and [`providers_for`] both ask this, so the
+/// duplicate-plugin warning follows the same routing as the bind; see
+/// [`providers_for`] for the plugins it counts beyond this.
+#[allow(clippy::too_many_arguments)]
+fn plugin_qualifies(
+    plugins: &HashMap<&'static str, Arc<dyn HostPlugin + 'static>>,
+    plugin_bindings: &crate::plugin::PluginBindings,
+    plain_routes: &HashMap<&WitInterface, Vec<&'static str>>,
+    plugin_id: &str,
+    p: &Arc<dyn HostPlugin>,
+    plugin_interfaces: &WitWorld,
+    wit_interface: &WitInterface,
+) -> bool {
+    if let Some(name) = &wit_interface.name
+        && plugins.contains_key(name.as_str())
+    {
+        return name.as_str() == plugin_id
+            && plugin_interfaces.includes_bidirectional(wit_interface)
+            && p.claims(wit_interface);
+    }
+
+    if !(plugin_interfaces.includes_bidirectional(wit_interface) && p.claims(wit_interface)) {
+        return false;
+    }
+
+    let defer_to_other = if let Some(label) = wit_interface.name.as_deref() {
+        match declaring_plugins(plugins, plugin_bindings, label, wit_interface).next() {
+            Some(owner) => owner != plugin_id,
+            None => {
+                !p.supports_named_instances()
+                    && other_plugin_serves(plugins, plugin_id, wit_interface, true)
+            }
+        }
+    } else {
+        match plain_routes
+            .get(wit_interface)
+            .and_then(|owners| owners.first())
+        {
+            Some(owner) => *owner != plugin_id,
+            None => {
+                p.defers_unnamed_instances()
+                    && other_plugin_serves(plugins, plugin_id, wit_interface, false)
+            }
+        }
+    };
+    !defer_to_other
+}
+
 /// Returns whether some *other* registered plugin (not `self_id`) can take
 /// `iface` off this one's hands: with `want_named`, one that supports named
 /// instances; without, one that serves plain imports itself rather than
@@ -5166,17 +5489,17 @@ fn other_plugin_serves(
     })
 }
 
-/// The plugin whose `host.plugins` entry declares `label` and that serves
-/// `iface`, if any — lowest id first, so the answer is stable. An operator's
+/// The plugins whose `host.plugins` entry declares `label` and that serve
+/// `iface`, lowest id first, so the first is a stable answer. An operator's
 /// declaration is the routing key: it beats id order and whatever the plugins
-/// report for named-instance support.
-fn declaring_plugin(
-    plugins: &HashMap<&'static str, Arc<dyn HostPlugin + 'static>>,
-    plugin_bindings: &crate::plugin::PluginBindings,
-    label: &str,
-    iface: &WitInterface,
-) -> Option<&'static str> {
-    plugin_bindings.plugin_ids().find_map(|id| {
+/// report for named-instance support. Any after the first are passed over.
+fn declaring_plugins<'a>(
+    plugins: &'a HashMap<&'static str, Arc<dyn HostPlugin + 'static>>,
+    plugin_bindings: &'a crate::plugin::PluginBindings,
+    label: &'a str,
+    iface: &'a WitInterface,
+) -> impl Iterator<Item = &'static str> + 'a {
+    plugin_bindings.plugin_ids().filter_map(move |id| {
         let (id, q) = plugins.get_key_value(id)?;
         let declares = plugin_bindings
             .for_plugin(id)
@@ -5186,9 +5509,10 @@ fn declaring_plugin(
     })
 }
 
-/// For each package with a plain (unlabeled) entry, the plugin holding the
-/// workload's default route for it, if any. The plain import's counterpart of
-/// [`declaring_plugin`]: a route somebody declared beats id order and every
+/// For each package with a plain (unlabeled) entry, the plugins holding the
+/// workload's default route for it, lowest id first: the first takes the
+/// entry, and any others are passed over. The plain import's counterpart of
+/// [`declaring_plugins`]: a route somebody declared beats id order and every
 /// plugin's [`HostPlugin::defers_unnamed_instances`]. See
 /// [`HostPlugin::routes_unnamed_instance`].
 ///
@@ -5197,12 +5521,12 @@ fn declaring_plugin(
 /// entries of one package bound to two plugins would define the same instances
 /// twice. If any plain entry of a package routes to a plugin, every plain entry
 /// of that package that it can serve goes there. Incompatible versions retain
-/// their own routing. Plugins are tried lowest id first, so the answer is stable.
+/// their own routing.
 fn plain_default_routes<'e>(
     plugins: &HashMap<&'static str, Arc<dyn HostPlugin + 'static>>,
     plugin_bindings: &crate::plugin::PluginBindings,
     entries: &'e [WitInterface],
-) -> HashMap<&'e WitInterface, &'static str> {
+) -> HashMap<&'e WitInterface, Vec<&'static str>> {
     let plain: Vec<&WitInterface> = entries.iter().filter(|e| e.name.is_none()).collect();
     if plain.is_empty() {
         return HashMap::new();
@@ -5212,20 +5536,24 @@ fn plain_default_routes<'e>(
     let mut routes = HashMap::new();
     for entry in &plain {
         let siblings = || plain.iter().filter(|s| s.same_package(entry));
-        let owner = candidates.iter().find(|(id, q)| {
-            let world = q.world();
-            if !world.includes_bidirectional(entry) || !q.claims(entry) {
-                return false;
-            }
-            let declared = plugin_bindings.for_plugin(id);
-            siblings().any(|s| {
-                world.includes_bidirectional(s)
-                    && q.claims(s)
-                    && q.routes_unnamed_instance(s, &declared)
+        let owners: Vec<&'static str> = candidates
+            .iter()
+            .filter(|(id, q)| {
+                let world = q.world();
+                if !world.includes_bidirectional(entry) || !q.claims(entry) {
+                    return false;
+                }
+                let declared = plugin_bindings.for_plugin(id);
+                siblings().any(|s| {
+                    world.includes_bidirectional(s)
+                        && q.claims(s)
+                        && q.routes_unnamed_instance(s, &declared)
+                })
             })
-        });
-        if let Some((id, _)) = owner {
-            routes.insert(*entry, **id);
+            .map(|(id, _)| **id)
+            .collect();
+        if !owners.is_empty() {
+            routes.insert(*entry, owners);
         }
     }
     routes
@@ -6810,11 +7138,8 @@ mod tests {
             )
             .overriding("wasi:filesystem/preopens,types@0.2.0"),
         );
-        let plugins: HashMap<&'static str, Arc<dyn HostPlugin>> = HashMap::from([
-            (a.id(), a.clone() as Arc<dyn HostPlugin>),
-            (b.id(), b.clone() as Arc<dyn HostPlugin>),
-        ]);
-        let error = crate::plugin::check_wasi_overrides(&plugins)
+        let plugins: HashMap<&'static str, Arc<dyn HostPlugin>> = plugin_map(&[&a, &b]);
+        let error = crate::plugin::check_wasi_overrides(&plugins, false)
             .unwrap_err()
             .to_string();
         assert!(
@@ -6844,7 +7169,37 @@ mod tests {
             (a.id(), a.clone() as Arc<dyn HostPlugin>),
             (c.id(), c as Arc<dyn HostPlugin>),
         ]);
-        crate::plugin::check_wasi_overrides(&plugins).unwrap();
+        crate::plugin::check_wasi_overrides(&plugins, false).unwrap();
+    }
+
+    /// With `wasi:tls` off the host has no instance to override, so a plugin
+    /// declaring one is refused, naming the flag, before it can bind a
+    /// partial `wasi:tls` in its place.
+    #[cfg(feature = "wasi-tls")]
+    #[tokio::test]
+    async fn a_wasi_tls_override_needs_the_engine_to_link_it() {
+        let tls = Arc::new(
+            MockPlugin::new("tls-view", vec![WitInterface::from(MARKER)], vec![])
+                .overriding("wasi:tls/client@0.3.0-draft"),
+        );
+        let plugins: HashMap<&'static str, Arc<dyn HostPlugin>> =
+            HashMap::from([(tls.id(), tls.clone() as Arc<dyn HostPlugin>)]);
+
+        let error = crate::plugin::check_wasi_overrides(&plugins, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("tls-view") && error.contains("--wasi-tls"),
+            "{error}"
+        );
+        let mut workload = marker_workload(vec![marker_importer("importer")]);
+        let refused = workload
+            .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
+            .await;
+        assert!(refused.is_err(), "binding refuses it too");
+        assert_eq!(tls.get_call_count("on_workload_item_bind"), 0);
+
+        crate::plugin::check_wasi_overrides(&plugins, true).unwrap();
     }
 
     /// Two components exporting the same interface is the ambiguity
@@ -7214,6 +7569,167 @@ mod tests {
         assert!(
             err.contains("not available on this host"),
             "expected an unmatched-interface refusal, got: {err}"
+        );
+    }
+
+    /// A declared `wasi:tls` entry is the host's only on an engine linking
+    /// it. Otherwise it goes unmatched like any entry nothing serves, so the
+    /// workload is refused at deploy rather than failing at its first call.
+    #[cfg(feature = "wasi-tls")]
+    #[tokio::test]
+    async fn a_declared_wasi_tls_entry_needs_the_engine_to_link_it() {
+        const TLS: &str = "wasi:tls/client@0.3.0-draft";
+        let workload = |wasi_tls| {
+            UnresolvedWorkload::new(
+                "tls",
+                "tls",
+                "test-namespace",
+                None,
+                vec![component_from_wat(
+                    "importer",
+                    &format!(r#"(component (import "{TLS}" (instance)))"#),
+                )],
+                vec![WitInterface::from(TLS)],
+            )
+            .with_wasi_tls(wasi_tls)
+        };
+        let bindings = crate::plugin::PluginBindings::new();
+
+        let err = match workload(false)
+            .bind_plugins(&HashMap::new(), &bindings)
+            .await
+        {
+            Ok(_) => panic!("wasi:tls is not the host's while the engine leaves it off"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("not available on this host"),
+            "expected an unmatched-interface refusal, got: {err}"
+        );
+
+        workload(true)
+            .bind_plugins(&HashMap::new(), &bindings)
+            .await
+            .expect("the host serves wasi:tls when the engine links it");
+    }
+
+    /// Only an import of a turned-off capability that nothing else serves is
+    /// warned about: not when the host links it, a plugin bound it, or another
+    /// item of the workload exports it. A plugin that is registered but did
+    /// not bind the import does not count, and a `wasi:tls` version the host
+    /// would not link with the flag on is not told to turn the flag on.
+    #[cfg(feature = "wasi-tls")]
+    #[test]
+    fn only_unserved_imports_of_disabled_capabilities_are_warned_about() {
+        let tls = WitInterface::from("wasi:tls/client@0.3.0-draft");
+        let world_with = |imports: &[&str], exports: &[&str]| WitWorld {
+            imports: imports.iter().map(|i| WitInterface::from(*i)).collect(),
+            exports: exports.iter().map(|e| WitInterface::from(*e)).collect(),
+        };
+        let importer = world_with(&["wasi:tls/client@0.3.0-draft"], &[]);
+        let exporter = world_with(&[], &["wasi:tls/client@0.3.0-draft"]);
+        let old_draft = world_with(&["wasi:tls/client@0.2.0-draft"], &[]);
+        let none_bound = HashSet::new();
+        let tls_bound = HashSet::from(["wasi:tls/client@0.3.0-draft".to_string()]);
+        let no_plugins = HashMap::new();
+        let tls_of = |unserved: Vec<(&str, &str, &str)>| -> Vec<String> {
+            unserved
+                .into_iter()
+                .filter(|(_, package, enable)| *package == "tls" && enable.contains("--wasi-tls"))
+                .map(|(item, ..)| item.to_string())
+                .collect()
+        };
+
+        assert_eq!(
+            tls_of(unserved_disabled_imports(
+                &[("a", &importer, &none_bound)],
+                &no_plugins,
+                false
+            )),
+            ["a"]
+        );
+        assert!(
+            tls_of(unserved_disabled_imports(
+                &[("a", &importer, &none_bound)],
+                &no_plugins,
+                true
+            ))
+            .is_empty(),
+            "the host links it"
+        );
+        assert!(
+            tls_of(unserved_disabled_imports(
+                &[("a", &importer, &none_bound), ("b", &exporter, &none_bound)],
+                &no_plugins,
+                false
+            ))
+            .is_empty(),
+            "another item exports it"
+        );
+        assert!(
+            tls_of(unserved_disabled_imports(
+                &[("a", &importer, &tls_bound)],
+                &no_plugins,
+                false
+            ))
+            .is_empty(),
+            "a plugin bound it"
+        );
+
+        let plugin = Arc::new(MockPlugin::new("tls-plugin", vec![tls], vec![]));
+        let plugins = HashMap::from([(plugin.id(), plugin as Arc<dyn HostPlugin>)]);
+        assert_eq!(
+            tls_of(unserved_disabled_imports(
+                &[("a", &importer, &none_bound)],
+                &plugins,
+                false
+            )),
+            ["a"],
+            "a plugin that did not bind it does not serve it"
+        );
+        assert!(
+            tls_of(unserved_disabled_imports(
+                &[("a", &old_draft, &none_bound)],
+                &no_plugins,
+                false
+            ))
+            .is_empty(),
+            "the flag would not link this version"
+        );
+    }
+
+    /// With `--wasi-webgpu` the built-in plugin is registered, so an import
+    /// it did not bind is not told to turn on a flag that is already on.
+    #[cfg(all(
+        feature = "wasi-webgpu",
+        not(target_os = "windows"),
+        not(target_arch = "s390x")
+    ))]
+    #[test]
+    fn webgpu_is_off_only_without_the_built_in_plugin() {
+        let importer = WitWorld {
+            imports: HashSet::from([WitInterface::from("wasi:webgpu/webgpu")]),
+            ..Default::default()
+        };
+        let none_bound = HashSet::new();
+        let webgpu_of = |plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>| {
+            unserved_disabled_imports(&[("a", &importer, &none_bound)], plugins, true)
+                .into_iter()
+                .filter(|(_, package, _)| *package == "webgpu")
+                .count()
+        };
+        assert_eq!(webgpu_of(&HashMap::new()), 1);
+        let built_in = Arc::new(MockPlugin::new(
+            crate::plugin::wasi_webgpu::WASI_WEBGPU_ID,
+            vec![],
+            vec![],
+        ));
+        assert_eq!(
+            webgpu_of(&HashMap::from([(
+                built_in.id(),
+                built_in as Arc<dyn HostPlugin>
+            )])),
+            0
         );
     }
 
@@ -8200,6 +8716,567 @@ mod tests {
         assert_eq!(bound_plugins[0].0.id(), "blobstore-a-newer");
     }
 
+    /// Helper mirroring what `bind_plugins` builds before it asks who provides
+    /// what, so a test can call `providers_for` the way the deploy path does.
+    fn worlds_of(
+        plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
+    ) -> Vec<(&'static str, WitWorld)> {
+        plugins.iter().map(|(id, p)| (*id, p.world())).collect()
+    }
+
+    /// Two plugins that both serve the same entry are a genuine tie: nothing in
+    /// the world match, `claims`, or the named/unnamed deferrals separates them,
+    /// so the binding loop takes whichever comes first in its plugin order, and
+    /// a rename can change which one that is. Both have to come back as
+    /// providers so the report can name the one that was passed over.
+    #[test]
+    fn two_plain_plugins_serving_one_interface_are_both_providers() {
+        let iface = WitInterface::from("wasi:blobstore/container@0.2.0-draft");
+
+        let first = Arc::new(MockPlugin::new("blobstore-b", vec![iface.clone()], vec![]));
+        let second = Arc::new(MockPlugin::new("blobstore-a", vec![iface.clone()], vec![]));
+
+        let mut plugins = HashMap::new();
+        plugins.insert(first.id(), first.clone() as Arc<dyn HostPlugin>);
+        plugins.insert(second.id(), second.clone() as Arc<dyn HostPlugin>);
+
+        let providers = providers_for(
+            &plugins,
+            &crate::plugin::PluginBindings::new(),
+            &HashMap::new(),
+            &worlds_of(&plugins),
+            &iface,
+        );
+
+        assert_eq!(
+            providers,
+            vec!["blobstore-a", "blobstore-b"],
+            "both plugins serve the entry, listed in id order"
+        );
+    }
+
+    /// The report is a warning, not a refusal: a workload two plugins can both
+    /// serve still deploys, bound to the lower plugin id. The operator is told
+    /// which plugin was passed over and can uninstall it or give the
+    /// component's import a label; the host keeps working meanwhile.
+    #[tokio::test]
+    async fn a_duplicated_interface_still_binds_the_first_plugin() {
+        let (logs, _guard) = crate::captured_logs::capture(tracing::Level::WARN);
+        let iface = WitInterface::from("wasi:blobstore/container@0.2.0-draft");
+
+        let first = Arc::new(MockPlugin::new("blobstore-b", vec![iface.clone()], vec![]));
+        let second = Arc::new(MockPlugin::new("blobstore-a", vec![iface.clone()], vec![]));
+
+        let mut plugins = HashMap::new();
+        plugins.insert(first.id(), first.clone() as Arc<dyn HostPlugin>);
+        plugins.insert(second.id(), second.clone() as Arc<dyn HostPlugin>);
+
+        let component = create_test_component("component1");
+        let component_id = component.id().to_string();
+        let mut workload = UnresolvedWorkload::new(
+            "test-workload-id".to_string(),
+            "test-workload".to_string(),
+            "test-namespace".to_string(),
+            None,
+            vec![component],
+            vec![iface],
+        );
+
+        let bound = workload
+            .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
+            .await
+            .expect("a duplicated interface is reported, not refused");
+
+        let bound_ids: Vec<&str> = bound.iter().map(|(p, _)| p.id()).collect();
+        assert_eq!(bound_ids, vec!["blobstore-a"], "the lower plugin id binds");
+        let logged = logs.text();
+        assert!(
+            logged.contains("multiple plugins serve an interface"),
+            "the duplicate is reported: {logged}"
+        );
+        assert!(
+            logged.contains(r#"ignored=["blobstore-b"]"#),
+            "the report names the plugin that was passed over: {logged}"
+        );
+        assert!(
+            logged.contains(&format!(r#"components=["{component_id}"]"#)),
+            "the report names the component that imports the entry: {logged}"
+        );
+    }
+
+    /// Two components importing one duplicated entry get a single report,
+    /// and it lists both of them.
+    #[tokio::test]
+    async fn a_duplicated_interface_is_reported_once_for_all_its_components() {
+        let (logs, _guard) = crate::captured_logs::capture(tracing::Level::WARN);
+        let iface = WitInterface::from("wasi:blobstore/container@0.2.0-draft");
+
+        let first = Arc::new(MockPlugin::new("blobstore-b", vec![iface.clone()], vec![]));
+        let second = Arc::new(MockPlugin::new("blobstore-a", vec![iface.clone()], vec![]));
+
+        let mut plugins = HashMap::new();
+        plugins.insert(first.id(), first.clone() as Arc<dyn HostPlugin>);
+        plugins.insert(second.id(), second.clone() as Arc<dyn HostPlugin>);
+
+        let one = create_test_component("component1");
+        let two = create_test_component("component2");
+        let (one_id, two_id) = (one.id().to_string(), two.id().to_string());
+
+        let mut workload = UnresolvedWorkload::new(
+            "test-workload-id".to_string(),
+            "test-workload".to_string(),
+            "test-namespace".to_string(),
+            None,
+            vec![one, two],
+            vec![iface],
+        );
+
+        workload
+            .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
+            .await
+            .expect("a duplicated interface is reported, not refused");
+
+        let logged = logs.text();
+        assert_eq!(
+            logged
+                .matches("multiple plugins serve an interface")
+                .count(),
+            1,
+            "one report per entry, not one per component: {logged}"
+        );
+        assert!(
+            logged.contains(&one_id) && logged.contains(&two_id),
+            "the report lists every component that imports the entry: {logged}"
+        );
+    }
+
+    /// An entry the spec declares but no component imports is bound once, by
+    /// the first plugin that serves it, and a second plugin serving it is
+    /// reported the same way.
+    #[tokio::test]
+    async fn a_duplicated_spec_only_entry_is_reported() {
+        let (logs, _guard) = crate::captured_logs::capture(tracing::Level::WARN);
+        let iface = WitInterface::from("test:probe/thing@0.1.0");
+
+        let first = Arc::new(MockPlugin::new("probe-b", vec![iface.clone()], vec![]));
+        let second = Arc::new(MockPlugin::new("probe-a", vec![iface.clone()], vec![]));
+
+        let mut plugins = HashMap::new();
+        plugins.insert(first.id(), first.clone() as Arc<dyn HostPlugin>);
+        plugins.insert(second.id(), second.clone() as Arc<dyn HostPlugin>);
+
+        let mut workload = UnresolvedWorkload::new(
+            "test-workload-id".to_string(),
+            "test-workload".to_string(),
+            "test-namespace".to_string(),
+            None,
+            vec![create_test_component("component1")],
+            vec![iface],
+        );
+
+        workload
+            .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
+            .await
+            .expect("a duplicated spec-only entry is reported, not refused");
+
+        let logged = logs.text();
+        assert!(
+            logged.contains(r#"ignored=["probe-b"]"#),
+            "a spec-only entry is checked like an imported one: {logged}"
+        );
+    }
+
+    /// A plugin that only calls an interface is not a second provider of it,
+    /// so binding a workload beside it reports nothing.
+    #[tokio::test]
+    async fn a_server_beside_a_caller_is_not_reported() {
+        let (logs, _guard) = crate::captured_logs::capture(tracing::Level::WARN);
+        let iface = WitInterface::from("wasi:blobstore/container@0.2.0-draft");
+
+        // The server's id sorts first, so it is the plugin that binds.
+        let server = Arc::new(MockPlugin::new(
+            "blobstore-a-server",
+            vec![iface.clone()],
+            vec![],
+        ));
+        let caller = Arc::new(MockPlugin::new(
+            "blobstore-b-caller",
+            vec![],
+            vec![iface.clone()],
+        ));
+
+        let mut plugins = HashMap::new();
+        plugins.insert(server.id(), server.clone() as Arc<dyn HostPlugin>);
+        plugins.insert(caller.id(), caller.clone() as Arc<dyn HostPlugin>);
+
+        let mut workload = UnresolvedWorkload::new(
+            "test-workload-id".to_string(),
+            "test-workload".to_string(),
+            "test-namespace".to_string(),
+            None,
+            vec![create_test_component("component1")],
+            vec![iface],
+        );
+
+        workload
+            .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
+            .await
+            .expect("the server binds the entry");
+
+        let logged = logs.text();
+        assert!(
+            !logged.contains("multiple plugins serve an interface"),
+            "a caller is not a duplicate provider: {logged}"
+        );
+    }
+
+    /// A plugin that only calls an interface can still bind it when its id
+    /// sorts first. The one plugin that serves the entry is then passed over,
+    /// and that is reported.
+    #[tokio::test]
+    async fn a_server_passed_over_for_a_caller_is_reported() {
+        let iface = WitInterface::from("wasi:blobstore/container@0.2.0-draft");
+        let caller = Arc::new(MockPlugin::new(
+            "blobstore-a-caller",
+            vec![],
+            vec![iface.clone()],
+        ));
+        let server = Arc::new(MockPlugin::new(
+            "blobstore-b-server",
+            vec![iface.clone()],
+            vec![],
+        ));
+        let plugins: PluginMap = plugin_map(&[&caller, &server]);
+
+        let logged =
+            bind_and_log(&plugins, &crate::plugin::PluginBindings::new(), vec![iface]).await;
+        assert!(
+            logged.contains(r#"selected="blobstore-a-caller""#)
+                && logged.contains(r#"ignored=["blobstore-b-server"]"#),
+            "the server the caller displaced is reported: {logged}"
+        );
+    }
+
+    /// Operator bindings declaring each `(plugin, binding)` pair under that
+    /// plugin's `host.plugins` entry.
+    fn declaring(pairs: &[(&'static str, &str)]) -> crate::plugin::PluginBindings {
+        pairs.iter().fold(
+            crate::plugin::PluginBindings::new(),
+            |bindings, (plugin, binding)| {
+                bindings.with_plugin(
+                    crate::plugin::PluginBindingSet::new(*plugin)
+                        .with_binding(*binding, Default::default()),
+                )
+            },
+        )
+    }
+
+    /// Binds a single-component workload on `entries` against `plugins` and
+    /// `declared`, returning what it logged at warn and above.
+    async fn bind_and_log(
+        plugins: &PluginMap,
+        declared: &crate::plugin::PluginBindings,
+        entries: Vec<WitInterface>,
+    ) -> String {
+        let (logs, _guard) = crate::captured_logs::capture(tracing::Level::WARN);
+        let mut workload = UnresolvedWorkload::new(
+            "test-workload-id".to_string(),
+            "test-workload".to_string(),
+            "test-namespace".to_string(),
+            None,
+            vec![create_test_component("component1")],
+            entries,
+        );
+        workload
+            .bind_plugins(plugins, declared)
+            .await
+            .expect("a duplicated entry is reported, not refused");
+        logs.text()
+    }
+
+    /// Two plugins declaring the same label under `host.plugins` tie as surely
+    /// as two plugins with no routing: the lower id binds it, and the other is
+    /// reported rather than passed over without a word.
+    #[tokio::test]
+    async fn a_label_declared_under_two_plugins_is_reported() {
+        let iface = WitInterface::from("wasi:blobstore/container");
+        let first = Arc::new(MockPlugin::new("blobstore-a", vec![iface.clone()], vec![]));
+        let second = Arc::new(MockPlugin::new("blobstore-b", vec![iface.clone()], vec![]));
+        let plugins: PluginMap = plugin_map(&[&first, &second]);
+        let declared = declaring(&[(first.id(), "cache"), (second.id(), "cache")]);
+        let mut labeled = iface;
+        labeled.name = Some("cache".to_string());
+
+        let logged = bind_and_log(&plugins, &declared, vec![labeled]).await;
+        assert!(
+            logged.contains(r#"selected="blobstore-a""#)
+                && logged.contains(r#"ignored=["blobstore-b"]"#),
+            "the second plugin declaring the label is reported: {logged}"
+        );
+    }
+
+    /// Declaring a label under one plugin settles a tie between two plugins
+    /// that serve the entry, which is the fix the report offers, so it is not
+    /// reported.
+    #[tokio::test]
+    async fn a_label_declared_under_one_plugin_is_not_reported() {
+        let iface = WitInterface::from("wasi:blobstore/container");
+        let first = Arc::new(MockPlugin::new("blobstore-a", vec![iface.clone()], vec![]));
+        let second = Arc::new(MockPlugin::new("blobstore-b", vec![iface.clone()], vec![]));
+        let plugins: PluginMap = plugin_map(&[&first, &second]);
+        let declared = declaring(&[(second.id(), "cache")]);
+        let mut labeled = iface;
+        labeled.name = Some("cache".to_string());
+
+        let logged = bind_and_log(&plugins, &declared, vec![labeled]).await;
+        assert!(
+            !logged.contains("multiple plugins serve an interface"),
+            "the declaration routes the label, so nothing is ignored: {logged}"
+        );
+        assert_eq!(second.get_call_count("on_workload_bind"), 1);
+        assert_eq!(first.get_call_count("on_workload_bind"), 0);
+    }
+
+    /// Two plugins both holding the default route for a plain import tie: the
+    /// lower id takes it, and the other is reported.
+    #[tokio::test]
+    async fn two_default_routes_for_a_plain_import_are_reported() {
+        let iface = WitInterface::from("wasi:blobstore/container");
+        let first = Arc::new(
+            MockPlugin::new("blobstore-mux-a", vec![iface.clone()], vec![])
+                .with_named_instance_support()
+                .routing_declared_unnamed(),
+        );
+        let second = Arc::new(
+            MockPlugin::new("blobstore-mux-b", vec![iface.clone()], vec![])
+                .with_named_instance_support()
+                .routing_declared_unnamed(),
+        );
+        let plugins: PluginMap = plugin_map(&[&first, &second]);
+        let unnamed = crate::plugin::bindings::UNNAMED_BINDING;
+        let declared = declaring(&[(first.id(), unnamed), (second.id(), unnamed)]);
+
+        let logged = bind_and_log(&plugins, &declared, vec![iface]).await;
+        assert!(
+            logged.contains(r#"selected="blobstore-mux-a""#)
+                && logged.contains(r#"ignored=["blobstore-mux-b"]"#),
+            "the second plugin routing the import is reported: {logged}"
+        );
+    }
+
+    /// Reports come out sorted by entry, so one manifest logs the same lines
+    /// in the same order on every start.
+    #[tokio::test]
+    async fn duplicate_reports_are_logged_in_entry_order() {
+        let blobstore = WitInterface::from("wasi:blobstore/container@0.2.0-draft");
+        let probe = WitInterface::from("test:probe/thing@0.1.0");
+        let first = Arc::new(MockPlugin::new(
+            "dup-a",
+            vec![blobstore.clone(), probe.clone()],
+            vec![],
+        ));
+        let second = Arc::new(MockPlugin::new(
+            "dup-b",
+            vec![blobstore.clone(), probe.clone()],
+            vec![],
+        ));
+        let plugins: PluginMap = plugin_map(&[&first, &second]);
+
+        for entries in [
+            vec![blobstore.clone(), probe.clone()],
+            vec![probe.clone(), blobstore.clone()],
+        ] {
+            let logged =
+                bind_and_log(&plugins, &crate::plugin::PluginBindings::new(), entries).await;
+            let at = |needle: &str| {
+                logged
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("{needle} is reported: {logged}"))
+            };
+            assert!(
+                at("interface=test:probe") < at("interface=wasi:blobstore"),
+                "entries are reported in sorted order: {logged}"
+            );
+        }
+    }
+
+    /// A multiplexer beside a plain plugin is not a tie: the multiplexer defers
+    /// an unlabeled import to the plugin that serves it plainly, and the plain
+    /// plugin has no way to tell one label from another. `wash host` registers
+    /// exactly this pair, so reporting it would fire on every default host.
+    #[test]
+    fn a_multiplexer_beside_a_plain_plugin_leaves_one_provider() {
+        let iface = keyvalue_interface(None);
+
+        let plain = Arc::new(MockPlugin::new(
+            "kv-standalone",
+            vec![iface.clone()],
+            vec![],
+        ));
+        let multiplexed = Arc::new(
+            MockPlugin::new("kv-multiplexed", vec![iface.clone()], vec![])
+                .with_named_instance_support(),
+        );
+
+        let mut plugins = HashMap::new();
+        plugins.insert(plain.id(), plain.clone() as Arc<dyn HostPlugin>);
+        plugins.insert(multiplexed.id(), multiplexed.clone() as Arc<dyn HostPlugin>);
+        let worlds = worlds_of(&plugins);
+        let bindings = crate::plugin::PluginBindings::new();
+
+        assert_eq!(
+            providers_for(&plugins, &bindings, &HashMap::new(), &worlds, &iface),
+            vec!["kv-standalone"],
+            "an unlabeled entry is the plain plugin's; the multiplexer defers it"
+        );
+        assert_eq!(
+            providers_for(
+                &plugins,
+                &bindings,
+                &HashMap::new(),
+                &worlds,
+                &keyvalue_interface(Some("cache"))
+            ),
+            vec!["kv-multiplexed"],
+            "a labeled entry is the multiplexer's; the plain plugin cannot route labels"
+        );
+    }
+
+    /// Two multiplexers at different revisions are not a tie either: a
+    /// versionless entry matches both worlds, and `claims` is what separates
+    /// them. `multiplexed_plugins()` registers the sync and async pair together.
+    #[test]
+    fn multiplexers_at_different_revisions_leave_one_provider() {
+        let iface = WitInterface::from("wasi:blobstore/container");
+
+        let older = Arc::new(
+            MockPlugin::new("blobstore-a-older", vec![iface.clone()], vec![])
+                .with_named_instance_support(),
+        );
+        let newer = Arc::new(
+            MockPlugin::new("blobstore-b-newer", vec![iface.clone()], vec![])
+                .with_named_instance_support()
+                .claiming_from("0.3.0"),
+        );
+
+        let mut plugins = HashMap::new();
+        plugins.insert(older.id(), older.clone() as Arc<dyn HostPlugin>);
+        plugins.insert(newer.id(), newer.clone() as Arc<dyn HostPlugin>);
+
+        assert_eq!(
+            providers_for(
+                &plugins,
+                &crate::plugin::PluginBindings::new(),
+                &HashMap::new(),
+                &worlds_of(&plugins),
+                &iface,
+            ),
+            vec!["blobstore-a-older"],
+            "the entry pins no version, so the plugin claiming only >= 0.3.0 refuses it"
+        );
+    }
+
+    /// A plugin that only calls an interface on a workload has it in
+    /// `exports`, so it is not a provider beside the plugin that serves it.
+    #[test]
+    fn a_plugin_that_only_calls_an_interface_is_not_a_provider() {
+        let iface = WitInterface::from("wasi:blobstore/container@0.2.0-draft");
+
+        let server = Arc::new(MockPlugin::new(
+            "blobstore-server",
+            vec![iface.clone()],
+            vec![],
+        ));
+        let caller = Arc::new(MockPlugin::new(
+            "blobstore-caller",
+            vec![],
+            vec![iface.clone()],
+        ));
+
+        let mut plugins = HashMap::new();
+        plugins.insert(server.id(), server.clone() as Arc<dyn HostPlugin>);
+        plugins.insert(caller.id(), caller.clone() as Arc<dyn HostPlugin>);
+
+        assert_eq!(
+            providers_for(
+                &plugins,
+                &crate::plugin::PluginBindings::new(),
+                &HashMap::new(),
+                &worlds_of(&plugins),
+                &iface,
+            ),
+            vec!["blobstore-server"],
+            "the caller's export is a call it makes, not an interface it serves"
+        );
+    }
+
+    /// An entry naming only a package covers every interface in it, so a
+    /// plugin that calls one of them still does not provide the package.
+    #[test]
+    fn a_plugin_that_only_calls_into_a_package_is_not_a_provider() {
+        let entry = WitInterface::from("wasi:blobstore");
+        let container = WitInterface::from("wasi:blobstore/container@0.2.0-draft");
+
+        let server = Arc::new(MockPlugin::new(
+            "blobstore-server",
+            vec![container.clone()],
+            vec![],
+        ));
+        let caller = Arc::new(MockPlugin::new("blobstore-caller", vec![], vec![container]));
+
+        let mut plugins = HashMap::new();
+        plugins.insert(server.id(), server.clone() as Arc<dyn HostPlugin>);
+        plugins.insert(caller.id(), caller.clone() as Arc<dyn HostPlugin>);
+
+        assert_eq!(
+            providers_for(
+                &plugins,
+                &crate::plugin::PluginBindings::new(),
+                &HashMap::new(),
+                &worlds_of(&plugins),
+                &entry,
+            ),
+            vec!["blobstore-server"],
+            "a package-wide entry is served from imports, not matched by an export"
+        );
+    }
+
+    /// A messaging plugin serves `consumer` and calls `handler`, so it provides
+    /// an entry naming both, and two such plugins are a tie.
+    #[test]
+    fn plugins_serving_part_of_an_entry_and_calling_the_rest_are_providers() {
+        let entry = WitInterface::from("wasmcloud:messaging/consumer,handler@0.2.0");
+        let consumer = WitInterface::from("wasmcloud:messaging/consumer,types@0.2.0");
+        let handler = WitInterface::from("wasmcloud:messaging/handler@0.2.0");
+
+        let nats = Arc::new(MockPlugin::new(
+            "messaging-nats",
+            vec![consumer.clone()],
+            vec![handler.clone()],
+        ));
+        let in_memory = Arc::new(MockPlugin::new(
+            "messaging-in-memory",
+            vec![consumer],
+            vec![handler],
+        ));
+
+        let mut plugins = HashMap::new();
+        plugins.insert(nats.id(), nats.clone() as Arc<dyn HostPlugin>);
+        plugins.insert(in_memory.id(), in_memory.clone() as Arc<dyn HostPlugin>);
+
+        assert_eq!(
+            providers_for(
+                &plugins,
+                &crate::plugin::PluginBindings::new(),
+                &HashMap::new(),
+                &worlds_of(&plugins),
+                &entry,
+            ),
+            vec!["messaging-in-memory", "messaging-nats"],
+            "each serves `consumer` and calls `handler`, as both messaging plugins do"
+        );
+    }
+
     /// A plugin that serves labeled *and* plain imports off one backend keeps
     /// its plain imports when a single-backend native serves the same
     /// interface. A host component plugin is that shape: the operator deployed
@@ -8562,10 +9639,7 @@ mod tests {
             vec![newer.clone()],
             vec![],
         ));
-        let plugins: PluginMap = HashMap::from([
-            (mux.id(), mux.clone() as Arc<dyn HostPlugin>),
-            (standalone.id(), standalone.clone() as Arc<dyn HostPlugin>),
-        ]);
+        let plugins: PluginMap = plugin_map(&[&mux, &standalone]);
         let declared = crate::plugin::PluginBindings::new().with_plugin(
             crate::plugin::PluginBindingSet::new(mux.id())
                 .with_binding(crate::plugin::bindings::UNNAMED_BINDING, Default::default()),
