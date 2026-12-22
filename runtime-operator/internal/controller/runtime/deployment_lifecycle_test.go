@@ -274,6 +274,12 @@ func TestDeploymentStaleReadCreatesOneReplicaSet(t *testing.T) {
 	if len(names) != 1 {
 		t.Fatalf("ReplicaSets = %v, want one", names)
 	}
+	// Each pass stamps its transition times, so compare the condition states
+	// and leave the times out.
+	if !stale.Status.ConditionedStatus.Equal(&d.Status.ConditionedStatus) {
+		t.Fatalf("stale pass conditions = %+v, want %+v", stale.Status.Conditions, d.Status.Conditions)
+	}
+	stale.Status.ConditionedStatus = d.Status.ConditionedStatus
 	if !reflect.DeepEqual(stale.Status, d.Status) {
 		t.Fatalf("stale pass status = %+v, want %+v", stale.Status, d.Status)
 	}
