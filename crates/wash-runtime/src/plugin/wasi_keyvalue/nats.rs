@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 
@@ -19,6 +20,9 @@ use tracing::instrument;
 use wasmtime::component::Resource;
 
 const LIST_KEYS_BATCH_SIZE: usize = 1000;
+
+/// Upper bound on compare-and-set attempts for a contended `increment`.
+const INCREMENT_MAX_ATTEMPTS: usize = 64;
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -73,6 +77,81 @@ where
 /// Resource representation for a bucket (key-value store)
 pub struct BucketHandle {
     kv: async_nats::jetstream::kv::Store,
+}
+
+impl BucketHandle {
+    /// Atomic increment: read the value and its revision, then write with a
+    /// compare-and-set (`update` with the revision we read, or `create` for a
+    /// new key). A conflict means a concurrent writer won the race, so re-read
+    /// and retry after a short capped exponential backoff with jitter (1 ms,
+    /// doubling to 50 ms) so racing writers spread out instead of retrying in
+    /// lockstep. After `INCREMENT_MAX_ATTEMPTS` attempts — reachable only
+    /// under very heavy contention — this returns an error instead of
+    /// silently losing an update.
+    async fn increment(&self, key: &str, delta: u64) -> Result<u64, StoreError> {
+        use async_nats::jetstream::kv::{CreateErrorKind, UpdateErrorKind};
+
+        let mut backoff = Duration::from_millis(1);
+        for _ in 0..INCREMENT_MAX_ATTEMPTS {
+            let (revision, current) = match self.kv.entry(key).await {
+                Ok(Some(mut e)) => {
+                    // Tolerate a malformed (non-8-byte) value as 0 rather than
+                    // panicking: `Buf::get_u64` traps the guest if the value
+                    // has fewer than 8 bytes.
+                    let value = if e.value.len() >= 8 {
+                        e.value.get_u64()
+                    } else {
+                        0
+                    };
+                    (Some(e.revision), value)
+                }
+                Ok(None) => (None, 0),
+                Err(e) => {
+                    tracing::error!("JetStream error getting key entry: {e}");
+                    return Err(StoreError::Other(format!("JetStream error: {e}")));
+                }
+            };
+
+            // saturating, so an overflowing increment can't panic-trap the guest.
+            let new_value = current.saturating_add(delta);
+            let bytes = Bytes::from(new_value.to_be_bytes().to_vec());
+
+            match revision {
+                Some(rev) => match self.kv.update(key, bytes, rev).await {
+                    Ok(_) => return Ok(new_value),
+                    Err(e) if e.kind() == UpdateErrorKind::WrongLastRevision => {
+                        let jitter = rand::random::<u64>() % (backoff.as_millis() as u64 + 1);
+                        tokio::time::sleep(Duration::from_millis(jitter)).await;
+                        backoff = (backoff * 2).min(Duration::from_millis(50));
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::error!("JetStream error updating key: {e}");
+                        return Err(StoreError::Other(format!("JetStream error: {e}")));
+                    }
+                },
+                // `create` (not `put`) so a concurrent create is detected and
+                // retried instead of clobbered.
+                None => match self.kv.create(key.to_string(), bytes).await {
+                    Ok(_) => return Ok(new_value),
+                    Err(e) if e.kind() == CreateErrorKind::AlreadyExists => {
+                        let jitter = rand::random::<u64>() % (backoff.as_millis() as u64 + 1);
+                        tokio::time::sleep(Duration::from_millis(jitter)).await;
+                        backoff = (backoff * 2).min(Duration::from_millis(50));
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::error!("JetStream error creating key: {e}");
+                        return Err(StoreError::Other(format!("JetStream error: {e}")));
+                    }
+                },
+            }
+        }
+
+        Err(StoreError::Other(format!(
+            "increment on key {key:?} failed after {INCREMENT_MAX_ATTEMPTS} attempts: too much contention"
+        )))
+    }
 }
 
 /// Memory-based keyvalue plugin
@@ -325,55 +404,7 @@ impl<'a> bindings::wasi::keyvalue::atomics::Host for ActiveCtx<'a> {
 
         let bucket_handle = self.table.get(&bucket)?;
 
-        let (entry_revision, entry_value) = match bucket_handle.kv.entry(&key).await {
-            Ok(Some(mut e)) => {
-                let revision = Some(e.revision);
-                // Tolerate a malformed (non-8-byte) value as 0 rather than
-                // panicking: `Buf::get_u64` traps the guest if the value has
-                // fewer than 8 bytes.
-                let value = if e.value.len() >= 8 {
-                    e.value.get_u64()
-                } else {
-                    0
-                };
-                (revision, value)
-            }
-            Ok(None) => (None, 0),
-            Err(e) => {
-                tracing::error!("JetStream error getting key entry: {e}");
-                return Ok(Err(StoreError::Other(format!("JetStream error: {e}"))));
-            }
-        };
-
-        // saturating, so an overflowing increment can't panic-trap the guest.
-        let new_value = entry_value.saturating_add(delta);
-        let entry_bytes = Bytes::from((new_value).to_be_bytes().to_vec());
-
-        // Here's were CAS happens
-        // If we have a revision, we try to update the entry with it
-        // If we don't have a revision, we try to create the entry
-        match entry_revision {
-            Some(rev) => {
-                let res = bucket_handle.kv.update(&key, entry_bytes, rev).await;
-                match res {
-                    Ok(_) => Ok(Ok(new_value)),
-                    Err(e) => {
-                        tracing::error!("JetStream error updating key: {e}");
-                        Ok(Err(StoreError::Other(format!("JetStream error: {e}"))))
-                    }
-                }
-            }
-            None => {
-                let res = bucket_handle.kv.put(key.clone(), entry_bytes).await;
-                match res {
-                    Ok(_) => Ok(Ok(new_value)),
-                    Err(e) => {
-                        tracing::error!("JetStream error putting key: {e}");
-                        Ok(Err(StoreError::Other(format!("JetStream error: {e}"))))
-                    }
-                }
-            }
-        }
+        Ok(bucket_handle.increment(&key, delta).await)
     }
 }
 
@@ -734,6 +765,68 @@ mod tests {
             Some(b"hello".as_slice()),
             "entry was lost when re-opening the bucket"
         );
+
+        Ok(())
+    }
+
+    /// `atomics.increment` must not lose updates under concurrency: 20
+    /// concurrent increments give exactly 20 on a new key and 120 from 100,
+    /// with no errors. Before the fix the new key ended at 1 (via `put`) and
+    /// the existing one at 102 with 18 calls failing on `WrongLastRevision`.
+    #[tokio::test]
+    #[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+    async fn increment_is_atomic_under_concurrency() -> anyhow::Result<()> {
+        let (_container, client) = start_nats_jetstream().await?;
+        let kv = NatsKeyValue::new(&client);
+        let name = format!("kv-{}", uuid::Uuid::new_v4());
+        let bucket = std::sync::Arc::new(BucketHandle {
+            kv: kv
+                .get_or_create_bucket(&name)
+                .await
+                .map_err(|e| anyhow::anyhow!("open failed: {e}"))?,
+        });
+
+        // 20 concurrent increments on a new key must total exactly 20.
+        let mut handles = Vec::new();
+        for _ in 0..20 {
+            let b = bucket.clone();
+            handles.push(tokio::spawn(async move { b.increment("new_key", 1).await }));
+        }
+        for h in handles {
+            h.await.unwrap().expect("increment must not fail");
+        }
+        let bytes = bucket
+            .kv
+            .get("new_key")
+            .await
+            .map_err(|e| anyhow::anyhow!("get failed: {e}"))?
+            .expect("key must exist");
+        assert_eq!(u64::from_be_bytes(bytes[..8].try_into().unwrap()), 20);
+
+        // Same on an existing key starting at 100: must end at 120.
+        bucket
+            .kv
+            .put("existing_key", Bytes::from(100u64.to_be_bytes().to_vec()))
+            .await
+            .map_err(|e| anyhow::anyhow!("put failed: {e}"))?;
+
+        let mut handles = Vec::new();
+        for _ in 0..20 {
+            let b = bucket.clone();
+            handles.push(tokio::spawn(
+                async move { b.increment("existing_key", 1).await },
+            ));
+        }
+        for h in handles {
+            h.await.unwrap().expect("increment must not fail");
+        }
+        let bytes = bucket
+            .kv
+            .get("existing_key")
+            .await
+            .map_err(|e| anyhow::anyhow!("get failed: {e}"))?
+            .expect("key must exist");
+        assert_eq!(u64::from_be_bytes(bytes[..8].try_into().unwrap()), 120);
 
         Ok(())
     }
