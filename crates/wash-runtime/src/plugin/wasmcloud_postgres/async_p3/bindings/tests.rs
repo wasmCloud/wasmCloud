@@ -534,7 +534,7 @@ impl<D: 'static> wasmtime::component::StreamConsumer<D> for RowConsumer {
         mut source: wasmtime::component::Source<'_, Row>,
         _: bool,
     ) -> std::task::Poll<wasmtime::Result<wasmtime::component::StreamResult>> {
-        let mut rows = Vec::with_capacity(source.remaining(&mut store));
+        let mut rows = Vec::with_capacity(source.remaining(&mut store)?);
         source.read(&mut store, &mut rows)?;
         for row in rows {
             self.0

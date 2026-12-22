@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use wasmtime::{
     AsContextMut, StoreContextMut,
-    component::{Accessor, AccessorTask, HasData, Linker, Resource},
+    component::{Accessor, Linker, Resource},
 };
 use wasmtime_wasi_http::p3::bindings::http::types::{
     DnsErrorPayload, ErrorCode, FieldSizePayload, TlsAlertReceivedPayload,
@@ -72,13 +72,13 @@ struct DelegatedCaller {
 
 impl DelegatedCaller {
     fn from_active_store(store: &mut StoreContextMut<'_, SharedCtx>) -> anyhow::Result<Self> {
-        let root = caller_root_task(store).context("no active capability invocation")?;
         let ctx = store.data_mut();
         let state: &Arc<ComponentHostPluginState> = ctx
             .active_ctx
             .plugin_callers
             .as_ref()
             .context("not a component plugin")?;
+        let root = caller_root_task(state).context("no active capability invocation")?;
         let registry = state.registry().context("the plugin is not running")?;
         let (_job, caller, ended) = registry
             .delegation_for_task(root)
@@ -197,20 +197,6 @@ enum PreparedHttp {
     Delegated(Box<DelegatedHttp>),
 }
 
-struct StandardUploadTask(
-    Option<crate::host::http::RequestIoFuture>,
-    Option<oneshot::Sender<Result<(), wasmtime_wasi_http::Error>>>,
-);
-
-impl<D: HasData + ?Sized> AccessorTask<SharedCtx, D> for StandardUploadTask {
-    async fn run(mut self, _accessor: &Accessor<SharedCtx, D>) -> wasmtime::Result<()> {
-        if let (Some(io), Some(tx)) = (self.0.take(), self.1.take()) {
-            let _ = tx.send(Box::into_pin(io).await);
-        }
-        Ok(())
-    }
-}
-
 async fn send_http(
     accessor: &Accessor<SharedCtx>,
     request: Resource<Request>,
@@ -302,7 +288,10 @@ async fn send_http(
                 view.table.push(response).map_err(HttpError::trap)
             })?;
             accessor
-                .spawn(StandardUploadTask(Some(io), Some(upload_tx)))
+                .spawn(async move |_accessor| {
+                    let _ = upload_tx.send(Box::into_pin(io).await);
+                    Ok(())
+                })
                 .map_err(HttpError::trap)?;
             Ok(response)
         }

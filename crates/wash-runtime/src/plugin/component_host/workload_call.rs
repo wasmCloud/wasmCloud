@@ -26,12 +26,9 @@
 //! one interface of `wasi:cli` the WASI base does not serve, so it alone
 //! escapes [`super::is_base_wasi`].
 //!
-//! The call itself reuses the workload↔workload machinery unchanged: each
-//! function resolves to a [`LinkedExportInvocation`] pinned to the ephemeral
-//! path, so a call runs on one of the callee's warm instances (or a store built
-//! for it alone) and its arguments and results cross the boundary through
-//! [`crate::engine::store::relocate`]. A `resource` handle cannot cross this
-//! way and is rejected when the workload deploys.
+//! Calls reuse the linked component and service dispatch paths. A callback
+//! carrying a guest resource runs in its owning companion or running service.
+//! The plugin holds a proxy and routes its destructor back to the same instance.
 //!
 //! [`HostPlugin::on_workload_resolved`]: crate::plugin::HostPlugin::on_workload_resolved
 //! [`wasmcloud:host/identity`]: super::install_host_identity
@@ -45,11 +42,11 @@ use anyhow::Context as _;
 use tracing::{debug, warn};
 use wasmtime::AsContextMut;
 use wasmtime::component::types::Type;
-use wasmtime::component::{Accessor, GuestTaskId, Linker, Resource, ResourceType, Val};
+use wasmtime::component::{Accessor, Linker, Resource, ResourceType, TaskGroupId, Val};
 
 use crate::engine::ctx::{CallerIdentity, SharedCtx};
 use crate::engine::dispatch::ServiceClaim;
-use crate::engine::linked_call::{LinkedExportInvocation, invoke_linked_async_export};
+use crate::engine::linked_call::{LinkedExportInvocation, invoke_captured_export};
 use crate::engine::workload::{ExternalCallFunc, ItemExport, ResolvedWorkload};
 
 use super::{ComponentHostPluginState, ExportedInterface, caller_root_task};
@@ -79,7 +76,7 @@ const SERVICE_ROUTE_NAME: &str = "<service>";
 struct TargetHandle {
     workload_id: Arc<str>,
     interface: Arc<str>,
-    task: Option<GuestTaskId>,
+    task: Option<TaskGroupId>,
 }
 
 /// The one item of a workload serving an interface this plugin imports, with a
@@ -199,11 +196,11 @@ pub(super) struct WorkloadCalls {
     /// workload the handle it shadowed names.
     ///
     /// The key is an `Option` only so the tests below can name a task: a
-    /// `GuestTaskId` is minted by wasmtime and cannot be constructed here.
+    /// `TaskGroupId` is minted by wasmtime and cannot be constructed here.
     /// Nothing ever stores a `None` key in production — `open` refuses to hand
     /// out a handle whose task it could not resolve — so a `None` lookup is a
     /// miss, which is the answer a caller with no resolvable task should get.
-    targets: Mutex<BTreeMap<Option<GuestTaskId>, TargetStack>>,
+    targets: Mutex<BTreeMap<Option<TaskGroupId>, TargetStack>>,
 }
 
 impl WorkloadCalls {
@@ -482,7 +479,7 @@ impl WorkloadCalls {
     }
 
     /// Push a newly opened `target` handle onto its task's stack.
-    fn push_target(&self, task: Option<GuestTaskId>, frame: TargetFrame) {
+    fn push_target(&self, task: Option<TaskGroupId>, frame: TargetFrame) {
         self.targets
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -494,7 +491,7 @@ impl WorkloadCalls {
     /// Remove a dropped handle from its task's stack. Removes by `rep` rather
     /// than popping, so handles dropped out of order still each remove their
     /// own entry; the task's entry goes when its last handle does.
-    fn pop_target(&self, task: Option<GuestTaskId>, rep: u32) {
+    fn pop_target(&self, task: Option<TaskGroupId>, rep: u32) {
         let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
         let Entry::Occupied(mut stack) = targets.entry(task) else {
             return;
@@ -530,7 +527,7 @@ impl WorkloadCalls {
     /// call's target and is ignored.
     fn current_target(
         &self,
-        task: Option<GuestTaskId>,
+        task: Option<TaskGroupId>,
         job: Option<crate::host::job_registry::JobId>,
         interface: &str,
     ) -> Option<(Arc<str>, Generation, Arc<InterfaceRoute>)> {
@@ -827,6 +824,9 @@ pub(super) fn add_workload_calls_to_linker(
         .instance(&iface.name)
         .map_err(|e| e.context(format!("failed to open linker instance {}", iface.name)))?;
 
+    for resource in &iface.resources {
+        crate::engine::companion::link_resource(&mut linker_instance, resource)?;
+    }
     for func in &iface.funcs {
         anyhow::ensure!(
             func.is_async,
@@ -852,14 +852,20 @@ pub(super) fn add_workload_calls_to_linker(
         linker_instance
             .func_new_concurrent(
                 func.name.as_ref(),
-                move |accessor, _func_ty, params: &[Val], results: &mut [Val]| {
+                move |accessor, func_ty, params: &[Val], results: &mut [Val]| {
                     let state = Arc::clone(&state);
                     let interface = Arc::clone(&interface);
                     let func = Arc::clone(&func_name);
                     let shape = shape.clone();
                     Box::pin(async move {
                         route_workload_call(
-                            accessor, &state, interface, func, &shape, params, results,
+                            accessor,
+                            &state,
+                            (interface, func),
+                            &shape,
+                            &func_ty,
+                            params,
+                            results,
                         )
                         .await
                     })
@@ -899,19 +905,21 @@ pub(super) fn add_workload_calls_to_linker(
 /// because none of what can go wrong — another workload's guest trapping,
 /// stopping mid-call, or never exporting the interface — is the plugin's fault,
 /// and the store it would fault is shared by every workload the plugin serves.
+#[allow(clippy::too_many_arguments)]
 async fn route_workload_call(
     accessor: &Accessor<SharedCtx>,
     state: &ComponentHostPluginState,
-    interface: Arc<str>,
-    func: Arc<str>,
+    (interface, func): (Arc<str>, Arc<str>),
     shape: &ErrorShape,
+    signature: &wasmtime::component::types::ComponentFunc,
     params: &[Val],
     results: &mut [Val],
 ) -> wasmtime::Result<()> {
-    let task = accessor.with(|mut access| {
-        let mut store = access.as_context_mut();
-        caller_root_task(&mut store)
-    });
+    let reject = async |results: &mut [Val], failure, detail| {
+        crate::engine::companion::drop_unrouted_handles(accessor, params).await?;
+        report_failure(results, shape, failure, detail)
+    };
+    let task = caller_root_task(state);
     let job = task.and_then(|task| state.registry()?.job_for_task(task));
 
     let held = match state.workload_calls.current_target(task, job, &interface) {
@@ -986,23 +994,23 @@ async fn route_workload_call(
 
     let (target, generation, route) = match held {
         Ok(held) => held,
-        Err((failure, detail)) => return report_failure(results, shape, failure, detail),
+        Err((failure, detail)) => return reject(results, failure, detail).await,
     };
 
     // Liveness is a separate question from routing, and only routing is
     // snapshotted: a deployment that stopped since the handle opened must not be
     // instantiated again just because the handle still remembers how.
     if !state.workload_calls.is_current(&target, generation) {
-        return report_failure(
+        return reject(
             results,
-            shape,
             CallFailure::NotRunning,
             format!(
                 "host component plugin '{}' cannot call {interface}#{func} on workload '{target}': \
                  the deployment this call names is no longer running",
                 state.id
             ),
-        );
+        )
+        .await;
     }
 
     // The interface is settled — a handle only exists for one the workload
@@ -1010,38 +1018,35 @@ async fn route_workload_call(
     // still be missing, and a workload exporting the interface without every
     // function the plugin imports never deploys.
     let Some(invocation) = route.funcs.get(&*func).map(Arc::clone) else {
-        return report_failure(
+        return reject(
             results,
-            shape,
             CallFailure::Other,
             format!(
                 "host component plugin '{}' cannot call {interface}#{func} on workload '{target}': \
                  the interface is served but the function is not",
                 state.id
             ),
-        );
+        )
+        .await;
     };
 
-    if let Err(e) = invoke_linked_async_export(accessor, params, results, &invocation).await {
-        // The callee's own failure — a guest trap, a store that could not be
-        // built, a call past the host's ceiling. Reported rather than
-        // propagated: this is the case the whole no-trap contract exists for.
-        warn!(
-            id = state.id,
-            %target,
-            %interface,
-            %func,
-            err = ?e,
-            "call into a workload failed; reporting it to the plugin"
-        );
-        return report_failure(
-            results,
-            shape,
-            CallFailure::Failed,
-            format!("call to {interface}#{func} on workload '{target}' failed: {e:#}"),
-        );
+    let mut captured = accessor.with(|mut access| {
+        crate::engine::companion::CapturedResources::capture(&mut access.as_context_mut(), params)
+    })?;
+    let invocation = invocation.for_caller(signature);
+    let outcome =
+        invoke_captured_export(accessor, params, results, &invocation, &mut captured).await;
+    let loans = captured.finish_loans(accessor).await;
+    if outcome.is_ok() {
+        return loans;
     }
-    Ok(())
+    captured.release_remaining(accessor, params).await?;
+    loans?;
+    let Err(error) = outcome else { unreachable!() };
+    warn!(id = state.id, %target, %interface, %func, ?error,
+        "call into a workload failed; reporting it to the plugin");
+    let detail = format!("call to {interface}#{func} on workload '{target}' failed: {error:#}");
+    report_failure(results, shape, CallFailure::Failed, detail)
 }
 
 /// Install the `wasmcloud:host/workload-call` import on the plugin's own
@@ -1097,7 +1102,7 @@ pub(super) fn install_host_workload(
                 // task cannot be resolved gets no handle at all: minting one
                 // anyway would pool it with every other unresolvable caller and
                 // could send their calls to a workload they never named.
-                let Some(task) = caller_root_task(&mut store) else {
+                let Some(task) = caller_root_task(&open_state) else {
                     wasmtime::bail!(
                         "cannot name a workload target from here: the calling task is unknown, so \
                          the handle would have no call to scope"
