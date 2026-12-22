@@ -836,6 +836,21 @@ impl InstanceDriver {
         })
     }
 
+    /// A call's slot on this instance, as the run loop hands one to a task.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn slot_for_test(&self) -> PoolSlot {
+        let guard = self.try_admit().expect("call must be admitted");
+        PoolSlot::new(&self.state, guard)
+    }
+
+    /// Whether a call's task has noted that it returned the store's fault.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn faulted_by_call(&self) -> bool {
+        self.state.faulted_by_call.load(Ordering::SeqCst)
+    }
+
     /// Pause a send after admission and capacity reservation.
     #[cfg(test)]
     pub(crate) fn reserve_send_for_test(&self) -> impl FnOnce(InstanceJob) + '_ {
