@@ -444,7 +444,8 @@ impl SecretForm {
     }
 }
 
-/// An exact https host and port a secret may be sent to.
+/// An https host and port a secret may be sent to: an exact host, or
+/// `*.<parent>`, any one DNS label in front of `parent`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecretDestination {
     host: Arc<str>,
@@ -452,9 +453,40 @@ pub struct SecretDestination {
 }
 
 impl SecretDestination {
+    /// `*.<parent>` on `port`: `a.<parent>`, never `<parent>` itself nor
+    /// `a.b.<parent>`. `parent` is a DNS name of at least two labels whose
+    /// last is not numeric, so no IP literal and no top-level domain is
+    /// covered. Whoever grants it vouches that no name under `parent` is one
+    /// the guest controls.
+    pub fn any_subdomain_of(parent: &str, port: u16) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            valid_dns_host(parent)
+                && parent.contains('.')
+                && parent
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|tld| !tld.bytes().all(|b| b.is_ascii_digit())),
+            "a secret's wildcard destination is `*.` and a DNS name of at least two labels, not `*.{parent}`"
+        );
+        anyhow::ensure!(port != 0, "a secret's destination needs a port");
+        Ok(Self {
+            host: format!("*.{}", parent.to_ascii_lowercase()).into(),
+            port,
+        })
+    }
+
+    fn matches_host(&self, host: &str) -> bool {
+        match self.host.strip_prefix("*.") {
+            Some(parent) => host.split_once('.').is_some_and(|(label, rest)| {
+                valid_dns_host(label) && rest.eq_ignore_ascii_case(parent)
+            }),
+            None => host.eq_ignore_ascii_case(&self.host),
+        }
+    }
+
     /// `host` is a DNS name or IP literal (IPv6 in brackets), with no wildcard
-    /// and no trailing dot. A wildcard would let the guest send the secret to
-    /// any name under it, including one it controls.
+    /// and no trailing dot. A wildcard is granted only through
+    /// [`Self::any_subdomain_of`], which says what it covers.
     pub fn new(host: &str, port: u16) -> anyhow::Result<Self> {
         let named = valid_dns_host(host);
         let ipv6 = host
@@ -483,7 +515,7 @@ impl SecretDestination {
     pub(crate) fn matches(&self, uri: &hyper::Uri) -> bool {
         uri.authority()
             .and_then(|authority| https_host_port(authority.as_str()))
-            .is_some_and(|(host, port)| host.eq_ignore_ascii_case(&self.host) && port == self.port)
+            .is_some_and(|(host, port)| self.matches_host(host) && port == self.port)
     }
 }
 
@@ -501,7 +533,8 @@ pub(crate) fn https_host_port(authority: &str) -> Option<(&str, u16)> {
     Some((authority, 443))
 }
 
-/// `host`, `host:port` or `https://host[:port]`; the port defaults to 443.
+/// `host`, `host:port` or `https://host[:port]`, where `host` may be
+/// `*.<parent>`; the port defaults to 443.
 impl FromStr for SecretDestination {
     type Err = anyhow::Error;
 
@@ -514,7 +547,10 @@ impl FromStr for SecretDestination {
         let rest = rest.strip_suffix('/').unwrap_or(rest);
         let (host, port) = https_host_port(rest)
             .ok_or_else(|| anyhow::anyhow!("a secret's destination has an invalid port"))?;
-        Self::new(host, port)
+        match host.strip_prefix("*.") {
+            Some(parent) => Self::any_subdomain_of(parent, port),
+            None => Self::new(host, port),
+        }
     }
 }
 

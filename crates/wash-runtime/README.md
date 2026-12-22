@@ -31,6 +31,9 @@ secrets withhold guest error details.
 ## Outgoing HTTP secrets
 
 `EgressSecret` substitutes host-held secrets for guest placeholders only on authorized destinations and routes.
+A `SecretDestination` is an exact https host and port,
+or `*.<parent>` for any one DNS label under a parent of at least two labels, never the parent itself.
+Grant a wildcard only when no name under the parent can be served by someone you don't trust with the secret.
 By default, and with `any_route()` or `SecretRoute::new(None, ...)`, methods are limited to
 `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`, compared with exact case.
 To migrate an extension method, use `for_routes` and name it explicitly,

@@ -310,7 +310,7 @@ impl SigV4Secret {
         })
     }
 
-    /// The exact https hosts and ports requests may be re-signed for. None
+    /// The https hosts and ports requests may be re-signed for. None
     /// declared refuses every request.
     pub fn for_destinations(
         mut self,

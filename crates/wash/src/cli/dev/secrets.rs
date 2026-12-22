@@ -329,7 +329,7 @@ mod tests {
         let project = project();
         let refused = [
             DevSecret {
-                destinations: vec!["*.github.com".into()],
+                destinations: vec!["*.com".into()],
                 ..entry()
             },
             DevSecret {

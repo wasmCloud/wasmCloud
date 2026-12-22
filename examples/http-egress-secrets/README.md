@@ -77,7 +77,8 @@ dev:
 Without `header` or `query` the placeholder goes in `authorization` as a bearer
 token; set `header: x-api-key` or `query: key` for APIs that want it elsewhere,
 and `placeholderPrefix` for SDKs that check a key's shape. The secret goes only
-over HTTPS, to exact hosts and ports.
+over HTTPS, to the listed hosts and ports. `*.example.com` covers any one
+label under `example.com`, but not `example.com` itself.
 
 The mock servers run on this machine, which a component reaches as
 `host.wasmcloud.internal` on the ports in `allowedHostLoopbackPorts`. Against a

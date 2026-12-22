@@ -1066,8 +1066,14 @@ fn placeholders_are_shaped_and_headers_unreserved() {
 fn destinations_are_exact_https_hosts_and_ports() {
     for refused in [
         "*",
-        "*.example.com",
-        "https://*.example.com",
+        "*.com",
+        "*.*.example.com",
+        "a*.example.com",
+        "*example.com",
+        "*.0.0.1",
+        "*.example.com.",
+        "http://*.example.com",
+        "*.example.com:0",
         "http://api.example.com",
         "api.example.com.",
         "api..example.com",
@@ -1109,6 +1115,64 @@ fn destinations_are_exact_https_hosts_and_ports() {
     )
     .unwrap();
     assert!(secret.for_destinations([]).is_err());
+}
+
+#[test]
+fn a_wildcard_destination_is_any_one_label_under_its_parent() {
+    for (allowed, port) in [
+        ("*.example.com", 443),
+        ("https://*.Example.com:8443/", 8443),
+    ] {
+        let destination: SecretDestination = allowed.parse().unwrap();
+        assert_eq!(
+            (destination.host(), destination.port()),
+            ("*.example.com", port),
+            "{allowed}"
+        );
+        for host in ["api.example.com", "UPLOADS.example.com", "a-1.example.com"] {
+            let uri = format!("https://{host}:{port}/repos").parse().unwrap();
+            assert!(destination.matches(&uri), "{allowed} {host}");
+        }
+        for host in [
+            "example.com",
+            "a.b.example.com",
+            "api.example.com.evil.net",
+            "apiexample.com",
+            "-a.example.com",
+        ] {
+            let uri = format!("https://{host}:{port}/").parse().unwrap();
+            assert!(!destination.matches(&uri), "{allowed} {host}");
+        }
+        let other_port = format!("https://api.example.com:{}/", port + 1)
+            .parse()
+            .unwrap();
+        assert!(!destination.matches(&other_port), "{allowed}");
+    }
+    assert_eq!(
+        SecretDestination::any_subdomain_of("Example.com", 443)
+            .unwrap()
+            .to_string(),
+        "*.example.com:443"
+    );
+    let secret = EgressSecret::new(
+        PLACEHOLDER,
+        Arc::new(Fixed(Some(b"s-0123456789abcdef"))),
+        SecretForm::Bearer,
+    )
+    .unwrap()
+    .for_destinations(["*.example.com".parse().unwrap()])
+    .unwrap();
+    let mut sent = request("https://uploads.example.com/assets", &[bearer()]);
+    assert_eq!(run(&mut sent, std::slice::from_ref(&secret)), Ok(1));
+    assert_eq!(
+        sent.headers()[header::AUTHORIZATION],
+        "Bearer s-0123456789abcdef"
+    );
+    let mut refused = request("https://a.b.example.com/", &[bearer()]);
+    assert_eq!(
+        run(&mut refused, &[secret]),
+        Err(CredentialError::Destination)
+    );
 }
 
 #[test]

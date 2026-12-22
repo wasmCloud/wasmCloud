@@ -37,7 +37,8 @@ pub struct DevSecret {
     /// successful read expires after five seconds.
     #[serde(default, alias = "from_file", skip_serializing_if = "Option::is_none")]
     pub from_file: Option<PathBuf>,
-    /// Exact https hosts the secret may be sent to, e.g. `https://api.github.com`.
+    /// The https hosts the secret may be sent to, e.g. `https://api.github.com`,
+    /// or `*.github.com` for any one label under `github.com`.
     pub destinations: Vec<String>,
     /// The header whose whole value is the placeholder. Without `header` or
     /// `query`, or with `header: authorization` in any case, the placeholder
