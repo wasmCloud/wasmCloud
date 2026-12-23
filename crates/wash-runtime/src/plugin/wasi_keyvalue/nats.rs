@@ -23,7 +23,8 @@ const LIST_KEYS_BATCH_SIZE: usize = 1000;
 
 /// Upper bound on compare-and-set attempts for a contended `increment`. With
 /// the backoff below, a caller that exhausts every attempt waits at most about
-/// 3 seconds of sleep (plus one NATS round trip per attempt) before the error.
+/// 3 seconds of sleep (plus two NATS round trips, a read and a write, per
+/// attempt) before the error.
 const INCREMENT_MAX_ATTEMPTS: usize = 64;
 /// First backoff between contended `increment` attempts; it doubles per
 /// conflict up to `INCREMENT_MAX_BACKOFF`, and each sleep is a random fraction
@@ -105,14 +106,16 @@ impl BucketHandle {
     /// That includes a write that timed out after it landed, which a retry
     /// would then apply twice.
     ///
-    /// Errors, all without writing:
+    /// Errors without writing:
     /// - the stored value is not an 8-byte big-endian counter, so it is never
     ///   silently overwritten;
     /// - the increment would overflow `u64` (matching the multiplexed NATS
-    ///   backend);
-    /// - the write timed out. The server may still have applied it, so the
-    ///   error says the outcome is unknown and the caller should re-read the
-    ///   key before retrying.
+    ///   backend).
+    ///
+    /// Errors whose write may have landed: the write timed out, or the
+    /// connection dropped before the server acknowledged it. The server may
+    /// still have applied it, so the error says the outcome is unknown and
+    /// that a blind retry can count the increment twice.
     async fn increment(&self, key: &str, delta: u64) -> Result<u64, StoreError> {
         use async_nats::jetstream::kv::{Operation, UpdateErrorKind};
 
@@ -141,11 +144,11 @@ impl BucketHandle {
             match self.kv.update(key, bytes, revision).await {
                 Ok(_) => return Ok(new_value),
                 Err(e) if e.kind() == UpdateErrorKind::WrongLastRevision => {}
-                Err(e) if e.kind() == UpdateErrorKind::TimedOut => {
-                    tracing::error!(key, "JetStream timed out writing incremented key: {e}");
+                Err(e) if write_outcome_unknown(&e) => {
+                    tracing::error!(key, "JetStream did not acknowledge incremented key: {e}");
                     return Err(StoreError::Other(format!(
-                        "increment on key {key:?} timed out and may or may not have been \
-                         applied; re-read the key before retrying: {e}"
+                        "increment on key {key:?} was not acknowledged and may or may not \
+                         have been applied, so retrying it can count it twice: {e}"
                     )));
                 }
                 Err(e) => {
@@ -170,6 +173,22 @@ impl BucketHandle {
         Err(StoreError::Other(format!(
             "increment on key {key:?} failed after {INCREMENT_MAX_ATTEMPTS} attempts: too much contention"
         )))
+    }
+}
+
+/// Whether a failed `update` may still have been applied by the server: the
+/// acknowledgement timed out, or the connection dropped after the publish was
+/// sent (`BrokenPipe`, which `async-nats` reports as `UpdateErrorKind::Other`).
+fn write_outcome_unknown(e: &async_nats::jetstream::kv::UpdateError) -> bool {
+    use async_nats::jetstream::context::{PublishError, PublishErrorKind};
+    use async_nats::jetstream::kv::UpdateErrorKind;
+
+    match e.kind() {
+        UpdateErrorKind::TimedOut => true,
+        UpdateErrorKind::Other => std::error::Error::source(e)
+            .and_then(|s| s.downcast_ref::<PublishError>())
+            .is_some_and(|p| p.kind() == PublishErrorKind::BrokenPipe),
+        _ => false,
     }
 }
 
@@ -954,6 +973,29 @@ mod tests {
         assert_eq!(stored_counter(&bucket, "k").await?, 3);
 
         Ok(())
+    }
+
+    /// A timed-out ack or a connection dropped after the publish leaves the
+    /// write's outcome unknown; a revision conflict or other failure does not.
+    #[test]
+    fn write_outcome_unknown_covers_timeout_and_broken_pipe() {
+        use async_nats::jetstream::context::{PublishError, PublishErrorKind};
+        use async_nats::jetstream::kv::{UpdateError, UpdateErrorKind};
+
+        assert!(write_outcome_unknown(&UpdateError::new(
+            UpdateErrorKind::TimedOut
+        )));
+        assert!(write_outcome_unknown(&UpdateError::with_source(
+            UpdateErrorKind::Other,
+            PublishError::new(PublishErrorKind::BrokenPipe),
+        )));
+        assert!(!write_outcome_unknown(&UpdateError::with_source(
+            UpdateErrorKind::Other,
+            PublishError::new(PublishErrorKind::StreamNotFound),
+        )));
+        assert!(!write_outcome_unknown(&UpdateError::new(
+            UpdateErrorKind::WrongLastRevision
+        )));
     }
 
     /// `decode_counter` accepts exactly 8 big-endian bytes.
