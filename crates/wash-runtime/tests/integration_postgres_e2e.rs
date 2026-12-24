@@ -27,7 +27,7 @@
 //! default suite never pays the cost.
 //!
 //! Run with:
-//!   cargo test --features wasi-tls --test integration_postgres_e2e -- --ignored --nocapture
+//!   cargo test --test integration_postgres_e2e -- --ignored --nocapture
 
 #![cfg(feature = "wasi-tls")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
