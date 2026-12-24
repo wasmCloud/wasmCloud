@@ -51,6 +51,32 @@ fn list_names(
     Ok(names.join(","))
 }
 
+/// The size and bytes of an inclusive range of the object, read synchronously and as a stream.
+fn read_range(
+    container: &wasmcloud_component::wasi::blobstore::container::Container,
+    start: u64,
+    end: u64,
+) -> Result<String, String> {
+    let get = || {
+        container
+            .get_data(&String::from(OBJECT), start, end)
+            .map_err(|e| format!("get_data: {e:?}"))
+    };
+    let value = get()?;
+    let size = value.size();
+    let sync = IncomingValue::incoming_value_consume_sync(value)
+        .map_err(|e| format!("incoming_value_consume_sync: {e:?}"))?;
+    let mut stream = IncomingValue::incoming_value_consume_async(get()?)
+        .map_err(|e| format!("incoming_value_consume_async: {e:?}"))?;
+    let mut streamed = Vec::new();
+    std::io::copy(&mut stream, &mut streamed).map_err(|e| format!("read stream: {e}"))?;
+    Ok(format!(
+        "{size} {} {}",
+        String::from_utf8_lossy(&sync),
+        String::from_utf8_lossy(&streamed)
+    ))
+}
+
 impl http::OutgoingBody for ResponseBody {
     fn write(
         self,
@@ -108,6 +134,13 @@ impl http::Server for Component {
                 );
             }
             "/op/list" => return operation_response(list_names(&container)),
+            "/op/read-range" => {
+                let range = parts.uri.query().and_then(|q| q.split_once('-'));
+                return operation_response(match range.map(|(s, e)| (s.parse(), e.parse())) {
+                    Some((Ok(start), Ok(end))) => read_range(&container, start, end),
+                    _ => Err("expected a `start-end` query".into()),
+                });
+            }
             _ => {}
         }
 
