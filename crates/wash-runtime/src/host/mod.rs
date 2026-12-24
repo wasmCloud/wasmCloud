@@ -589,8 +589,19 @@ impl Host {
         };
 
         // Extract imports (filter out standard WASI interfaces)
-        for (import_name, _item) in ty.imports(engine) {
-            if let Some(interface) = parse_interface(import_name) {
+        for (import_name, item) in ty.imports(engine) {
+            // An `(implements <id>)` import is named by its label; the
+            // interface it stands for is in the annotation. Keep the label as
+            // the entry's `name` so the workload declares that labeled import
+            // rather than dropping it, as `Component::world` does.
+            let interface = match item.implements {
+                Some(implements) => parse_interface(implements).map(|mut interface| {
+                    interface.name = Some(import_name.to_string());
+                    interface
+                }),
+                None => parse_interface(import_name),
+            };
+            if let Some(interface) = interface {
                 filter_plugins(&interface);
             }
         }
