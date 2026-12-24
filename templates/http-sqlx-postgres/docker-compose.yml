@@ -1,0 +1,23 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+      # Cleartext password auth: the Service authenticates its pooled upstream
+      # sessions with this password, which it reads from the secret in
+      # .wash/config.yaml (the stateless components never see it). Local dev
+      # runs without TLS; outside a trusted network, enable TLS here and set
+      # UPSTREAM_TLS_SERVER_NAME so the password is sent encrypted.
+      POSTGRES_HOST_AUTH_METHOD: password
+    ports:
+      # Exposed on the host so the Service can reach it over wasi:sockets.
+      - "5432:5432"
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 20

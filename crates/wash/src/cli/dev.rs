@@ -954,7 +954,7 @@ fn build_workload_host_interfaces(
             match base
                 .iter_mut()
                 .enumerate()
-                .find(|(_, i)| i.same_package(interface))
+                .find(|(_, i)| i.same_package(interface) && i.name == interface.name)
             {
                 Some((index, existing)) => {
                     existing
@@ -2132,6 +2132,34 @@ mod tests {
             "merged entry must carry both interface names, got {:?}",
             secrets[0].interfaces
         );
+    }
+
+    #[test]
+    fn a_labeled_import_keeps_its_own_entry() {
+        // A labeled `wasmcloud:secrets/secret` import shares its package with
+        // the unlabeled `store`/`reveal`, but the plugin links it under its
+        // label, so folding it into the unlabeled entry loses the import.
+        let mut labeled = iface_named("wasmcloud", "secrets", "secret");
+        labeled.name = Some("upstream-password".into());
+        let comp = HashSet::from([
+            iface_named("wasmcloud", "secrets", "store"),
+            iface_named("wasmcloud", "secrets", "reveal"),
+            labeled,
+        ]);
+        let result = build_workload_host_interfaces(Vec::new(), &[comp], &HashMap::new());
+
+        let secrets: Vec<_> = result
+            .iter()
+            .filter(|i| i.namespace == "wasmcloud" && i.package == "secrets")
+            .collect();
+        assert_eq!(secrets.len(), 2, "got {secrets:?}");
+        let labeled = secrets
+            .iter()
+            .find(|i| i.name.as_deref() == Some("upstream-password"))
+            .expect("the labeled entry survives");
+        assert_eq!(labeled.interfaces, HashSet::from(["secret".to_string()]));
+        let unlabeled = secrets.iter().find(|i| i.name.is_none()).unwrap();
+        assert!(!unlabeled.interfaces.contains("secret"));
     }
 
     fn versions_of(result: &[WitInterface], package: &str) -> Vec<Option<String>> {
