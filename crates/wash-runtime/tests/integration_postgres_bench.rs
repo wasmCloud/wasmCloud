@@ -16,15 +16,15 @@
 //! server rather than inferred.
 //!
 //! The upstream hop runs in plaintext so the numbers measure the pool rather
-//! than TLS. The `wasi-tls` feature is still required, because the Service
-//! imports `wasi:tls` whether or not it is configured to use it.
+//! than TLS. The engine still links `wasi:tls`, because the Service imports
+//! it whether or not it is configured to use it.
 //!
 //! Requires Docker and `wash`. Marked `#[ignore]`, and it also returns early
 //! unless `PG_BENCH=1` is set, because CI runs every ignored test and this
 //! one only measures.
 //!
 //! Run with:
-//!   PG_BENCH=1 cargo test --features wasi-tls --test integration_postgres_bench -- --ignored --nocapture
+//!   PG_BENCH=1 cargo test --test integration_postgres_bench -- --ignored --nocapture
 
 #![cfg(feature = "wasi-tls")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -53,7 +53,8 @@ use wash_runtime::types::{Component, LocalResources, Service, Workload, Workload
 
 mod common;
 use common::{
-    http_only_host_interfaces, labeled_secret_interfaces, start_host_with_p3_http_handler,
+    http_only_host_interfaces, labeled_secret_interfaces,
+    start_host_with_engine_and_p3_http_handler,
 };
 
 const HOST: &str = "pg-bench";
@@ -488,7 +489,10 @@ async fn bench_postgres_shared_pool() -> Result<()> {
     std::net::TcpStream::connect(&upstream)
         .with_context(|| format!("host cannot reach published Postgres at {upstream}"))?;
 
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let engine = wash_runtime::engine::Engine::builder()
+        .with_wasi_tls(true)
+        .build()?;
+    let (addr, host) = start_host_with_engine_and_p3_http_handler(engine, "127.0.0.1:0").await?;
     // Defaults to the template's shipped `.wash/config.yaml` (`poolSize: 4`
     // per backend); set BENCH_WARM=0 to measure the unpooled path.
     let warm: i32 = std::env::var("BENCH_WARM")
