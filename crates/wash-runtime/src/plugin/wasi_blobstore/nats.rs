@@ -11,7 +11,7 @@ use crate::wit::{Config, WitInterface, WitWorld};
 use async_nats::jetstream::object_store::{self, List, Object, ObjectStore};
 use bytes::Bytes;
 use futures::StreamExt;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, Take};
 use tokio::sync::RwLock;
 use tracing::instrument;
 use wasmtime::component::Resource;
@@ -64,7 +64,8 @@ pub struct WorkloadData {
 
 /// Resource representation for an incoming value (data being read)
 pub struct IncomingValueHandle {
-    pub object: Object,
+    /// The object's bytes from the start of the requested range to its end
+    pub object: Take<Object>,
 }
 
 /// Resource representation for an outgoing value (data being written)
@@ -447,12 +448,12 @@ impl<'a> bindings::wasi::blobstore::container::HostContainer for ActiveCtx<'a> {
         &mut self,
         container: Resource<ContainerData>,
         name: ObjectName,
-        _start: u64,
-        _end: u64,
+        start: u64,
+        end: u64,
     ) -> wasmtime::Result<Result<Resource<IncomingValueHandle>, ContainerError>> {
         let container_data = self.table.get(&container)?;
 
-        let object = match container_data.store.get(name.as_str()).await {
+        let mut object = match container_data.store.get(name.as_str()).await {
             Ok(obj) => obj,
             Err(e) => {
                 tracing::warn!(
@@ -464,6 +465,18 @@ impl<'a> bindings::wasi::blobstore::container::HostContainer for ActiveCtx<'a> {
             }
         };
 
+        // The range is inclusive, and an object can only be read from its beginning.
+        let size = object.info().size as u64;
+        let start = start.min(size);
+        let length = end.saturating_add(1).min(size).saturating_sub(start);
+        if length > 0
+            && let Err(e) =
+                tokio::io::copy(&mut (&mut object).take(start), &mut tokio::io::sink()).await
+        {
+            return Ok(Err(format!("failed to read object data: {e}")));
+        }
+
+        let object = object.take(length);
         let resource = self.table.push(IncomingValueHandle { object })?;
 
         Ok(Ok(resource))
@@ -819,7 +832,7 @@ impl<'a> bindings::wasi::blobstore::types::HostIncomingValue for ActiveCtx<'a> {
         let mut data = self.table.delete(incoming_value)?;
         let mut buf = Vec::new();
 
-        match data.object.read(&mut buf).await {
+        match data.object.read_to_end(&mut buf).await {
             Ok(_) => Ok(Ok(buf)),
             Err(e) => Ok(Err(format!("failed to read object data: {e}"))),
         }
@@ -845,7 +858,7 @@ impl<'a> bindings::wasi::blobstore::types::HostIncomingValue for ActiveCtx<'a> {
         incoming_value: Resource<IncomingValueHandle>,
     ) -> wasmtime::Result<u64> {
         let data = self.table.get(&incoming_value)?;
-        Ok(data.object.info().size as u64)
+        Ok(data.object.limit())
     }
 
     async fn drop(&mut self, rep: Resource<IncomingValueHandle>) -> wasmtime::Result<()> {
