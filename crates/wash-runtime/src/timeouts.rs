@@ -133,6 +133,9 @@ declare_timeouts! {
     /// Max wall-clock for one capability call into a host component plugin.
     #[cfg(feature = "host-component-plugins")]
     plugin_capability_call = ("WASH_PLUGIN_CAPABILITY_CALL_TIMEOUT_SECS", 600);
+    /// How long a stop waits for in-flight HTTP requests before removing
+    /// the scratch anyway. Under the operator's 5 s eviction budget.
+    stop_wait_for_in_flight = ("WASH_STOP_WAIT_FOR_IN_FLIGHT_SECS", 3);
 }
 
 /// The gap between epoch fires past which a store's guest counts as having

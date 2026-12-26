@@ -111,7 +111,7 @@ impl WorkloadRecovery {
             }
         }
         tokio::time::timeout(
-            crate::timeouts::plugin_stop(),
+            crate::timeouts::plugin_stop() + crate::timeouts::stop_wait_for_in_flight(),
             self.cleanup.release(workload_id),
         )
         .await

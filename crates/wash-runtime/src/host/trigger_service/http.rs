@@ -96,6 +96,8 @@ pub(crate) struct HttpTask {
     /// can retire the instance. `None` for a service, whose singleton instance
     /// is not the pool's to retire.
     pub(crate) pool_slot: Option<crate::engine::instance_driver::PoolSlot>,
+    /// Pooled HTTP only: held for the whole run.
+    pub(crate) workload_guard: Option<crate::engine::workload::HttpRequestGuard>,
 }
 
 impl AccessorTask<SharedCtx> for HttpTask {
@@ -106,7 +108,9 @@ impl AccessorTask<SharedCtx> for HttpTask {
             resp_tx,
             abandoned,
             pool_slot,
+            workload_guard,
         } = self;
+        let _workload_guard = workload_guard;
 
         // The epoch deadline measures this call's own execution, so re-arm it
         // here. `watch_until_abandoned` below owns the registration.

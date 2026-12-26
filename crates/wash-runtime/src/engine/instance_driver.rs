@@ -86,7 +86,10 @@ pub(crate) struct LinkedCall {
 pub(crate) enum InstanceJob {
     /// An inbound HTTP request (`wasi:http/handler@0.3`). Boxed to keep the
     /// variants a similar size; a declined job carries the whole request back.
-    Http(Box<ServiceHttpJob>),
+    Http(
+        Box<ServiceHttpJob>,
+        Option<crate::engine::workload::HttpRequestGuard>,
+    ),
     /// A call from another component in the workload.
     Linked(Box<LinkedJob>),
     /// An inbound message (`wasmcloud:messaging/handler@0.3.0`), delivered by
@@ -116,7 +119,7 @@ impl InstanceJob {
     /// Answer this job, which never ran, with what ended its instance.
     fn fail(self, end: StoreEnd<'_>) {
         match self {
-            InstanceJob::Http(job) => {
+            InstanceJob::Http(job, _guard) => {
                 let _ = job.resp_tx.send(Err(request_ended(POOLED, end)));
             }
             InstanceJob::Linked(job) => {
@@ -476,7 +479,7 @@ impl Accepts {
     /// neither is gated here.
     fn takes(self, job: &InstanceJob) -> bool {
         match job {
-            InstanceJob::Http(_) => self.http,
+            InstanceJob::Http(..) => self.http,
             InstanceJob::Messaging(_) => self.messaging,
             InstanceJob::Linked(_) | InstanceJob::Guest(_) => true,
         }
@@ -557,7 +560,7 @@ impl InstanceDriver {
                         // arm that declines a job drops it right here.
                         let slot = PoolSlot::new(&task_state, guard);
                         let spawned = match job {
-                            InstanceJob::Http(job) => {
+                            InstanceJob::Http(job, workload_guard) => {
                                 let ServiceHttpJob {
                                     req,
                                     resp_tx,
@@ -580,6 +583,7 @@ impl InstanceDriver {
                                         .lend(resp_tx, |end| Err(request_ended(POOLED, end))),
                                     abandoned,
                                     pool_slot: Some(slot),
+                                    workload_guard,
                                 })
                             }
                             InstanceJob::Messaging(job) => {
