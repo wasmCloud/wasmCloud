@@ -1064,6 +1064,70 @@ impl Drop for ClosePublishedPortsOnExit {
     }
 }
 
+/// HTTP requests in flight on one workload run, waking a waiter at zero.
+#[derive(Default)]
+pub(crate) struct RequestCounter {
+    count: std::sync::atomic::AtomicUsize,
+    drained: tokio::sync::Notify,
+}
+
+impl RequestCounter {
+    fn enter(&self) {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn try_hold(
+        self: &Arc<Self>,
+        released: &std::sync::atomic::AtomicBool,
+    ) -> Option<HttpRequestGuard> {
+        self.enter();
+        if released.load(std::sync::atomic::Ordering::SeqCst) {
+            self.leave();
+            None
+        } else {
+            Some(HttpRequestGuard(Arc::clone(self)))
+        }
+    }
+
+    fn leave(&self) {
+        if self.count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            self.drained.notify_waiters();
+        }
+    }
+
+    pub(crate) fn in_flight(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait for zero, or the deadline. The `Notified` is enabled before the
+    /// count is read, so a racing `leave` cannot be lost.
+    async fn wait_until(&self, deadline: tokio::time::Instant) {
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+
+            let _ = notified.as_mut().enable();
+            if self.in_flight() == 0 {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// One HTTP request's hold on its workload's in-flight count, held by
+/// whatever runs the guest so it drops only when guest work ends.
+#[must_use = "dropping the guard releases the in-flight slot immediately"]
+pub(crate) struct HttpRequestGuard(Arc<RequestCounter>);
+
+impl Drop for HttpRequestGuard {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
 /// A fully resolved workload ready for execution.
 ///
 /// A `ResolvedWorkload` contains all components that have been validated,
@@ -1108,6 +1172,8 @@ pub struct ResolvedWorkload {
     /// unbound only after teardown has begun — so a dispatch already on its way
     /// checks this rather than instantiating into a workload that is going away.
     released: Arc<std::sync::atomic::AtomicBool>,
+    /// In-flight HTTP requests on this run, shared by every clone.
+    in_flight: Arc<RequestCounter>,
     /// The requested host [`WitInterface`]s to resolve this workload
     /// Shared, because a resolved workload is cloned per request and per
     /// plugin binding and never changes these.
@@ -1850,18 +1916,17 @@ impl ResolvedWorkload {
         self.stop_service();
     }
 
-    /// Unbind plugins and HTTP, then remove the scratch; a failed unbind is logged, not retried.
+    /// Unbind HTTP, wait for in-flight requests, close the pools, unbind
+    /// plugins, then remove the scratch.
     /// Keep the workload id reserved over the call; see [`crate::host::HostApi::workload_stop`].
     pub(crate) async fn release_unjournaled(&self) {
+        let deadline = tokio::time::Instant::now() + crate::timeouts::stop_wait_for_in_flight();
         self.begin_teardown();
         self.close_published_ports_and_wait().await;
-        if let Err(e) = self.unbind_all_plugins().await {
-            warn!(
-                workload_id = %self.id,
-                error = ?e,
-                "error unbinding plugins during teardown, continuing"
-            );
-        }
+        self.unbind_http().await;
+        self.wait_in_flight_until(deadline).await;
+        self.close_component_pools().await;
+        self.unbind_plugins().await;
         self.remove_scratch().await;
     }
 
@@ -2735,6 +2800,30 @@ impl ResolvedWorkload {
         self.released.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Enter one HTTP request, refusing it once teardown has begun.
+    /// Increment-then-check `released`, both SeqCst, pairing with
+    /// `begin_teardown`'s store so no request runs untracked.
+    pub(crate) fn try_enter_http_request(&self) -> Option<HttpRequestGuard> {
+        self.in_flight.try_hold(&self.released)
+    }
+
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight.in_flight()
+    }
+
+    /// Wait for in-flight requests to drain, bounded by `deadline`.
+    async fn wait_in_flight_until(&self, deadline: tokio::time::Instant) {
+        self.in_flight.wait_until(deadline).await;
+        let remaining = self.in_flight();
+        if remaining > 0 {
+            warn!(
+                workload_id = %self.id,
+                in_flight = remaining,
+                "workload stop timed out waiting for in-flight HTTP requests; removing scratch anyway"
+            );
+        }
+    }
+
     /// Resolve one of this workload's items — a component, or its service — as
     /// something a host plugin can dispatch work to.
     ///
@@ -3257,6 +3346,13 @@ impl ResolvedWorkload {
             "unbinding all plugins from workload"
         );
 
+        self.close_component_pools().await;
+        self.unbind_plugins().await;
+        self.unbind_http().await;
+        Ok(())
+    }
+
+    async fn close_component_pools(&self) {
         for component in self.components.read().await.values() {
             // Warm instances hold guest resources (sockets, open files) for as
             // long as they stay parked, so release them with the rest of the
@@ -3265,8 +3361,9 @@ impl ResolvedWorkload {
             // stores and are unaffected.
             component.instances.close();
         }
+    }
 
-        // Newest first, the reverse of bind order, as a failed bind rolls back.
+    async fn unbind_plugins(&self) {
         for (plugin, interfaces) in self.plugin_bindings.iter().rev() {
             trace!(
                 plugin_id = plugin.id(),
@@ -3285,7 +3382,9 @@ impl ResolvedWorkload {
                 );
             }
         }
+    }
 
+    async fn unbind_http(&self) {
         // Once per workload, whatever it exports: a workload that only sends
         // HTTP still holds egress state (pooled connections, TLS sessions,
         // connection permits) to release. A handler that is already gone has
@@ -3316,8 +3415,6 @@ impl ResolvedWorkload {
                 tracing::error!(workload.id = %self.id(), err = %e, "failed to unbind trigger service messaging handler, continuing");
             }
         }
-
-        Ok(())
     }
 }
 
@@ -3411,6 +3508,8 @@ struct WorkloadResourceState {
     /// Pending until removed; kept apart from `resolved`, which goes once HTTP
     /// is unbound.
     scratch: Option<Arc<crate::engine::scratch::ScratchDir>>,
+    /// Drain deadline, set once so retries resume it.
+    stop_deadline: Option<tokio::time::Instant>,
 }
 
 impl WorkloadResources {
@@ -3450,6 +3549,7 @@ impl WorkloadResources {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.resolved = Some(workload.clone());
         state.scratch = workload.scratch.clone();
+        state.stop_deadline = None;
         state.http_unbinds = vec![PendingHttpUnbind::Workload];
         if workload.service.is_some() {
             state.http_unbinds.extend([
@@ -3457,6 +3557,16 @@ impl WorkloadResources {
                 PendingHttpUnbind::ServiceMessaging,
             ]);
         }
+    }
+
+    fn stop_deadline(&self) -> tokio::time::Instant {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *state.stop_deadline.get_or_insert_with(|| {
+            tokio::time::Instant::now() + crate::timeouts::stop_wait_for_in_flight()
+        })
     }
 
     pub(crate) async fn release(&self, workload_id: &str) -> anyhow::Result<()> {
@@ -3469,14 +3579,12 @@ impl WorkloadResources {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let mut failure = None;
+        let deadline = self.stop_deadline();
         // Taken, so this copy is gone before the scratch removal below: a live
         // workload holds its volumes open, and Windows cannot remove them.
         if let Some(resolved) = state.resolved.take() {
             resolved.begin_teardown();
             resolved.close_published_ports_and_wait().await;
-            for component in resolved.components.read().await.values() {
-                component.instances.close();
-            }
             if let Some(handler) = resolved.http_handler.handler() {
                 // Each hook tolerates an ID that was never registered.
                 for step in state.http_unbinds {
@@ -3510,12 +3618,18 @@ impl WorkloadResources {
                     .http_unbinds
                     .clear();
             }
-            let mut pending = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if pending.http_unbinds.is_empty() {
-                pending.resolved = None;
+            resolved.wait_in_flight_until(deadline).await;
+            for component in resolved.components.read().await.values() {
+                component.instances.close();
+            }
+            {
+                let mut pending = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if pending.http_unbinds.is_empty() {
+                    pending.resolved = None;
+                }
             }
         }
         for (index, binding) in state.bindings.iter().enumerate().rev() {
@@ -4617,6 +4731,7 @@ impl UnresolvedWorkload {
         // still running after teardown must not egress as a later run that
         // holds this workload id with other credentials.
         let released: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        let in_flight: Arc<RequestCounter> = Arc::default();
         for component in self.components.values_mut() {
             component.metadata.run_released = Arc::clone(&released);
         }
@@ -4659,6 +4774,7 @@ impl UnresolvedWorkload {
             service: self.service.map(Arc::new),
             service_calls: Arc::default(),
             released,
+            in_flight,
             host_interfaces: Arc::new(self.host_interfaces),
             teardown_bindings: Arc::default(),
             plugin_bindings: self.plugin_bindings.into(),

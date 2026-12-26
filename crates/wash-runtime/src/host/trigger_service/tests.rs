@@ -1,6 +1,7 @@
 use super::*;
 use crate::engine::instance_driver::{InstanceDriver, InstanceJob, LinkedCall, LinkedJob};
 use crate::engine::instance_pool::ComponentInstance;
+use crate::engine::workload::RequestCounter;
 
 #[tokio::test]
 async fn a_trigger_service_without_cli_run_is_valid() -> anyhow::Result<()> {
@@ -179,13 +180,16 @@ async fn a_pooled_fault_answers_its_in_flight_http_request() -> anyhow::Result<(
         "in-flight pooled request",
         std::time::Duration::from_secs(5),
     );
-    let (_runtime, driver) = pool_until_trap(InstanceJob::Http(Box::new(ServiceHttpJob {
-        req: hyper::Request::builder()
-            .uri("http://pooled.test/")
-            .body(wasmtime_wasi_http::WasiBody::default())?,
-        resp_tx,
-        abandoned: call.flag(),
-    })))
+    let (_runtime, driver) = pool_until_trap(InstanceJob::Http(
+        Box::new(ServiceHttpJob {
+            req: hyper::Request::builder()
+                .uri("http://pooled.test/")
+                .body(wasmtime_wasi_http::WasiBody::default())?,
+            resp_tx,
+            abandoned: call.flag(),
+        }),
+        None,
+    ))
     .await?;
 
     let answered = tokio::time::timeout(std::time::Duration::from_secs(10), resp_rx).await?;
@@ -197,6 +201,140 @@ async fn a_pooled_fault_answers_its_in_flight_http_request() -> anyhow::Result<(
     assert!(error.contains("pooled instance faulted"), "{error}");
     assert!(!error.contains("unreachable"), "{error}");
     assert!(driver.is_gone(), "the trapped instance must be gone");
+    Ok(())
+}
+
+/// Pooled driver over a fixture component.
+async fn pooled_driver_for_fixture(
+    fixture: &str,
+    job: &InstanceJob,
+) -> anyhow::Result<(crate::engine::Engine, InstanceDriver)> {
+    let runtime = crate::engine::Engine::builder()
+        .with_pooling_allocator(false)
+        .build()?;
+    let path = format!("{}/tests/wasm/{fixture}", env!("CARGO_MANIFEST_DIR"));
+    let bytes = std::fs::read(path)?;
+    let (component, linker) = runtime.prepare_host_component(&bytes).await?;
+    let pre = linker.instantiate_pre(&component)?;
+    let engine = runtime.inner();
+    let data = SharedCtx::new(crate::engine::ctx::Ctx::builder("pooled", "pooled").build());
+    let mut store = Store::new(engine, data);
+    store.set_epoch_deadline(u64::MAX / 2);
+    let instance = pre.instantiate_async(&mut store).await?;
+    let driver = InstanceDriver::spawn(ComponentInstance { store, instance }, job, 1, None)
+        .map_err(|_| anyhow::anyhow!("the instance must take the job"))?;
+    Ok((runtime, driver))
+}
+
+/// Pooled guard survives a disconnect before the head.
+#[tokio::test]
+async fn pooled_guard_survives_disconnect_before_the_head() -> anyhow::Result<()> {
+    let counter = Arc::new(RequestCounter::default());
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let guard = counter
+        .try_hold(&released)
+        .expect("the workload is not stopping");
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    let call = crate::engine::abandon::DispatchedCall::new(
+        "wedged pooled request",
+        std::time::Duration::from_secs(600),
+    );
+    let job = InstanceJob::Http(
+        Box::new(ServiceHttpJob {
+            req: hyper::Request::builder()
+                .uri("http://pooled.test/wedge")
+                .body(wasmtime_wasi_http::WasiBody::default())?,
+            resp_tx,
+            abandoned: call.flag(),
+        }),
+        Some(guard),
+    );
+    let (_runtime, driver) = pooled_driver_for_fixture("http_sleeper.wasm", &job).await?;
+    driver
+        .try_send(job)
+        .map_err(|_| anyhow::anyhow!("the instance must admit the job"))?;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..10_000 {
+        if driver.in_flight() == 1 && counter.in_flight() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(driver.in_flight(), 1, "the wedged call was never admitted");
+    assert_eq!(
+        counter.in_flight(),
+        1,
+        "the wedged call never took its hold"
+    );
+
+    drop(resp_rx);
+    assert_eq!(
+        counter.in_flight(),
+        1,
+        "in-flight hold dropped with the client while the guest was still running"
+    );
+
+    drop(driver);
+    for _ in 0..10_000 {
+        if counter.in_flight() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(counter.in_flight(), 0, "in-flight hold leaked");
+    Ok(())
+}
+
+/// Pooled guard outlasts the head until the body is read.
+#[tokio::test]
+async fn pooled_guard_outlasts_the_head_until_the_body_is_read() -> anyhow::Result<()> {
+    use http_body_util::BodyExt as _;
+
+    let counter = Arc::new(RequestCounter::default());
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let guard = counter
+        .try_hold(&released)
+        .expect("the workload is not stopping");
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    let call = crate::engine::abandon::DispatchedCall::new(
+        "pooled request with a held body",
+        std::time::Duration::from_secs(600),
+    );
+    let job = InstanceJob::Http(
+        Box::new(ServiceHttpJob {
+            req: hyper::Request::builder()
+                .uri("http://pooled.test/")
+                .body(wasmtime_wasi_http::WasiBody::default())?,
+            resp_tx,
+            abandoned: call.flag(),
+        }),
+        Some(guard),
+    );
+    let (_runtime, driver) = pooled_driver_for_fixture("http_handler_p3.wasm", &job).await?;
+    driver
+        .try_send(job)
+        .map_err(|_| anyhow::anyhow!("the instance must admit the job"))?;
+
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(10), resp_rx)
+        .await?
+        .map_err(|_| anyhow::anyhow!("the pooled instance dropped the request"))??;
+    assert_eq!(
+        counter.in_flight(),
+        1,
+        "in-flight hold dropped at the response head while delivery was still owed"
+    );
+
+    let collected = resp.into_body().collect().await?;
+    assert_eq!(collected.to_bytes(), "hello from p3");
+    for _ in 0..10_000 {
+        if counter.in_flight() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(counter.in_flight(), 0, "in-flight hold leaked");
     Ok(())
 }
 
