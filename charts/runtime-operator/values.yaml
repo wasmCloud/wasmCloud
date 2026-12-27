@@ -837,8 +837,8 @@ runtime:
         enabled: false
       # -- Additional wasm proposals to enable on this host group's engine,
       # rendered as `--wasm-proposal=<name>` args. Accepted names:
-      # component-model-async, gc, exception-handling, wide-arithmetic,
-      # threads, tail-call.
+      # component-model-async, component-model-map, component-model-threading,
+      # gc, exception-handling, wide-arithmetic, threads, tail-call.
       wasmProposals: []
       # -- Every plugin this host group serves and how the operator configures
       # it, native or component.

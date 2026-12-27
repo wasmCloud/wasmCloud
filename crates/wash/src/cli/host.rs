@@ -1040,8 +1040,9 @@ pub struct HostCommand {
 
     /// Enable additional wasm proposals on the engine. Accepts a comma-separated
     /// list and/or repeated flags, e.g. `--wasm-proposal gc,threads`. Accepted
-    /// names: component-model-async, component-model-map, gc,
-    /// exception-handling, wide-arithmetic, threads, tail-call.
+    /// names: component-model-async, component-model-map,
+    /// component-model-threading, gc, exception-handling, wide-arithmetic,
+    /// threads, tail-call.
     #[arg(
         long = "wasm-proposal",
         env = "WASH_WASM_PROPOSALS",
@@ -3013,7 +3014,7 @@ mod shutdown_tests {
 mod policy_mode_tests {
     use clap::Parser;
 
-    use super::{GuestMemoryMode, HostCommand, SocketEgressMode};
+    use super::{GuestMemoryMode, HostCommand, SocketEgressMode, WasmProposal};
 
     #[derive(Debug, Parser)]
     struct TestCli {
@@ -3084,6 +3085,23 @@ mod policy_mode_tests {
         let host = parse(&["--guest-memory-mode=count", "--socket-egress=count"]);
         assert_eq!(host.guest_memory_mode, GuestMemoryMode::Count);
         assert_eq!(host.socket_egress, SocketEgressMode::Count);
+    }
+
+    #[test]
+    fn wasm_proposal_flag_accepts_component_model_threading() {
+        let host = parse(&["--wasm-proposal=component-model-threading"]);
+        assert_eq!(host.wasm_proposals, [WasmProposal::ComponentModelThreading]);
+
+        let host = parse(&["--wasm-proposal", "gc,component-model-threading"]);
+        assert_eq!(
+            host.wasm_proposals,
+            [WasmProposal::Gc, WasmProposal::ComponentModelThreading]
+        );
+
+        let err = TestCli::try_parse_from(["wash-host", "--wasm-proposal=nonsense"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("component-model-threading"), "{err}");
     }
 }
 

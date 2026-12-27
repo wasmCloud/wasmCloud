@@ -1646,8 +1646,8 @@ pub struct DevConfig {
 
     /// Additional wasm proposals to enable on the engine, by name. Accepted
     /// names match `wash_runtime`'s `WasmProposal`: component-model-async,
-    /// component-model-map, gc, exception-handling, wide-arithmetic, threads,
-    /// tail-call.
+    /// component-model-map, component-model-threading, gc, exception-handling,
+    /// wide-arithmetic, threads, tail-call.
     #[serde(default)]
     pub wasm_proposals: Vec<String>,
 
@@ -2627,6 +2627,23 @@ workload:
     #[test]
     fn dev_default_is_valid() {
         assert!(DevConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn dev_wasm_proposals_are_validated() {
+        let valid = DevConfig {
+            wasm_proposals: vec!["component-model-threading".to_string()],
+            ..Default::default()
+        };
+        assert!(valid.validate().is_ok());
+
+        let invalid = DevConfig {
+            wasm_proposals: vec!["not-a-proposal".to_string()],
+            ..Default::default()
+        };
+        let err = invalid.validate().unwrap_err().to_string();
+        assert!(err.contains("dev.wasm_proposals"), "{err}");
+        assert!(err.contains("component-model-threading"), "{err}");
     }
 
     #[test]
