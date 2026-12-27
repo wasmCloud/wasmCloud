@@ -513,6 +513,7 @@ fn every_proposal_parses_and_builds() {
     for name in [
         "component-model-async",
         "component-model-map",
+        "component-model-threading",
         "gc",
         "exception-handling",
         "wide-arithmetic",
@@ -539,6 +540,7 @@ fn an_unknown_proposal_is_named_in_its_parse_error() {
         rendered.contains("unknown wasm proposal \"nonsense\"; expected one of:"),
         "{rendered}"
     );
+    assert!(rendered.contains("component-model-threading"), "{rendered}");
 }
 
 #[test]
