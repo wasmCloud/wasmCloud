@@ -2402,14 +2402,21 @@ impl HostEgress for NullServer {
 }
 
 /// How the response's consumer recognizes completion.
+#[derive(Clone, Copy)]
+pub(crate) struct ResponseBodyCompletion {
+    framing: Framing,
+    method: RequestMethod,
+}
+
+/// How a response's end shows, carried in its request's extensions.
 #[derive(Clone, Copy, Default)]
-pub(crate) enum ResponseBodyCompletion {
+enum Framing {
     #[default]
     Stream,
     Http1,
 }
 
-impl ResponseBodyCompletion {
+impl Framing {
     fn for_network(version: hyper::Version) -> Self {
         match version {
             hyper::Version::HTTP_09 | hyper::Version::HTTP_10 | hyper::Version::HTTP_11 => {
@@ -2418,13 +2425,56 @@ impl ResponseBodyCompletion {
             _ => Self::Stream,
         }
     }
+}
+
+/// The request methods that change which responses carry content.
+#[derive(Clone, Copy, PartialEq)]
+enum RequestMethod {
+    Other,
+    Head,
+    Connect,
+}
+
+impl ResponseBodyCompletion {
+    /// Stream framing, for a request that is neither HEAD nor CONNECT.
+    pub(crate) const STREAM: Self = Self {
+        framing: Framing::Stream,
+        method: RequestMethod::Other,
+    };
+
+    /// HTTP/1 framing, for a request that is neither HEAD nor CONNECT.
+    #[cfg(test)]
+    pub(crate) const HTTP1: Self = Self {
+        framing: Framing::Http1,
+        method: RequestMethod::Other,
+    };
 
     pub(crate) fn for_request<B>(req: &hyper::Request<B>) -> Self {
-        req.extensions().get::<Self>().copied().unwrap_or_default()
+        let framing: Framing = req.extensions().get().copied().unwrap_or_default();
+        let method = match *req.method() {
+            hyper::Method::HEAD => RequestMethod::Head,
+            hyper::Method::CONNECT => RequestMethod::Connect,
+            _ => RequestMethod::Other,
+        };
+        Self { framing, method }
     }
 
     pub(crate) fn is_complete<B: hyper::body::Body>(self, body: &B) -> bool {
-        body.is_end_stream() || matches!(self, Self::Http1) && body.size_hint().exact() == Some(0)
+        body.is_end_stream()
+            || matches!(self.framing, Framing::Http1) && body.size_hint().exact() == Some(0)
+    }
+
+    /// The response carries no content (HEAD, CONNECT 2xx, 1xx, 204, 304), so
+    /// it is delivered whole once its head is (hyper's `Server::can_have_body`;
+    /// `served_responses_without_content_are_delivered` pins the two).
+    pub(crate) fn carries_no_content(self, status: hyper::StatusCode) -> bool {
+        self.method == RequestMethod::Head
+            || self.method == RequestMethod::Connect && status.is_success()
+            || status.is_informational()
+            || matches!(
+                status,
+                hyper::StatusCode::NO_CONTENT | hyper::StatusCode::NOT_MODIFIED
+            )
     }
 }
 
@@ -2466,8 +2516,7 @@ impl<B: hyper::body::Body + Unpin> hyper::body::Body for WatchedBody<B> {
     }
 
     // Forwarded, not defaulted: hyper frames the response from these, so
-    // defaulting them sends a fixed-length body chunked and close-delimits a
-    // HEAD or 204/304 that would otherwise keep its connection alive.
+    // defaulting them sends a fixed-length body chunked.
     fn is_end_stream(&self) -> bool {
         self.inner.is_end_stream()
     }
@@ -2480,15 +2529,14 @@ impl<B: hyper::body::Body + Unpin> hyper::body::Body for WatchedBody<B> {
 /// Wrap `resp`'s body so the dispatched call behind it stays condemned-on-drop
 /// until the body finishes streaming.
 ///
-/// An already-complete body is left unwrapped and disarmed: hyper never polls
-/// one, so a wrapper would be dropped un-disarmed and arm the flag on a
-/// response that was delivered whole.
+/// A complete response, or one carrying no content, is delivered whole, so it
+/// is disarmed and not wrapped: a wrapper dropped unpolled would arm the flag.
 fn watch_body(
     resp: hyper::Response<WasiBody>,
     watch: AbandonOnDrop,
     completion: ResponseBodyCompletion,
 ) -> hyper::Response<WasiBody> {
-    if completion.is_complete(resp.body()) {
+    if completion.is_complete(resp.body()) || completion.carries_no_content(resp.status()) {
         watch.disarm();
         return resp;
     }
@@ -3692,9 +3740,7 @@ fn strip_ingress_trailer_frame(
 
 /// Shape a guest's outgoing request as the callee would see it off the wire.
 fn prepare_local_request(request: &mut hyper::Request<WasiBody>, gateway_headers: &GatewayHeaders) {
-    request
-        .extensions_mut()
-        .insert(ResponseBodyCompletion::Stream);
+    request.extensions_mut().insert(Framing::Stream);
     // Mirror the wire: a network send would carry the request authority as its
     // `Host` header, and handlers routinely read it.
     if !request.headers().contains_key(hyper::header::HOST)
@@ -3718,6 +3764,7 @@ async fn dispatch_local(
     gateway_headers: Arc<GatewayHeaders>,
 ) -> anyhow::Result<hyper::Response<WasiBody>> {
     prepare_local_request(&mut request, &gateway_headers);
+    let completion = ResponseBodyCompletion::for_request(&request);
     let request = request.map(|body| {
         body.map_frame(move |frame| strip_ingress_trailer_frame(frame, Some(&gateway_headers)))
             .boxed_unsync()
@@ -3745,9 +3792,7 @@ async fn dispatch_local(
                 anyhow::bail!("service HTTP instance for workload {workload_id} is not running");
             }
             return match call.await_head(resp_rx).await {
-                Some((Ok(resp), watch)) => {
-                    resp.map(|resp| watch_body(resp, watch, ResponseBodyCompletion::Stream))
-                }
+                Some((Ok(resp), watch)) => resp.map(|resp| watch_body(resp, watch, completion)),
                 Some((Err(_), _)) => {
                     anyhow::bail!("service HTTP instance dropped the response")
                 }
@@ -4977,8 +5022,9 @@ async fn handle_http_request<T: Router>(
     connection: Option<Arc<crate::host::ingress_identity::IngressConnection>>,
     strip_gateway_trailers: Option<Arc<GatewayHeaders>>,
 ) -> Result<hyper::Response<WasiBody>, hyper::Error> {
-    let completion = ResponseBodyCompletion::for_network(req.version());
-    req.extensions_mut().insert(completion);
+    let framing = Framing::for_network(req.version());
+    req.extensions_mut().insert(framing);
+    let completion = ResponseBodyCompletion::for_request(&req);
     // Every guest reads its scheme and authority off the URI, so they are put
     // there once, here, from this listener rather than from any header.
     if !normalize_ingress_uri(&mut req, &scheme) {
@@ -10679,6 +10725,19 @@ mod tests {
         }
     }
 
+    /// The completion the ingress gives a `method` request over `version`.
+    fn ingress_completion(
+        version: hyper::Version,
+        method: hyper::Method,
+    ) -> ResponseBodyCompletion {
+        let request = hyper::Request::builder()
+            .method(method)
+            .extension(Framing::for_network(version))
+            .body(())
+            .unwrap();
+        ResponseBodyCompletion::for_request(&request)
+    }
+
     /// Dropped with `polls` frames read, as hyper drops a body; whether the
     /// call was left abandoned.
     async fn abandoned_after(
@@ -10707,23 +10766,23 @@ mod tests {
     /// written, before its trailers resolve: that response was delivered.
     #[tokio::test]
     async fn a_spent_fixed_length_body_is_not_abandoned() {
-        assert!(!abandoned_after(ResponseBodyCompletion::Http1, 1, b"hello", 5).await);
+        assert!(!abandoned_after(ResponseBodyCompletion::HTTP1, 1, b"hello", 5).await);
     }
 
     /// Dropped with bytes still owed, the exchange broke off.
     #[tokio::test]
     async fn a_fixed_length_body_dropped_short_is_abandoned() {
-        assert!(abandoned_after(ResponseBodyCompletion::Http1, 0, b"hello", 5).await);
+        assert!(abandoned_after(ResponseBodyCompletion::HTTP1, 0, b"hello", 5).await);
     }
 
     #[tokio::test]
     async fn an_empty_http1_body_is_not_abandoned_without_polling() {
-        assert!(!abandoned_after(ResponseBodyCompletion::Http1, 0, b"", 0).await);
+        assert!(!abandoned_after(ResponseBodyCompletion::HTTP1, 0, b"", 0).await);
     }
 
     #[tokio::test]
     async fn http2_pending_trailers_keep_abandonment_armed() {
-        let completion = ResponseBodyCompletion::for_network(hyper::Version::HTTP_2);
+        let completion = ingress_completion(hyper::Version::HTTP_2, hyper::Method::GET);
         assert!(abandoned_after(completion, 1, b"hello", 5).await);
         assert!(abandoned_after(completion, 0, b"", 0).await);
     }
@@ -10747,7 +10806,7 @@ mod tests {
         let mut body = watch_body(
             hyper::Response::new(inner),
             watch,
-            ResponseBodyCompletion::Stream,
+            ResponseBodyCompletion::STREAM,
         )
         .into_body();
         body.frame().await.expect("data").expect("valid frame");
@@ -10755,5 +10814,227 @@ mod tests {
         assert!(frame.is_trailers());
         drop(body);
         assert!(!flag.is_armed());
+    }
+
+    #[test]
+    fn responses_carrying_no_content_are_recognized() {
+        let get = ingress_completion(hyper::Version::HTTP_11, hyper::Method::GET);
+        let head = ingress_completion(hyper::Version::HTTP_11, hyper::Method::HEAD);
+        assert!(head.carries_no_content(hyper::StatusCode::OK));
+        for status in [100, 101, 204, 304] {
+            assert!(get.carries_no_content(hyper::StatusCode::from_u16(status).unwrap()));
+        }
+        for status in [200, 205] {
+            assert!(!get.carries_no_content(hyper::StatusCode::from_u16(status).unwrap()));
+        }
+
+        let connect = ingress_completion(hyper::Version::HTTP_2, hyper::Method::CONNECT);
+        for status in [200, 204, 299] {
+            assert!(connect.carries_no_content(hyper::StatusCode::from_u16(status).unwrap()));
+        }
+        assert!(!connect.carries_no_content(hyper::StatusCode::NOT_FOUND));
+    }
+
+    /// A request without the ingress's framing still has its method read.
+    #[test]
+    fn a_request_without_framing_keeps_its_method() {
+        let request = hyper::Request::head("/").body(()).unwrap();
+        let completion = ResponseBodyCompletion::for_request(&request);
+        assert!(completion.carries_no_content(hyper::StatusCode::OK));
+    }
+
+    /// A HEAD response carries no content, even one declaring a length.
+    #[tokio::test]
+    async fn a_whole_head_response_dropped_unpolled_does_not_arm() {
+        for version in [hyper::Version::HTTP_11, hyper::Version::HTTP_2] {
+            let head = ingress_completion(version, hyper::Method::HEAD);
+            assert!(!abandoned_after(head, 0, b"hello", 5).await, "{version:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connect_2xx_response_dropped_unpolled_does_not_arm() {
+        for version in [hyper::Version::HTTP_11, hyper::Version::HTTP_2] {
+            let connect = ingress_completion(version, hyper::Method::CONNECT);
+            assert!(
+                !abandoned_after(connect, 0, b"hello", 5).await,
+                "{version:?}"
+            );
+        }
+    }
+
+    /// A refused CONNECT carries content like any other response.
+    #[tokio::test]
+    async fn a_connect_error_response_dropped_unpolled_arms() {
+        let call = DispatchedCall::new("test", Duration::from_secs(60));
+        let flag = call.flag();
+        let ((), watch) = call.await_head(async {}).await.expect("a reply");
+        let body = FixedLength {
+            data: None,
+            remaining: 5,
+        }
+        .boxed_unsync();
+        let mut resp = hyper::Response::new(body);
+        *resp.status_mut() = hyper::StatusCode::NOT_FOUND;
+        let connect = ingress_completion(hyper::Version::HTTP_11, hyper::Method::CONNECT);
+        drop(watch_body(resp, watch, connect));
+        assert!(flag.is_armed());
+    }
+
+    #[tokio::test]
+    async fn a_local_head_response_counts_as_delivered() {
+        let (sender, mut jobs) = tokio::sync::mpsc::channel::<ServiceHttpJob>(1);
+        let (flag_tx, flag_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let job = jobs.recv().await.expect("a job");
+            let _ = flag_tx.send(Arc::clone(&job.abandoned));
+            let body = FixedLength {
+                data: None,
+                remaining: 5,
+            }
+            .boxed_unsync();
+            let _ = job.resp_tx.send(Ok(hyper::Response::new(body)));
+        });
+
+        let request = hyper::Request::head("http://callee/")
+            .body(WasiBody::default())
+            .unwrap();
+        let response = dispatch_local(
+            "callee",
+            request,
+            LocalTarget::Service(sender),
+            GuestMeter::default(),
+            Arc::new(GatewayHeaders::default()),
+        )
+        .await
+        .expect("a response");
+        drop(response);
+        let flag = flag_rx.await.expect("the call's flag");
+        assert!(!flag.is_armed());
+    }
+
+    /// A body owing bytes it never sends; dropped, it reports whether it was
+    /// polled.
+    struct OwedBody {
+        polled: bool,
+        dropped: Option<tokio::sync::oneshot::Sender<bool>>,
+    }
+
+    impl hyper::body::Body for OwedBody {
+        type Data = bytes::Bytes;
+        type Error = wasmtime_wasi_http::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            self.polled = true;
+            std::task::Poll::Pending
+        }
+
+        fn size_hint(&self) -> hyper::body::SizeHint {
+            hyper::body::SizeHint::with_exact(5)
+        }
+    }
+
+    impl Drop for OwedBody {
+        fn drop(&mut self) {
+            if let Some(dropped) = self.dropped.take() {
+                let _ = dropped.send(self.polled);
+            }
+        }
+    }
+
+    /// Pins [`ResponseBodyCompletion::carries_no_content`] to the server, which
+    /// drops the body of a response without content unpolled.
+    #[tokio::test]
+    async fn served_responses_without_content_are_delivered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = DevRouter::default();
+        router.on_service_http_resolved("svc", &[]).await.unwrap();
+        let (sender, mut jobs) = mpsc::channel::<ServiceHttpJob>(1);
+        let services = Arc::new(RwLock::new(HashMap::from([("svc".to_string(), sender)])));
+        let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+        // Every body owes bytes. The last case is the control: its client
+        // leaves while the server waits on the body.
+        let cases = [
+            ("HEAD", 200, false),
+            ("GET", 204, false),
+            ("GET", 304, false),
+            ("GET", 200, true),
+        ];
+        let limit = ConnectionLimit::new(cases.len());
+        let server = tokio::spawn(async move {
+            run_http_server(
+                listener,
+                Arc::new(router),
+                WorkloadHandles::default(),
+                services,
+                &mut shutdown_rx,
+                None,
+                Arc::default(),
+                Arc::default(),
+                Meters::default().guest(),
+                limit,
+            )
+            .await
+        });
+
+        let mut outcomes = Vec::new();
+        let exchanges = async {
+            for (method, status, client_leaves) in cases {
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                let request = format!("{method} / HTTP/1.1\r\nHost: svc.test\r\n\r\n");
+                client.write_all(request.as_bytes()).await.unwrap();
+
+                let job = jobs.recv().await.expect("a job");
+                let (dropped_tx, dropped) = tokio::sync::oneshot::channel();
+                let body = OwedBody {
+                    polled: false,
+                    dropped: Some(dropped_tx),
+                }
+                .boxed_unsync();
+                let mut response = hyper::Response::new(body);
+                *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
+                let _ = job.resp_tx.send(Ok(response));
+
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(client.read_u8().await.expect("a response head"));
+                }
+                assert!(
+                    head.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
+                    "{}",
+                    String::from_utf8_lossy(&head)
+                );
+                if client_leaves {
+                    drop(client);
+                }
+
+                let polled = dropped.await.expect("the body reports its drop");
+                // On one runtime thread, a watch wrapping the body was dropped with it.
+                outcomes.push((method, status, polled, job.abandoned.is_armed()));
+            }
+        };
+        // A body the server keeps is never dropped, so bound the wait.
+        let stalled = tokio::time::timeout(Duration::from_secs(10), exchanges)
+            .await
+            .is_err();
+        assert!(!stalled, "an exchange stalled after {outcomes:?}");
+        assert_eq!(
+            outcomes,
+            [
+                ("HEAD", 200, false, false),
+                ("GET", 204, false, false),
+                ("GET", 304, false, false),
+                ("GET", 200, true, true),
+            ]
+        );
+
+        let _ = shutdown_tx.send(()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
     }
 }
