@@ -1941,6 +1941,11 @@ pub enum WasmProposal {
     /// which is what lets a component whose WIT uses `map` types be validated
     /// and instantiated. Enabled by default, like [`Self::ComponentModelAsync`].
     ComponentModelMap,
+    /// Component model cooperative threading (`context.get`/`context.set`
+    /// beyond slot 0 and `thread.*` canonical builtins). Enables
+    /// `wasm_component_model_threading`. Off by default, matching wasmtime;
+    /// required by `wasm32-wasip3` C components using wasi-sdk >= 35.
+    ComponentModelThreading,
     /// Garbage collection (with its `wasm_function_references` prerequisite).
     /// Enabled by default in wasmtime >= 47; accepted for compatibility.
     Gc,
@@ -1969,6 +1974,9 @@ impl WasmProposal {
             }
             WasmProposal::ComponentModelMap => {
                 cfg.wasm_component_model_map(true);
+            }
+            WasmProposal::ComponentModelThreading => {
+                cfg.wasm_component_model_threading(true);
             }
             // GC (with its `wasm_function_references` prerequisite), exception
             // handling, and wide arithmetic are all enabled by default in
@@ -1999,8 +2007,8 @@ impl std::fmt::Display for ParseWasmProposalError {
         write!(
             f,
             "unknown wasm proposal {:?}; expected one of: component-model-async, \
-             component-model-map, gc, exception-handling, wide-arithmetic, threads, \
-             tail-call",
+             component-model-map, component-model-threading, gc, \
+             exception-handling, wide-arithmetic, threads, tail-call",
             self.0
         )
     }
@@ -2018,6 +2026,7 @@ impl FromStr for WasmProposal {
         match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
             "component-model-async" => Ok(Self::ComponentModelAsync),
             "component-model-map" => Ok(Self::ComponentModelMap),
+            "component-model-threading" => Ok(Self::ComponentModelThreading),
             "gc" => Ok(Self::Gc),
             "exception-handling" => Ok(Self::ExceptionHandling),
             "wide-arithmetic" => Ok(Self::WideArithmetic),
@@ -4095,7 +4104,126 @@ mod tests {
             "component-model-map".parse(),
             Ok(WasmProposal::ComponentModelMap)
         );
+        assert_eq!(
+            "component-model-threading".parse(),
+            Ok(WasmProposal::ComponentModelThreading)
+        );
+        assert_eq!(
+            "COMPONENT_MODEL_THREADING".parse(),
+            Ok(WasmProposal::ComponentModelThreading)
+        );
         assert!("nonsense".parse::<WasmProposal>().is_err());
+    }
+
+    // Component-model cooperative threading (`context.set 1` / `context.get 1`,
+    // emitted by wasi-sdk >= 35 for `wasm32-wasip3` C components) stays opt-in
+    // like wasmtime and is enabled specifically by
+    // `WasmProposal::ComponentModelThreading` (not `WasmProposal::Threads`),
+    // both with and without the pooling allocator.
+    #[tokio::test]
+    async fn component_model_threading_is_opt_in_and_enables_context_slots() -> anyhow::Result<()> {
+        let bytes = wat::parse_str(
+            r#"(component
+                 (core func $set (canon context.set i32 1))
+                 (core func $get (canon context.get i32 1))
+                 (core module $m
+                   (import "" "set" (func $set (param i32)))
+                   (import "" "get" (func $get (result i32)))
+                   (func (export "roundtrip") (param i32) (result i32)
+                     local.get 0
+                     call $set
+                     call $get)
+                 )
+                 (core instance $i (instantiate $m
+                   (with "" (instance
+                     (export "set" (func $set))
+                     (export "get" (func $get))
+                   ))
+                 ))
+                 (func (export "roundtrip") (param "v" u32) (result u32)
+                   (canon lift (core func $i "roundtrip")))
+               )"#,
+        )?;
+
+        for (label, builder) in [
+            (
+                "default unpooled",
+                Engine::builder()
+                    .with_pooling_allocator(false)
+                    .without_max_process_memory(),
+            ),
+            (
+                "default pooled",
+                Engine::builder()
+                    .with_pooling_allocator(true)
+                    .with_max_memories(4)
+                    .without_max_process_memory(),
+            ),
+            (
+                "core threads proposal only",
+                Engine::builder()
+                    .with_pooling_allocator(false)
+                    .without_max_process_memory()
+                    .with_wasm_proposal(WasmProposal::Threads),
+            ),
+        ] {
+            let engine = builder.build()?;
+            let Err(err) = Component::new(engine.inner(), &bytes) else {
+                panic!(
+                    "{label}: component using context.set 1 should not compile without proposal"
+                );
+            };
+            let rendered = format!("{err:#}");
+            assert!(
+                rendered.contains("`context.set` immediate must be zero: 1"),
+                "{label}: unexpected error: {rendered}"
+            );
+        }
+
+        for (label, builder) in [
+            (
+                "unpooled",
+                Engine::builder()
+                    .with_pooling_allocator(false)
+                    .without_max_process_memory()
+                    .with_wasm_proposal(WasmProposal::ComponentModelThreading),
+            ),
+            (
+                "pooled",
+                Engine::builder()
+                    .with_pooling_allocator(true)
+                    .with_max_memories(4)
+                    .without_max_process_memory()
+                    .with_wasm_proposal(WasmProposal::ComponentModelThreading),
+            ),
+            (
+                "custom base config",
+                Engine::builder()
+                    .with_config(wasmtime::Config::default())
+                    .without_max_process_memory()
+                    .with_wasm_proposal(WasmProposal::ComponentModelThreading),
+            ),
+        ] {
+            let engine = builder.build()?;
+            let component = Component::new(engine.inner(), &bytes)
+                .unwrap_or_else(|err| panic!("{label}: component should compile: {err:#}"));
+            let linker: Linker<()> = Linker::new(engine.inner());
+            let mut store = wasmtime::Store::new(engine.inner(), ());
+            store.epoch_deadline_async_yield_and_update(1);
+            let instance = linker
+                .instantiate_async(&mut store, &component)
+                .await
+                .unwrap_or_else(|err| panic!("{label}: component should instantiate: {err:#}"));
+            let roundtrip = instance
+                .get_typed_func::<(u32,), (u32,)>(&mut store, "roundtrip")
+                .unwrap_or_else(|err| panic!("{label}: roundtrip export missing: {err:#}"));
+            let (value,) = roundtrip
+                .call_async(&mut store, (42,))
+                .await
+                .unwrap_or_else(|err| panic!("{label}: roundtrip call failed: {err:#}"));
+            assert_eq!(value, 42, "{label}: context slot 1 roundtrip mismatch");
+        }
+        Ok(())
     }
 
     // A component whose type section uses `map<k, v>` fails validation unless
