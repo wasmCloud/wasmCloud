@@ -42,6 +42,13 @@ name: release-tag
 # the canonical "this commit is a release" signal. Every downstream
 # step is idempotent against pre-existing tags and manifests.
 #
+# Maintenance branches: a release-train run on `release-X.Y.x` merges its
+# release PR there, and this workflow (always running from main, so the
+# release signatures keep their identity) promotes that commit from the
+# branch's canary runs. Its version must be in the X.Y line. A release that
+# is not the newest GA version is not marked latest on GitHub and does not
+# update Homebrew, winget, the docs version or the TypeScript packages.
+#
 # Idempotency:
 #   - If an X.Y.Z OCI tag already exists at GHCR, the retag step skips it
 #     (immutability — never overwrite a published release).
@@ -53,7 +60,7 @@ on:  # zizmor: ignore[dangerous-triggers]
   # workflow_run is required: this workflow must fire after release-train
   # finishes merging the release PR. The gate requires
   # `workflow_run.conclusion == 'success'` and a recorded release commit
-  # on main, the verify-head step refuses a commit that doesn't bump the
+  # on main or a release-X.Y.x maintenance branch, the verify-head step refuses a commit that doesn't bump the
   # workspace version, and every downstream step is idempotent against
   # pre-existing tags and image manifests.
   workflow_run:
@@ -62,9 +69,14 @@ on:  # zizmor: ignore[dangerous-triggers]
   workflow_dispatch:
     inputs:
       sha:
-        description: "Release commit SHA on main to tag (defaults to HEAD)"
+        description: "Release commit SHA to tag (defaults to the branch HEAD)"
         required: false
         type: string
+      branch:
+        description: "Branch holding the release commit: main or release-X.Y.x"
+        required: false
+        type: string
+        default: main
 
 permissions:
   contents: read
@@ -119,6 +131,7 @@ jobs:
         id: ver
         env:
           INPUT_SHA: ${{ inputs.sha }}
+          RELEASE_BRANCH: ${{ needs.gate.outputs.branch }}
         run: |
           set -euo pipefail
           echo "STAGE=verify-head" >> "${GITHUB_ENV}"
@@ -159,7 +172,22 @@ jobs:
             fi
             VERSION="${WS_VERSION}"
           fi
+          # A maintenance branch releases only its own X.Y line.
+          if [[ "${RELEASE_BRANCH}" != "main" && "${RELEASE_BRANCH}" != "release-${VERSION%.*}.x" ]]; then
+            echo "v${VERSION} is not in ${RELEASE_BRANCH}'s release line; refusing to tag" >&2
+            exit 1
+          fi
+          # Only the newest GA release moves "latest" pointers (the GitHub
+          # latest release, Homebrew, winget, docs, TypeScript). A backport
+          # patch to an older line must not downgrade them.
+          NEWEST=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' | { grep -Ev -- '-' || true; } | sed 's/^v//' | sort -V | tail -n 1)
+          LATEST=false
+          if [[ "${VERSION}" != *-* ]] && { [[ -z "${NEWEST}" ]] || [[ "$(printf '%s\n%s\n' "${NEWEST}" "${VERSION}" | sort -V | tail -n 1)" == "${VERSION}" ]]; }; then
+            LATEST=true
+          fi
+          echo "newest GA tag: ${NEWEST:-none}; v${VERSION} latest=${LATEST}"
           {
+            echo "latest=${LATEST}"
             echo "version=${VERSION}"
             echo "tag=v${VERSION}"
             # OCI image tag uses the bare semver (no `v`) — that's the
@@ -239,13 +267,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
+          RELEASE_BRANCH: ${{ needs.gate.outputs.branch }}
         # Resolve authenticated digest artifacts from successful canary runs
         # on the release SHA, then check any existing release tags against them.
         run: |
           echo "STAGE=resolve-images" >> "${GITHUB_ENV}"
-          # Recovery must use the current workflow's policy even for old releases.
-          git show "${WORKFLOW_SHA}:.github/scripts/release-images.mjs" > "${RUNNER_TEMP}/release-images.mjs"
-          node "${RUNNER_TEMP}/release-images.mjs" resolve
+          # Every release script comes from this workflow's commit, not the
+          # release commit: a recovery must use the current policy, and a
+          # maintenance branch carries older scripts than main's workflow calls.
+          # Later steps run them from the same place.
+          mkdir -p "${RUNNER_TEMP}/release-scripts"
+          git archive -o "${RUNNER_TEMP}/release-scripts.tar" "${WORKFLOW_SHA}" .github/scripts
+          tar -xf "${RUNNER_TEMP}/release-scripts.tar" -C "${RUNNER_TEMP}/release-scripts"
+          node "${RUNNER_TEMP}/release-scripts/.github/scripts/release-images.mjs" resolve
 
       - name: Download canary-binaries artifacts from wash.yml run
         id: bins
@@ -311,7 +345,7 @@ jobs:
           MERGE_SHA: ${{ steps.ver.outputs.sha }}
         run: |
           echo "STAGE=generate-sboms" >> "${GITHUB_ENV}"
-          node .github/scripts/release-sboms.mjs generate
+          node "${RUNNER_TEMP}/release-scripts/.github/scripts/release-sboms.mjs" generate
 
       # Scanners match an image to VEX products by digest, so the published
       # copy also names each wash image by the digests scanned above.
@@ -323,9 +357,9 @@ jobs:
         run: |
           set -euo pipefail
           echo "STAGE=check-vex" >> "${GITHUB_ENV}"
-          node .github/scripts/check-vex.mjs --release
+          node "${RUNNER_TEMP}/release-scripts/.github/scripts/check-vex.mjs" --release
           mkdir -p ./artifacts/vex
-          node .github/scripts/release-vex.mjs --publish ./artifacts/vex/wasmcloud.openvex.json
+          node "${RUNNER_TEMP}/release-scripts/.github/scripts/release-vex.mjs" --publish ./artifacts/vex/wasmcloud.openvex.json
 
       - name: Promote canary container images to release tag
         id: promote
@@ -335,7 +369,7 @@ jobs:
         # preserves the multi-arch manifest.
         run: |
           echo "STAGE=promote-images" >> "${GITHUB_ENV}"
-          node "${RUNNER_TEMP}/release-images.mjs" promote
+          node "${RUNNER_TEMP}/release-scripts/.github/scripts/release-images.mjs" promote
 
       # actions/attest-build-provenance takes a single subject per invocation,
       # so unroll one step per image. Each attestation links the released
@@ -490,7 +524,7 @@ jobs:
       # Generation covers every downloaded target; this catches a new
       # canary-binaries target that has no attestation step above.
       - name: Check every SBOM is attested
-        run: node .github/scripts/release-sboms.mjs check-attested
+        run: node "${RUNNER_TEMP}/release-scripts/.github/scripts/release-sboms.mjs" check-attested
 
       # An app token (not GITHUB_TOKEN) so the tag pushes and the GitHub
       # Release trigger the downstream workflows. It expires after an hour,
@@ -558,7 +592,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.ver.outputs.tag }}
           MERGE_SHA: ${{ steps.ver.outputs.sha }}
-        run: node .github/scripts/generate-release-notes.mjs
+        run: node "${RUNNER_TEMP}/release-scripts/.github/scripts/generate-release-notes.mjs"
 
       - name: Set stage — create-release
         run: echo "STAGE=create-release" >> "${GITHUB_ENV}"
@@ -589,6 +623,7 @@ jobs:
             ./artifacts/*/*
           token: ${{ steps.octo-sts.outputs.token }}
           prerelease: ${{ contains(steps.ver.outputs.tag, '-') }}
+          make_latest: ${{ steps.ver.outputs.latest }}
           fail_on_unmatched_files: true
 
       # Package-manager publishing (homebrew + winget) is best-effort: the
@@ -599,7 +634,7 @@ jobs:
       # repositories and grant only this workflow on main.
       - name: Get a Homebrew dispatch token from octo-sts
         id: octo-sts-homebrew
-        if: ${{ !contains(steps.ver.outputs.tag, '-') }}
+        if: ${{ steps.ver.outputs.latest == 'true' }}
         continue-on-error: true
         uses: octo-sts/action@f603d3be9d8dd9871a265776e625a27b00effe05 # v1.1.1
         with:
@@ -610,7 +645,7 @@ jobs:
         # Run after the GitHub Release exists so the formula update can
         # fetch the binaries and their attestations. Skipped for pre-
         # releases — the homebrew tap formula tracks stable releases only.
-        if: ${{ !contains(steps.ver.outputs.tag, '-') }}
+        if: ${{ steps.ver.outputs.latest == 'true' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.octo-sts-homebrew.outputs.token }}
@@ -623,7 +658,7 @@ jobs:
 
       - name: Get a docs dispatch token from octo-sts
         id: octo-sts-docs
-        if: ${{ !contains(steps.ver.outputs.tag, '-') }}
+        if: ${{ steps.ver.outputs.latest == 'true' }}
         continue-on-error: true
         uses: octo-sts/action@f603d3be9d8dd9871a265776e625a27b00effe05 # v1.1.1
         with:
@@ -636,7 +671,7 @@ jobs:
         # — the docs always reflect the latest stable. Mirrors the
         # Homebrew dispatch pattern above; the receiving workflow is
         # update-version.yml in wasmCloud/wasmcloud.com.
-        if: ${{ !contains(steps.ver.outputs.tag, '-') }}
+        if: ${{ steps.ver.outputs.latest == 'true' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.octo-sts-docs.outputs.token }}
@@ -649,7 +684,7 @@ jobs:
 
       - name: Get a TypeScript release dispatch token from octo-sts
         id: octo-sts-typescript
-        if: ${{ !contains(steps.ver.outputs.tag, '-') }}
+        if: ${{ steps.ver.outputs.latest == 'true' }}
         continue-on-error: true
         uses: octo-sts/action@f603d3be9d8dd9871a265776e625a27b00effe05 # v1.1.1
         with:
@@ -660,7 +695,7 @@ jobs:
         # Starts release.yml in wasmCloud/typescript, which tags and
         # releases its main branch with this version. Skipped for
         # pre-releases.
-        if: ${{ !contains(steps.ver.outputs.tag, '-') }}
+        if: ${{ steps.ver.outputs.latest == 'true' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.octo-sts-typescript.outputs.token }}
@@ -672,7 +707,7 @@ jobs:
             -f "client_payload[version]=${VERSION}"
 
       - name: Set stage — winget
-        if: ${{ !contains(steps.ver.outputs.tag, '-') }}
+        if: ${{ steps.ver.outputs.latest == 'true' }}
         run: echo "STAGE=winget" >> "${GITHUB_ENV}"
 
       - name: Update winget package
@@ -680,7 +715,7 @@ jobs:
         # the .zip installers, so it must run after the Release exists.
         # Best-effort: a missing wasmCloud/winget-pkgs fork or a transient
         # action failure should not poison a release that's already out.
-        if: ${{ !contains(steps.ver.outputs.tag, '-') }}
+        if: ${{ steps.ver.outputs.latest == 'true' }}
         continue-on-error: true
         uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         with:
@@ -714,6 +749,7 @@ jobs:
     outputs:
       run: ${{ steps.gate.outputs.run }}
       sha: ${{ steps.commit.outputs.sha }}
+      branch: ${{ steps.commit.outputs.branch }}
     steps:
       - name: ISO-week parity gate
         id: gate
@@ -757,9 +793,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           INPUT_SHA: ${{ inputs.sha }}
+          INPUT_BRANCH: ${{ inputs.branch }}
           UPSTREAM_RUN: ${{ github.event.workflow_run.id }}
+          UPSTREAM_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
+          # The branch release-train ran on, or the one a recovery names.
+          BRANCH="${UPSTREAM_BRANCH:-${INPUT_BRANCH:-main}}"
+          if [[ "${BRANCH}" != "main" && ! "${BRANCH}" =~ ^release-[0-9]+\.[0-9]+\.x$ ]]; then
+            echo "::error::${BRANCH} is neither main nor a release-X.Y.x maintenance branch"
+            exit 1
+          fi
           REF="${INPUT_SHA}"
           if [[ -z "${REF}" && -n "${UPSTREAM_RUN}" ]]; then
             if ! gh run download "${UPSTREAM_RUN}" -R "${REPO}" -n release-sha -D "${RUNNER_TEMP}/release-sha"; then
@@ -768,19 +812,23 @@ jobs:
             fi
             REF=$(cat "${RUNNER_TEMP}/release-sha/release-sha")
           fi
-          REF="${REF:-main}"
-          if [[ ! "${REF}" =~ ^([0-9a-f]{7,40}|main)$ ]]; then
+          REF="${REF:-${BRANCH}}"
+          if [[ ! "${REF}" =~ ^[0-9a-f]{7,40}$ && "${REF}" != "${BRANCH}" ]]; then
             echo "invalid release ref: ${REF}" >&2
             exit 1
           fi
           SHA=$(gh api "repos/${REPO}/commits/${REF}" --jq .sha)
           [[ "${SHA}" =~ ^[0-9a-f]{40}$ ]]
-          # Release signatures identify this workflow on main, so only main's
-          # history may be promoted, whichever run supplied the SHA.
-          STATUS=$(gh api "repos/${REPO}/compare/${SHA}...main" --jq .status)
+          # Only the history of main or of the version's maintenance branch
+          # may be promoted, whichever run supplied the SHA. verify-head
+          # checks the version against the branch's release line.
+          STATUS=$(gh api "repos/${REPO}/compare/${SHA}...${BRANCH}" --jq .status)
           if [[ "${STATUS}" != "ahead" && "${STATUS}" != "identical" ]]; then
-            echo "::error::${SHA} is not on main (compare status: ${STATUS})"
+            echo "::error::${SHA} is not on ${BRANCH} (compare status: ${STATUS})"
             exit 1
           fi
-          echo "pinned ${REF} to ${SHA}"
-          echo "sha=${SHA}" >> "${GITHUB_OUTPUT}"
+          echo "pinned ${REF} to ${SHA} on ${BRANCH}"
+          {
+            echo "sha=${SHA}"
+            echo "branch=${BRANCH}"
+          } >> "${GITHUB_OUTPUT}"

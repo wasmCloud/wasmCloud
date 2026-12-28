@@ -13,6 +13,10 @@ name: release-train
 # the ISO-week-parity gate in the `gate` job. workflow_dispatch bypasses
 # the gate for manual runs (off-cycle patches, minor/major bumps).
 #
+# Dispatched on a `release-X.Y.x` maintenance branch instead of main, the
+# train cuts a patch release of that line: the release PR targets the
+# maintenance branch, and only patch versions in X.Y are accepted.
+#
 # See RELEASE_RUNBOOK.md for the human-facing description.
 
 on:
@@ -41,7 +45,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-train
+  # One queue per line, so a backport waiting on approval never holds up,
+  # or cancels, main's scheduled train.
+  group: release-train-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -75,7 +81,8 @@ jobs:
 
   prepare:
     needs: gate
-    if: needs.gate.outputs.run == 'true' && github.repository == 'wasmCloud/wasmCloud' && github.ref == 'refs/heads/main'
+    # main, or a release-X.Y.x maintenance branch (checked exactly below).
+    if: needs.gate.outputs.run == 'true' && github.repository == 'wasmCloud/wasmCloud' && (github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x')))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -83,6 +90,7 @@ jobs:
     outputs:
       version: ${{ steps.bump.outputs.version }}
       branch: ${{ steps.bump.outputs.branch }}
+      base: ${{ steps.bump.outputs.base }}
       artifact-id: ${{ steps.changes.outputs.artifact-id }}
     steps:
       - name: Checkout
@@ -156,11 +164,26 @@ jobs:
           if ! [[ "${NEW}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]]; then
             echo "invalid version: ${NEW}" >&2; exit 1
           fi
+          # A maintenance branch only ships GA patches of its own X.Y line.
+          BASE_BRANCH="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            if ! [[ "${GITHUB_REF}" =~ ^refs/heads/release-([0-9]+)\.([0-9]+)\.x$ ]]; then
+              echo "${GITHUB_REF} is neither main nor a release-X.Y.x maintenance branch" >&2
+              exit 1
+            fi
+            LINE="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            if ! [[ "${NEW}" =~ ^${BASH_REMATCH[1]}\.${BASH_REMATCH[2]}\.[0-9]+$ ]] || [[ "${NEW}" == "${CURRENT}" ]] \
+              || [[ "$(printf '%s\n%s\n' "${CURRENT}" "${NEW}" | sort -V | tail -n 1)" != "${NEW}" ]]; then
+              echo "${GITHUB_REF_NAME} only releases ${LINE}.Z patches above ${CURRENT}; got ${NEW}" >&2
+              exit 1
+            fi
+          fi
           BRANCH="release/v${NEW}"
           {
             echo "current=${CURRENT}"
             echo "version=${NEW}"
             echo "branch=${BRANCH}"
+            echo "base=${BASE_BRANCH}"
           } >> "${GITHUB_OUTPUT}"
           echo "bumping ${CURRENT} -> ${NEW} on ${BRANCH}"
 
@@ -357,7 +380,8 @@ jobs:
         uses: octo-sts/action@f603d3be9d8dd9871a265776e625a27b00effe05 # v1.1.1
         with:
           scope: ${{ github.repository }}
-          identity: release-train
+          # main and maintenance branches have separate trust policies.
+          identity: ${{ github.ref == 'refs/heads/main' && 'release-train' || 'release-backport' }}
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -409,6 +433,7 @@ jobs:
           GH_TOKEN: ${{ steps.octo-sts.outputs.token }}
           BRANCH: ${{ needs.prepare.outputs.branch }}
           NEW: ${{ needs.prepare.outputs.version }}
+          BASE: ${{ needs.prepare.outputs.base }}
         run: |
           set -euo pipefail
           echo "STAGE=open-pr" >> "${GITHUB_ENV}"
@@ -418,7 +443,7 @@ jobs:
           # shellcheck disable=SC2016
           {
             printf 'Automated release-train PR for **v%s**.\n\n' "${NEW}"
-            printf '**Action required:** a maintainer needs to approve this PR. Once required checks pass and approval is recorded, auto-merge fires. After merge, `release-tag.yml` waits for canary builds on `main` to pass and then pushes the immutable `v%s` tag, which the existing tag-triggered workflows pick up.\n\n' "${NEW}"
+            printf '**Action required:** a maintainer needs to approve this PR. Once required checks pass and approval is recorded, auto-merge fires. After merge, `release-tag.yml` waits for canary builds on `%s` to pass and then pushes the immutable `v%s` tag, which the existing tag-triggered workflows pick up.\n\n' "${BASE}" "${NEW}"
             printf 'If CI fails: fix forward and push to this branch, or close this PR. The train does not skip — patch releases out-of-cycle can be triggered via `workflow_dispatch` on `release-train.yml`.\n'
             if [[ -s "${RUNNER_TEMP}/vex-summary.md" ]]; then
               printf '\n'
@@ -426,7 +451,7 @@ jobs:
             fi
           } > "${BODY_FILE}"
           PR_URL=$(gh pr create \
-            --base main \
+            --base "${BASE}" \
             --head "${BRANCH}" \
             --title "release: v${NEW}" \
             --label "release-train" \
@@ -465,7 +490,7 @@ jobs:
           done
           if grep -qF "no required checks reported" <<<"${OUT}"; then
             echo "no required status checks reported on ${PR_URL} after 10 min" >&2
-            echo "confirm branch protection on 'main' has required status checks configured" >&2
+            echo "confirm the ruleset for '${GITHUB_REF_NAME}' requires status checks" >&2
             exit 1
           fi
           # --watch blocks until all required checks complete and exits
@@ -526,7 +551,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # The action revokes the token in its post step.
+      # The action revokes the token in its post step. The private fuzzing
+      # repository trusts this workflow on main only; a maintenance-branch
+      # release dispatches fuzz.yml by hand (see RELEASE_RUNBOOK.md).
       - name: Get a private fuzzing token from octo-sts
         id: fuzz-token
         if: github.repository == 'wasmCloud/wasmCloud' && github.ref == 'refs/heads/main' && steps.merge.outputs.sha != ''
