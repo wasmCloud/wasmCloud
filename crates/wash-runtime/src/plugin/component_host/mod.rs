@@ -2103,12 +2103,12 @@ fn add_capabilities_to_linker(
     for resource in &iface.resources {
         let state = Arc::clone(state);
         linker_instance
-            .resource_concurrent(
+            .resource_async(
                 resource.as_ref(),
                 resource_bridge::proxy_resource_type(),
-                move |accessor, rep| {
+                move |store, rep| {
                     let state = Arc::clone(&state);
-                    Box::pin(async move { drop_proxy_resource(accessor, &state, rep).await })
+                    Box::new(async move { drop_proxy_resource(store, &state, rep).await })
                 },
             )
             .map_err(|e| {
@@ -2157,32 +2157,46 @@ fn add_capabilities_to_linker(
 
 /// A caller dropped its proxy for a plugin resource: read the proxy's id out of
 /// the caller table, then route a drop of the real resource to the plugin store.
+///
+/// Waiting for the plugin keeps the drop ordered before the caller's next call.
+/// A destructor holds the caller's store until it returns, so the wait is
+/// limited: a plugin destructor that needs that store would never finish. Past
+/// the limit the proxy is dropped armed, which releases the resource without
+/// anyone waiting.
 async fn drop_proxy_resource(
-    accessor: &Accessor<SharedCtx>,
+    mut store: StoreContextMut<'_, SharedCtx>,
     state: &ComponentHostPluginState,
     rep: u32,
 ) -> wasmtime::Result<()> {
-    let mut proxy = accessor.with(|mut access| {
-        access
-            .data_mut()
-            .table
-            .delete(Resource::<ProxyResource>::new_own(rep))
-    })?;
+    let mut proxy = store
+        .data_mut()
+        .table
+        .delete(Resource::<ProxyResource>::new_own(rep))?;
 
     // Best-effort: if the plugin was stopped or restarted, the real resource is
     // already gone, so a closed channel here is not an error.
     if let Some(sender) = state.sender() {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        if sender
-            .send(CapabilityJob::DropResource {
-                proxy_id: proxy.proxy_id,
-                reply: reply_tx,
-            })
-            .await
-            .is_ok()
-            && let Ok(Ok(())) = reply_rx.await
-        {
-            proxy.disarm();
+        let proxy_id = proxy.proxy_id;
+        let dropped = async {
+            sender
+                .send(CapabilityJob::DropResource {
+                    proxy_id,
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+                && matches!(reply_rx.await, Ok(Ok(())))
+        };
+        let limit = crate::timeouts::shared_store_call();
+        match tokio::time::timeout(limit, dropped).await {
+            Ok(true) => proxy.disarm(),
+            Ok(false) => {}
+            Err(_) => tracing::warn!(
+                proxy_id,
+                ?limit,
+                "plugin did not drop a resource in time; releasing it without waiting"
+            ),
         }
     }
     Ok(())

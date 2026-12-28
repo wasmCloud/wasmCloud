@@ -19,7 +19,7 @@ use crate::{
 /// Webgpu plugin
 #[derive(Clone)]
 pub struct WebGpu {
-    pub gpu: Arc<wasi_webgpu_wasmtime::reexports::wgpu_core::global::Global>,
+    pub gpu: Arc<wgpu_core::instance::Instance>,
     /// Wakes the background thread that polls `gpu` so guest calls waiting on
     /// wgpu callbacks (e.g. buffer mapping) complete. The thread exits once
     /// every clone of this notifier is dropped.
@@ -52,17 +52,19 @@ impl WebGpu {
             ),
         };
 
-        let gpu = Arc::new(wgpu_core::global::Global::new(
+        let gpu = wgpu_core::instance::Instance::new(
             "webgpu",
             wgpu_types::InstanceDescriptor {
                 backends,
                 backend_options,
-                flags: wgpu_types::InstanceFlags::from_build_config(),
+                // Strict compliance is required by `WasiWebGpuCtx::instance`.
+                flags: wgpu_types::InstanceFlags::from_build_config()
+                    | wgpu_types::InstanceFlags::STRICT_WEBGPU_COMPLIANCE,
                 memory_budget_thresholds: Default::default(),
                 display: None,
             },
             None,
-        ));
+        );
 
         let (poll_notifier, _poll_thread) =
             wasi_webgpu_wasmtime::spawn_poll_devices_thread(gpu.clone(), Default::default())
