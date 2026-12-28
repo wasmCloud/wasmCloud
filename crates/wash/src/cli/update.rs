@@ -354,7 +354,7 @@ impl UpdateConfig {
             debug!("Using GitHub token for authentication");
         }
 
-        Client::builder()
+        crate::http_client::client_builder()?
             .default_headers(headers)
             .build()
             .context("failed to create HTTP client")

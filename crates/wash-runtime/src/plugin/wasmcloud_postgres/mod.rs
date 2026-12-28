@@ -842,8 +842,9 @@ impl Layout {
             PgType::PATH | PgType::POLYGON => Self::Points(size_of::<Vec<types::Point>>()),
             // "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
             PgType::UUID => Self::Formatted(size_of::<String>(), 36),
-            // "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128"
-            PgType::INET | PgType::CIDR => Self::Formatted(size_of::<String>(), 49),
+            PgType::INET | PgType::CIDR => {
+                Self::Formatted(size_of::<String>(), conversions::IP_TEXT_LEN)
+            }
             PgType::BIT | PgType::CHAR => Self::Copied(size_of::<(u32, Vec<u8>)>()),
             PgType::VARBIT | PgType::VARCHAR => Self::Copied(size_of::<(Option<u32>, Vec<u8>)>()),
             PgType::BYTEA | PgType::INT2_VECTOR => Self::Copied(size_of::<Vec<u8>>()),
@@ -1568,8 +1569,6 @@ mod tests {
         }
     }
 
-    /// A sync `query` whose rows add up past the ceiling fails before the rest
-    /// of the result is read or converted, and one under it is returned whole.
     /// A Postgres 16 container and a pool of one connection to it, once it
     /// accepts connections. Keep the container alive while the pool is used.
     pub(super) async fn postgres_pool() -> anyhow::Result<(
@@ -1603,6 +1602,8 @@ mod tests {
         anyhow::bail!("postgres did not become ready")
     }
 
+    /// A sync `query` whose rows add up past the ceiling fails before the rest
+    /// of the result is read or converted, and one under it is returned whole.
     #[tokio::test]
     #[ignore = "requires Docker (postgres)"]
     async fn a_sync_query_result_over_the_ceiling_is_refused() -> anyhow::Result<()> {

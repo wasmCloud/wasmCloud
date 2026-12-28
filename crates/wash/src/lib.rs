@@ -10,6 +10,7 @@ pub const CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod cli;
 /// Configuration management for wash
 pub mod config;
+mod http_client;
 /// Component inspection and analysis
 pub mod inspect;
 /// Create new wash projects

@@ -389,7 +389,6 @@ fn http_error_code(hooks: &mut dyn WasiHttpHooks, err: &wasmtime_wasi_http::Erro
             hooks.p3_error_from_connect(io_err)
         }
         Error::Tls(tls_err) => hooks.p3_error_from_tls(tls_err),
-        Error::InvalidDnsNameError(dns_err) => hooks.p3_error_from_dns(dns_err),
         Error::DnsTimeout => ErrorCode::DnsTimeout,
         Error::DnsError { rcode, info_code } => ErrorCode::DnsError(DnsErrorPayload {
             rcode: rcode.clone(),

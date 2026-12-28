@@ -15,6 +15,7 @@
 use core::net::IpAddr;
 use std::collections::HashMap;
 use std::error::Error;
+use std::fmt::Write as _;
 use std::str::FromStr;
 
 use anyhow::Context as _;
@@ -306,21 +307,29 @@ impl<'a> NumericParts<'a> {
         for i in 0..=weight {
             let group = digit(i);
             if i == 0 {
-                out.push_str(&group.to_string());
+                let _ = write!(out, "{group}");
             } else {
-                out.push_str(&format!("{group:04}"));
+                let _ = write!(out, "{group:04}");
             }
         }
         if self.dscale > 0 {
             out.push('.');
-            // Whole groups through the display scale, then cut to it.
-            let end = out.len() + usize::from(self.dscale);
+            let mut remaining = usize::from(self.dscale);
             let mut i = weight + 1;
-            while out.len() < end {
-                out.push_str(&format!("{:04}", digit(i)));
+            while remaining > 0 {
+                let group = digit(i);
+                let group_digits = [
+                    b'0' + (group / 1000) as u8,
+                    b'0' + ((group / 100) % 10) as u8,
+                    b'0' + ((group / 10) % 10) as u8,
+                    b'0' + (group % 10) as u8,
+                ];
+                for byte in group_digits.into_iter().take(remaining) {
+                    out.push(byte as char);
+                }
+                remaining = remaining.saturating_sub(4);
                 i += 1;
             }
-            out.truncate(end);
         }
         Ok(out)
     }
@@ -342,6 +351,21 @@ impl FromSql<'_> for NumericText {
     }
 }
 
+/// Formats `value` into a `String` with room for `max_len` bytes up front.
+///
+/// The result ceiling charges `max_len` for the text. A `String` grown piece by
+/// piece doubles its buffer and can keep more than that.
+fn bounded_text(max_len: usize, value: impl std::fmt::Display) -> String {
+    let mut out = String::with_capacity(max_len);
+    let _ = write!(out, "{value}");
+    debug_assert!(out.len() <= max_len, "{out}");
+    out
+}
+
+/// The longest text an `inet` or `cidr` decodes to:
+/// "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128".
+pub(super) const IP_TEXT_LEN: usize = 49;
+
 /// The longest text [`MoneyText`] produces: an `i64` of cents, a sign and a
 /// decimal point.
 pub(super) const MONEY_TEXT_LEN: usize = 22;
@@ -357,9 +381,10 @@ impl FromSql<'_> for MoneyText {
         let cents = i64::from_sql(ty, raw)?;
         let sign = if cents < 0 { "-" } else { "" };
         let abs = cents.unsigned_abs();
-        let text = format!("{sign}{}.{:02}", abs / 100, abs % 100);
-        debug_assert!(text.len() <= MONEY_TEXT_LEN, "{text}");
-        Ok(Self(text))
+        Ok(Self(bounded_text(
+            MONEY_TEXT_LEN,
+            format_args!("{sign}{}.{:02}", abs / 100, abs % 100),
+        )))
     }
 
     fn accepts(_: &PgType) -> bool {
@@ -1710,22 +1735,22 @@ impl FromSql<'_> for PgValue {
 
             &tokio_postgres::types::Type::CIDR => {
                 let cidr = IpCidr::from_sql(ty, raw)?;
-                Ok(PgValue::Cidr(cidr.to_string()))
+                Ok(PgValue::Cidr(bounded_text(IP_TEXT_LEN, cidr)))
             }
             &tokio_postgres::types::Type::CIDR_ARRAY => Ok(PgValue::CidrArray(
                 Vec::<IpCidr>::from_sql(ty, raw)?
                     .into_iter()
-                    .map(|c| c.to_string())
+                    .map(|c| bounded_text(IP_TEXT_LEN, c))
                     .collect::<Vec<String>>(),
             )),
             &tokio_postgres::types::Type::INET => {
                 let inet = IpAddr::from_sql(ty, raw)?;
-                Ok(PgValue::Inet(inet.to_string()))
+                Ok(PgValue::Inet(bounded_text(IP_TEXT_LEN, inet)))
             }
             &tokio_postgres::types::Type::INET_ARRAY => Ok(PgValue::InetArray(
                 Vec::<IpAddr>::from_sql(ty, raw)?
                     .into_iter()
-                    .map(|i| i.to_string())
+                    .map(|i| bounded_text(IP_TEXT_LEN, i))
                     .collect::<Vec<String>>(),
             )),
 
@@ -3066,12 +3091,33 @@ mod tests {
         }
     }
 
+    /// Checks that `text` fits in `max_len` and never outgrew a buffer that size.
+    fn assert_text_capacity(text: &String, max_len: usize) {
+        let max_cap = String::with_capacity(max_len).capacity();
+        assert!(text.len() <= max_len, "{text}");
+        assert!(
+            text.capacity() <= max_cap,
+            "{text} allocated {} > {max_cap}",
+            text.capacity()
+        );
+    }
+
     /// A `numeric` decodes to the text PostgreSQL prints for it, not to its
     /// binary wire bytes read as UTF-8.
     #[test]
     fn numeric_decodes_to_its_printed_text() -> TestResult {
         for text in [
-            "0", "1", "1.5", "-2.50", "12345.6789", "0.0001", "-0.000123", "10000", "99999999",
+            "0",
+            "1",
+            "1.5",
+            "-2.50",
+            "1234.5",
+            "-9999.5",
+            "12345.6789",
+            "0.0001",
+            "-0.000123",
+            "10000",
+            "99999999",
             "1e20",
         ] {
             let mut wire = BytesMut::new();
@@ -3082,10 +3128,8 @@ mod tests {
             let expected = pg_bigdecimal::BigDecimal::from_str(text)?;
             let got = pg_bigdecimal::BigDecimal::from_str(&decoded)?;
             assert_eq!(got, expected, "{text} decoded as {decoded}");
-            assert!(
-                decoded.len() <= NumericParts::parse(&PgType::NUMERIC, &wire)?.text_len(),
-                "{decoded}"
-            );
+            let max_len = NumericParts::parse(&PgType::NUMERIC, &wire)?.text_len();
+            assert_text_capacity(&decoded, max_len);
         }
         // ndigits, weight, sign, dscale, then digits: 1.50 with display scale 2.
         let wire = [0, 2, 0, 0, 0, 0, 0, 2, 0, 1, 0x13, 0x88];
@@ -3129,11 +3173,55 @@ mod tests {
         ] {
             let mut wire = BytesMut::new();
             cents.to_sql(&PgType::INT8, &mut wire)?;
-            assert!(matches!(
-                PgValue::from_sql(&PgType::MONEY, &wire)?,
-                PgValue::Money(t) if t == text
-            ));
-            assert!(text.len() <= MONEY_TEXT_LEN);
+            let PgValue::Money(decoded) = PgValue::from_sql(&PgType::MONEY, &wire)? else {
+                panic!("{text}")
+            };
+            assert_eq!(decoded, text);
+            assert_text_capacity(&decoded, MONEY_TEXT_LEN);
+        }
+        Ok(())
+    }
+
+    /// `inet` and `cidr` text keeps no more memory than the ceiling charges,
+    /// as scalars and as array elements.
+    #[test]
+    fn ip_text_stays_within_its_charged_length() -> TestResult {
+        let max_ip = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
+        for text in ["127.0.0.1", "::1", "::ffff:255.255.255.255", max_ip] {
+            let ip = IpAddr::from_str(text)?;
+            let mut wire = BytesMut::new();
+            ip.to_sql(&PgType::INET, &mut wire)?;
+            let PgValue::Inet(decoded) = PgValue::from_sql(&PgType::INET, &wire)? else {
+                panic!("{text}")
+            };
+            assert_eq!(decoded, text);
+            assert_text_capacity(&decoded, IP_TEXT_LEN);
+
+            let mut wire = BytesMut::new();
+            vec![ip].to_sql(&PgType::INET_ARRAY, &mut wire)?;
+            let PgValue::InetArray(decoded) = PgValue::from_sql(&PgType::INET_ARRAY, &wire)? else {
+                panic!("{text}")
+            };
+            assert_eq!(decoded, [text]);
+            assert_text_capacity(&decoded[0], IP_TEXT_LEN);
+        }
+        for text in ["192.0.2.0/24", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/127"] {
+            let cidr = IpCidr::from_str(text)?;
+            let mut wire = BytesMut::new();
+            cidr.to_sql(&PgType::CIDR, &mut wire)?;
+            let PgValue::Cidr(decoded) = PgValue::from_sql(&PgType::CIDR, &wire)? else {
+                panic!("{text}")
+            };
+            assert_eq!(decoded, text);
+            assert_text_capacity(&decoded, IP_TEXT_LEN);
+
+            let mut wire = BytesMut::new();
+            vec![cidr].to_sql(&PgType::CIDR_ARRAY, &mut wire)?;
+            let PgValue::CidrArray(decoded) = PgValue::from_sql(&PgType::CIDR_ARRAY, &wire)? else {
+                panic!("{text}")
+            };
+            assert_eq!(decoded, [text]);
+            assert_text_capacity(&decoded[0], IP_TEXT_LEN);
         }
         Ok(())
     }

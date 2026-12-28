@@ -71,13 +71,19 @@ mod conversions {
     /// Uses `try_get` rather than `get` so a column whose type the `FromSql` impl
     /// cannot decode surfaces as `error::value-conversion-failed` (routed to the
     /// query's completion future) instead of panicking the fetch task.
+    ///
+    /// The row is sized to its column count up front so fallible collection
+    /// does not over-allocate past what the row ceiling charges for.
     pub(super) fn row_to_values(r: &Row) -> Result<Vec<PgValue>, super::Error> {
-        (0..r.len())
-            .map(|idx| {
-                r.try_get(idx)
-                    .map_err(|e| super::Error::ValueConversionFailed(format!("column {idx}: {e}")))
-            })
-            .collect()
+        let mut values = Vec::with_capacity(r.len());
+        for idx in 0..r.len() {
+            values.push(
+                r.try_get(idx).map_err(|e| {
+                    super::Error::ValueConversionFailed(format!("column {idx}: {e}"))
+                })?,
+            );
+        }
+        Ok(values)
     }
 
     include!("conversions.rs");
