@@ -5606,8 +5606,8 @@ pub async fn handle_component_request(
 /// (see `wash::workload::resolve_workload`), so runtime callers that come
 /// through wash never see an empty list.
 ///
-/// Otherwise the request's host (and, when the policy entry specifies them,
-/// scheme and port) must satisfy at least one [`AllowedHost`] entry. See
+/// Otherwise the request's host, and the scheme and port its entry implies,
+/// must satisfy at least one [`AllowedHost`] entry. See
 /// [`AllowedHost::matches`] for per-variant semantics.
 ///
 /// # Errors
