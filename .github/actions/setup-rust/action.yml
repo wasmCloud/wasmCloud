@@ -194,7 +194,7 @@ runs:
 
     - name: Install cargo-zigbuild
       if: ${{ inputs.install-zigbuild == 'true' }}
-      uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+      uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
       env:
         # Authenticate the action's GitHub API calls so they aren't throttled
         # by the 60/hr anonymous per-IP limit shared across hosted runners.
@@ -213,7 +213,7 @@ runs:
     # Keep the default version aligned with scripts/bench/ansible/provision.yml.
     # Drop the override once the pinned Rust toolchain can build all wasm fixtures.
     - name: Install wasm-component-ld
-      uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3.0.8
+      uses: taiki-e/cache-cargo-install-action@ff732f58f8cb7e73ed886cac63425e7da167a519 # v3.0.9
       with:
         tool: wasm-component-ld@${{ inputs.wasm-component-ld-version }}
     - name: Override bundled wasm-component-ld

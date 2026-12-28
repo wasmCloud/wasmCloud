@@ -48,7 +48,7 @@ runs:
           password: ${{ inputs.registry-password }}
 
       - name: Update dependencies with Helmfile
-        uses: helmfile/helmfile-action@62818df621e4726e3da06c567b40c55138e93281 # v2.4.9
+        uses: helmfile/helmfile-action@1738e2ee9e68b757f56ad691567927c3ad61bb7f # v2.5.0
         with:
           helmfile-args: deps
           helmfile-version: ${{ inputs.helmfile-version }}
