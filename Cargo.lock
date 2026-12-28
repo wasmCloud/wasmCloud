@@ -6527,6 +6527,7 @@ dependencies = [
  "cap-primitives",
  "cidr",
  "criterion",
+ "crossbeam-epoch",
  "deadpool-postgres",
  "docker_credential",
  "etcetera 0.10.0",
