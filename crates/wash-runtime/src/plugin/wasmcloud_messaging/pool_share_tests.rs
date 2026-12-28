@@ -288,7 +288,7 @@ async fn a_store_reserved_after_admission_gives_the_host_permit_back_while_it_wa
 
 #[tokio::test]
 #[allow(clippy::disallowed_methods)] // Exercise admission against the raw Wasmtime pool.
-async fn linked_components_reserve_the_complete_store_and_leave_headroom() -> anyhow::Result<()> {
+async fn linked_calls_reserve_headroom_without_retaining_idle_callees() -> anyhow::Result<()> {
     let mut pooling = config();
     pooling
         .total_memories(12)
@@ -297,8 +297,15 @@ async fn linked_components_reserve_the_complete_store_and_leave_headroom() -> an
     let engine = engine(pooling);
     let caller = wat::parse_str(
         r#"(component
-      (import "test:callee/api" (instance (export "f" (func))))
-      (core module $m (memory 1)) (core instance (instantiate $m)))"#,
+      (import "test:callee/api" (instance $api (export "f" (func))))
+      (alias export $api "f" (func $f))
+      (core func $f (canon lower (func $f)))
+      (core module $m
+        (import "api" "f" (func $f))
+        (memory 1)
+        (func (export "call-callee") (call $f)))
+      (core instance $m (instantiate $m (with "api" (instance (export "f" (func $f))))))
+      (func (export "call-callee") (canon lift (core func $m "call-callee"))))"#,
     )?;
     let callee = wat::parse_str(
         r#"(component
@@ -360,21 +367,30 @@ async fn linked_components_reserve_the_complete_store_and_leave_headroom() -> an
             .flatten()
             .unwrap();
         let mut store = workload.new_store(&id).await?;
-        pre.instantiate_async(&mut store).await?;
-        held.push((store, permit));
+        let instance = pre.instantiate_async(&mut store).await?;
+        held.push((store, instance, permit));
     }
     assert!(
         unconstrained(admission.acquire(PoolCharge::Reserve))
             .now_or_never()
             .is_none()
     );
-    assert_eq!(engine.pool_usage().unwrap().memories.in_use, 8);
+    // Each permit reserves room for the caller and a linked call, but the
+    // callees consume no guest memory until they are called.
+    assert_eq!(engine.pool_usage().unwrap().memories.in_use, 4);
     // A different trigger can still instantiate while messaging is at its cap.
     let other = component(&engine, 1, 0, 1);
     let mut store = Store::new(engine.inner(), ());
     Linker::new(engine.inner())
         .instantiate_async(&mut store, &other)
         .await?;
+    // Invoking the linked callee from each held caller fits inside the reserved
+    // headroom alongside `other`, and reclaims the ephemeral callee afterward.
+    for (caller_store, instance, _) in &mut held {
+        let call_callee = instance.get_typed_func::<(), ()>(&mut *caller_store, "call-callee")?;
+        call_callee.call_async(&mut *caller_store, ()).await?;
+    }
+    assert_eq!(engine.pool_usage().unwrap().memories.in_use, 5);
     drop(held.pop());
     let _permit = unconstrained(admission.acquire(PoolCharge::Reserve))
         .now_or_never()

@@ -35,7 +35,7 @@ impl TrapHints {
     }
 }
 
-/// Whether `err` is the trap Wasmtime 48 raises when a guest uses a waitable
+/// Whether `err` is the trap Wasmtime raises when a guest uses a waitable
 /// synchronously while it is in a waitable set.
 ///
 /// Async runtimes from `wit-bindgen` 0.58 and older with `inter-task-wakeup`
@@ -90,8 +90,8 @@ pub(crate) fn note_guest_fault(data: &SharedCtx, err: &wasmtime::Error) {
             trap = %Trap::WaitableSyncAndAsync,
             "guest trapped using a waitable synchronously while it was in a waitable set. This \
              is the known signature of wit-bindgen's async runtime at 0.58 or older with \
-             `inter-task-wakeup` (usually wasip3 0.7.x with `http-compat`), which Wasmtime 48 \
-             and later rejects. If this component, or a component linked into it, uses that \
+             `inter-task-wakeup` (usually wasip3 0.7.x with `http-compat`), which Wasmtime \
+             rejects. If this component, or a component linked into it, uses that \
              runtime, rebuild it on wasip3 0.9 or wit-bindgen 0.59 or newer"
         ),
         TrapHint::HostcallFuel => {

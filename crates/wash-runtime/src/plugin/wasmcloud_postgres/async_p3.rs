@@ -301,7 +301,7 @@ impl<D: 'static> StreamProducer<D> for RowStreamProducer {
             // Guest cancelled; dropping the receiver signals the fetch task.
             return Poll::Ready(Ok(StreamResult::Cancelled));
         }
-        if dst.remaining(&mut store) == Some(0) {
+        if dst.remaining(&mut store)? == Some(0) {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
         match this.rows.poll_recv(cx) {

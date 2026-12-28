@@ -193,17 +193,30 @@ pub struct InvocationMeter {
 
 impl InvocationMeter {
     pub(crate) fn new(enabled: bool) -> Self {
-        let duration = enabled.then(|| {
-            opentelemetry::global::meter("wash-runtime")
-                .f64_histogram("guest.invocation.duration")
-                .with_description("Wall-clock duration of one guest invocation")
-                .with_unit("s")
-                .with_boundaries(vec![
-                    0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
-                ])
-                .build()
-        });
-        Self { duration }
+        Self {
+            duration: enabled
+                .then(|| Self::duration(&opentelemetry::global::meter("wash-runtime"))),
+        }
+    }
+
+    /// One that records through `meter`, for a test that reads it back without
+    /// installing a process-wide provider.
+    #[cfg(test)]
+    pub(crate) fn recording_to(meter: &opentelemetry::metrics::Meter) -> Self {
+        Self {
+            duration: Some(Self::duration(meter)),
+        }
+    }
+
+    fn duration(meter: &opentelemetry::metrics::Meter) -> opentelemetry::metrics::Histogram<f64> {
+        meter
+            .f64_histogram("guest.invocation.duration")
+            .with_description("Wall-clock duration of one guest invocation")
+            .with_unit("s")
+            .with_boundaries(vec![
+                0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+            ])
+            .build()
     }
 
     /// Record one invocation. `error` names what went wrong, and is absent when

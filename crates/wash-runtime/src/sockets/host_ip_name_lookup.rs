@@ -142,7 +142,7 @@ impl HostResolveAddressStream for WasiSocketsCtxView<'_> {
         subscribe(self.table, resource)
     }
 
-    fn drop(&mut self, resource: Resource<UpstreamResolveAddressStream>) -> Result<()> {
+    async fn drop(&mut self, resource: Resource<UpstreamResolveAddressStream>) -> Result<()> {
         let resource = Resource::<ResolveAddressStream>::new_own(resource.rep());
         self.table.delete(resource)?;
         Ok(())
@@ -214,7 +214,9 @@ mod tests {
         assert!(permitted(&names, "10.0.0.1:5432"));
         assert!(!permitted(&names, "10.0.0.2:5432"));
 
-        HostResolveAddressStream::drop(&mut view, Resource::new_own(rep)).unwrap();
+        HostResolveAddressStream::drop(&mut view, Resource::new_own(rep))
+            .await
+            .unwrap();
         assert!(!permitted(&names, "10.0.0.2:5432"));
     }
 }

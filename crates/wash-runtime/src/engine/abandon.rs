@@ -639,6 +639,35 @@ pub(crate) fn rearm_for_call(store: &mut impl wasmtime::AsContextMut<Data = Shar
         .set_epoch_deadline(EPOCH_DEADLINE_TICKS);
 }
 
+/// Drop a guest resource on a shared store under the standard shared-store
+/// abandonment budget so a spinning destructor cannot wedge the store.
+pub(crate) async fn drop_resource_bounded(
+    accessor: &wasmtime::component::Accessor<SharedCtx>,
+    resource: wasmtime::component::ResourceAny,
+    label: &'static str,
+) -> wasmtime::Result<()> {
+    watch_drop(accessor, label, resource.resource_drop_concurrent(accessor)).await
+}
+
+/// Watch `drop` under the shared-store budget. The store outlives it, so a drop
+/// that is past the budget but not pinning the store stops being watched: left
+/// registered, it could have the store trapped for work it is not doing.
+async fn watch_drop<F: Future>(
+    accessor: &wasmtime::component::Accessor<SharedCtx>,
+    label: &'static str,
+    drop: F,
+) -> F::Output {
+    let deadline = crate::timeouts::shared_store_call();
+    let call = DispatchedCall::new(label, deadline);
+    let flag = call.flag();
+    let _timer = flag.clone().arm_after(deadline);
+    let calls = accessor.with(|mut access| {
+        rearm_for_call(&mut access);
+        Arc::clone(&access.get().abandoned)
+    });
+    watch_until_abandoned(&calls, flag, drop).await
+}
+
 /// What a store does about a call that is both abandoned and wedged; see
 /// [`arm_epoch_deadline`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -777,6 +806,33 @@ pub(crate) fn arm_epoch_deadline(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drop_that_is_only_slow_stops_being_watched() -> wasmtime::Result<()> {
+        #[cfg(feature = "wasi-tls")]
+        crate::init_crypto();
+        let mut config = wasmtime::Config::new();
+        config
+            .wasm_component_model(true)
+            .wasm_component_model_async(true);
+        let ctx = crate::engine::ctx::Ctx::builder("workload", "component").build();
+        let mut store = wasmtime::Store::new(&wasmtime::Engine::new(&config)?, SharedCtx::new(ctx));
+        let calls = Arc::clone(&store.data().abandoned);
+        let limit = crate::timeouts::shared_store_call();
+        let grace = crate::timeouts::abandoned_call_grace();
+        store
+            .run_concurrent(async |accessor| {
+                let slow = tokio::time::sleep((limit + grace) * 2);
+                let checks = async {
+                    tokio::time::sleep(limit).await;
+                    assert_eq!(calls.lock().len(), 1, "watched while it may be pinned");
+                    tokio::time::sleep(grace * 2).await;
+                    assert_eq!(calls.lock().len(), 0, "still watched after yielding");
+                };
+                tokio::join!(watch_drop(accessor, "test drop", slow), checks);
+            })
+            .await
+    }
 
     /// A store nobody stamped answers "not measured" to both questions its
     /// readers ask, so no reader has to consult anything process-wide to find
