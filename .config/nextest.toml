@@ -1,0 +1,19 @@
+# cargo-nextest configuration. CI's `check-test` shards run with
+# `--profile ci` (.github/workflows/wash.yml).
+
+[profile.ci]
+# Run every test in the shard, so one failure does not hide the rest.
+fail-fast = false
+# This test fails whenever it runs without other tests running alongside it,
+# which is how nextest always runs it. The `check` job in wash.yml runs it
+# with the rest of its module under `cargo test` instead.
+default-filter = "not test(=host::http_client::tests::a_new_rotation_closes_idle_connections_of_the_previous_one)"
+# Print each failure as it happens and again in the final summary.
+failure-output = "immediate-final"
+
+# These tests pin CPUs and assert on timing. Under `cargo test` a static
+# mutex kept them apart, but nextest runs each test in its own process, so
+# give each one every slot: it runs alone, with nothing else alongside it.
+[[profile.default.overrides]]
+filter = "binary(integration_abandoned_calls)"
+threads-required = "num-cpus"
