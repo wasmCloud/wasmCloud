@@ -76,10 +76,22 @@ function record() {
   writeFileSync(requireEnv('IMAGE_RECORD'), JSON.stringify({ image, digest, sha, runId }) + '\n');
 }
 
+// The branch whose canary runs may supply a release: `main`, or the
+// `release-X.Y.x` maintenance branch of the version being released.
+function releaseBranch(imageTag, branch = 'main') {
+  if (branch === 'main') return branch;
+  const line = /^(\d+)\.(\d+)\.\d+(?:-[0-9A-Za-z.-]+)?$/.exec(imageTag);
+  if (!line || branch !== `release-${line[1]}.${line[2]}.x`) {
+    fail(`${branch} cannot release ${imageTag}; use main or its release-X.Y.x branch`);
+  }
+  return branch;
+}
+
 function resolve() {
   const imageTag = requireEnv('IMAGE_TAG');
   const mergeSha = requireEnv('MERGE_SHA');
   const repo = requireEnv('GH_REPO');
+  const branch = releaseBranch(imageTag, process.env.RELEASE_BRANCH || 'main');
   if (!/^[0-9a-f]{40}$/.test(mergeSha)) fail('a full release commit SHA is required');
   const root = mkdtempSync(join(tmpdir(), 'release-image-records-'));
   const runs = new Map();
@@ -87,10 +99,10 @@ function resolve() {
     const plan = IMAGES.map(({ key, image, suffix, name, ecosystem }) => {
       const workflow = key.startsWith('wash') ? 'wash' : name;
       if (!runs.has(workflow)) {
-        const endpoint = `repos/${repo}/actions/workflows/${workflow}.yml/runs?head_sha=${mergeSha}&branch=main&per_page=100`;
+        const endpoint = `repos/${repo}/actions/workflows/${workflow}.yml/runs?head_sha=${mergeSha}&branch=${encodeURIComponent(branch)}&per_page=100`;
         const pages = JSON.parse(execFileSync('gh', ['api', '--paginate', '--slurp', endpoint], { encoding: 'utf8' }));
         const run = pages.flatMap((page) => page.workflow_runs).filter((run) =>
-          run.head_sha === mergeSha && run.head_branch === 'main' &&
+          run.head_sha === mergeSha && run.head_branch === branch &&
           run.path === `.github/workflows/${workflow}.yml` &&
           ['push', 'workflow_dispatch'].includes(run.event) &&
           run.status === 'completed' && run.conclusion === 'success',

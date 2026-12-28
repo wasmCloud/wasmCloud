@@ -194,6 +194,51 @@ matrix binary build and is what `release-tag.yml` looks for to identify a releas
 Do not bypass canary validation in step 3 — promoting a digest that hasn't passed canary defeats the
 "tested what we're publishing" guarantee.
 
+### Backport patch releases
+
+To ship a fix for an older minor line (for example `2.14.1` after `main` has moved to 2.15),
+cut the patch from a maintenance branch named `release-X.Y.x`. The train, the canary builds and
+`release-tag.yml` all accept that branch, and only patch versions in its own `X.Y` line.
+
+1. **Create the branch once per line**, from the line's first release tag:
+   ```bash
+   git switch -c release-X.Y.x vX.Y.0
+   ```
+   Then cherry-pick the CI commit that taught the workflows about maintenance branches, if
+   `vX.Y.0` predates it. Pushes and dispatches on the branch run the branch's own workflow
+   files; only `release-tag.yml` always runs from `main`. Push the branch.
+2. **Protect it.** An organization administrator adds a ruleset for `refs/heads/release-*.*.x`
+   before the first backport: restrict creation and updates to maintainers, block deletion
+   and force pushes, require a reviewed pull request, require the `gate` and `gate-audit`
+   checks, and require linear history. The octo-sts `release-backport` identity trusts any
+   branch matching the pattern, so this ruleset is what keeps it to maintainers.
+3. **Backport the fixes** through pull requests against `release-X.Y.x` (cherry-pick with
+   `git cherry-pick -x`). The gate workflows run on those pull requests the same as on `main`.
+4. **Run the train on the branch:**
+   ```bash
+   gh workflow run release-train.yml --ref release-X.Y.x
+   ```
+   The default `patch` bump is what you want; `version=X.Y.Z` also works if it is in the line.
+   Minor, major and RC bumps are refused. The release PR targets `release-X.Y.x` and needs the
+   same approval as on `main`.
+5. **Dispatch fuzzing by hand.** The private fuzzing repository trusts the train on `main`
+   only, so dispatch `fuzz.yml` in `wasmCloud/security-fuzz` with
+   `sha=FULL_RELEASE_COMMIT_SHA`.
+6. `release-tag.yml` then promotes the branch's canary images and binaries, signs the tag and
+   creates the GitHub Release as usual. If this version is older than the newest GA release,
+   the GitHub Release is not marked latest, and Homebrew, winget, the docs version and the
+   TypeScript packages are left alone. Maintenance-branch pushes publish only `sha-` canary
+   tags; the mutable `canary` tags and the `v2-canary` chart track `main`.
+
+To recover a failed backport promotion, dispatch `release-tag.yml` from `main` and name the
+branch:
+
+```bash
+gh workflow run release-tag.yml --ref main -f sha=FULL_RELEASE_COMMIT_SHA -f branch=release-X.Y.x
+```
+
+Forward-port the fix to `main` as well if it is not there already.
+
 ## Release artifacts at a glance
 
 OCI image tags use bare semver (`X.Y.Z`); the git tag, GitHub Release, and Go module tag use `vX.Y.Z`.
