@@ -280,7 +280,7 @@ where
             ))));
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
-        if dst.remaining(&mut store) == Some(0) {
+        if dst.remaining(&mut store)? == Some(0) {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
         if self.max_entries != 0 && self.emitted >= self.max_entries {
@@ -291,7 +291,7 @@ where
         // Fill up to whatever the current read can take, bounded so a huge
         // read window cannot make one poll unbounded.
         let cap = dst
-            .remaining(&mut store)
+            .remaining(&mut store)?
             .unwrap_or(DEFAULT_SELECT_BATCH)
             .min(DEFAULT_SELECT_BATCH);
         let mut batch: Vec<kv::Entry> = Vec::with_capacity(cap.min(1024));

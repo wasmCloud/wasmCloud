@@ -182,7 +182,7 @@ async fn workload(
                 Box::pin(async move {
                     let run = ctx.with(|mut access| {
                         let data = access.get();
-                        assert_eq!(data.exporter_instances.len(), 1);
+                        assert!(data.exporter_instances.is_empty());
                         assert_eq!(data.contexts.len(), 1);
                         assert!(
                             data.contexts

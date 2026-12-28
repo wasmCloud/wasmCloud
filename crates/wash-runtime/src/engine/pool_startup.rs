@@ -192,7 +192,7 @@ mod tests {
                     .context("failed to create memory pool mapping")
                     .into());
             }
-            super::super::on_signal_quiet_thread(|| Ok(wasmtime::Engine::new(config)?))
+            Ok(wasmtime::Engine::new(config)?)
         })
         .unwrap();
         assert_eq!(
