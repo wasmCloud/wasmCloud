@@ -96,6 +96,10 @@ hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", 
 imbl = { workspace = true }
 iri-string = { workspace = true }
 memchr = { workspace = true }
+# moka frees removed entries through crossbeam-epoch. Keep this
+# semver-compatible with moka's, so both share the global collector that
+# `http_client` flushes.
+crossbeam-epoch = { workspace = true }
 moka = { workspace = true, features = ["sync"]}
 names = { workspace = true }
 object_store = { workspace = true, optional = true }
