@@ -47,6 +47,10 @@ same project config filename precedence as wash and skips fixtures with
 
 ## Adding a fixture
 
+Prefer WAT assembled in the test with `wat::parse_str`, and add a fixture only when the test needs
+a compiled guest. [CONTRIBUTING.md](../../../../CONTRIBUTING.md#guest-components-prefer-wat-over-a-fixture-build)
+says when each one fits.
+
 1. Create a new crate directory here with its `Cargo.toml`, `src/`, and (if
    it imports wasi interfaces) a `wit/` world.
 2. Add it to the `members` list in this directory's `Cargo.toml`.
