@@ -23,7 +23,7 @@ use wash_runtime::types::{
 };
 use wash_runtime::wit::WitInterface;
 
-mod common;
+use crate::common;
 use common::{http_incoming_handler_interface, req, start_host_with_component_plugin_by_host};
 
 const EVENTS_PLUGIN_WASM: &[u8] = include_bytes!("wasm/events_plugin.wasm");

@@ -41,7 +41,7 @@ use wash_runtime::host::HostApi;
 use wash_runtime::plugin::{PluginBindingSet, PluginBindings};
 use wash_runtime::types::{LocalResources, WorkloadState};
 
-mod common;
+use crate::common;
 use common::{
     acme_kv_interface, component_workload_request, http_incoming_handler_interface,
     kv_plugin_implements_caller_host_interfaces, req, start_host_with_component_plugin_bindings,

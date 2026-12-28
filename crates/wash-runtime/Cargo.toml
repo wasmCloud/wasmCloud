@@ -3,6 +3,8 @@ name = "wash-runtime"
 version.workspace = true
 description = "Opinionated wasmtime wrapper that provides a runtime and workload API for executing Wasm components"
 edition = "2024"
+# Test targets are listed under `[[test]]` below.
+autotests = false
 rust-version.workspace = true
 license = "Apache-2.0"
 repository = "https://github.com/wasmCloud/wasmCloud"
@@ -255,12 +257,25 @@ gungraun = { version = "0.20.0", features = ["act"] }
 # The scale_density bench pins itself to its CPU limit and reads CPU time.
 rustix = { workspace = true, features = ["thread", "time"] }
 
-# Integration tests that build a host through `tests/common`'s standard
-# plugin set (in-memory blobstore + keyvalue, tracing logger, dynamic
-# config) or import one of those plugins directly. `required-features`
-# lets `--no-default-features` skip these cleanly instead of failing to
-# compile `tests/common/mod.rs`; every name below is already on by default,
-# so this changes nothing for a default or CI (`OPTIONAL_FEATURES`) build.
+# Integration tests. Most share the `integration` binary, so the runtime and
+# its dependencies are linked once rather than once per file. Each target
+# below that is not `integration` changes process-wide state (environment
+# variables the runtime reads once, global telemetry or tracing providers,
+# the default crypto provider, captured stderr, the global allocator) or
+# re-runs its own executable, so it keeps a process of its own under
+# `cargo test`.
+#
+# `required-features` lets `--no-default-features` skip a target that builds
+# a host through `tests/common`'s standard plugin set instead of failing to
+# compile `tests/common/mod.rs`; `tests/integration.rs` gates those modules
+# with `cfg` instead. Every name is on by default.
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[test]]
+name = "instruction_profiling"
+
 [[test]]
 name = "integration_abandoned_calls"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
@@ -270,156 +285,39 @@ name = "integration_abandonment_grace_ratio"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
 
 [[test]]
-name = "integration_companion_idle"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_cross_store_bridge"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
 name = "integration_http_call_timeout"
 required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
 
 [[test]]
-name = "integration_http_counter"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+name = "integration_oci_tls"
 
 [[test]]
-name = "integration_http_ip_name_lookup"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+name = "integration_ingress_crypto_provider"
 
 [[test]]
-name = "integration_http_local_routing"
-required-features = ["wasi-config", "wasi-logging"]
+name = "integration_guest_memory_metrics"
 
 [[test]]
-name = "integration_http_tls"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+name = "integration_per_host_meters"
 
 [[test]]
-name = "integration_instance_concurrency"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_loopback_service_restart"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_messaging_async"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_messaging_concurrency"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_p2_borrow_passing"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_p2_p3_matrix"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_p3_borrow_passing"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_p3_ephemeral"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_p3_loopback_service"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_p3_resources"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_socket_name_grant"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_p3_streams"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_router_dev"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_router_dynamic"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_thundering_herd"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_secrets_plugin"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_service_http"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_service_no_cli_run"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_trigger_service_messaging"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_warm_instances"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
-
-[[test]]
-name = "integration_wasip3"
-required-features = ["wasi-blobstore", "wasi-config", "wasi-keyvalue", "wasi-logging"]
+name = "integration_meter_selection"
 
 [[test]]
 name = "integration_blobstore_span_names"
 required-features = ["wasi-blobstore"]
 
 [[test]]
-name = "integration_http_blobstore"
-required-features = ["wasi-blobstore"]
+name = "integration_ids"
 
 [[test]]
-name = "integration_nats_blobstore"
-required-features = ["wasi-blobstore"]
+name = "integration_cron_service"
 
 [[test]]
-name = "integration_guest_memory_budget"
-required-features = ["wasi-config", "wasi-logging"]
+name = "integration_fuel_metering"
 
 [[test]]
-name = "integration_http_allowed_hosts"
-required-features = ["wasi-config", "wasi-logging"]
-
-[[test]]
-name = "integration_http_egress_credential"
-required-features = ["wasi-config", "wasi-logging"]
-
-[[test]]
-name = "integration_http_egress_pooling"
-required-features = ["wasi-config", "wasi-logging"]
-
-[[test]]
-name = "integration_multi_component_config"
-required-features = ["wasi-config"]
-
-[[test]]
-name = "integration_inter_component_call"
-required-features = ["wasi-config", "wasi-keyvalue"]
-
-[[test]]
-name = "integration_nats_plugin"
-required-features = ["wasmcloud-nats"]
+name = "scale_density"
 
 [[bench]]
 name = "http_invoke"

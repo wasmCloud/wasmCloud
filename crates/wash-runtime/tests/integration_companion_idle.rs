@@ -11,7 +11,7 @@ use wash_runtime::{
     types::{Component, Service, Workload, WorkloadStartRequest},
 };
 
-mod common;
+use crate::common;
 
 const CALLER: &[u8] = include_bytes!("wasm/borrow_caller_p3.wasm");
 const MIDDLEWARE: &[u8] = include_bytes!("wasm/borrow_middleware_p3.wasm");

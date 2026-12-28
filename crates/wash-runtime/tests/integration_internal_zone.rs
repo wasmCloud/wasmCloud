@@ -21,7 +21,7 @@ use wash_runtime::host::{HostApi, HostBuilder};
 use wash_runtime::sockets::policy::{EgressMode, SocketPolicy};
 use wash_runtime::types::{LocalResources, Service};
 
-mod common;
+use crate::common;
 use common::{component_workload_request, http_only_host_interfaces, req};
 
 const INTERNAL_FETCH_WASM: &[u8] = include_bytes!("wasm/http_internal_fetch.wasm");

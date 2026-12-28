@@ -28,7 +28,7 @@ use wash_runtime::{
     types::{Component, LocalResources, Workload, WorkloadStartRequest},
 };
 
-mod common;
+use crate::common;
 use common::{http_only_host_interfaces, start_host_with_p3_http_handler};
 
 const BORROW_CALLER_P3_WASM: &[u8] = include_bytes!("wasm/borrow_caller_p3.wasm");

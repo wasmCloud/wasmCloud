@@ -32,7 +32,7 @@ use wash_runtime::{
     types::{Component, LocalResources, Workload, WorkloadStartRequest},
 };
 
-mod common;
+use crate::common;
 use common::http_incoming_handler_interface;
 
 const CALLER_WASM: &[u8] = include_bytes!("wasm/feeds_caller.wasm");

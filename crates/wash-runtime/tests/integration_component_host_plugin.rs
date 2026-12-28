@@ -20,7 +20,7 @@ use tokio::time::timeout;
 use wash_runtime::host::HostApi;
 use wash_runtime::types::{LocalResources, WorkloadState, WorkloadStopRequest};
 
-mod common;
+use crate::common;
 use common::{
     component_workload_request, kv_plugin_caller_host_interfaces, req,
     start_host_with_component_plugin, start_host_with_component_plugin_by_host,

@@ -22,7 +22,7 @@ use wash_runtime::plugin::{
 };
 use wash_runtime::types::{LocalResources, WorkloadOwner, WorkloadState};
 
-mod common;
+use crate::common;
 use common::{
     component_workload_request, kv_plugin_caller_host_interfaces, req,
     secrets_caller_host_interfaces_with_config, secrets_interface,

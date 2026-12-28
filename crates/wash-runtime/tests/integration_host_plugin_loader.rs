@@ -111,7 +111,7 @@ async fn a_plugin_missing_its_native_fails_to_load() -> Result<()> {
 ///     crates/wash-runtime/tests/wasm/kv_plugin.wasm
 /// HOST_PLUGIN_OCI_REF=localhost:5001/kv-plugin:test \
 ///     cargo test -p wash-runtime --features host-component-plugins \
-///     --test integration_host_plugin_loader loads_component_plugin_from_oci
+///     --test integration integration_host_plugin_loader::loads_component_plugin_from_oci
 /// ```
 #[tokio::test]
 async fn loads_component_plugin_from_oci() -> Result<()> {

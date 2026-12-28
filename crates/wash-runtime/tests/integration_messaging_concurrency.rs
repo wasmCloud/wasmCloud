@@ -49,7 +49,7 @@ use wash_runtime::plugin::{
 use wash_runtime::types::{Component, LocalResources, Workload, WorkloadStartRequest};
 use wash_runtime::wit::WitInterface;
 
-mod common;
+use crate::common;
 use common::{http_only_host_interfaces, json_u64_field};
 
 const MSG_SLEEPER_WASM: &[u8] = include_bytes!("wasm/messaging_sleeper_p3.wasm");

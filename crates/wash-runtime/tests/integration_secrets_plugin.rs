@@ -14,7 +14,7 @@ use anyhow::Result;
 use wash_runtime::host::HostApi;
 use wash_runtime::types::{LocalResources, WorkloadState, WorkloadStopRequest};
 
-mod common;
+use crate::common;
 use common::{
     component_workload_request, http_incoming_handler_interface, req,
     secrets_caller_host_interfaces_with_config, secrets_interface, start_host_with_dev_router,

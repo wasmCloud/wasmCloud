@@ -46,7 +46,7 @@ use wash_runtime::types::{
 };
 use wash_runtime::wit::WitInterface;
 
-mod common;
+use crate::common;
 use common::{
     guests::messaging_dual_handler, http_only_host_interfaces, start_host_with_p3_handler,
 };
