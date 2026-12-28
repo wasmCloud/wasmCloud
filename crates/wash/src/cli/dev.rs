@@ -2152,7 +2152,12 @@ mod tests {
             .iter()
             .filter(|i| i.namespace == "wasmcloud" && i.package == "secrets")
             .collect();
-        assert_eq!(secrets.len(), 2, "got {secrets:?}");
+        let labels: Vec<_> = secrets.iter().map(|i| i.name.as_deref()).collect();
+        assert_eq!(
+            secrets.len(),
+            2,
+            "expected two entries, got labels {labels:?}"
+        );
         let labeled = secrets
             .iter()
             .find(|i| i.name.as_deref() == Some("upstream-password"))

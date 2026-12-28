@@ -126,9 +126,19 @@ fn build_template() -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
         "building templates/http-sqlx-postgres with `{} build`…",
         wash.display()
     );
+    // The template is its own workspace with its own toolchain and target
+    // directory. Drop what the outer `cargo test` hands down (a coverage run's
+    // nightly toolchain and instrumentation flags) so it builds as it would
+    // from a shell.
     let status = Command::new(&wash)
         .arg("build")
         .current_dir(&dir)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("LLVM_PROFILE_FILE")
         .status()
         .with_context(|| format!("failed to run `{} build`", wash.display()))?;
     anyhow::ensure!(
