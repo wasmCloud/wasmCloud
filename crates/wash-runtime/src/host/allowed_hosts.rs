@@ -39,13 +39,18 @@
 //! - Hostname comparison is ASCII-case-insensitive. An entry written in
 //!   Unicode is IDNA-encoded when parsed, in every form, so it is stored and
 //!   rendered as punycode.
-//! - `Authority` and `SuffixWildcard` with no explicit port match any
-//!   request port. With an explicit port they match exact.
+//! - Ports compare the request's effective port: its explicit port, else its
+//!   scheme's default.
+//! - An entry with an explicit port matches that port exactly. An entry with a
+//!   scheme and no port means that scheme's default port, so
+//!   `https://api.example.com` is 443 only, as it is for a raw socket. An
+//!   entry with neither, or with a scheme that has no known default
+//!   (`postgres://`), matches any port.
 //! - `SuffixWildcard` with no explicit scheme matches any scheme. With an
 //!   explicit scheme it matches exact (case-insensitive).
-//! - `Url` matches scheme + host + port exactly. Paths on policy entries
-//!   aren't allowed (see above) and request paths/queries are not
-//!   inspected by the matcher.
+//! - `Url` matches scheme and host exactly, and the port by the rule above.
+//!   Paths on policy entries aren't allowed (see above) and request
+//!   paths/queries are not inspected by the matcher.
 //!
 //! An exact HTTP(S) URL for `localhost` or a loopback literal also grants
 //! HTTP-only access to that host, scheme, and effective port when the operator
@@ -128,8 +133,9 @@ pub enum AllowedHost {
     Any,
     /// `host[:port]` — exact host match, optional port pin.
     Authority(Authority),
-    /// `scheme://host[:port][/]` — exact scheme + host (+ optional port)
-    /// match. A bare trailing `/` is accepted for ergonomics (matches what
+    /// `scheme://host[:port][/]` — exact scheme + host + port match, where
+    /// an omitted port is the scheme's default. A bare trailing `/` is
+    /// accepted for ergonomics (matches what
     /// `url::Url` normalizes to); any other path, query, or fragment is
     /// rejected at parse time because this is a host policy, not a URL
     /// policy.
@@ -139,7 +145,8 @@ pub enum AllowedHost {
     /// `suffix` stores the canonical lowercased suffix *including* the
     /// leading dot, e.g. `".example.com"`. Matching requires the request
     /// host to end with `suffix` AND have at least one character before
-    /// it, so `example.com` does NOT satisfy `*.example.com`.
+    /// it, so `example.com` does NOT satisfy `*.example.com`. With a scheme
+    /// and no port, the entry admits only that scheme's default port.
     SuffixWildcard {
         suffix: String,
         scheme: Option<Scheme>,
@@ -215,7 +222,9 @@ impl AllowedHost {
 
     /// Returns `true` if `request` satisfies this allowlist entry.
     ///
-    /// Inspects the URI's host, scheme, and explicit port. Path, query,
+    /// Inspects the URI's host, scheme, and effective port (explicit, else
+    /// the scheme's default). An entry's port is explicit, else its own
+    /// scheme's default, else any; see the module docs. Path, query,
     /// and fragment are not consulted — this is a host policy, not a URL
     /// policy. A URI without a host (e.g. a relative `/path-only`) never
     /// matches; the caller is expected to have already validated request
@@ -244,13 +253,18 @@ impl AllowedHost {
         } else {
             request_host
         };
-        let request_port = request.port_u16().or_else(|| {
-            if host_loopback {
-                request_scheme.and_then(default_port)
-            } else {
-                None
-            }
-        });
+        // The effective port: explicit, else the scheme's default. An entry's
+        // port is compared against this, so `https://h:443` pins what
+        // `https://h/` reaches.
+        let request_port = request
+            .port_u16()
+            .or_else(|| request_scheme.and_then(default_port));
+        // The same port rule as a raw socket: explicit, else the entry
+        // scheme's default, else any.
+        let port_permitted = || match self.socket_port() {
+            Some(port) => Some(port) == request_port,
+            None => true,
+        };
 
         match self {
             AllowedHost::Any => true,
@@ -261,14 +275,7 @@ impl AllowedHost {
                 } else {
                     authority.host().eq_ignore_ascii_case(request_host)
                 };
-                if !host_matches {
-                    return false;
-                }
-                // Unspecified port on the policy matches any request port.
-                match authority.port_u16() {
-                    Some(p) => Some(p) == request_port,
-                    None => true,
-                }
+                host_matches && port_permitted()
             }
 
             AllowedHost::Url(url) => {
@@ -290,17 +297,10 @@ impl AllowedHost {
                 {
                     return false;
                 }
-                match url.port() {
-                    Some(p) => Some(p) == request_port,
-                    None => true,
-                }
+                port_permitted()
             }
 
-            AllowedHost::SuffixWildcard {
-                suffix,
-                scheme,
-                port,
-            } => {
+            AllowedHost::SuffixWildcard { suffix, scheme, .. } => {
                 // Require `host` to end with `.suffix-without-dot` AND have
                 // at least one char before the dot. `suffix` already has
                 // the leading dot baked in.
@@ -316,10 +316,7 @@ impl AllowedHost {
                 {
                     return false;
                 }
-                match port {
-                    Some(p) => Some(*p) == request_port,
-                    None => true,
-                }
+                port_permitted()
             }
         }
     }
@@ -1140,6 +1137,88 @@ mod tests {
     }
 
     #[test]
+    fn url_ports_compare_the_effective_port() {
+        // `url` drops a scheme's default port when it parses, so an explicit
+        // `:80` must still pin port 80, and an omitted port means the default.
+        for (text, request, permitted) in [
+            ("http://10.0.0.5:80", "http://10.0.0.5:80/", true),
+            ("http://10.0.0.5:80", "http://10.0.0.5/", true),
+            ("http://10.0.0.5:80", "http://10.0.0.5:2375/", false),
+            ("http://10.0.0.5", "http://10.0.0.5/", true),
+            ("http://10.0.0.5", "http://10.0.0.5:80/", true),
+            ("http://10.0.0.5", "http://10.0.0.5:2375/", false),
+            ("https://api.example.com", "https://api.example.com/", true),
+            (
+                "https://api.example.com:443",
+                "https://api.example.com:443/",
+                true,
+            ),
+            (
+                "https://api.example.com",
+                "https://api.example.com:8443/",
+                false,
+            ),
+            (
+                "https://api.example.com:443",
+                "https://api.example.com:8443/",
+                false,
+            ),
+            (
+                "https://api.example.com:8443",
+                "https://api.example.com:8443/",
+                true,
+            ),
+            (
+                "https://api.example.com:8443",
+                "https://api.example.com/",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                entry(text).matches(&uri(request)),
+                permitted,
+                "{text} {request}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scheme_without_a_known_default_leaves_the_port_open() {
+        let h = entry("postgres://db.internal");
+        assert!(h.matches(&uri("postgres://db.internal:5432")));
+        assert!(h.matches(&uri("postgres://db.internal:6543")));
+    }
+
+    #[test]
+    fn suffix_wildcard_with_a_scheme_means_its_default_port() {
+        let h = entry("https://*.example.com");
+        assert!(h.matches(&uri("https://api.example.com/")));
+        assert!(h.matches(&uri("https://api.example.com:443/")));
+        assert!(!h.matches(&uri("https://api.example.com:8443/")));
+        // The entry's scheme is compared without regard to case.
+        let upper = entry("HTTPS://*.example.com");
+        assert!(upper.matches(&uri("https://api.example.com/")));
+        assert!(!upper.matches(&uri("https://api.example.com:8443/")));
+        // Without a scheme, a wildcard still matches any port.
+        assert!(entry("*.example.com").matches(&uri("https://api.example.com:8443/")));
+    }
+
+    #[test]
+    fn websocket_url_entries_mean_their_default_port() {
+        assert!(entry("ws://api.example.com").matches(&uri("ws://api.example.com/")));
+        assert!(!entry("ws://api.example.com").matches(&uri("ws://api.example.com:8080/")));
+        assert!(entry("wss://api.example.com").matches(&uri("wss://api.example.com:443/")));
+        assert!(!entry("wss://api.example.com").matches(&uri("wss://api.example.com:8443/")));
+    }
+
+    #[test]
+    fn authority_port_pin_matches_the_scheme_default() {
+        let h = entry("api.example.com:443");
+        assert!(h.matches(&uri("https://api.example.com/")));
+        assert!(!h.matches(&uri("http://api.example.com/")));
+    }
+
+    #[test]
     fn suffix_wildcard_matches_subdomain_not_bare() {
         let h: AllowedHost = "*.example.com".parse().unwrap();
         assert!(h.matches(&uri("http://api.example.com")));
@@ -1164,13 +1243,14 @@ mod tests {
 
     #[test]
     fn suffix_wildcard_with_port_pin_rejects_request_without_port() {
-        // Policy explicitly pins port 8443; a request omitting the port
-        // entirely (most defaults) does NOT match. This is intentional —
-        // matches "unspecified port on the request" to "explicit port on
-        // the policy" would be ambiguous and weaken the pin.
+        // A request with no port is on its scheme's default port, so a pin
+        // matches it only when the pin is that default.
         let h: AllowedHost = "*.example.com:8443".parse().unwrap();
         assert!(h.matches(&uri("http://api.example.com:8443")));
         assert!(!h.matches(&uri("http://api.example.com")));
+        let h: AllowedHost = "*.example.com:443".parse().unwrap();
+        assert!(h.matches(&uri("https://api.example.com/")));
+        assert!(!h.matches(&uri("http://api.example.com/")));
     }
 
     #[test]
