@@ -11,6 +11,7 @@ on:
   pull_request:
     branches:
       - main
+      - release-*.*.x
   merge_group:
   push:
     branches:

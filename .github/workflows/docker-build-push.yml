@@ -187,7 +187,7 @@ jobs:
           STEPS_META_OUTPUTS_VERSION: ${{ steps.meta.outputs.version }}
 
       - name: Record canary image digest
-        if: github.ref == 'refs/heads/main'
+        if: (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x')))
         env:
           IMAGE_NAME: ${{ needs.build.outputs.artifact_prefix }}
           IMAGE_METADATA: ${{ runner.temp }}/canary-image.json
@@ -195,7 +195,7 @@ jobs:
         run: node .github/scripts/release-images.mjs record
 
       - name: Upload canary image digest
-        if: github.ref == 'refs/heads/main'
+        if: (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x')))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-image-${{ needs.build.outputs.artifact_prefix }}
