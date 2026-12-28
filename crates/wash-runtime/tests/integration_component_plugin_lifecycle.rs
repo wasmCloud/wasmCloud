@@ -51,8 +51,29 @@ const KV_PLUGIN_WASM: &[u8] = include_bytes!("wasm/kv_plugin.wasm");
 const KV_PLUGIN_CALLER_WASM: &[u8] = include_bytes!("wasm/kv_plugin_caller.wasm");
 const KV_PLUGIN_SERVICE_WASM: &[u8] = include_bytes!("wasm/kv_plugin_service.wasm");
 const BRIDGE_BACKEND_WASM: &[u8] = include_bytes!("wasm/bridge_backend.wasm");
-const BADLIFECYCLE_WASM: &[u8] = include_bytes!("wasm/badlifecycle.wasm");
-const CONFIG_CALLEE_WASM: &[u8] = include_bytes!("wasm/config_callee.wasm");
+/// Exports `on-workload-bind` with a bare string where the host expects the
+/// `workload-info` record.
+const BADLIFECYCLE_WAT: &str = r#"(component
+    (core module $m
+        (memory (export "memory") 1)
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 0)
+        (func (export "ping") (result i32) i32.const 1)
+        (func (export "bind") (param i32 i32) (result i32) i32.const 0)
+        (func (export "unbind") (param i32 i32)))
+    (core instance $i (instantiate $m))
+    (func $ping (result u32) (canon lift (core func $i "ping")))
+    (func $bind (param "id" string) (result u32)
+        (canon lift (core func $i "bind")
+            (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
+    (func $unbind (param "id" string)
+        (canon lift (core func $i "unbind")
+            (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
+    (instance $ops (export "ping" (func $ping)))
+    (export "test:badlc/ops@0.1.0" (instance $ops))
+    (instance $lifecycle
+        (export "on-workload-bind" (func $bind))
+        (export "on-workload-unbind" (func $unbind)))
+    (export "wasmcloud:host/workload-lifecycle@0.1.0" (instance $lifecycle)))"#;
 
 /// The natives a `kv-plugin` built here links: it reads its bindings' secrets
 /// as `wasmcloud:secrets` handles.
@@ -758,7 +779,7 @@ async fn test_malformed_lifecycle_signature_rejected_at_registration() -> Result
     let engine = Engine::builder().build()?;
     let err = ComponentHostPlugin::builder()
         .id("badlifecycle-plugin")
-        .wasm(BADLIFECYCLE_WASM)
+        .wasm(&wat::parse_str(BADLIFECYCLE_WAT)?)
         .engine(engine)
         .build()
         .await
@@ -1181,8 +1202,9 @@ async fn test_lifecycle_bind_delivers_only_this_plugins_entries() -> Result<()> 
     // A second component importing `wasi:config/store`, with a config entry
     // served by the native `DynamicConfig` plugin.
     workload.components.push(wash_runtime::types::Component {
-        name: "config-callee".to_string(),
-        bytes: bytes::Bytes::from_static(CONFIG_CALLEE_WASM),
+        name: "config-importer".to_string(),
+        bytes: wat::parse_str(r#"(component (import "wasi:config/store@0.2.0-rc.1" (instance)))"#)?
+            .into(),
         pool_size: 1,
         max_invocations: 100,
         max_concurrency: 1,

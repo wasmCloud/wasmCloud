@@ -1,9 +1,0 @@
-[package]
-name = "cron-service"
-version = "0.1.0"
-edition = "2024"
-publish = false
-
-[dependencies]
-wit-bindgen = { workspace = true }
-tokio = { workspace = true, default-features = false, features = ["sync", "macros", "io-util", "rt", "time"] }

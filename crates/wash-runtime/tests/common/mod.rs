@@ -13,6 +13,7 @@ pub mod tls;
 #[cfg(feature = "wasmcloud-postgres")]
 pub mod postgres;
 
+pub mod guests;
 pub mod streaming;
 
 use anyhow::{Context, Result};

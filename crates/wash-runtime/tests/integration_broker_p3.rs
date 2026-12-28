@@ -39,10 +39,9 @@ use wash_runtime::{
 };
 
 mod common;
-use common::http_incoming_handler_interface;
+use common::{guests::broker_slow, http_incoming_handler_interface};
 
 const BROKER_CLIENT_P3_WASM: &[u8] = include_bytes!("wasm/broker_client_p3.wasm");
-const BROKER_SLOW_P3_WASM: &[u8] = include_bytes!("wasm/broker_slow_p3.wasm");
 const BROKER_MANAGED_P2_WASM: &[u8] = include_bytes!("wasm/broker_managed_p2.wasm");
 const WEBHOOK_SECRET: &[u8] = b"whsec_test";
 const SIGNING_CONTEXT: &[u8] = b"test:release";
@@ -344,7 +343,7 @@ fn workload() -> WorkloadStartRequest {
     start_request(
         vec![
             component("broker-client-p3", BROKER_CLIENT_P3_WASM, declared()),
-            component("broker-slow-p3", BROKER_SLOW_P3_WASM, declared()),
+            component("broker-slow", broker_slow(), declared()),
         ],
         vec![
             http_incoming_handler_interface("broker", None),

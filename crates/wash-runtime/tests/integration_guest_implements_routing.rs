@@ -35,15 +35,35 @@ use wash_runtime::{
 mod common;
 use common::http_incoming_handler_interface;
 
-const CALLEE_A_WASM: &[u8] = include_bytes!("wasm/feeds_callee_a.wasm");
-const CALLEE_B_WASM: &[u8] = include_bytes!("wasm/feeds_callee_b.wasm");
 const CALLER_WASM: &[u8] = include_bytes!("wasm/feeds_caller.wasm");
 
-fn component(name: &str, bytes: &'static [u8]) -> Component {
+/// A sibling exporting `example:feeds/reader`, whose `source` answers `name`.
+fn feed(name: &str) -> Component {
+    let len = name.len();
+    let bytes = wat::parse_str(format!(
+        r#"(component
+            (core module $m
+                (memory (export "memory") 1)
+                (data (i32.const 8) "{name}")
+                (func (export "source") (result i32)
+                    (i32.store (i32.const 0) (i32.const 8))
+                    (i32.store (i32.const 4) (i32.const {len}))
+                    (i32.const 0)))
+            (core instance $m (instantiate $m))
+            (func $source (result string)
+                (canon lift (core func $m "source") (memory (core memory $m "memory"))))
+            (instance $reader (export "source" (func $source)))
+            (export "example:feeds/reader@0.1.0" (instance $reader)))"#
+    ))
+    .expect("feed WAT parses");
+    component(name, bytes.into())
+}
+
+fn component(name: &str, bytes: bytes::Bytes) -> Component {
     Component {
         name: name.to_string(),
         digest: None,
-        bytes: bytes::Bytes::from_static(bytes),
+        bytes,
         local_resources: LocalResources::default(),
         pool_size: 1,
         max_invocations: 100,
@@ -79,9 +99,9 @@ async fn labelled_imports_route_to_the_sibling_they_name() -> Result<()> {
             components: vec![
                 // The component NAMES here are what the caller's `(implements ..)`
                 // labels name.
-                component("feed-a", CALLEE_A_WASM),
-                component("feed-b", CALLEE_B_WASM),
-                component("caller", CALLER_WASM),
+                feed("feed-a"),
+                feed("feed-b"),
+                component("caller", bytes::Bytes::from_static(CALLER_WASM)),
             ],
             host_interfaces: vec![http_incoming_handler_interface("feeds", None)],
             volumes: vec![],

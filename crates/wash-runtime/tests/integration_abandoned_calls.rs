@@ -59,11 +59,13 @@ use wash_runtime::host::HostApi;
 use wash_runtime::types::{Component, LocalResources, Service, Workload, WorkloadStartRequest};
 
 mod common;
-use common::{http_only_host_interfaces, json_u64_field, start_host_with_dynamic_router};
+use common::{
+    guests::ephemeral_callee, http_only_host_interfaces, json_u64_field,
+    start_host_with_dynamic_router,
+};
 
 const HTTP_SLEEPER_WASM: &[u8] = include_bytes!("wasm/http_sleeper.wasm");
 const EPHEMERAL_CALLER_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_caller_p3.wasm");
-const EPHEMERAL_CALLEE_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_callee_p3.wasm");
 const MSG_COUNTER_WASM: &[u8] = include_bytes!("wasm/msg_counter.wasm");
 #[cfg(feature = "host-component-plugins")]
 const KV_PLUGIN_WASM: &[u8] = include_bytes!("wasm/kv_plugin.wasm");
@@ -183,7 +185,7 @@ async fn start_sleeper(host: &impl HostApi, name: &str, as_service: bool) -> Res
     Ok(())
 }
 
-/// Start an `ephemeral-caller-p3` -> `ephemeral-callee-p3` workload under
+/// Start an `ephemeral-caller-p3` -> `ephemeral_callee` workload under
 /// `name`. `callee_pool` picks the linked-call path a `/spin` wedges: `0`
 /// serves each call from a cold ephemeral store, `1` from a warm pooled
 /// instance.
@@ -211,7 +213,7 @@ async fn start_linked(host: &impl HostApi, name: &str, callee_pool: i32) -> Resu
                 Component {
                     name: "ephemeral-callee".to_string(),
                     digest: None,
-                    bytes: bytes::Bytes::from_static(EPHEMERAL_CALLEE_P3_WASM),
+                    bytes: bytes::Bytes::from_static(ephemeral_callee()),
                     local_resources: LocalResources::default(),
                     pool_size: callee_pool,
                     max_invocations: 0,
@@ -483,7 +485,7 @@ async fn an_abandoned_linked_call_to_a_cold_ephemeral_store_is_ended() -> Result
 
 /// A linked call served from a **pooled warm instance** whose guest never
 /// yields is ended by abandonment, and the pool replaces the instance. The
-/// callee's `calls` counter lives in its instance's linear memory, so a count
+/// callee's `calls` counter lives in its instance's own state, so a count
 /// that climbs and then restarts at one is the reap, observed from inside.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_abandoned_linked_call_to_a_pooled_instance_is_ended() -> Result<()> {
