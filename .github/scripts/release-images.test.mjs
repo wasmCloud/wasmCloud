@@ -59,6 +59,10 @@ if (args[0] === 'api') {
   return { tools, records, runs, registry, save };
 }
 
+function onBranch(f, branch) {
+  for (const runs of Object.values(f.runs)) for (const item of runs) item.head_branch = branch;
+}
+
 function run(tools, command, env = {}) {
   return spawnSync(process.execPath, [script, command], {
     cwd: tools.root,
@@ -119,6 +123,38 @@ for (const [name, mutate, message] of [
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, message);
       assert.equal(readFileSync(f.tools.env.GITHUB_OUTPUT, 'utf8'), '');
+    } finally {
+      rmSync(f.tools.root, { recursive: true, force: true });
+    }
+  });
+}
+
+test('resolve accepts canary runs from the release line maintenance branch', () => {
+  const f = fixture();
+  try {
+    onBranch(f, 'release-2.0.x');
+    f.save();
+    const result = run(f.tools, 'resolve', { RELEASE_BRANCH: 'release-2.0.x' });
+    assert.equal(result.status, 0, result.stderr);
+  } finally {
+    rmSync(f.tools.root, { recursive: true, force: true });
+  }
+});
+
+for (const [name, branch, runBranch, message] of [
+  ['a maintenance branch for another line', 'release-2.1.x', 'release-2.1.x', /cannot release 2\.0\.0/],
+  ['a branch that is not a maintenance branch', 'feature', 'feature', /cannot release 2\.0\.0/],
+  ['main canary runs for a maintenance release', 'release-2.0.x', 'main', /no successful wash canary/],
+  ['maintenance canary runs for a main release', '', 'release-2.0.x', /no successful wash canary/],
+]) {
+  test(`resolve rejects ${name}`, () => {
+    const f = fixture();
+    try {
+      onBranch(f, runBranch);
+      f.save();
+      const result = run(f.tools, 'resolve', { RELEASE_BRANCH: branch });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, message);
     } finally {
       rmSync(f.tools.root, { recursive: true, force: true });
     }

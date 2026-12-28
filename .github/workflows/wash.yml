@@ -4,15 +4,22 @@ on:
   pull_request:
     branches:
       - main
+      - release-*.*.x
   merge_group:
   # No tag trigger: release-tag.yml promotes the canary build from the
   # release commit's main push, and pushes the v* tag after that. A tag
   # run would only repeat check/lint/allocators on code that already
   # passed, and as the newest successful run on the commit it would hide
   # the canary-binaries run from a release-tag recovery dispatch.
+  # release-X.Y.x maintenance branches build the same canaries as main so a
+  # backport patch release can promote them. Only main moves the mutable
+  # `canary` tags; a maintenance push publishes only its `sha-` tags. Off
+  # main, only a push publishes: the branch filter below matches the
+  # maintainer-only ruleset, while a dispatch could name any branch.
   push:
     branches:
       - main
+      - release-*.*.x
   workflow_dispatch:
 
 defaults:
@@ -281,7 +288,7 @@ jobs:
   wash-image:
     needs:
       - changes
-    if: always() && (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true') && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'))
+    if: always() && (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true') && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x')))))
     permissions:
       contents: read
       packages: write
@@ -325,14 +332,14 @@ jobs:
         # Ships DEFAULT features only — byte-identical to the RELEASE tarball
         # above (whose cache this reuses), so the pushed canary is the exact
         # bytes the operator-e2e `release` leg tested.
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x')))
         id: build_push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           outputs: type=image,name=ghcr.io/wasmcloud/wash,push-by-digest=true,name-canonical=true,push=true
       - name: Export digest
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x')))
         env:
           DIGEST: ${{ steps.build_push.outputs.digest }}
         run: |
@@ -344,7 +351,7 @@ jobs:
           fi
           touch "/tmp/digests/${DIGEST#sha256:}"
       - name: Upload digest
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x')))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wash-image-digest-arm64
@@ -371,7 +378,7 @@ jobs:
   wash-image-all-features:
     needs:
       - changes
-    if: always() && (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true') && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'))
+    if: always() && (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true') && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x')))))
     permissions:
       contents: read
       packages: write
@@ -382,7 +389,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Login to ghcr.io
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x')))
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -401,7 +408,7 @@ jobs:
       # Same split as `wash-image`: reuses the tarball build's cache, so the
       # pushed image is the bytes the operator-e2e legs tested.
       - name: Push all-features image to GHCR by digest (main only)
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x')))
         id: build_push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -410,7 +417,7 @@ jobs:
           build-args: |
             CARGO_FEATURES=host-component-plugins
       - name: Export digest
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x')))
         env:
           DIGEST: ${{ steps.build_push.outputs.digest }}
         run: |
@@ -424,7 +431,7 @@ jobs:
       # Named outside the `wash-image-digest-*` pattern so canary-publish never
       # folds it into the default multi-arch manifest.
       - name: Upload digest
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x')))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wash-image-all-features-digest-arm64
@@ -449,7 +456,7 @@ jobs:
   wash-image-amd64:
     needs:
       - changes
-    if: always() && (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true') && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')
+    if: always() && (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true') && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x'))))
     permissions:
       contents: read
       packages: write
@@ -502,7 +509,7 @@ jobs:
   wash-image-all-features-amd64:
     needs:
       - changes
-    if: always() && (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true') && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')
+    if: always() && (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true') && ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x'))))
     permissions:
       contents: read
       packages: write
@@ -563,7 +570,7 @@ jobs:
   e2e-fixtures:
     needs:
       - changes
-    if: always() && (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true') && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'))
+    if: always() && (needs.changes.result == 'skipped' || needs.changes.outputs.relevant == 'true') && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x')))))
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     permissions:
@@ -843,20 +850,27 @@ jobs:
           CANARY_PUBLISH_RESULT: ${{ needs.canary-publish.result }}
           CANARY_BINARIES_RESULT: ${{ needs.canary-binaries.result }}
           REF: ${{ github.ref }}
+          EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
           if echo "$RESULTS" | grep -qE '"(failure|cancelled)"'; then
             exit 1
           fi
-          # Main pushes must publish canary.
-          if [[ "${REF}" == "refs/heads/main" ]] && [[ "${CANARY_PUBLISH_RESULT}" != "success" ]]; then
-            echo "canary-publish result=${CANARY_PUBLISH_RESULT} on main push; expected success" >&2
+          # Main and maintenance-branch pushes must publish canary.
+          RELEASE_REF=false
+          # Maintenance branches publish on push only, the event their
+          # ruleset-protected branch filter admits.
+          if [[ "${REF}" == "refs/heads/main" ]] || [[ "${EVENT}" == "push" && "${REF}" =~ ^refs/heads/release-.*\.x$ ]]; then
+            RELEASE_REF=true
+          fi
+          if [[ "${RELEASE_REF}" == "true" ]] && [[ "${CANARY_PUBLISH_RESULT}" != "success" ]]; then
+            echo "canary-publish result=${CANARY_PUBLISH_RESULT} on ${REF} push; expected success" >&2
             exit 1
           fi
-          # Main pushes must also build the per-target binaries that
+          # They must also build the per-target binaries that
           # release-tag.yml attaches to the GH Release.
-          if [[ "${REF}" == "refs/heads/main" ]] && [[ "${CANARY_BINARIES_RESULT}" != "success" ]]; then
-            echo "canary-binaries result=${CANARY_BINARIES_RESULT} on main push; expected success" >&2
+          if [[ "${RELEASE_REF}" == "true" ]] && [[ "${CANARY_BINARIES_RESULT}" != "success" ]]; then
+            echo "canary-binaries result=${CANARY_BINARIES_RESULT} on ${REF} push; expected success" >&2
             exit 1
           fi
 
@@ -880,7 +894,7 @@ jobs:
     if: |
       always() &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      github.ref == 'refs/heads/main' &&
+      (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x'))) &&
       needs.wash-image.result == 'success' &&
       needs.wash-image-amd64.result == 'success' &&
       needs.wash-image-all-features.result == 'success' &&
@@ -920,7 +934,7 @@ jobs:
         with:
           images: ghcr.io/wasmcloud/wash
           tags: |
-            type=raw,value=canary
+            type=raw,value=canary,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha,format=long,prefix=sha-
       - name: Create manifest list and push tags
         working-directory: /tmp/digests
@@ -971,10 +985,11 @@ jobs:
             echo "expected two all-features digests, got ${#digests[@]}. Refusing to push" >&2
             exit 1
           fi
-          args=(
-            -t ghcr.io/wasmcloud/wash:canary-all-features
-            -t "ghcr.io/wasmcloud/wash:sha-${GITHUB_SHA}-all-features"
-          )
+          args=(-t "ghcr.io/wasmcloud/wash:sha-${GITHUB_SHA}-all-features")
+          # Maintenance branches publish only the sha tag.
+          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            args+=(-t ghcr.io/wasmcloud/wash:canary-all-features)
+          fi
           for d in "${digests[@]}"; do
             args+=("ghcr.io/wasmcloud/wash@sha256:$d")
           done
@@ -1028,7 +1043,7 @@ jobs:
       needs.lint.result == 'success' &&
       needs.runtime-operator-e2e.result == 'success' &&
       (
-        ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') ||
+        ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x')))) ||
         (github.event_name == 'pull_request' && needs.changes.outputs.workflow == 'true') ||
         github.event_name == 'merge_group'
       )

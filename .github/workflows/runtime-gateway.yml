@@ -3,6 +3,8 @@ on:
   push:
     branches:
       - "main"
+      # Maintenance branches build the canaries a backport release promotes.
+      - "release-*.*.x"
     tags:
       - "v*"
   pull_request:
@@ -100,7 +102,7 @@ jobs:
     # check that `always()` disables.
     if: |
       always() &&
-      (github.ref == 'refs/heads/main' || contains(github.event.pull_request.labels.*.name, 'canary')) &&
+      ((github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release-') && endsWith(github.ref, '.x'))) || contains(github.event.pull_request.labels.*.name, 'canary')) &&
       needs.lint.result == 'success' &&
       needs.test.result == 'success'
     needs:
@@ -116,5 +118,5 @@ jobs:
       image: ghcr.io/wasmcloud/runtime-gateway
       push: true
       tags: |
-        type=raw,value=canary
+        type=raw,value=canary,enable=${{ github.ref == 'refs/heads/main' || contains(github.event.pull_request.labels.*.name, 'canary') }}
         type=sha,format=long,prefix=sha-

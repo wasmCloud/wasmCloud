@@ -3,6 +3,8 @@ on:
   push:
     branches:
       - "main"
+      # Maintenance branches build the canaries a backport release promotes.
+      - "release-*.*.x"
     tags:
       - "v*"
   pull_request:
@@ -196,6 +198,8 @@ jobs:
   canary:
     # `always()` is required to break the skipped-`changes` propagation
     # that otherwise marks this job skipped even when `test` succeeded.
+    # Main only: the mutable v2-canary chart tracks main, never a
+    # maintenance branch.
     # Original intent (main push or PR with `canary` label) preserved as
     # the second clause; per-need success gate restores the implicit
     # success() check that `always()` disables.

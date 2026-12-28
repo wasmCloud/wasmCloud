@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/octo-sts/app/refs/heads/main/pkg/octosts/octosts.TrustPolicy.json
+
+issuer: https://token.actions.githubusercontent.com
+subject_pattern: repo:wasmCloud/wasmCloud:ref:refs/heads/release-[0-9]+\.[0-9]+\.x
+claim_pattern:
+  job_workflow_ref: wasmCloud/wasmCloud/\.github/workflows/release-train\.yml@refs/heads/release-[0-9]+\.[0-9]+\.x
+
+# release-train.yml dispatched on a release-X.Y.x maintenance branch: push
+# the release/vX.Y.Z branch, open its PR against the maintenance branch and
+# enable auto-merge. Kept apart from release-train.sts.yaml so main's policy
+# stays pinned to main.
+#
+# This trusts whatever release-train.yml the maintenance branch carries, so
+# only maintainers may create or push to release-*.*.x branches. The
+# repository ruleset for those branches must restrict creation and require
+# a reviewed pull request, as it does for main. See RELEASE_RUNBOOK.md.
+permissions:
+  contents: write
+  pull_requests: write

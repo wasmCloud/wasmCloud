@@ -20,6 +20,7 @@ on:
   pull_request:
     branches:
       - main
+      - release-*.*.x
     types: [opened, synchronize, reopened, labeled, unlabeled]
   merge_group:
   push:
