@@ -638,7 +638,7 @@ impl PreparedTriggerDriver {
         pre: &InstancePre<SharedCtx>,
         ingresses: Vec<Ingress>,
     ) -> anyhow::Result<Self> {
-        // Wasmtime 51 caps a store at 64 simultaneously-live fibers by default.
+        // Wasmtime caps a store at 64 simultaneously-live fibers by default.
         // A long-lived service or host component plugin can serve up to
         // `MAX_INFLIGHT_GUEST_CALLS` (512) concurrent calls alongside HTTP,
         // messaging, and `wasi:cli/run`, so give the store enough fiber budget
