@@ -7,9 +7,11 @@ description: >
   cross-compilation.
 inputs:
   rust-toolchain:
-    description: "Rust toolchain"
+    description: >
+      Rust toolchain. Empty (the default) installs the channel pinned in the
+      repository's rust-toolchain.toml, falling back to "stable" without one.
     required: false
-    default: "stable"
+    default: ""
   rust-targets:
     description: "Comma separated list of additional targets"
     required: false
@@ -36,8 +38,11 @@ inputs:
     default: "0.5.26"
   cache:
     description: >
-      Restore and save the Rust cache. Turn it off in privileged jobs, such as
-      publishing, so they never build from artifacts another workflow cached.
+      Restore and save the Rust and Zig caches. Turn it off in privileged
+      jobs, such as publishing, so they never build from artifacts another
+      workflow cached, and in jobs off the critical path: every cache saved
+      on main counts against the repository's 10 GB limit, and an over-limit
+      repository evicts the caches the slow jobs need.
     required: false
     default: "true"
   cache-key:
@@ -72,13 +77,19 @@ runs:
     - name: Install Rust toolchain
       shell: bash
       env:
-        TOOLCHAIN: ${{ inputs.rust-toolchain }}
+        INPUT_TOOLCHAIN: ${{ inputs.rust-toolchain }}
         TARGETS: ${{ inputs.rust-targets }}
         # rust-src is required when using cargo-zigbuild for cross-compilation.
         COMPONENTS: ${{ inputs.install-zigbuild == 'true' && format('{0},rust-src', inputs.rust-components) || inputs.rust-components }}
       run: |
         set -euo pipefail
         source "${GITHUB_ACTION_PATH}/retry.sh"
+        TOOLCHAIN="${INPUT_TOOLCHAIN}"
+        if [ -z "${TOOLCHAIN}" ] && [ -f rust-toolchain.toml ]; then
+          # `tr`: Windows checks the file out with CRLF line endings.
+          TOOLCHAIN="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml | tr -d '\r')"
+        fi
+        TOOLCHAIN="${TOOLCHAIN:-stable}"
         # Accept either `clippy, rustfmt` or `clippy,rustfmt` for compatibility
         # with the previous dtolnay/rust-toolchain input format.
         COMPONENTS="${COMPONENTS// /}"
@@ -119,21 +130,18 @@ runs:
         if [ -n "${TARGETS}" ]; then
           retry_download rustup target add ${TARGETS//,/ }
         fi
-
-    - name: Install nightly toolchain
-      if: ${{ inputs.install-nightly == 'true' }}
-      shell: bash
-      run: |
-        set -euo pipefail
-        source "${GITHUB_ACTION_PATH}/retry.sh"
-        # --allow-downgrade for the same reason as above: nightly regularly
-        # ships without rustfmt, and without the flag rustup hard-errors on
-        # those days and fails the job before `cargo +nightly fmt` runs.
-        retry_download rustup toolchain install nightly \
-          --profile minimal \
-          --component rustfmt \
-          --allow-downgrade \
-          --no-self-update
+        # rust-cache hashes every installed toolchain into its key, and the
+        # runner image ships its own `stable`. Left installed, each new stable
+        # release or image update changes every cache key and PRs miss the
+        # cache until main saves again. Keep only the toolchains this job uses.
+        active="$(rustup show active-toolchain | cut -d' ' -f1)"
+        default="$(rustup default | cut -d' ' -f1)"
+        rustup toolchain list --quiet | while read -r installed; do
+          case "${installed}" in
+            "${TOOLCHAIN}"-*|"${active}"|"${default}") ;;
+            *) rustup toolchain uninstall "${installed}" ;;
+          esac
+        done
 
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       if: ${{ inputs.cache == 'true' }}
@@ -159,11 +167,30 @@ runs:
         # callers handle their own binary caching. Nothing else lands here.
         cache-bin: false
 
+    - name: Install nightly toolchain
+      if: ${{ inputs.install-nightly == 'true' }}
+      shell: bash
+      # After rust-cache, so nightly stays out of the cache key: nightly only
+      # runs `cargo +nightly fmt`, which builds nothing worth caching, and a
+      # new nightly every day would otherwise change the key every day.
+      run: |
+        set -euo pipefail
+        source "${GITHUB_ACTION_PATH}/retry.sh"
+        # --allow-downgrade for the same reason as above: nightly regularly
+        # ships without rustfmt, and without the flag rustup hard-errors on
+        # those days and fails the job before `cargo +nightly fmt` runs.
+        retry_download rustup toolchain install nightly \
+          --profile minimal \
+          --component rustfmt \
+          --allow-downgrade \
+          --no-self-update
+
     - name: Install Zig for zigbuild
       if: ${{ inputs.install-zigbuild == 'true' }}
       uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
       with:
         version: 0.16.0
+        use-cache: ${{ inputs.cache }}
 
     - name: Install cargo-zigbuild
       if: ${{ inputs.install-zigbuild == 'true' }}

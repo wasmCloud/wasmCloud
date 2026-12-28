@@ -92,6 +92,9 @@ jobs:
 
       - uses: $/.github/actions/setup-rust
         with:
+          # Scaffolded projects build outside this repository, so they see no
+          # rust-toolchain.toml. Test them on the stable that users have.
+          rust-toolchain: stable
           install-nightly: "true"
 
       - uses: wasmcloud/setup-wash-action@47756fa211cc82f392c57e39504f43ef46fc0b3e # v2.1.0
