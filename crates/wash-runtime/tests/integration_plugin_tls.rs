@@ -32,7 +32,7 @@ use wash_runtime::sockets::policy::SocketPolicy;
 use wash_runtime::types::LocalResources;
 use wash_runtime::wit::WitInterface;
 
-mod common;
+use crate::common;
 use common::{component_workload_request, http_incoming_handler_interface};
 
 const TLS_PLUGIN_WASM: &[u8] = include_bytes!("wasm/tls_plugin_p3.wasm");

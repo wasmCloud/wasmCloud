@@ -24,7 +24,7 @@ use wash_runtime::types::{LocalResources, Service, Workload, WorkloadStartReques
 
 #[path = "../benches/common/mod.rs"]
 mod bench_common;
-mod common;
+use crate::common;
 use common::{
     http_only_host_interfaces, json_u64_field, start_host_with_dynamic_router,
     start_host_with_p3_http_handler,

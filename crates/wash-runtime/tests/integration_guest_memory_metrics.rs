@@ -18,10 +18,10 @@
 //! # Why this is a file of its own
 //!
 //! It installs the *process-wide* meter provider, which is what `Engine::build`
-//! reads. Cargo gives each `tests/*.rs` its own binary and therefore its own
-//! process, so doing that here cannot disturb another test's metrics — but any
-//! test added to this file shares that provider, and will see this engine's
-//! instruments too.
+//! reads. This file is its own test target in `Cargo.toml`, and so its own
+//! process, so doing that here cannot disturb another test's metrics. Any
+//! test added to this file shares that provider, though, and will see this
+//! engine's instruments too.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

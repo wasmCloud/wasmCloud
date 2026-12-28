@@ -13,7 +13,7 @@ use tokio::time::{Instant, timeout};
 use wash_runtime::host::HostApi;
 use wash_runtime::types::{Component, LocalResources, Service, Workload, WorkloadStartRequest};
 
-mod common;
+use crate::common;
 use common::{http_only_host_interfaces, start_host_with_p3_http_handler};
 
 const SVC_TCP_ECHO_P2_WASM: &[u8] = include_bytes!("wasm/svc_tcp_echo_p2.wasm");

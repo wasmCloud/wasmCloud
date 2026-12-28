@@ -37,7 +37,7 @@ use wash_runtime::{
     types::{Component, LocalResources, Workload, WorkloadStartRequest},
 };
 
-mod common;
+use crate::common;
 use common::streaming::time_arrivals;
 use common::{http_only_host_interfaces, start_host_with_p3_http_handler};
 

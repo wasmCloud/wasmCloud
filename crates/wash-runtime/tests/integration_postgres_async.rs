@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::time::timeout;
 
-mod common;
+use crate::common;
 use common::postgres::{admin_client, start_postgres, start_postgres_workload};
 
 #[tokio::test]

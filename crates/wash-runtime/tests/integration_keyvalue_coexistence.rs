@@ -37,7 +37,7 @@ use wash_runtime::{
     wit::WitInterface,
 };
 
-mod common;
+use crate::common;
 use common::http_incoming_handler_interface;
 
 const KEYVALUE_COUNTER_WASM: &[u8] = include_bytes!("wasm/keyvalue_counter.wasm");

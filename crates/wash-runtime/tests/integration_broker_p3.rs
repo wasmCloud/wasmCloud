@@ -38,7 +38,7 @@ use wash_runtime::{
     wit::WitInterface,
 };
 
-mod common;
+use crate::common;
 use common::{guests::broker_slow, http_incoming_handler_interface};
 
 const BROKER_CLIENT_P3_WASM: &[u8] = include_bytes!("wasm/broker_client_p3.wasm");

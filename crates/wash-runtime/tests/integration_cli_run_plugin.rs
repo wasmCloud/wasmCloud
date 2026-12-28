@@ -30,7 +30,7 @@ use wash_runtime::host::HostApi;
 use wash_runtime::types::{Component, LocalResources, Workload, WorkloadStartRequest};
 use wash_runtime::wit::WitInterface;
 
-mod common;
+use crate::common;
 use common::{http_incoming_handler_interface, req, start_host_with_component_plugin_by_host};
 
 const CLI_RUN_PLUGIN_WASM: &[u8] = include_bytes!("wasm/cli_run_plugin.wasm");

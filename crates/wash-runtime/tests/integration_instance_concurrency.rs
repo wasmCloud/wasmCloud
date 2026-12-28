@@ -31,7 +31,7 @@ use wash_runtime::types::{
     Component, LocalResources, Workload, WorkloadStartRequest, WorkloadStopRequest,
 };
 
-mod common;
+use crate::common;
 use common::{
     guests::ephemeral_callee, http_only_host_interfaces, json_u64_field,
     start_host_with_p3_http_handler,

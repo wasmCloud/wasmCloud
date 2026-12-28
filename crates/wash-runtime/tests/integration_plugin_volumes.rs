@@ -28,7 +28,7 @@ use wash_runtime::plugin::component_host::load_component_plugin;
 use wash_runtime::types::{HostPathVolume, LocalResources, Volume, VolumeMount, VolumeType};
 use wash_runtime::wit::WitInterface;
 
-mod common;
+use crate::common;
 use common::{component_workload_request, http_incoming_handler_interface};
 
 const CALLER_WASM: &[u8] = include_bytes!("wasm/volume_plugin_caller.wasm");

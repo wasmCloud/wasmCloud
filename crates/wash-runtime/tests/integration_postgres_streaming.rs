@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use tokio::time::timeout;
 
-mod common;
+use crate::common;
 use common::postgres::{start_postgres, start_postgres_workload};
 use common::streaming::time_arrivals;
 

@@ -24,7 +24,7 @@ use tokio::time::timeout;
 use wash_runtime::host::HostApi;
 use wash_runtime::types::{LocalResources, Service, Workload, WorkloadStartRequest};
 
-mod common;
+use crate::common;
 use common::{http_only_host_interfaces, json_u64_field, start_host_with_p3_http_handler};
 
 const SVC_NO_RUN_WASM: &[u8] = include_bytes!("wasm/svc_no_run.wasm");

@@ -40,7 +40,7 @@ use wash_runtime::plugin::wasmcloud_secrets::WasmcloudSecrets;
 use wash_runtime::types::{LocalResources, WorkloadState, WorkloadStopRequest};
 use wash_runtime::wit::WitInterface;
 
-mod common;
+use crate::common;
 use common::{
     component_workload_request, http_incoming_handler_interface,
     secrets_caller_host_interfaces_with_config,
