@@ -79,7 +79,8 @@ fn profiles_existing_workers_and_excludes_setup_and_teardown() {
         .expect("failed to run Valgrind");
     assert!(
         output.status.success(),
-        "{}",
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
 

@@ -38,11 +38,6 @@ on:
         type: string
         required: false
         description: "Additional build contexts"
-      build-cache:
-        type: boolean
-        required: false
-        description: "Read the GitHub Actions buildx cache, and write it on pushes to main. Default=true"
-        default: true
     outputs:
       image_digest:
         description: "Image digest of the container that was built"
@@ -109,11 +104,10 @@ jobs:
           build-contexts: ${{ inputs.build-contexts }}
           outputs: type=image,push-by-digest=${{ inputs.push-by-digest }},name-canonical=true,push=${{ inputs.push-by-digest }}
           build-args: ${{ inputs.build-args }}
-          # Only the caller's push to main writes the cache; every other run
-          # reads `-main`. Per-PR scopes would compete for the repo's 10 GB
-          # Actions cache, which also holds the Rust caches.
-          cache-from: ${{ inputs.build-cache && format('type=gha,scope=buildx-{0}-{1}-main', steps.meta.outputs.artifact_prefix, matrix.arch) || '' }}
-          cache-to: ${{ inputs.build-cache && github.event_name == 'push' && github.ref == 'refs/heads/main' && format('type=gha,scope=buildx-{0}-{1}-main,mode=max', steps.meta.outputs.artifact_prefix, matrix.arch) || '' }}
+          # No buildx `type=gha` cache. The callers' small Go images build in
+          # minutes without it, while a `mode=max` cache of their builder
+          # stages took about 2.5 GB of the repository's 10 GB Actions cache
+          # and pushed out the Rust caches the slow `wash` jobs depend on.
 
       - name: Export digest
         id: export
