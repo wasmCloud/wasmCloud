@@ -17,7 +17,7 @@ use wash_runtime::host::http::{DevRouter, HostHandler, Ingress};
 use wash_runtime::host::{Host, HostApi};
 use wash_runtime::types::{Component, LocalResources, Workload, WorkloadStartRequest};
 
-mod common;
+use crate::common;
 use common::{component_workload_request, guests::ephemeral_callee, http_only_host_interfaces};
 
 const HTTP_HANDLER_P3_WASM: &[u8] = include_bytes!("wasm/http_handler_p3.wasm");

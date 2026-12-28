@@ -36,7 +36,7 @@ use wash_runtime::types::{
 };
 use wash_runtime::wit::WitInterface;
 
-mod common;
+use crate::common;
 use common::{http_only_host_interfaces, json_u64_field};
 
 const ECHO_P3_WASM: &[u8] = include_bytes!("wasm/messaging_echo_p3.wasm");

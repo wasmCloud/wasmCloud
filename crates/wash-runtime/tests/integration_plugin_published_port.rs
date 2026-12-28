@@ -30,7 +30,7 @@ use wash_runtime::host::HostApi;
 use wash_runtime::host::declared_port::{DeclaredPort, Protocol};
 use wash_runtime::host::ports::{PortTable, PublishConfig};
 
-mod common;
+use crate::common;
 use common::{start_bare_host_with_plugin_ports, start_bare_host_with_plugin_ports_and_restarts};
 
 const SOCKET_ECHO_PLUGIN_WASM: &[u8] = include_bytes!("wasm/socket_echo_plugin.wasm");

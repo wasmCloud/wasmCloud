@@ -30,7 +30,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-mod common;
+use crate::common;
 
 use anyhow::{Context, Result};
 use std::{collections::HashMap, time::Duration};

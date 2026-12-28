@@ -178,7 +178,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y libclang-dev valgrind
       # One pass with the optional features on. A default-feature pass would
-      # recompile the tree to re-run the ~58 targets neither feature gates, so
+      # recompile the tree to re-run the tests neither feature gates, so
       # nothing here runs in the configuration the released image ships.
       - name: Build tests
         run: |

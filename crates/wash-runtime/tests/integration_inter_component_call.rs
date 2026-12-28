@@ -158,7 +158,8 @@ impl HostPlugin for CustomLogging {
 async fn test_inter_component_call() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+        .try_init()
+        .ok();
 
     // Create engine
     let engine = Engine::builder().build()?;

@@ -27,7 +27,7 @@ use wash_runtime::types::{
 };
 use wash_runtime::wit::{WitInterface, WitWorld};
 
-mod common;
+use crate::common;
 
 const CALLER_WASM: &[u8] = include_bytes!("wasm/inter_component_call_caller.wasm");
 const MIDDLEWARE: &str = "wasmcloud:example/middleware@0.0.1";

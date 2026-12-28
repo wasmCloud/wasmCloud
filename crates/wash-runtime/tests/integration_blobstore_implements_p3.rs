@@ -44,7 +44,7 @@ use wash_runtime::{
     wit::WitInterface,
 };
 
-mod common;
+use crate::common;
 use common::http_incoming_handler_interface;
 
 const BLOBSTORE_IMPLEMENTS_P3_WASM: &[u8] = include_bytes!("wasm/blobstore_implements_p3.wasm");

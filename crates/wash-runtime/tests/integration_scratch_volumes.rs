@@ -17,7 +17,7 @@ use wash_runtime::types::{
     WorkloadStartRequest, WorkloadStopRequest,
 };
 
-mod common;
+use crate::common;
 use common::http_only_host_interfaces;
 
 const HTTP_SLEEPER_WASM: &[u8] = include_bytes!("wasm/http_sleeper.wasm");

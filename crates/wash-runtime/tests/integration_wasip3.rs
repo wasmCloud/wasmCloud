@@ -16,7 +16,7 @@ use wash_runtime::{
     types::{Component, LocalResources, Workload, WorkloadStartRequest},
 };
 
-mod common;
+use crate::common;
 use common::{http_counter_host_interfaces, start_host_with_p3_http_handler};
 
 const HTTP_COUNTER_WASM: &[u8] = include_bytes!("wasm/http_counter.wasm");

@@ -41,7 +41,7 @@ use wash_runtime::types::{
 };
 use wash_runtime::wit::WitInterface;
 
-mod common;
+use crate::common;
 use common::{
     acme_kv_interface, component_workload_request, kv_plugin_caller_host_interfaces_with_config,
     req, start_host_with_component_plugin, start_host_with_component_plugin_by_host,

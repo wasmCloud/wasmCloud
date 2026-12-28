@@ -30,7 +30,8 @@ const HTTP_BLOBSTORE_WASM: &[u8] = include_bytes!("wasm/http_blobstore.wasm");
 async fn test_http_blobstore_integration() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+        .try_init()
+        .ok();
 
     println!("Starting HTTP + Blobstore integration test with blobstore-filesystem component");
 

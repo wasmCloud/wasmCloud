@@ -29,7 +29,7 @@ use wash_runtime::plugin::component_host::ComponentHostPlugin;
 use wash_runtime::types::LocalResources;
 use wash_runtime::wit::WitInterface;
 
-mod common;
+use crate::common;
 use common::{component_workload_request, http_incoming_handler_interface};
 
 const EGRESS_PLUGIN_WASM: &[u8] = include_bytes!("wasm/http_egress_plugin.wasm");

@@ -45,7 +45,7 @@ use wash_runtime::{
     },
 };
 
-mod common;
+use crate::common;
 use common::{
     component_workload_request, get_status, http_only_host_interfaces,
     start_host_with_dynamic_router,

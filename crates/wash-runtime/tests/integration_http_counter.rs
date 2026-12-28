@@ -9,7 +9,7 @@ use tokio::time::timeout;
 
 use wash_runtime::{host::HostApi, types::LocalResources};
 
-mod common;
+use crate::common;
 use common::{
     component_workload_request, http_counter_host_interfaces, start_host_with_dev_router,
 };
@@ -33,7 +33,8 @@ fn http_counter_request(
 async fn test_http_counter_integration() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+        .try_init()
+        .ok();
 
     let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
 

@@ -21,7 +21,7 @@ use wash_runtime::host::HostApi;
 use wash_runtime::types::{Component, LocalResources, Service, Workload, WorkloadStartRequest};
 use wash_runtime::wit::WitInterface;
 
-mod common;
+use crate::common;
 use common::{http_only_host_interfaces, start_host_with_p3_http_handler};
 
 const CLI_RUN_CALLER_WASM: &[u8] = include_bytes!("wasm/cli_run_caller.wasm");
