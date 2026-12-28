@@ -114,6 +114,7 @@ impl udp::HostUdpSocket for WasiSocketsCtxView<'_> {
         let has_active_streams = self
             .table
             .iter_children(&this)?
+            .map(|child| child.entry())
             .any(|c| c.is::<IncomingDatagramStream>() || c.is::<OutgoingDatagramStream>());
 
         if has_active_streams {
