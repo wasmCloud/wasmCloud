@@ -4,6 +4,9 @@
 //! - `/example` makes an outgoing request to `example.com`
 //! - `/org`     makes an outgoing request to `example.org` (unrelated domain)
 //! - `/www`     makes an outgoing request to `www.example.com` (subdomain)
+//! - `/example-80`, `/example-2375`, `/example-https`, `/example-https-8443`,
+//!   `/www-https` and `/www-https-8443` make requests on explicit ports and
+//!   schemes
 //!
 //! [`FakeOutgoingHandler`] intercepts the egress, so these three names are
 //! never actually resolved or dialed — they exist purely as distinct authorities
@@ -344,6 +347,89 @@ async fn test_url_policy_pins_scheme() -> Result<()> {
         403,
         "http://example.com should be blocked when policy is https://example.com"
     );
+    Ok(())
+}
+
+/// Entry ports compare the effective port on both sides. An entry with a
+/// scheme and no port means that scheme's default, and an explicit default
+/// port (`:80`, `:443`) stays pinned even though URL parsing drops it. A
+/// bare host with no port still admits every port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_entry_ports_pin_the_effective_port() -> Result<()> {
+    let cases: &[(&str, &[(&str, u16)])] = &[
+        (
+            "http://example.com:80",
+            &[
+                ("/example", 200),
+                ("/example-80", 200),
+                ("/example-2375", 403),
+            ],
+        ),
+        (
+            "http://example.com",
+            &[
+                ("/example", 200),
+                ("/example-80", 200),
+                ("/example-2375", 403),
+            ],
+        ),
+        (
+            "https://example.com:443",
+            &[("/example-https", 200), ("/example-https-8443", 403)],
+        ),
+        (
+            "https://example.com:8443",
+            &[("/example-https-8443", 200), ("/example-https", 403)],
+        ),
+        (
+            "example.com:80",
+            &[
+                ("/example", 200),
+                ("/example-80", 200),
+                ("/example-2375", 403),
+            ],
+        ),
+        (
+            "https://example.com",
+            &[("/example-https", 200), ("/example-https-8443", 403)],
+        ),
+        (
+            "example.com:443",
+            &[("/example-https", 200), ("/example-https-8443", 403)],
+        ),
+        (
+            "https://*.example.com",
+            &[("/www-https", 200), ("/www-https-8443", 403)],
+        ),
+        ("example.com", &[("/example", 200), ("/example-2375", 200)]),
+    ];
+
+    let client = reqwest::Client::new();
+    for (entry, requests) in cases {
+        let (addr, host) = start_host("127.0.0.1:0").await?;
+        host.workload_start(allowed_hosts_workload(vec![entry.to_string()]))
+            .await
+            .context("Failed to start workload")?;
+
+        for (path, expected) in *requests {
+            let response = timeout(
+                Duration::from_secs(10),
+                client
+                    .get(format!("http://{addr}{path}"))
+                    .header("HOST", "test")
+                    .send(),
+            )
+            .await
+            .context(format!("{path} request timed out"))?
+            .context(format!("Failed to make {path} request"))?;
+
+            assert_eq!(
+                response.status().as_u16(),
+                *expected,
+                "{path} under policy `[{entry}]`"
+            );
+        }
+    }
     Ok(())
 }
 

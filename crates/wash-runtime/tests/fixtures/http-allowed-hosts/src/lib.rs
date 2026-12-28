@@ -18,6 +18,13 @@ async fn main(req: Request<Body>) -> Result<Response<Body>, wstd::http::Error> {
         "/example" => fetch("http://example.com").await,
         "/org" => fetch("http://example.org").await,
         "/www" => fetch("http://www.example.com").await,
+        // The same host on explicit ports, for the port-pinning tests.
+        "/example-80" => fetch("http://example.com:80").await,
+        "/example-2375" => fetch("http://example.com:2375").await,
+        "/example-https" => fetch("https://example.com").await,
+        "/example-https-8443" => fetch("https://example.com:8443").await,
+        "/www-https" => fetch("https://www.example.com").await,
+        "/www-https-8443" => fetch("https://www.example.com:8443").await,
         // Egress with a non-root path, used by the local-routing tests to
         // check the path rides along with a locally dispatched request. The
         // authority is deliberately not one of the hosts above.
