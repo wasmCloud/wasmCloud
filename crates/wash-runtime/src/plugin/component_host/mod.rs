@@ -2805,6 +2805,14 @@ mod tests {
           (instance $api (export "f" (func $f)))
           (export "test:probe/api@0.1.0" (instance $api)))"#;
 
+    /// [`CANCELLATION_PROBE`] on disk, for tests that load a plugin from a file
+    /// and care only that it loads.
+    fn probe_plugin_file() -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), wat::parse_str(CANCELLATION_PROBE).unwrap()).unwrap();
+        file
+    }
+
     #[tokio::test]
     async fn a_timed_out_plugin_stop_releases_its_store() -> anyhow::Result<()> {
         let wasm = wat::parse_str(CANCELLATION_PROBE)?;
@@ -3099,12 +3107,11 @@ mod tests {
     /// publishing refuses it at start rather than running it unexposed.
     #[tokio::test]
     async fn a_published_port_fails_start_when_publishing_is_off() {
+        let plugin_file = probe_plugin_file();
         let engine = Engine::builder().build().unwrap();
         let mut spec = crate::plugin::ComponentPluginSpec::from_plugin_source(
             "published-port-plugin",
-            crate::component_source::ComponentSource::File(
-                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wasm/kv_plugin.wasm").into(),
-            ),
+            crate::component_source::ComponentSource::File(plugin_file.path().into()),
         );
         spec.ports = Arc::from([crate::host::declared_port::DeclaredPort {
             name: "grpc".into(),
@@ -3114,14 +3121,11 @@ mod tests {
             bind: None,
         }]);
 
-        // kv-plugin reads its bindings' secrets as `wasmcloud:secrets` handles.
-        let secrets: Arc<dyn HostPlugin> =
-            Arc::new(crate::plugin::wasmcloud_secrets::WasmcloudSecrets::new());
         let plugin = load_component_plugin(
             &spec,
             &engine,
             crate::oci::OciConfig::default(),
-            &HashMap::from([(secrets.id(), secrets)]),
+            &HashMap::new(),
             None,
             None,
             None,
@@ -3140,6 +3144,7 @@ mod tests {
 
     #[tokio::test]
     async fn loader_threads_ports_and_loopback_into_the_plugin_store() {
+        let plugin_file = probe_plugin_file();
         let host_policy = Arc::new(crate::sockets::policy::SocketPolicy {
             host_loopback_enabled: true,
             host_owned_ports: Some(crate::host::ports::PortTable::new()),
@@ -3157,9 +3162,7 @@ mod tests {
             .unwrap();
         let mut spec = crate::plugin::ComponentPluginSpec::from_plugin_source(
             "socket-test-plugin",
-            crate::component_source::ComponentSource::File(
-                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/wasm/kv_plugin.wasm").into(),
-            ),
+            crate::component_source::ComponentSource::File(plugin_file.path().into()),
         );
         spec.allowed_host_loopback_ports = Arc::from([AllowedLoopbackPort::udp(53)]);
         spec.ports = Arc::from([crate::host::declared_port::DeclaredPort {
@@ -3170,14 +3173,11 @@ mod tests {
             bind: Some("192.0.2.10".parse().unwrap()),
         }]);
 
-        // kv-plugin reads its bindings' secrets as `wasmcloud:secrets` handles.
-        let secrets: Arc<dyn HostPlugin> =
-            Arc::new(crate::plugin::wasmcloud_secrets::WasmcloudSecrets::new());
         let plugin = load_component_plugin(
             &spec,
             &engine,
             crate::oci::OciConfig::default(),
-            &HashMap::from([(secrets.id(), secrets)]),
+            &HashMap::new(),
             None,
             Some(host_policy),
             None,

@@ -1,6 +1,6 @@
 ---
 name: wasmcloud-rust
-description: Rust conventions and pre-commit checks for wasmCloud, covering style, public API surface, error types, Wasm test fixtures, workspace tests, Clippy, cargo machete, and cargo-semver-checks. Use when changing or reviewing .rs files, Cargo.toml or Cargo.lock, crates/, xtask/, or fuzz/, or when investigating or reporting a Wasmtime bug.
+description: Rust conventions and pre-commit checks for wasmCloud, covering style, public API surface, error types, WAT guests and Wasm test fixtures, workspace tests, Clippy, cargo machete, and cargo-semver-checks. Use when changing or reviewing .rs files, Cargo.toml or Cargo.lock, crates/, xtask/, or fuzz/, or when investigating or reporting a Wasmtime bug.
 ---
 
 # Rust changes
@@ -36,6 +36,19 @@ Errors:
 
 - Use `thiserror` for custom error types that callers match on.
 - Use `anyhow` for operational errors that are more widely scoped.
+
+Guest components in tests:
+
+- Prefer inline WAT assembled with `wat::parse_str` to a new fixture crate.
+  Add a Rust fixture only when the test needs what a real toolchain emits,
+  the guest does work that would be hard to review in WAT, or a benchmark measures it.
+  See [Guest components](../../../CONTRIBUTING.md#guest-components-prefer-wat-over-a-fixture-build)
+  for the criteria and examples.
+- Import only the interfaces and functions the test needs.
+  Do not transcribe a fixture's whole world into WAT.
+- After converting a fixture's tests to WAT,
+  delete the fixture crate if no other test, benchmark, or script loads it,
+  and remove it from the fixtures `Cargo.toml`, its `Cargo.lock`, and `xtask/src/fixtures.rs`.
 
 ## Before committing
 

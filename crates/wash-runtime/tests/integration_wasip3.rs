@@ -12,7 +12,7 @@ use tokio::time::timeout;
 
 use wash_runtime::{
     engine::Engine,
-    host::HostApi,
+    host::{HostApi, HostRef},
     types::{Component, LocalResources, Workload, WorkloadStartRequest},
 };
 
@@ -256,8 +256,18 @@ async fn test_p2_concurrent_requests_with_p3_enabled() -> Result<()> {
 
 #[tokio::test]
 async fn test_p3_linker_accepts_p2_component() -> Result<()> {
-    // Engine with P3 enabled should still initialize P2 components
+    // Engine with P3 enabled should still link P2 components. Each import names
+    // a resource or function, so linking fails if the host does not provide it.
     let engine = Engine::builder().build().expect("failed to build engine");
+    let wasm = wat::parse_str(
+        r#"(component
+            (import "wasi:io/poll@0.2.0" (instance
+                (export "pollable" (type (sub resource)))))
+            (import "wasi:clocks/monotonic-clock@0.2.0" (instance
+                (export "now" (func (result u64)))))
+            (import "wasi:http/types@0.2.0" (instance
+                (export "fields" (type (sub resource))))))"#,
+    )?;
 
     let workload = Workload {
         owner: None,
@@ -267,25 +277,38 @@ async fn test_p3_linker_accepts_p2_component() -> Result<()> {
         annotations: HashMap::new(),
         service: None,
         components: vec![Component {
-            name: "http-counter.wasm".to_string(),
+            name: "p2-http".to_string(),
             digest: None,
-            bytes: bytes::Bytes::from_static(HTTP_COUNTER_WASM),
+            bytes: wasm.into(),
             local_resources: LocalResources::default(),
             pool_size: 1,
             max_invocations: 100,
             max_concurrency: 1,
             ..Default::default()
         }],
-        host_interfaces: http_counter_host_interfaces("linker-test"),
+        host_interfaces: vec![],
         volumes: vec![],
     };
 
-    let result = engine.initialize_workload("test-id", workload).await;
-    assert!(
-        result.is_ok(),
-        "P3-enabled engine should accept P2 component: {:?}",
-        result.err()
-    );
+    let resolved = engine
+        .initialize_workload("test-id", workload)
+        .await?
+        .resolve(
+            None,
+            &Default::default(),
+            &HostRef::detached(),
+            &Default::default(),
+        )
+        .await
+        .context("P3-enabled engine should accept a P2 component")?;
+    let components = resolved.components().read_owned().await;
+    assert_eq!(components.len(), 1);
+    for component in components.values() {
+        component
+            .pre_instantiate()
+            .map_err(anyhow::Error::from)
+            .context("the P3-enabled linker should provide P2 interfaces")?;
+    }
 
     Ok(())
 }

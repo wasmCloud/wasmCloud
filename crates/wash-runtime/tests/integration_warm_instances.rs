@@ -2,13 +2,13 @@
 //! `max_invocations` on a [`Component`]), across both paths that build a store
 //! per call by default.
 //!
-//! Every case reads a counter out of the guest's linear memory, so the
+//! Every case reads a counter kept in the guest's own state, so the
 //! response says directly whether an instance was reused or freshly built:
 //! `1` every time means a fresh instance per call, a climbing count means one
 //! instance served them all.
 //!
 //!  * **Linked calls** — `ephemeral-caller-p3` calls the plain-value async
-//!    `calls()` export of the linked `ephemeral-callee-p3`.
+//!    `calls()` export of the linked `ephemeral_callee`.
 //!  * **HTTP dispatch** — `svc-no-run` deployed as a plain component (not a
 //!    service), reporting its own per-instance request count.
 //!  * **Linked components share the store's lifetime**, so a component is kept
@@ -31,10 +31,11 @@ use wash_runtime::{
 };
 
 mod common;
-use common::{http_only_host_interfaces, start_host_with_p3_http_handler};
+use common::{
+    guests::ephemeral_callee, http_only_host_interfaces, start_host_with_p3_http_handler,
+};
 
 const EPHEMERAL_CALLER_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_caller_p3.wasm");
-const EPHEMERAL_CALLEE_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_callee_p3.wasm");
 /// A p3 HTTP handler reporting a per-instance request count.
 const SVC_NO_RUN_WASM: &[u8] = include_bytes!("wasm/svc_no_run.wasm");
 
@@ -88,7 +89,7 @@ async fn start_pair_with_caller_pool(
                 Component {
                     name: "ephemeral-callee".to_string(),
                     digest: None,
-                    bytes: bytes::Bytes::from_static(EPHEMERAL_CALLEE_P3_WASM),
+                    bytes: bytes::Bytes::from_static(ephemeral_callee()),
                     local_resources: LocalResources::default(),
                     pool_size: callee_pool_size,
                     max_invocations: callee_max_invocations,

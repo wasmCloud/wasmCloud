@@ -47,10 +47,11 @@ use wash_runtime::types::{
 use wash_runtime::wit::WitInterface;
 
 mod common;
-use common::{http_only_host_interfaces, start_host_with_p3_handler};
+use common::{
+    guests::messaging_dual_handler, http_only_host_interfaces, start_host_with_p3_handler,
+};
 
 const MSG_COUNTER_WASM: &[u8] = include_bytes!("wasm/msg_counter.wasm");
-const DUAL_HANDLER_WASM: &[u8] = include_bytes!("wasm/messaging_dual_handler.wasm");
 
 fn msg_counter_request(workload_id: &str, max_restarts: u64) -> WorkloadStartRequest {
     service_request(workload_id, "msg-counter", MSG_COUNTER_WASM, max_restarts)
@@ -162,10 +163,10 @@ async fn test_trigger_service_co_drives_messaging_handler() -> Result<()> {
 /// at once — the versioned interface names are distinct exports. The trigger
 /// service is p3-only, so the `@0.3.0` handler must be the one invoked and the
 /// `@0.2.0` export must stay dead (the host warns that it is ignored). The
-/// dual-handler fixture's two handlers echo distinguishable markers, so the
-/// delivery outcome itself proves which revision ran: `other: v3:{subject}`
-/// is the `@0.3.0` disposition; a bare `v2:{subject}` would mean the sync
-/// export was chosen and this selection regressed.
+/// guest's two handlers fail with distinguishable markers, so the delivery
+/// outcome itself proves which revision ran: `other: v3` is the `@0.3.0`
+/// disposition; a bare `v2` would mean the sync export was chosen and this
+/// selection regressed.
 #[tokio::test]
 async fn test_trigger_service_serves_only_v03_when_both_handlers_exported() -> Result<()> {
     let workload_id = uuid::Uuid::new_v4().to_string();
@@ -174,7 +175,7 @@ async fn test_trigger_service_serves_only_v03_when_both_handlers_exported() -> R
     host.workload_start(service_request(
         &workload_id,
         "dual-handler",
-        DUAL_HANDLER_WASM,
+        messaging_dual_handler(),
         0,
     ))
     .await
@@ -183,9 +184,9 @@ async fn test_trigger_service_serves_only_v03_when_both_handlers_exported() -> R
     let outcome = deliver(&ingress, &workload_id, "which").await?;
     assert_eq!(
         outcome,
-        Err("other: v3:which".to_string()),
+        Err("other: v3".to_string()),
         "the @0.3.0 handler must be the one invoked on a dual-export service; \
-         `v2:which` here means the sync @0.2.0 export was chosen"
+         `v2` here means the sync @0.2.0 export was chosen"
     );
 
     Ok(())

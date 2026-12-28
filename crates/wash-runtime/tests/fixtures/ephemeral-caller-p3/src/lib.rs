@@ -1,5 +1,5 @@
 //! Minimal P3 fixture: an HTTP handler that invokes the plain-value async
-//! `run` export of the linked `ephemeral-callee-p3` component and returns the
+//! `run` export of the linked `ephemeral_callee` component and returns the
 //! result as the response body. Because `run`'s signature is all plain values,
 //! the call is dispatched through the ephemeral-store path
 //! (`invoke_ephemeral_linked_export`): the callee is instantiated in a

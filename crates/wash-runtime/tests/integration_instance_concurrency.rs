@@ -32,12 +32,14 @@ use wash_runtime::types::{
 };
 
 mod common;
-use common::{http_only_host_interfaces, json_u64_field, start_host_with_p3_http_handler};
+use common::{
+    guests::ephemeral_callee, http_only_host_interfaces, json_u64_field,
+    start_host_with_p3_http_handler,
+};
 
 const HTTP_SLEEPER_WASM: &[u8] = include_bytes!("wasm/http_sleeper.wasm");
 /// A component that calls a linked one per request, and the callee it calls.
 const EPHEMERAL_CALLER_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_caller_p3.wasm");
-const EPHEMERAL_CALLEE_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_callee_p3.wasm");
 
 async fn start_sleeper(
     host_header: &'static str,
@@ -290,7 +292,7 @@ async fn stopping_a_workload_shuts_down_its_warm_instances() -> Result<()> {
 /// would be silently inert for a component another component calls — which is
 /// how the template reaches its backends.
 ///
-/// The callee counts calls in its own linear memory, so a climbing count is
+/// The callee counts calls in its instance's own state, so a climbing count is
 /// one instance serving them all.
 #[tokio::test]
 async fn linked_calls_share_the_warm_instances() -> Result<()> {
@@ -318,7 +320,7 @@ async fn linked_calls_share_the_warm_instances() -> Result<()> {
                 Component {
                     name: "callee".to_string(),
                     digest: None,
-                    bytes: bytes::Bytes::from_static(EPHEMERAL_CALLEE_P3_WASM),
+                    bytes: bytes::Bytes::from_static(ephemeral_callee()),
                     local_resources: LocalResources::default(),
                     pool_size: 1,
                     max_invocations: 0,

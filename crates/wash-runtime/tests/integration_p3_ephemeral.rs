@@ -2,7 +2,7 @@
 //!
 //! `ephemeral-caller-p3` (a P3 HTTP handler) imports a plain-value async
 //! function `run(u32) -> u32` from a second P3 component
-//! (`ephemeral-callee-p3`) and returns its result as the response body.
+//! (`guests::ephemeral_callee`) and returns its result as the response body.
 //!
 //! Because the linked function's signature is *all plain values* (no
 //! resource/stream/future/borrow handles), the dynamic linker dispatches the
@@ -31,10 +31,11 @@ use wash_runtime::{
 };
 
 mod common;
-use common::{http_only_host_interfaces, start_host_with_p3_http_handler};
+use common::{
+    guests::ephemeral_callee, http_only_host_interfaces, start_host_with_p3_http_handler,
+};
 
 const EPHEMERAL_CALLER_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_caller_p3.wasm");
-const EPHEMERAL_CALLEE_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_callee_p3.wasm");
 
 #[tokio::test]
 async fn test_p3_plain_value_async_call_uses_ephemeral_store() -> Result<()> {
@@ -67,7 +68,7 @@ async fn test_p3_plain_value_async_call_uses_ephemeral_store() -> Result<()> {
                 Component {
                     name: "ephemeral-callee".to_string(),
                     digest: None,
-                    bytes: bytes::Bytes::from_static(EPHEMERAL_CALLEE_P3_WASM),
+                    bytes: bytes::Bytes::from_static(ephemeral_callee()),
                     local_resources: LocalResources::default(),
                     pool_size: 1,
                     max_invocations: 100,

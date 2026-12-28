@@ -18,11 +18,10 @@ use wash_runtime::host::{Host, HostApi};
 use wash_runtime::types::{Component, LocalResources, Workload, WorkloadStartRequest};
 
 mod common;
-use common::{component_workload_request, http_only_host_interfaces};
+use common::{component_workload_request, guests::ephemeral_callee, http_only_host_interfaces};
 
 const HTTP_HANDLER_P3_WASM: &[u8] = include_bytes!("wasm/http_handler_p3.wasm");
 const EPHEMERAL_CALLER_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_caller_p3.wasm");
-const EPHEMERAL_CALLEE_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_callee_p3.wasm");
 
 /// Build an ingress and a started host around it.
 ///
@@ -147,7 +146,7 @@ async fn a_workload_with_an_ephemeral_linked_call_releases_its_ingress() -> Resu
                     Component {
                         name: "ephemeral-callee".to_string(),
                         digest: None,
-                        bytes: bytes::Bytes::from_static(EPHEMERAL_CALLEE_P3_WASM),
+                        bytes: bytes::Bytes::from_static(ephemeral_callee()),
                         local_resources: LocalResources::default(),
                         pool_size: 1,
                         max_invocations: 100,

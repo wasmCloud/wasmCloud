@@ -2,12 +2,14 @@ package wasmcloud:ephemeral-test@0.1.0;
 
 interface compute {
     /// Mirror of the callee interface. The signature must match the callee
-    /// fixture exactly so the dynamic linker wires the import of
-    /// `wasmcloud:ephemeral-test/compute` to the callee's export.
+    /// guest (`tests/common/guests/ephemeral_callee.wat`) exactly so the
+    /// dynamic linker wires the import of `wasmcloud:ephemeral-test/compute`
+    /// to the callee's export.
     run: async func(n: u32) -> u32;
 
-    /// Calls the callee instance behind this import has served. See the callee
-    /// fixture's copy for what the number means.
+    /// Calls the callee instance behind this import has served. It reports `1`
+    /// every time when each call gets a fresh instance, and climbs when the
+    /// instance is kept warm and reused (`pool_size > 0`).
     calls: async func() -> u32;
 }
 

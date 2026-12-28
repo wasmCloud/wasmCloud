@@ -123,6 +123,9 @@ a fixture under `crates/wash-runtime/tests/fixtures/`):
 cargo xtask build-fixtures
 ```
 
+New tests should [prefer WAT](#guest-components-prefer-wat-over-a-fixture-build)
+to a new fixture; WAT guests need no build step.
+
 ```bash
 # Run all tests
 cargo test
@@ -483,6 +486,36 @@ that release. See [RELEASE_RUNBOOK.md](./RELEASE_RUNBOOK.md#release-cadence) for
 - Include integration tests for CLI commands when appropriate
 - Test error cases and edge conditions
 - Ensure tests are deterministic and don't depend on external services
+- Write guest components inline in WAT where you can (see below)
+
+#### Guest components: prefer WAT over a fixture build
+
+When a `wash-runtime` test needs a guest component, write it in the
+[WebAssembly text format](https://component-model.bytecodealliance.org/language-support/building-a-simple-component/wat.html)
+and assemble it in the test with `wat::parse_str`.
+The guest then sits next to the assertion it serves, holds only what the test needs,
+and works without `cargo xtask build-fixtures` or the wasm targets and linker it requires.
+
+Use WAT when the test is about the host and the guest is incidental:
+
+- The test reads only the component's imports, exports, or types, or needs any valid component.
+  `(component)` or `(component (import "wasi:keyvalue/store@0.2.0-draft" (instance)))` is often enough.
+- The guest returns a constant, traps, loops, exits, counts calls, grows memory,
+  or forwards a call to an import.
+- The guest must be malformed, or must do something `wit-bindgen` won't generate.
+
+Add a Rust fixture under `crates/wash-runtime/tests/fixtures/` when the compiled guest is the point:
+
+- The test covers what a real toolchain emits, such as `wit-bindgen` async, `std`, or `wstd`.
+- The guest does real work that would be hard to review in WAT,
+  such as parsing requests, formatting responses, or driving sockets, TLS, or a streaming HTTP body.
+- A benchmark measures the guest.
+
+Before adding a fixture, check whether an existing one already covers the case.
+Keep short WAT in the test file. Put a guest that is long, or that several integration tests share,
+in `crates/wash-runtime/tests/common/guests/` and add it to `tests/common/guests.rs`.
+For examples, see `crates/wash-runtime/tests/integration_command.rs` (a WASIp2 command)
+and `crates/wash-runtime/src/engine/trap_remediation.rs` (async streams and futures).
 
 ### Tests in CI
 
