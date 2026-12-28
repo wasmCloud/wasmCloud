@@ -6111,54 +6111,55 @@ mod tests {
         Ok(())
     }
 
-    /// Load a test fixture wasm file at runtime rather than compile time.
-    /// This avoids requiring fixture wasm files during `cargo build` — they're
-    /// only needed when tests actually run.
-    fn load_fixture(name: &str) -> Vec<u8> {
-        let path = format!("{}/tests/wasm/{name}", env!("CARGO_MANIFEST_DIR"));
-        std::fs::read(&path).unwrap_or_else(|e| panic!("fixture {path} not found: {e}"))
-    }
+    /// An HTTP handler that imports one interface from each of several WASI
+    /// packages, for plugins to bind. The instances are empty: the tests read
+    /// its imports and exports, and never instantiate it.
+    const HTTP_COMPONENT: &str = r#"(component
+        (import "wasi:blobstore/container@0.2.0-draft" (instance))
+        (import "wasi:blobstore/blobstore@0.2.0-draft" (instance))
+        (import "wasi:http/outgoing-handler@0.2.12" (instance))
+        (import "wasi:keyvalue/store@0.2.0-draft" (instance))
+        (import "wasi:keyvalue/atomics@0.2.0-draft" (instance))
+        (import "wasi:logging/logging@0.1.0-draft" (instance))
+        (import "wasi:config/store@0.2.0-rc.1" (instance))
+        (instance $handler)
+        (export "wasi:http/incoming-handler@0.2.12" (instance $handler)))"#;
 
-    fn http_counter_wasm() -> Vec<u8> {
-        load_fixture("http_counter.wasm")
-    }
+    /// A messaging handler that logs. Never instantiated.
+    const MESSAGING_COMPONENT: &str = r#"(component
+        (import "wasi:logging/logging@0.1.0-draft" (instance))
+        (instance $handler)
+        (export "wasmcloud:messaging/handler@0.2.0" (instance $handler)))"#;
 
-    fn messaging_handler_wasm() -> Vec<u8> {
-        load_fixture("messaging_handler.wasm")
-    }
+    /// A service that logs. Never instantiated.
+    const SERVICE: &str = r#"(component
+        (import "wasi:logging/logging@0.1.0-draft" (instance))
+        (instance $run)
+        (export "wasi:cli/run@0.2.12" (instance $run)))"#;
 
-    fn service_wasm() -> Vec<u8> {
-        load_fixture("cpu_usage_service.wasm")
-    }
-    /// Creates a test component using the http_counter fixture.
-    /// This provides a real component with actual WIT interface imports.
+    /// Creates a test component from [`HTTP_COMPONENT`].
     fn create_test_component(id: &str) -> WorkloadComponent {
-        let engine = wasmtime::Engine::default();
-        let linker = Linker::new(&engine);
-
-        // Use the actual http_counter fixture component
-        let wasm = http_counter_wasm();
-        let component = Component::new(&engine, &wasm).unwrap();
-
-        let local_resources = LocalResources::default();
-
-        WorkloadComponent::new(
-            format!("workload-{id}"),
-            format!("test-workload-{id}"),
-            "test-namespace".to_string(),
-            "test-component".to_string(),
-            component,
-            linker,
-            Vec::new(),
-            local_resources,
-            Arc::default(),
-            InstancePolicy::Ephemeral,
+        workload_component_from_wat(
+            &format!("workload-{id}"),
+            &format!("test-workload-{id}"),
+            "test-component",
+            HTTP_COMPONENT,
         )
     }
 
-    /// A component built from WAT, so a test can state an exact import/export
-    /// shape rather than take whatever a fixture happens to have.
+    /// A component built from WAT, so a test states the exact import/export
+    /// shape it needs.
     fn component_from_wat(id: &str, wat: &str) -> WorkloadComponent {
+        workload_component_from_wat("workload-local-first", "test-workload", id, wat)
+    }
+
+    /// [`component_from_wat`] in a workload of the caller's choosing.
+    fn workload_component_from_wat(
+        workload_id: &str,
+        workload_name: &str,
+        name: &str,
+        wat: &str,
+    ) -> WorkloadComponent {
         #[cfg(feature = "wasi-tls")]
         crate::init_crypto();
 
@@ -6168,10 +6169,10 @@ mod tests {
         let component = Component::new(&engine, &wasm).expect("failed to compile");
 
         WorkloadComponent::new(
-            "workload-local-first".to_string(),
-            "test-workload".to_string(),
-            "test-namespace".to_string(),
-            id.to_string(),
+            workload_id,
+            workload_name,
+            "test-namespace",
+            name,
             component,
             linker,
             Vec::new(),
@@ -8146,25 +8147,11 @@ mod tests {
     }
 
     fn create_test_messaging_component(id: &str) -> WorkloadComponent {
-        let engine = wasmtime::Engine::default();
-        let linker = Linker::new(&engine);
-
-        let wasm = messaging_handler_wasm();
-        let component = Component::new(&engine, &wasm).unwrap();
-
-        let local_resources = LocalResources::default();
-
-        WorkloadComponent::new(
-            format!("workload-{id}"),
-            format!("test-workload-{id}"),
-            "test-namespace".to_string(),
-            "test-component".to_string(),
-            component,
-            linker,
-            Vec::new(),
-            local_resources,
-            Arc::default(),
-            InstancePolicy::Ephemeral,
+        workload_component_from_wat(
+            &format!("workload-{id}"),
+            &format!("test-workload-{id}"),
+            "test-component",
+            MESSAGING_COMPONENT,
         )
     }
 
@@ -8172,7 +8159,7 @@ mod tests {
         let engine = wasmtime::Engine::default();
         let linker = Linker::new(&engine);
 
-        let wasm = service_wasm();
+        let wasm = wat::parse_str(SERVICE).unwrap();
         let component = Component::new(&engine, &wasm).unwrap();
 
         let local_resources = LocalResources::default();
@@ -8621,7 +8608,7 @@ mod tests {
     /// Both are `(implements ..)`-capable, so the named/unnamed deferral does
     /// not separate them; `claims` is the only thing that does. The interface is
     /// blobstore rather than messaging only because it has to be one the
-    /// `http_counter.wasm` fixture actually imports.
+    /// test component actually imports.
     #[tokio::test]
     async fn test_unclaimed_interface_falls_through_to_another_plugin() {
         let iface = WitInterface::from("wasi:blobstore/container");
@@ -8675,7 +8662,7 @@ mod tests {
 
     /// The other half of the pair: an entry that DOES pin a claimed version goes
     /// to the claiming plugin, so refusing versionless entries has not simply
-    /// disabled it. `0.2.0-draft` is the version the fixture imports; the
+    /// disabled it. `0.2.0-draft` is the version the component imports; the
     /// refusing plugin here claims from below it.
     #[tokio::test]
     async fn test_claimed_interface_binds_the_claiming_plugin() {
@@ -9719,9 +9706,8 @@ mod tests {
     /// Verifies that `on_workload_bind` is called before `on_workload_item_bind`.
     #[tokio::test]
     async fn test_single_plugin_single_component() {
-        // An interface the http_counter.wasm fixture actually imports. Declared
-        // without a version so the test tracks the fixture across rebuilds; a
-        // versionless interface matches any version (see WitInterface::same_package).
+        // An interface the test component imports. A versionless interface
+        // matches any version (see WitInterface::same_package).
         let blobstore_interface = WitInterface::from("wasi:blobstore/container");
 
         let plugin = Arc::new(MockPlugin::new(

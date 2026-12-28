@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use gag::BufferRedirect;
 use std::collections::HashMap;
 use std::io::Read;
+use std::time::Duration;
 
 use wash_runtime::{
     engine::Engine,
@@ -16,9 +17,9 @@ use wash_runtime::{
     types::{Component, Service, Workload, WorkloadStartRequest},
 };
 
-const CRON_SERVICE_WASM: &[u8] = include_bytes!("wasm/cron_service.wasm");
-
-const CRON_COMPONENT_WASM: &[u8] = include_bytes!("wasm/cron_component.wasm");
+#[path = "common/guests.rs"]
+mod guests;
+use guests::{cron_component, cron_service};
 
 #[tokio::test]
 async fn test_cron_service_integration() -> Result<()> {
@@ -50,7 +51,7 @@ async fn test_cron_service_integration() -> Result<()> {
             annotations: HashMap::new(),
             service: Some(Service {
                 digest: None,
-                bytes: bytes::Bytes::from_static(CRON_SERVICE_WASM),
+                bytes: bytes::Bytes::from_static(cron_service()),
                 local_resources: Default::default(),
                 max_restarts: 0,
                 ports: Vec::new(),
@@ -58,7 +59,7 @@ async fn test_cron_service_integration() -> Result<()> {
             components: vec![Component {
                 name: "cron-component".to_string(),
                 digest: None,
-                bytes: bytes::Bytes::from_static(CRON_COMPONENT_WASM),
+                bytes: bytes::Bytes::from_static(cron_component()),
                 local_resources: Default::default(),
                 max_invocations: 1,
                 max_concurrency: 1,
@@ -77,36 +78,27 @@ async fn test_cron_service_integration() -> Result<()> {
         .context("Failed to start cron-service workload")?;
 
     println!("Workload started successfully");
-    println!("Waiting for service to execute (5 seconds)...");
 
-    // Wait for service to execute multiple times (at least 3 times with 1 second intervals)
-    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-
-    // Get captured stderr
+    // The service calls the component every 50 ms, so this is quick unless
+    // something is broken.
+    let started = "cron-service started";
+    let hello = "Hello from the cron-component!";
     let mut output = String::new();
-    stderr_capture
-        .read_to_string(&mut output)
-        .expect("failed to read captured stderr");
-
-    println!("\n=== Captured stderr ===");
-    println!("{output}");
-    println!("=====================\n");
-
-    // Verify expected messages
+    let ran = tokio::time::timeout(Duration::from_secs(10), async {
+        while !output.contains(started) || output.matches(hello).count() < 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stderr_capture
+                .read_to_string(&mut output)
+                .expect("failed to read captured stderr");
+        }
+    })
+    .await;
+    // Give stderr back before asserting, so a failure is printed.
+    drop(stderr_capture);
     assert!(
-        output.contains("Starting cron-service with 1 second intervals..."),
-        "Expected to find 'Starting cron-service with 1 second intervals...' in stderr.\nCaptured stderr:\n{output}"
+        ran.is_ok(),
+        "expected {started:?}, and {hello:?} at least 3 times.\nCaptured stderr:\n{output}"
     );
-
-    // Check that "Hello from the cron-component!" appears at least 3 times
-    let hello_count = output.matches("Hello from the cron-component!").count();
-    assert!(
-        hello_count >= 3,
-        "Expected at least 3 'Hello from the cron-component!' messages, but found {hello_count}.\nCaptured stderr:\n{output}"
-    );
-
-    println!("✓ Found cron service start message");
-    println!("✓ Found {hello_count} cron-component messages (expected at least 3)");
 
     Ok(())
 }

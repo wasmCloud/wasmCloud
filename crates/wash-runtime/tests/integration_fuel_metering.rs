@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use gag::BufferRedirect;
@@ -21,8 +22,9 @@ use wash_runtime::{
     types::{Component, Service, Workload, WorkloadStartRequest},
 };
 
-const CRON_SERVICE_WASM: &[u8] = include_bytes!("wasm/cron_service.wasm");
-const CRON_COMPONENT_WASM: &[u8] = include_bytes!("wasm/cron_component.wasm");
+#[path = "common/guests.rs"]
+mod guests;
+use guests::{cron_component, cron_service};
 
 /// Whether this engine compiles fuel counters into its guests.
 ///
@@ -118,7 +120,7 @@ async fn a_fuel_metering_host_runs_guest_code() -> Result<()> {
             annotations: HashMap::new(),
             service: Some(Service {
                 digest: None,
-                bytes: bytes::Bytes::from_static(CRON_SERVICE_WASM),
+                bytes: bytes::Bytes::from_static(cron_service()),
                 local_resources: Default::default(),
                 max_restarts: 0,
                 ports: Vec::new(),
@@ -126,7 +128,7 @@ async fn a_fuel_metering_host_runs_guest_code() -> Result<()> {
             components: vec![Component {
                 name: "cron-component".to_string(),
                 digest: None,
-                bytes: bytes::Bytes::from_static(CRON_COMPONENT_WASM),
+                bytes: bytes::Bytes::from_static(cron_component()),
                 local_resources: Default::default(),
                 max_invocations: 1,
                 max_concurrency: 1,
@@ -140,16 +142,20 @@ async fn a_fuel_metering_host_runs_guest_code() -> Result<()> {
     .await
     .context("a fuel-metering host refused to start the workload")?;
 
-    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-
     let mut output = String::new();
-    stderr_capture
-        .read_to_string(&mut output)
-        .expect("failed to read captured stderr");
+    let ran = tokio::time::timeout(Duration::from_secs(10), async {
+        while !output.contains("Hello from the cron-component!") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stderr_capture
+                .read_to_string(&mut output)
+                .expect("failed to read captured stderr");
+        }
+    })
+    .await;
     drop(stderr_capture);
 
     assert!(
-        output.contains("Hello from the cron-component!"),
+        ran.is_ok(),
         "the component never ran under fuel metering.\nCaptured stderr:\n{output}"
     );
 

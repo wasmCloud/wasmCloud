@@ -253,7 +253,7 @@ async fn an_unrequested_plugin_does_not_lift_the_ambiguity() -> Result<()> {
     Ok(())
 }
 
-/// The same shape with a host component plugin: `ephemeral-callee-p3` serves
+/// The same shape with a host component plugin: `ephemeral_callee` serves
 /// `wasmcloud:ephemeral-test/compute` from its own persistent store to the p3
 /// caller while two copies of the same callee sit in the workload as siblings
 /// exporting it. Warm siblings would also count, so they keep no instances:
@@ -267,9 +267,9 @@ async fn an_unrequested_plugin_does_not_lift_the_ambiguity() -> Result<()> {
 ))]
 mod component_plugin {
     use super::*;
+    use common::guests::ephemeral_callee;
 
     const CALLER_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_caller_p3.wasm");
-    const CALLEE_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_callee_p3.wasm");
 
     fn compute_interface() -> WitInterface {
         WitInterface::from("wasmcloud:ephemeral-test/compute@0.1.0")
@@ -282,7 +282,7 @@ mod component_plugin {
         }
         let sibling = |name: &str| Component {
             pool_size: 0,
-            ..component(name, bytes::Bytes::from_static(CALLEE_P3_WASM))
+            ..component(name, bytes::Bytes::from_static(ephemeral_callee()))
         };
         WorkloadStartRequest {
             workload_id: uuid::Uuid::new_v4().to_string(),
@@ -309,7 +309,7 @@ mod component_plugin {
         let (addr, host) = common::start_host_with_component_plugin(
             "127.0.0.1:0",
             "compute-plugin",
-            CALLEE_P3_WASM,
+            ephemeral_callee(),
         )
         .await?;
         assert_running(&start(&host, workload("component-plugin", true)).await?);
@@ -339,7 +339,7 @@ mod component_plugin {
         let (_addr, host) = common::start_host_with_component_plugin(
             "127.0.0.1:0",
             "compute-plugin",
-            CALLEE_P3_WASM,
+            ephemeral_callee(),
         )
         .await?;
         assert_ambiguous(&start(&host, workload("component-unrequested", false)).await?);

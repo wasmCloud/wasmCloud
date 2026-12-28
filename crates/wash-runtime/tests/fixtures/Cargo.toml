@@ -8,12 +8,8 @@ members = [
     "structured-caller",
     "http-handler-p2",
     "http-counter",
-    "cron-service",
-    "cron-component",
     "http-blobstore",
     "http-webgpu",
-    "cpu-usage-service",
-    "messaging-handler",
     "nats-async-handler-p3",
     "nats-implements-p3",
     "nats-kv-admin-labeled-p3",
@@ -21,7 +17,6 @@ members = [
     "messaging-echo",
     "messaging-echo-p3",
     "messaging-sleeper-p3",
-    "messaging-dual-handler",
     "inter-component-call-caller",
     "inter-component-call-callee",
     "inter-component-call-middleware",
@@ -38,8 +33,6 @@ members = [
     "broker-managed-p2",
     "keyvalue-counter",
     "keyvalue-implements",
-    "feeds-callee-a",
-    "feeds-callee-b",
     "feeds-caller",
     "postgres-implements",
     "http-relay",
@@ -47,7 +40,6 @@ members = [
     "command-p3",
     "http-handler-p3",
     "broker-client-p3",
-    "broker-slow-p3",
     "http-local-caller-p3",
     "http-memory-grow",
     "http-ip-name-lookup-p3",
@@ -72,7 +64,6 @@ members = [
     "borrow-consumer-p3",
     "borrow-middleware-p3",
     "borrow-caller-p3",
-    "ephemeral-callee-p3",
     "ephemeral-caller-p3",
     "blobstore-implements-p3",
     "blobstore-default-p3",
@@ -95,7 +86,6 @@ members = [
     "kv-plugin-caller",
     "kv-plugin-implements-caller",
     "kv-plugin-service",
-    "badlifecycle",
     "secret-source-plugin",
     "secrets-caller",
     "secrets-consumer-plugin",
@@ -119,8 +109,6 @@ opt-level = "s"
 anyhow = "1.0"
 bytemuck = "1.24.0"
 futures = { version = "0.3", default-features = false }
-sysinfo = "0.37.2"
-tokio = { version = "1", default-features = false, features = ["sync", "macros", "io-util", "rt", "time"] }
 wstd = "0.6"
 wasmcloud-component = "0.2.0"
 wit-bindgen = "0.60.0"
