@@ -459,7 +459,19 @@ pub async fn start_host_with_tls(
 pub async fn start_host_with_p3_http_handler(
     addr: &str,
 ) -> Result<(std::net::SocketAddr, impl HostApi)> {
-    let engine = Engine::builder().build()?;
+    start_host_with_p3_http_handler_engine(addr, Engine::builder().build()?).await
+}
+
+#[cfg(all(
+    feature = "wasi-blobstore",
+    feature = "wasi-config",
+    feature = "wasi-keyvalue",
+    feature = "wasi-logging"
+))]
+pub async fn start_host_with_p3_http_handler_engine(
+    addr: &str,
+    engine: Engine,
+) -> Result<(std::net::SocketAddr, impl HostApi)> {
     let ingress = Ingress::new(DevRouter::default(), addr.parse()?).await?;
     let bound_addr = ingress.addr();
     let host = with_standard_plugins(
@@ -483,7 +495,8 @@ pub async fn start_host_with_p3_http_handler(
     feature = "wasi-keyvalue",
     feature = "wasi-logging"
 ))]
-async fn start_host_with_component_plugin_router(
+pub async fn start_host_with_component_plugin_router(
+    engine: Engine,
     addr: &str,
     router: impl wash_runtime::host::http::Router,
     plugin_id: &'static str,
@@ -491,7 +504,6 @@ async fn start_host_with_component_plugin_router(
     max_restarts: Option<u32>,
     plugin_bindings: wash_runtime::plugin::PluginBindings,
 ) -> Result<(std::net::SocketAddr, impl HostApi)> {
-    let engine = Engine::builder().build()?;
     let ingress = Ingress::new(router, addr.parse()?).await?;
     let bound_addr = ingress.addr();
     let builder = with_standard_plugins(
@@ -537,6 +549,7 @@ pub async fn start_host_with_component_plugin_bindings(
     plugin_bindings: wash_runtime::plugin::PluginBindings,
 ) -> Result<(std::net::SocketAddr, impl HostApi)> {
     start_host_with_component_plugin_router(
+        Engine::builder().build()?,
         addr,
         DevRouter::default(),
         plugin_id,
@@ -604,6 +617,7 @@ pub async fn start_host_with_component_plugin(
     plugin_wasm: &'static [u8],
 ) -> Result<(std::net::SocketAddr, impl HostApi)> {
     start_host_with_component_plugin_router(
+        Engine::builder().build()?,
         addr,
         DevRouter::default(),
         plugin_id,
@@ -631,6 +645,7 @@ pub async fn start_host_with_component_plugin_by_host(
     plugin_wasm: &'static [u8],
 ) -> Result<(std::net::SocketAddr, impl HostApi)> {
     start_host_with_component_plugin_router(
+        Engine::builder().build()?,
         addr,
         DynamicRouter::default(),
         plugin_id,
@@ -657,6 +672,7 @@ pub async fn start_host_with_component_plugin_max_restarts(
     max_restarts: u32,
 ) -> Result<(std::net::SocketAddr, impl HostApi)> {
     start_host_with_component_plugin_router(
+        Engine::builder().build()?,
         addr,
         DevRouter::default(),
         plugin_id,

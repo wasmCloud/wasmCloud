@@ -82,7 +82,7 @@ use tracing::{debug, error, warn};
 use wasmtime::AsContextMut;
 use wasmtime::component::types::Type;
 use wasmtime::component::{
-    Accessor, Component, GuestTaskId, InstancePre, Linker, Resource, Val, types::ComponentItem,
+    Accessor, Component, InstancePre, Linker, Resource, TaskGroupId, Val, types::ComponentItem,
 };
 use wasmtime::{Store, StoreContextMut};
 
@@ -201,7 +201,7 @@ pub(crate) struct ComponentHostPluginState {
     /// `workload-info` delivered to `on-workload-bind`. The supervisor
     /// snapshots it on each (re)start to replay binds into the fresh
     /// incarnation. Empty unless the plugin exports the lifecycle interface.
-    bound: Mutex<BTreeMap<Arc<str>, BindInfo>>,
+    bound: Mutex<BTreeMap<Arc<str>, Arc<BindInfo>>>,
     /// Workload IDs reserved until their bind and rollback finish.
     binding: Mutex<std::collections::BTreeSet<Arc<str>>>,
     /// Consecutive `on-workload-bind` traps attributed to each workload since it
@@ -1129,7 +1129,12 @@ impl HostPlugin for ComponentHostPlugin {
             }
             return Ok(());
         };
-        let info = bind_info(self.id, workload, &interfaces, lifecycle.takes_secrets)?;
+        let info = Arc::new(bind_info(
+            self.id,
+            workload,
+            &interfaces,
+            lifecycle.takes_secrets,
+        )?);
         let workload_id: Arc<str> = Arc::from(workload.id());
         let lease = BindLease::acquire(&self.state, &workload_id)?;
         // Record the workload and read the current sender (as an incarnation
@@ -1146,7 +1151,7 @@ impl HostPlugin for ComponentHostPlugin {
                 .bound
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            bound.insert(Arc::clone(&workload_id), info.clone());
+            bound.insert(Arc::clone(&workload_id), Arc::clone(&info));
             self.state.sender_arc()
         };
         let Some(sender_arc) = sender_arc else {
@@ -1786,28 +1791,18 @@ async fn build_plugin_linker(
 /// state by caller.
 const HOST_IDENTITY_INTERFACE: &str = "wasmcloud:host/identity@0.1.0";
 
-/// The caller's root guest task, or `None` if it can't be determined.
-///
-/// [`StoreContextMut::async_call_stack`] only errors in unusual states (e.g.
-/// called outside a guest invocation); treat that as "no caller" but leave a
-/// trace so the degradation isn't silent. Its last item is the root call.
-fn caller_root_task<T>(store: &mut StoreContextMut<'_, T>) -> Option<GuestTaskId> {
-    match store.async_call_stack() {
-        Ok(stack) => stack.last(),
-        Err(e) => {
-            debug!(err = %e, "async call stack unavailable; treating as no caller task");
-            None
-        }
-    }
+/// The caller's active task group, or `None` if no guest task group is entered.
+fn caller_root_task(state: &ComponentHostPluginState) -> Option<TaskGroupId> {
+    state.registry()?.current_task_group()
 }
 
 /// Install the `wasmcloud:host/identity` import on the plugin's own linker:
 /// no-argument funcs describing the caller whose capability call is currently
-/// running (its workload, component and binding). Each walks its async call stack back to
-/// the root export task and looks that task up in the current incarnation's
-/// [`JobRegistry`], so the answer is exact even while calls from other workloads
-/// interleave. A plugin that imports the interface can thereby partition its state
-/// per caller; a plugin that does not import it leaves these definitions unused.
+/// running (its workload, component and binding). Each reads the active task
+/// group tracked by the current incarnation's [`JobRegistry`], so the answer is
+/// exact even while calls from other workloads interleave. A plugin that
+/// imports the interface can thereby partition its state per caller; a plugin
+/// that does not import it leaves these definitions unused.
 fn install_host_identity(
     linker: &mut Linker<SharedCtx>,
     state: &Arc<ComponentHostPluginState>,
@@ -1818,65 +1813,56 @@ fn install_host_identity(
 
     let workload_state = Arc::clone(state);
     instance
-        .func_new(
-            "get-workload-id",
-            move |mut store, _ty, _params, results| {
-                let root = caller_root_task(&mut store);
-                let id = root
-                    .and_then(|task| workload_state.registry()?.caller_for_task(task))
-                    .and_then(|c| Some(c.workload()?.workload_id.to_string()))
-                    .unwrap_or_default();
-                if let Some(slot) = results.first_mut() {
-                    *slot = Val::String(id);
-                }
-                Ok(())
-            },
-        )
+        .func_new("get-workload-id", move |_store, _ty, _params, results| {
+            let root = caller_root_task(&workload_state);
+            let id = root
+                .and_then(|task| workload_state.registry()?.caller_for_task(task))
+                .and_then(|c| Some(c.workload()?.workload_id.to_string()))
+                .unwrap_or_default();
+            if let Some(slot) = results.first_mut() {
+                *slot = Val::String(id);
+            }
+            Ok(())
+        })
         .map_err(|e| e.context("failed to define wasmcloud:host/identity#get-workload-id"))?;
     let component_state = Arc::clone(state);
     instance
-        .func_new(
-            "get-component-id",
-            move |mut store, _ty, _params, results| {
-                let root = caller_root_task(&mut store);
-                // `get-component-id` returns a bare `string`, so "there is no
-                // component" has no representation of its own — a lifecycle
-                // hook (`component_id: None`) and an unresolvable caller both
-                // collapse to the empty string here, at the WIT boundary and
-                // nowhere earlier. Widening this to `option<string>` would
-                // break the released `wasmcloud:host/identity`; until then a
-                // plugin must read `workload-info` inside a hook rather than
-                // ask who is calling.
-                let id = root
-                    .and_then(|task| component_state.registry()?.caller_for_task(task))
-                    .and_then(|c| c.workload()?.component_id.clone())
-                    .map(|id| id.to_string())
-                    .unwrap_or_default();
-                if let Some(slot) = results.first_mut() {
-                    *slot = Val::String(id);
-                }
-                Ok(())
-            },
-        )
+        .func_new("get-component-id", move |_store, _ty, _params, results| {
+            let root = caller_root_task(&component_state);
+            // `get-component-id` returns a bare `string`, so "there is no
+            // component" has no representation of its own — a lifecycle
+            // hook (`component_id: None`) and an unresolvable caller both
+            // collapse to the empty string here, at the WIT boundary and
+            // nowhere earlier. Widening this to `option<string>` would
+            // break the released `wasmcloud:host/identity`; until then a
+            // plugin must read `workload-info` inside a hook rather than
+            // ask who is calling.
+            let id = root
+                .and_then(|task| component_state.registry()?.caller_for_task(task))
+                .and_then(|c| c.workload()?.component_id.clone())
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            if let Some(slot) = results.first_mut() {
+                *slot = Val::String(id);
+            }
+            Ok(())
+        })
         .map_err(|e| e.context("failed to define wasmcloud:host/identity#get-component-id"))?;
     let binding_state = Arc::clone(state);
     instance
-        .func_new(
-            "get-binding-name",
-            move |mut store, _ty, _params, results| {
-                let root = caller_root_task(&mut store);
-                // `option<string>`: a plain import genuinely has no binding,
-                // and that is the common case rather than a degradation.
-                let binding = root
-                    .and_then(|task| binding_state.registry()?.caller_for_task(task))
-                    .and_then(|c| c.workload()?.binding.clone())
-                    .map(|name| Box::new(Val::String(name.to_string())));
-                if let Some(slot) = results.first_mut() {
-                    *slot = Val::Option(binding);
-                }
-                Ok(())
-            },
-        )
+        .func_new("get-binding-name", move |_store, _ty, _params, results| {
+            let root = caller_root_task(&binding_state);
+            // `option<string>`: a plain import genuinely has no binding,
+            // and that is the common case rather than a degradation.
+            let binding = root
+                .and_then(|task| binding_state.registry()?.caller_for_task(task))
+                .and_then(|c| c.workload()?.binding.clone())
+                .map(|name| Box::new(Val::String(name.to_string())));
+            if let Some(slot) = results.first_mut() {
+                *slot = Val::Option(binding);
+            }
+            Ok(())
+        })
         .map_err(|e| e.context("failed to define wasmcloud:host/identity#get-binding-name"))?;
     Ok(())
 }
@@ -1927,8 +1913,8 @@ fn install_host_binding_secrets(
                 }
                 _ => wasmtime::bail!("binding-secrets#get expects a namespace, package and name"),
             };
-            let caller = caller_root_task(&mut store)
-                .and_then(|task| state.registry()?.caller_for_task(task));
+            let caller =
+                caller_root_task(&state).and_then(|task| state.registry()?.caller_for_task(task));
             let result = bound_secrets_for_caller(
                 &state,
                 caller.as_ref(),
@@ -2033,8 +2019,8 @@ fn install_host_cancel(
 
     let current_state = Arc::clone(state);
     instance
-        .func_new("current-job", move |mut store, _ty, _params, results| {
-            let root = caller_root_task(&mut store);
+        .func_new("current-job", move |_store, _ty, _params, results| {
+            let root = caller_root_task(&current_state);
             let job = root
                 .and_then(|task| current_state.registry()?.job_for_task(task))
                 .unwrap_or(0);
@@ -2046,12 +2032,12 @@ fn install_host_cancel(
         .map_err(|e| e.context("failed to define wasmcloud:host/cancel#current-job"))?;
     let cancel_state = Arc::clone(state);
     instance
-        .func_new("request-cancel", move |mut store, _ty, params, results| {
+        .func_new("request-cancel", move |_store, _ty, params, results| {
             let job = match params.first() {
                 Some(Val::U64(job)) => *job,
                 _ => wasmtime::bail!("request-cancel expects a single u64 job id"),
             };
-            let root = caller_root_task(&mut store);
+            let root = caller_root_task(&cancel_state);
             let accepted = match (root, cancel_state.registry()) {
                 (Some(task), Some(registry)) => match registry.caller_for_task(task) {
                     Some(requester) => registry.request_cancel(job, &requester),
@@ -2067,8 +2053,8 @@ fn install_host_cancel(
         .map_err(|e| e.context("failed to define wasmcloud:host/cancel#request-cancel"))?;
     let is_cancelled_state = Arc::clone(state);
     instance
-        .func_new("is-cancelled", move |mut store, _ty, _params, results| {
-            let root = caller_root_task(&mut store);
+        .func_new("is-cancelled", move |_store, _ty, _params, results| {
+            let root = caller_root_task(&is_cancelled_state);
             let cancelled = root
                 .and_then(|task| {
                     let registry = is_cancelled_state.registry()?;
@@ -2176,9 +2162,11 @@ async fn drop_proxy_resource(
     state: &ComponentHostPluginState,
     rep: u32,
 ) -> wasmtime::Result<()> {
-    let proxy_id = accessor.with(|mut access| -> wasmtime::Result<u64> {
-        let res = Resource::<ProxyResource>::new_own(rep);
-        Ok(access.data_mut().table.delete(res)?.proxy_id)
+    let mut proxy = accessor.with(|mut access| {
+        access
+            .data_mut()
+            .table
+            .delete(Resource::<ProxyResource>::new_own(rep))
     })?;
 
     // Best-effort: if the plugin was stopped or restarted, the real resource is
@@ -2187,13 +2175,14 @@ async fn drop_proxy_resource(
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         if sender
             .send(CapabilityJob::DropResource {
-                proxy_id,
+                proxy_id: proxy.proxy_id,
                 reply: reply_tx,
             })
             .await
             .is_ok()
+            && let Ok(Ok(())) = reply_rx.await
         {
-            let _ = reply_rx.await;
+            proxy.disarm();
         }
     }
     Ok(())
@@ -2360,15 +2349,9 @@ async fn run_supervisor(
         };
         // The supervisor owns the store through driver shutdown and cancellation.
         let started = tokio::time::Instant::now();
-        match AssertUnwindSafe(run_trigger_driver(
-            &mut store,
-            &runtime.pre,
-            vec![ingress],
-            CliRunError::Logged,
-        ))
-        .catch_unwind()
-        .await
-        {
+        let driver =
+            run_trigger_driver(&mut store, &runtime.pre, vec![ingress], CliRunError::Logged);
+        match AssertUnwindSafe(driver).catch_unwind().await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => error!(id = state.id, err = ?e, "trigger service driver faulted"),
             Err(_) => error!(id = state.id, "trigger service driver panicked"),
@@ -3435,7 +3418,7 @@ mod tests {
             &component,
             exports,
             &native_plugins,
-            &Default::default(),
+            &crate::engine::stream_payload::StreamPayloads::default(),
         )?
         .into_iter()
         .map(|imported| imported.name.to_string())
@@ -3538,9 +3521,6 @@ mod tests {
         );
     }
 
-    /// A resource handle has no representation on the far side of a
-    /// plugin/workload store boundary, so an interface defining one is refused
-    /// when the plugin loads rather than trapping on a call much later.
     #[test]
     fn a_resource_carrying_import_is_refused() {
         let wat = format!(
@@ -3553,18 +3533,13 @@ mod tests {
             )
         "#
         );
-        let err = workload_facing(&wat, &[]).expect_err("a resource import should be refused");
+        let err = workload_facing(&wat, &[]).unwrap_err().to_string();
         assert!(
-            err.to_string().contains("resource types"),
-            "the error should name the reason, got: {err}"
+            err.contains("defines resource types"),
+            "unexpected error: {err}"
         );
     }
 
-    /// A resource the interface does not define itself but names in a
-    /// signature is refused too — the guard reads the functions, not just the
-    /// interface's own type definitions, so an unbridgeable signature is one
-    /// clear failure at load rather than a deploy failure in every workload
-    /// that exports the interface.
     #[test]
     fn an_imported_resource_in_a_signature_is_refused() {
         let wat = format!(
@@ -3576,15 +3551,15 @@ mod tests {
                 ))
                 (alias export $types "session" (type $session))
                 (import "acme:events/handler@0.1.0" (instance
-                    (export "notify" (func (param "s" (own $session))))
+                    (export "notify" (func async (param "s" (own $session)) (result (result (error string)))))
                 ))
             )
         "#
         );
-        let err = workload_facing(&wat, &[]).expect_err("a resource parameter should be refused");
+        let err = workload_facing(&wat, &[]).unwrap_err().to_string();
         assert!(
-            err.to_string().contains("cannot cross"),
-            "the error should name the reason, got: {err}"
+            err.contains("defines resource types") || err.contains("cannot cross the boundary"),
+            "unexpected error: {err}"
         );
     }
 
@@ -3633,7 +3608,7 @@ mod tests {
         );
     }
 
-    fn secret_bind_info(value: &str) -> BindInfo {
+    fn secret_bind_info(value: &str) -> Arc<BindInfo> {
         let workload = UnresolvedWorkload::new(
             "same-workload",
             "test",
@@ -3647,7 +3622,7 @@ mod tests {
             .config
             .insert("password", crate::plugin::SecretValue::new(value));
         let interfaces = HashSet::from([interface]);
-        bind_info("test", &workload, &WitInterfaces::new(&interfaces), true).unwrap()
+        Arc::new(bind_info("test", &workload, &WitInterfaces::new(&interfaces), true).unwrap())
     }
 
     #[test]

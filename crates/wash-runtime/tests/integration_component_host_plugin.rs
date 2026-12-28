@@ -665,11 +665,10 @@ async fn test_component_plugin_per_caller_partitioning() -> Result<()> {
 /// E (per-caller partitioning under concurrency): writes from two workloads
 /// interleave on the single plugin store, yet each write lands in its own caller's
 /// partition and no caller can read the other's keys. This exercises the strict
-/// ambient attribution path — the identity import walks its own root guest task
-/// (`async_call_stack`) rather than reading a shared slot, so an identity read
-/// scheduled amid another workload's call cannot cross wires. A shared-slot
-/// approach fails here: a concurrent call overwrites the slot between the call
-/// task setting it and the guest reading it, misattributing the write.
+/// ambient attribution path: the task-group hook tracks the currently executing
+/// guest group, and the identity import looks up that group's caller. An
+/// identity read scheduled amid another workload's call must still resolve to
+/// the caller of the active group.
 ///
 /// Writes run fully concurrently; attribution is checked only after they quiesce,
 /// so the check does not depend on read-your-writes ordering holding mid-flight
