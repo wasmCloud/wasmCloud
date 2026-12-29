@@ -541,6 +541,316 @@ async fn release_removes_scratch_after_unbinding_even_on_failure() -> anyhow::Re
     Ok(())
 }
 
+/// Journaled stop waits for the in-flight request before removing scratch.
+#[tokio::test(start_paused = true)]
+async fn release_waits_for_in_flight_http_before_removing_scratch() -> anyhow::Result<()> {
+    let tmp = crate::engine::scratch::test_root()?;
+    let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
+    let dir = scratch.path().to_path_buf();
+    let resources = WorkloadResources::default();
+    let mut resolved = requesting(&[], false)
+        .with_scratch(Some(scratch))
+        .resolve_for_start(
+            None,
+            &Default::default(),
+            &crate::host::HostRef::detached(),
+            &Default::default(),
+            Some(&resources),
+        )
+        .await?;
+    resources.commit(&mut resolved);
+
+    let guard = resolved
+        .try_enter_http_request()
+        .expect("request enters before teardown");
+    assert_eq!(resolved.in_flight(), 1);
+
+    let teardown = WorkloadResources::for_teardown(&resolved);
+    let release = tokio::spawn(async move { teardown.release("contracts").await });
+    for _ in 0..1_000 {
+        if resolved.released() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(resolved.released(), "release never began teardown");
+    assert!(
+        dir.exists(),
+        "scratch removed while an HTTP request was in flight"
+    );
+    assert!(
+        !release.is_finished(),
+        "release finished behind the request"
+    );
+
+    drop(guard);
+    release.await??;
+    assert!(!dir.exists(), "scratch left after the request drained");
+    Ok(())
+}
+
+/// Unjournaled stop waits the same way; late entries are refused uncounted.
+#[tokio::test(start_paused = true)]
+async fn release_unjournaled_waits_for_in_flight_http() -> anyhow::Result<()> {
+    let tmp = crate::engine::scratch::test_root()?;
+    let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
+    let dir = scratch.path().to_path_buf();
+    let resolved = requesting(&[], false)
+        .with_scratch(Some(scratch))
+        .resolve(
+            None,
+            &Default::default(),
+            &crate::host::HostRef::detached(),
+            &Default::default(),
+        )
+        .await?;
+
+    let guard = resolved
+        .try_enter_http_request()
+        .expect("request enters before teardown");
+    let release = tokio::spawn({
+        let resolved = resolved.clone();
+        async move { resolved.release_unjournaled().await }
+    });
+    for _ in 0..1_000 {
+        if resolved.released() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(dir.exists(), "scratch removed behind the in-flight request");
+    assert!(
+        resolved.try_enter_http_request().is_none(),
+        "a request entered a workload already tearing down"
+    );
+    assert_eq!(
+        resolved.in_flight(),
+        1,
+        "the refused request stayed counted"
+    );
+
+    drop(guard);
+    release.await?;
+    assert!(!dir.exists(), "scratch left after the request drained");
+    Ok(())
+}
+
+/// Both paths unbind HTTP before the drain wait.
+#[tokio::test(start_paused = true)]
+async fn http_unbind_happens_before_the_in_flight_wait() -> anyhow::Result<()> {
+    for journaled in [true, false] {
+        let tmp = crate::engine::scratch::test_root()?;
+        let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
+        let dir = scratch.path().to_path_buf();
+        let recording = Arc::new(RecordingHttp::default());
+        let handler: Arc<dyn crate::host::http::HostHandler> = recording.clone();
+        let http = r#"(component
+            (instance $http)
+            (export "wasi:http/incoming-handler@0.2.0" (instance $http)))"#;
+        let unresolved = UnresolvedWorkload::new(
+            "contracts",
+            "contracts",
+            "test",
+            None,
+            [component("served", http)],
+            vec![WitInterface::from("wasi:http/incoming-handler@0.2.0")],
+        )
+        .with_scratch(Some(scratch));
+        let resources = WorkloadResources::default();
+        let resolved = if journaled {
+            let mut resolved = unresolved
+                .resolve_for_start(
+                    None,
+                    &Default::default(),
+                    &crate::host::HostRef::from_handler(&handler),
+                    &Default::default(),
+                    Some(&resources),
+                )
+                .await?;
+            resources.commit(&mut resolved);
+            resolved
+        } else {
+            unresolved
+                .resolve(
+                    None,
+                    &Default::default(),
+                    &crate::host::HostRef::from_handler(&handler),
+                    &Default::default(),
+                )
+                .await?
+        };
+
+        let guard = resolved
+            .try_enter_http_request()
+            .expect("request enters before teardown");
+        let release = tokio::spawn({
+            let resolved = resolved.clone();
+            async move {
+                if journaled {
+                    WorkloadResources::for_teardown(&resolved)
+                        .release("contracts")
+                        .await
+                } else {
+                    resolved.release_unjournaled().await;
+                    Ok(())
+                }
+            }
+        });
+        for _ in 0..1_000 {
+            if recording.unbinds.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            recording.unbinds.load(Ordering::SeqCst),
+            1,
+            "journaled={journaled}: route still registered while the stop waits"
+        );
+        assert!(
+            !release.is_finished(),
+            "journaled={journaled}: stop did not wait"
+        );
+        assert!(dir.exists(), "journaled={journaled}: scratch removed early");
+
+        drop(guard);
+        release.await??;
+        assert!(!dir.exists(), "journaled={journaled}: scratch left behind");
+    }
+    Ok(())
+}
+
+/// A cancelled stop's retry resumes the same drain deadline.
+#[tokio::test(start_paused = true)]
+async fn cancelled_release_retries_its_in_flight_wait() -> anyhow::Result<()> {
+    let tmp = crate::engine::scratch::test_root()?;
+    let scratch = crate::engine::scratch::ScratchRoot::open(tmp.path())?.workload_dir()?;
+    let dir = scratch.path().to_path_buf();
+    let resources = WorkloadResources::default();
+    let mut resolved = requesting(&[], false)
+        .with_scratch(Some(scratch))
+        .resolve_for_start(
+            None,
+            &Default::default(),
+            &crate::host::HostRef::detached(),
+            &Default::default(),
+            Some(&resources),
+        )
+        .await?;
+    resources.commit(&mut resolved);
+
+    let guard = resolved
+        .try_enter_http_request()
+        .expect("request enters before teardown");
+    let teardown = WorkloadResources::for_teardown(&resolved);
+
+    let first = tokio::spawn({
+        let teardown = teardown.clone();
+        async move { teardown.release("contracts").await }
+    });
+    for _ in 0..1_000 {
+        if resolved.released() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    first.abort();
+    assert!(
+        first.await.is_err(),
+        "the cancelled release should not complete"
+    );
+    assert!(dir.exists(), "cancelled release removed the scratch");
+
+    let retry = tokio::spawn({
+        let teardown = teardown.clone();
+        async move { teardown.release("contracts").await }
+    });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        dir.exists() && !retry.is_finished(),
+        "the retried release skipped the drain wait"
+    );
+    retry.abort();
+    assert!(
+        retry.await.is_err(),
+        "the second cancel should not complete"
+    );
+
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    let resumed = tokio::spawn(async move { teardown.release("contracts").await });
+    for _ in 0..10_000 {
+        if resumed.is_finished() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        resumed.is_finished(),
+        "the retry restarted its deadline instead of resuming it"
+    );
+    resumed.await??;
+    assert!(
+        !dir.exists(),
+        "scratch left after the deadline-resuming retry"
+    );
+    drop(guard);
+    Ok(())
+}
+
+/// The drain wait expires at its deadline.
+#[tokio::test(start_paused = true)]
+async fn in_flight_wait_expires_at_its_deadline() -> anyhow::Result<()> {
+    let counter = Arc::new(RequestCounter::default());
+    let _guard = HttpRequestGuard(Arc::clone(&counter));
+    counter.enter();
+    let waiting = Arc::clone(&counter);
+    let waiter = tokio::spawn(async move {
+        waiting
+            .wait_until(tokio::time::Instant::now() + std::time::Duration::from_secs(3))
+            .await;
+    });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !waiter.is_finished(),
+        "waiter finished before its deadline with a guard still held"
+    );
+    tokio::time::advance(std::time::Duration::from_secs(3)).await;
+    waiter.await?;
+    Ok(())
+}
+
+/// The counter wakes its waiter when the last guard drops.
+#[tokio::test(start_paused = true)]
+async fn in_flight_wait_wakes_when_the_last_guard_drops() -> anyhow::Result<()> {
+    let counter = Arc::new(RequestCounter::default());
+    let guard = HttpRequestGuard(Arc::clone(&counter));
+    counter.enter();
+    let waiting = Arc::clone(&counter);
+    let waiter = tokio::spawn(async move {
+        waiting
+            .wait_until(tokio::time::Instant::now() + std::time::Duration::from_secs(3600))
+            .await;
+    });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!waiter.is_finished(), "waiter finished behind a live guard");
+    drop(guard);
+    waiter.await?;
+    Ok(())
+}
+
+/// `release` must stay `Send` for recovery spawning.
+#[tokio::test]
+async fn release_future_is_send() {
+    fn assert_send<F: std::future::Future + Send>(_: F) {}
+    assert_send(WorkloadResources::default().release("contracts"));
+}
+
 /// A plugin may keep the workload it is handed. When the resolve fails after
 /// that, the kept copy reads as released and its scratch is gone.
 #[tokio::test]

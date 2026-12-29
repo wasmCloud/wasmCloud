@@ -341,6 +341,7 @@ impl PreparedIngress {
                         resp_tx: replies.lend(resp_tx, |end| Err(request_ended(SERVICE, end))),
                         abandoned,
                         pool_slot: None,
+                        workload_guard: None,
                     }) {
                         tracing::error!(err = %e, "failed to spawn HTTP invocation task");
                     }

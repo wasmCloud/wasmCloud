@@ -2148,6 +2148,7 @@ pub trait HostHandler: Send + Sync + 'static {
     ) -> anyhow::Result<()> {
         Ok(())
     }
+
     /// Unregister a service HTTP instance. As with
     /// [`HostHandler::on_workload_unbind`], an unknown id is not an error.
     /// Default: no-op.
@@ -5410,6 +5411,11 @@ fn invoke_component_handler(
             pool,
         } = handle;
         let component_id = component_id.as_str();
+        // Refused once tearing down, before any store is built or reused.
+        let Some(in_flight) = workload_handle.try_enter_http_request() else {
+            return Ok(error_response(503));
+        };
+        let mut in_flight = Some(in_flight);
         if *targets_p3 {
             // A component that keeps instances warm serves this on one of them,
             // alongside whatever else that instance already has in flight. Only
@@ -5421,11 +5427,14 @@ fn invoke_component_handler(
                 use crate::engine::instance_pool::Declined;
                 let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
                 let call = DispatchedCall::new("HTTP (pooled)", crate::timeouts::http_response());
-                let job = InstanceJob::Http(Box::new(ServiceHttpJob {
-                    req,
-                    resp_tx,
-                    abandoned: call.flag(),
-                }));
+                let job = InstanceJob::Http(
+                    Box::new(ServiceHttpJob {
+                        req,
+                        resp_tx,
+                        abandoned: call.flag(),
+                    }),
+                    in_flight.take(),
+                );
                 let outcome =
                     crate::engine::instance_pool::offer_or_install(pool, instance_pre, job, || {
                         workload_handle.new_store_as(component_id, Some(identity))
@@ -5443,10 +5452,11 @@ fn invoke_component_handler(
                     }
                     // Every warm instance was busy; serve it cold below.
                     Err(Declined {
-                        job: InstanceJob::Http(job),
+                        job: InstanceJob::Http(job, guard),
                         instance,
                     }) => {
                         reclaimed = instance;
+                        in_flight = guard;
                         job.req
                     }
                     // A job comes back as the variant it went in as, so this is
@@ -5459,7 +5469,7 @@ fn invoke_component_handler(
                                 InstanceJob::Linked(_) => "linked",
                                 InstanceJob::Messaging(_) => "messaging",
                                 InstanceJob::Guest(_) => "dispatched",
-                                InstanceJob::Http(_) => "http",
+                                InstanceJob::Http(..) => "http",
                             }
                         );
                     }
@@ -5491,7 +5501,10 @@ fn invoke_component_handler(
             let flag = call.flag();
             let (resp, watch) = call
                 .await_head(crate::host::http_p3::handle_component_request_p3(
-                    cold, req, flag,
+                    cold,
+                    req,
+                    flag,
+                    in_flight.take(),
                 ))
                 .await
                 .ok_or_else(|| anyhow::anyhow!("cold instance produced no response"))?;
@@ -5504,17 +5517,39 @@ fn invoke_component_handler(
         let store = workload_handle
             .new_store_as(component_id, Some(identity))
             .await?;
-        handle_component_request(store, instance_pre.clone(), req, guest_meter, identity).await
+        handle_component_request_tracked(
+            store,
+            instance_pre.clone(),
+            req,
+            guest_meter,
+            identity,
+            in_flight.take(),
+        )
+        .await
     })
 }
 
 /// Handle a component request using WASI HTTP (copied from wash/crates/src/cli/dev.rs)
+///
+/// Untracked: does not count against the workload's drain wait.
 pub async fn handle_component_request(
+    store: Store<SharedCtx>,
+    pre: InstancePre<SharedCtx>,
+    req: hyper::Request<WasiBody>,
+    guest_meter: GuestMeter,
+    identity: &crate::observability::WorkloadIdentity,
+) -> anyhow::Result<hyper::Response<WasiBody>> {
+    handle_component_request_tracked(store, pre, req, guest_meter, identity, None).await
+}
+
+/// [`handle_component_request`] with the request's in-flight hold.
+pub(crate) async fn handle_component_request_tracked(
     mut store: Store<SharedCtx>,
     pre: InstancePre<SharedCtx>,
     req: hyper::Request<WasiBody>,
     guest_meter: GuestMeter,
     identity: &crate::observability::WorkloadIdentity,
+    in_flight: Option<crate::engine::workload::HttpRequestGuard>,
 ) -> anyhow::Result<hyper::Response<WasiBody>> {
     let completion = ResponseBodyCompletion::for_request(&req);
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -5545,6 +5580,7 @@ pub async fn handle_component_request(
     // headers/response code are sent.
     let task: JoinHandle<anyhow::Result<()>> = tokio::task::spawn(
         async move {
+            let _in_flight = in_flight;
             // Watched for as long as the store runs guest code.
             let _abandoned = watch_guard;
             // Run the http request itself by instantiating and calling the component
@@ -5985,6 +6021,153 @@ mod tests {
             .uri(uri)
             .body(WasiBody::default())
             .unwrap()
+    }
+
+    /// P2: the hold lives in the detached serving task, so it outlives the caller.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p2_guard_outlives_the_abandoned_caller() -> anyhow::Result<()> {
+        let runtime = crate::engine::Engine::builder()
+            .with_pooling_allocator(false)
+            .build()?;
+        let engine = runtime.inner();
+        let wat = r#"(component
+            (import "wasi:http/types@0.2.0" (instance $types
+                (export "incoming-request" (type (sub resource)))
+                (export "response-outparam" (type (sub resource)))))
+            (import "test:park/park@0.1.0" (instance $park
+                (export "wait" (func (result u32)))))
+            (alias export $types "incoming-request" (type $request))
+            (alias export $types "response-outparam" (type $out))
+            (alias export $park "wait" (func $wait))
+            (core func $wait (canon lower (func $wait)))
+            (core module $m
+                (import "park" "wait" (func $wait (result i32)))
+                (func (export "handle") (param i32 i32)
+                    (call $wait)
+                    (drop)))
+            (core instance $mi (instantiate $m (with "park" (instance
+                (export "wait" (func $wait))))))
+            (alias core export $mi "handle" (core func $h))
+            (func $handle (param "request" (own $request))
+                (param "response-out" (own $out))
+                (canon lift (core func $h)))
+            (instance $handler (export "handle" (func $handle)))
+            (export "wasi:http/incoming-handler@0.2.0" (instance $handler)))"#;
+        let component = wasmtime::component::Component::new(engine, wat::parse_str(wat)?)?;
+        let mut linker = wasmtime::component::Linker::<SharedCtx>::new(engine);
+        wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)?;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let host_entered = Arc::clone(&entered);
+        linker
+            .instance("test:park/park@0.1.0")?
+            .func_wrap("wait", move |_, (): ()| {
+                host_entered.notify_one();
+                let _ = release_rx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv();
+                Ok((0_u32,))
+            })?;
+        let pre = linker.instantiate_pre(&component)?;
+        let data = SharedCtx::new(crate::engine::ctx::Ctx::builder("p2-guard", "p2-guard").build());
+        let mut store = wasmtime::Store::new(engine, data);
+        store.set_epoch_deadline(u64::MAX / 2);
+
+        let counter = Arc::new(crate::engine::workload::RequestCounter::default());
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = counter
+            .try_hold(&released)
+            .expect("the workload is not stopping");
+        let identity = crate::observability::WorkloadIdentity::new("test", "p2-guard", "handler");
+        let req = build_request("http://p2.test/");
+        let caller = handle_component_request_tracked(
+            store,
+            pre,
+            req,
+            GuestMeter::default(),
+            &identity,
+            Some(guard),
+        );
+        let polled = futures::future::poll_immediate(caller).await;
+        assert!(polled.is_none(), "the parked guest produced a head");
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified()).await?;
+        assert_eq!(
+            counter.in_flight(),
+            1,
+            "in-flight hold dropped with the caller while the guest was still running"
+        );
+
+        let _ = release_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while counter.in_flight() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// A released workload is refused with 503 before any store is built.
+    #[tokio::test]
+    async fn invoke_refuses_a_released_workload_with_503() -> anyhow::Result<()> {
+        use crate::engine::workload::{UnresolvedWorkload, WorkloadComponent};
+
+        let engine = wasmtime::Engine::default();
+        let wat = r#"(component
+            (instance $http)
+            (export "wasi:http/incoming-handler@0.2.0" (instance $http)))"#;
+        let component = WorkloadComponent::new(
+            "wl",
+            "wl",
+            "test",
+            "handler",
+            wasmtime::component::Component::new(&engine, wat::parse_str(wat)?)?,
+            wasmtime::component::Linker::new(&engine),
+            vec![],
+            crate::types::LocalResources::default(),
+            Arc::default(),
+            crate::engine::instance_pool::InstancePolicy::Ephemeral,
+        );
+        let component_id = component.id().to_string();
+        let resolved = UnresolvedWorkload::new(
+            "wl",
+            "wl",
+            "test",
+            None,
+            [component],
+            vec![crate::wit::WitInterface::from(
+                "wasi:http/incoming-handler@0.2.0",
+            )],
+        )
+        .resolve(
+            None,
+            &crate::plugin::PluginBindings::default(),
+            &crate::host::HostRef::detached(),
+            &crate::observability::Meters::default(),
+        )
+        .await?;
+        let identity = resolved.component_identity(&component_id).await;
+        let instance_pre = resolved.instantiate_pre(&component_id).await?;
+        resolved.begin_teardown();
+
+        let handle = ComponentHandle {
+            workload: resolved,
+            instance_pre,
+            component_id,
+            identity,
+            targets_p3: false,
+            pool: None,
+        };
+        let resp = invoke_component_handler(
+            &handle,
+            build_request("http://wl.test/"),
+            GuestMeter::default(),
+        )
+        .await?;
+        assert_eq!(resp.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
+        Ok(())
     }
 
     #[test]

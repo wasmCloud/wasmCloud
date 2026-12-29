@@ -229,6 +229,7 @@ pub(crate) async fn handle_component_request_p3(
     mut warm: ComponentInstance,
     req: hyper::Request<WasiBody>,
     abandoned: std::sync::Arc<crate::engine::abandon::AbandonFlag>,
+    in_flight: Option<crate::engine::workload::HttpRequestGuard>,
 ) -> anyhow::Result<hyper::Response<WasiBody>> {
     let completion = ResponseBodyCompletion::for_request(&req);
     // Named from the store this call was given, the same way `HttpTask` does:
@@ -254,6 +255,7 @@ pub(crate) async fn handle_component_request_p3(
     // task is aborted rather than detached to run unbounded.
     let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
         async move {
+            let _in_flight = in_flight;
             let ComponentInstance {
                 mut store,
                 instance,
