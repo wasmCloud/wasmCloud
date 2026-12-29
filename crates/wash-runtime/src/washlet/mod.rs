@@ -2810,9 +2810,14 @@ mod tests {
                 ),
             )]))
             .build()?;
-        let catalog_wire = serde_json::to_value(types::v2::HostHeartbeat::from(
-            catalog_host.heartbeat().await?,
-        ))?;
+        let catalog_heartbeat = catalog_host.heartbeat().await?;
+        // This host meets every condition, so it advertises the whole list.
+        let mut advertised = catalog_heartbeat.features.clone();
+        advertised.sort_unstable();
+        let mut known = crate::types::HOST_FEATURES.to_vec();
+        known.sort_unstable();
+        assert_eq!(advertised, known);
+        let catalog_wire = serde_json::to_value(types::v2::HostHeartbeat::from(catalog_heartbeat))?;
         assert_eq!(catalog_wire["labels"][feature_label.as_str()], "true");
         assert!(catalog_wire.get("features").is_none());
         Ok(())
@@ -3143,11 +3148,6 @@ mod tests {
         let round_tripped: Vec<types::v2::PluginSecretRef> =
             runtime.into_iter().map(Into::into).collect();
         assert_eq!(round_tripped, wire);
-    }
-
-    #[test]
-    fn host_heartbeat_advertises_plugin_secret_refs() {
-        assert!(crate::types::HOST_FEATURES.contains(&crate::types::FEATURE_PLUGIN_SECRET_REFS));
     }
 
     #[test]
@@ -3634,43 +3634,28 @@ mod tests {
         host.stop().await
     }
 
+    /// What an override returns is what the caller reads, and a command it does
+    /// not override still gets the native answer.
     #[tokio::test]
-    async fn custom_handler_can_call_native_default_and_modify_its_reply() -> anyhow::Result<()> {
+    async fn a_reply_edited_by_a_custom_handler_reaches_the_wire() -> anyhow::Result<()> {
         let host = crate::host::HostBuilder::default().build()?.start().await?;
-        let defaults = HostControlDefaults {
-            host: host.clone(),
-            starts: Arc::new(tokio::sync::Semaphore::new(1)),
-            batch_lookups: Arc::new(tokio::sync::Semaphore::new(STATUS_BATCH_CONCURRENCY)),
-            _control: None,
-        };
-        let reply = AnnotatingStatus
-            .status(
-                &defaults,
-                types::v2::WorkloadStatusRequest {
-                    workload_id: "missing".into(),
-                },
-            )
-            .await?;
-        let status = reply
+        let defaults = control_defaults(host.clone());
+
+        let status = command_message("workload.status", br#"{"workloadId":"missing"}"#.to_vec());
+        let reply = handle_command(&defaults, &status, Some(&AnnotatingStatus), None).await?;
+        let status = from_api::<types::v2::WorkloadStatusResponse>(&reply)?
             .workload_status
-            .ok_or_else(|| anyhow::anyhow!("missing native status"))?;
+            .context("missing status")?;
         assert_eq!(status.workload_state(), types::v2::WorkloadState::NotFound);
         assert_eq!(status.message, "checked by embedder");
-        let unchanged_stop = AnnotatingStatus
-            .stop(
-                &defaults,
-                types::v2::WorkloadStopRequest {
-                    workload_id: "missing".into(),
-                },
-            )
-            .await?;
-        assert_eq!(
-            unchanged_stop
-                .workload_status
-                .ok_or_else(|| anyhow::anyhow!("missing native stop status"))?
-                .workload_state(),
-            types::v2::WorkloadState::NotFound
-        );
+
+        let stop = command_message("workload.stop", br#"{"workloadId":"missing"}"#.to_vec());
+        let reply = handle_command(&defaults, &stop, Some(&AnnotatingStatus), None).await?;
+        let stopped = from_api::<types::v2::WorkloadStopResponse>(&reply)?
+            .workload_status
+            .context("missing stop status")?;
+        assert_eq!(stopped.workload_state(), types::v2::WorkloadState::NotFound);
+        assert_ne!(stopped.message, "checked by embedder");
         host.stop().await
     }
 
@@ -3756,12 +3741,21 @@ mod tests {
         Ok(())
     }
 
-    /// Reject exactly the permission under test while handling the connection
-    /// handshake. A denied SUB must not be mistaken for successful readiness.
+    #[derive(Clone, Copy, PartialEq)]
+    enum PeerPolicy {
+        DenySubscribe,
+        DenyPublish,
+        /// Deny nothing, and deliver the registration marker back.
+        AllowControl,
+    }
+
+    /// A minimal NATS server that handles the connection handshake and then
+    /// applies `policy`, rejecting exactly the permission under test. A denied
+    /// SUB must not be mistaken for successful readiness.
     /// The `Notify` fires when the peer reads a SUB, which is how a test
     /// learns that registration has begun without guessing how long it takes.
-    async fn restricted_nats_peer(
-        deny_subscribe: bool,
+    async fn nats_peer(
+        policy: PeerPolicy,
     ) -> anyhow::Result<(
         Arc<async_nats::Client>,
         tokio_util::task::AbortOnDropHandle<anyhow::Result<()>>,
@@ -3780,6 +3774,7 @@ mod tests {
                 .await?;
             let (reader, mut writer) = socket.into_split();
             let mut reader = BufReader::new(reader);
+            let mut control_sid = String::new();
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).await? == 0 {
@@ -3790,7 +3785,8 @@ mod tests {
                     Some("PING") => writer.write_all(b"PONG\r\n").await?,
                     Some("SUB") => {
                         saw_subscribe.notify_one();
-                        if deny_subscribe {
+                        control_sid = parts.last().context("missing sid")?.to_string();
+                        if policy == PeerPolicy::DenySubscribe {
                             writer
                                 .write_all(b"-ERR 'Permissions Violation for Subscription'\r\n")
                                 .await?;
@@ -3800,10 +3796,17 @@ mod tests {
                         let size: usize = parts.last().context("missing payload size")?.parse()?;
                         let mut payload = vec![0; size + 2];
                         reader.read_exact(&mut payload).await?;
-                        if !deny_subscribe {
+                        let subject = parts.get(1).context("missing subject")?;
+                        if policy == PeerPolicy::DenyPublish {
                             writer
                                 .write_all(b"-ERR 'Permissions Violation for Publish'\r\n")
                                 .await?;
+                        } else if policy == PeerPolicy::AllowControl
+                            && subject.ends_with(".__control.ready")
+                        {
+                            let header = format!("MSG {subject} {control_sid} {size}\r\n");
+                            writer.write_all(header.as_bytes()).await?;
+                            writer.write_all(&payload).await?;
                         }
                     }
                     _ => {}
@@ -3823,8 +3826,8 @@ mod tests {
     #[tokio::test]
     async fn denied_control_permissions_fail_registration_and_release_the_lease()
     -> anyhow::Result<()> {
-        for deny_subscribe in [true, false] {
-            let (client, _server, _) = restricted_nats_peer(deny_subscribe).await?;
+        for policy in [PeerPolicy::DenySubscribe, PeerPolicy::DenyPublish] {
+            let (client, _server, _) = nats_peer(policy).await?;
             let host = crate::host::HostBuilder::default().build()?.start().await?;
             let mut builder = AttachedHostControl::builder(host.clone(), client);
             // A refusal only ever shows as the marker not coming back, so the
@@ -3850,7 +3853,7 @@ mod tests {
     #[tokio::test]
     async fn cancelling_owned_registration_stops_the_started_ingress() -> anyhow::Result<()> {
         use crate::host::http::{DevRouter, HostHandler as _, Ingress};
-        let (client, _server, subscribed) = restricted_nats_peer(true).await?;
+        let (client, _server, subscribed) = nats_peer(PeerPolicy::DenySubscribe).await?;
         let ingress = Arc::new(
             Ingress::builder(DevRouter::default(), "127.0.0.1:0".parse()?)
                 .build()
@@ -3872,13 +3875,94 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn periodic_control_work_skips_missed_ticks() {
         let mut interval = control_interval(Duration::from_secs(1));
         interval.tick().await;
         tokio::time::sleep(Duration::from_millis(2100)).await;
         interval.tick().await;
         assert!(interval.tick().now_or_never().is_none());
+    }
+
+    /// Records the age each maintenance run was given.
+    #[derive(Default)]
+    struct RecordingMaintenance(Mutex<Vec<Duration>>);
+
+    #[async_trait]
+    impl crate::cache::OciCache for RecordingMaintenance {
+        async fn oci_maintain(&self, age: Duration) -> anyhow::Result<()> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(age);
+            Ok(())
+        }
+        fn oci_needs_maintenance(&self) -> bool {
+            true
+        }
+    }
+
+    impl RecordingMaintenance {
+        /// Wait for a second run, which only the configured interval brings:
+        /// the first tick is immediate whatever the interval is.
+        async fn repeated_ages(&self) -> anyhow::Result<Vec<Duration>> {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let ages = self
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if ages.len() >= 2 {
+                        return ages;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .context("the control loop did not repeat cache maintenance")
+        }
+    }
+
+    /// The control loop maintains the backend the host was built with, at the
+    /// configured interval and age, whether or not the control owns the host.
+    #[tokio::test]
+    async fn cleanup_uses_the_selected_backend_without_a_directory() -> anyhow::Result<()> {
+        const INTERVAL: Duration = Duration::from_millis(10);
+        const AGE: Duration = Duration::from_secs(60);
+
+        let backend = Arc::new(RecordingMaintenance::default());
+        let (client, _server, _) = nats_peer(PeerPolicy::AllowControl).await?;
+        let cluster = ClusterHostBuilder::default()
+            .with_host_builder(crate::host::Host::builder().with_oci_cache(backend.clone()))
+            .with_host_group("cleanup")
+            .with_nats_client(client)
+            .with_artifact_cleaner(INTERVAL, AGE)
+            .build()?;
+        assert!(cluster.host().config().oci_cache_dir.is_none());
+        let (_host, shutdown) = cluster.start().await?;
+        let ages = backend.repeated_ages().await.context("owned host")?;
+        assert!(ages.iter().all(|age| *age == AGE), "owned host: {ages:?}");
+        shutdown.await?;
+
+        let backend = Arc::new(RecordingMaintenance::default());
+        let (client, _server, _) = nats_peer(PeerPolicy::AllowControl).await?;
+        let host = crate::host::Host::builder()
+            .with_oci_cache(backend.clone())
+            .build()?
+            .start()
+            .await?;
+        let control = AttachedHostControl::builder(host.clone(), client)
+            .with_artifact_cleaner(INTERVAL, AGE)
+            .attach()
+            .await?;
+        let ages = backend.repeated_ages().await.context("attached host")?;
+        assert!(
+            ages.iter().all(|age| *age == AGE),
+            "attached host: {ages:?}"
+        );
+        control.shutdown().await?;
+        host.stop().await
     }
 
     #[tokio::test]
@@ -4011,7 +4095,7 @@ mod tests {
     async fn saturated_replies_during_an_outage_bound_tasks_and_keep_the_loop_alive()
     -> anyhow::Result<()> {
         const STOPS: usize = 8;
-        let (client, server, _) = restricted_nats_peer(false).await?;
+        let (client, server, _) = nats_peer(PeerPolicy::DenyPublish).await?;
         let host = crate::host::HostBuilder::default().build()?.start().await?;
         let subscription = client.subscribe(host_subject(host.id())).await?;
         client.flush().await?;
@@ -4604,37 +4688,14 @@ mod tests {
     }
 
     #[test]
-    fn try_from_v2_local_resources_rejects_bad_allowed_hosts_entry() {
-        // An ambiguous wildcard (`*com` matches every .com) must be
-        // rejected — the K8s pattern guards this at admission time, but
-        // workloads constructed by other paths land here and the
-        // workload start should surface a clear error rather than
-        // silently widen egress.
-        let proto = types::v2::LocalResources {
-            memory_limit_mb: 0,
-            cpu_limit: 0,
-            config: Default::default(),
-            environment: Default::default(),
-            volume_mounts: vec![],
-            allowed_hosts: vec!["*com".to_string()],
-            allowed_ip_name_lookups: vec![],
-            allowed_host_loopback_ports: vec![],
-        };
-        let err = crate::types::LocalResources::try_from(proto)
-            .expect_err("conversion should reject ambiguous wildcard");
-        let msg = format!("{err:#}");
-        assert!(msg.contains("*com"), "{msg}");
-        assert!(
-            msg.contains("leading dot") || msg.contains("invalid"),
-            "{msg}"
-        );
-    }
-
-    #[test]
     fn try_from_v2_local_resources_collects_all_allowed_hosts_errors() {
         // Three bad entries in one workload — the conversion should report
         // all three in a single error so the user doesn't have to iterate
         // fix → start → fail → fix → start → ... for each entry.
+        //
+        // The K8s pattern guards these at admission, but workloads built by
+        // other paths land here. `*com` would match every .com, so accepting
+        // it would silently widen egress.
         let proto = types::v2::LocalResources {
             memory_limit_mb: 0,
             cpu_limit: 0,
@@ -4653,104 +4714,62 @@ mod tests {
             .expect_err("conversion should reject all bad entries");
         let msg = format!("{err:#}");
         assert!(msg.contains("*com"), "{msg}");
+        assert!(msg.contains("leading dot required"), "{msg}");
         assert!(msg.contains("/v1"), "{msg}");
         assert!(msg.contains("notaport"), "{msg}");
     }
 
+    /// Every host setting here differs from its default, so one that is not
+    /// carried over shows up as the default.
     #[tokio::test]
-    async fn test_image_pull_secret_to_oci_config_none() {
+    async fn host_pull_settings_and_the_pull_secret_reach_workload_pulls() {
+        let limit = 2 * oci::DEFAULT_MAX_COMPONENT_SIZE_BYTES;
+        let timeout = Some(Duration::from_secs(7));
         let host_config = HostConfig {
-            allow_oci_insecure: false,
+            allow_oci_insecure: true,
+            oci_pull_timeout: timeout,
+            oci_max_component_size_bytes: Some(limit),
             ..Default::default()
         };
-        let secret: Option<types::v2::ImagePullSecret> = None;
+        assert_ne!(HostConfig::default().oci_pull_timeout, timeout);
+        assert_ne!(OciConfig::default().timeout, timeout);
+
+        let secret = types::v2::ImagePullSecret {
+            username: "testuser".to_string(),
+            password: "testpass".to_string(),
+        };
+        let credentials = ("testuser".to_string(), "testpass".to_string());
+        for (name, secret, credentials) in [
+            ("without a secret", None, None),
+            ("with a secret", Some(secret), Some(credentials)),
+        ] {
+            let config = image_pull_secret_to_oci_config(
+                &host_config,
+                crate::cache::oci::standalone(None),
+                &secret,
+            );
+            assert!(config.credentials == credentials, "credentials {name}");
+            assert!(config.insecure, "insecure {name}");
+            assert_eq!(config.timeout, timeout, "timeout {name}");
+            assert_eq!(
+                config.effective_max_component_size_bytes(),
+                limit,
+                "size limit {name}"
+            );
+        }
+
         let config = image_pull_secret_to_oci_config(
-            &host_config,
+            &HostConfig::default(),
             crate::cache::oci::standalone(None),
-            &secret,
+            &None,
         );
-        assert!(config.credentials.is_none());
-        assert!(!config.insecure);
+        assert!(
+            !config.insecure,
+            "registries are verified unless told not to"
+        );
         assert_eq!(
             config.effective_max_component_size_bytes(),
             oci::DEFAULT_MAX_COMPONENT_SIZE_BYTES
         );
-    }
-
-    #[tokio::test]
-    async fn the_host_component_size_limit_reaches_workload_pulls() {
-        let limit = 2 * oci::DEFAULT_MAX_COMPONENT_SIZE_BYTES;
-        let host_config = HostConfig {
-            oci_max_component_size_bytes: Some(limit),
-            ..Default::default()
-        };
-        let config = image_pull_secret_to_oci_config(
-            &host_config,
-            crate::cache::oci::standalone(None),
-            &None,
-        );
-        assert_eq!(config.effective_max_component_size_bytes(), limit);
-    }
-
-    #[tokio::test]
-    async fn test_image_pull_secret_to_oci_config_basic_auth() {
-        let secret = Some(types::v2::ImagePullSecret {
-            username: "testuser".to_string(),
-            password: "testpass".to_string(),
-        });
-
-        let host_config = HostConfig {
-            allow_oci_insecure: false,
-            ..Default::default()
-        };
-        let config = image_pull_secret_to_oci_config(
-            &host_config,
-            crate::cache::oci::standalone(None),
-            &secret,
-        );
-        assert_eq!(
-            config.credentials,
-            Some(("testuser".to_string(), "testpass".to_string()))
-        );
-    }
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod cache_maintenance_tests {
-    use super::*;
-    use crate::cache::OciCache;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct Maintenance(AtomicUsize);
-    #[async_trait::async_trait]
-    impl OciCache for Maintenance {
-        async fn oci_maintain(&self, age: Duration) -> anyhow::Result<()> {
-            assert_eq!(age, Duration::from_secs(60));
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-        fn oci_needs_maintenance(&self) -> bool {
-            true
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cleanup_uses_the_selected_backend_without_a_directory() -> anyhow::Result<()> {
-        let backend = Arc::new(Maintenance(AtomicUsize::new(0)));
-        let host = crate::host::Host::builder()
-            .with_oci_cache(backend.clone())
-            .build()?;
-        assert!(host.config().oci_cache_dir.is_none());
-        let cache = host.oci_cache();
-        let mut cleanup = cache
-            .oci_needs_maintenance()
-            .then(|| (cache, control_interval(Duration::from_secs(10))));
-        next_cache_cleanup(&mut cleanup)
-            .await
-            .oci_maintain(Duration::from_secs(60))
-            .await?;
-        assert_eq!(backend.0.load(Ordering::SeqCst), 1);
-        Ok(())
     }
 }

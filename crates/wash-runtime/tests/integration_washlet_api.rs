@@ -992,107 +992,15 @@ async fn pull_failure_does_not_consume_workload_id() -> Result<()> {
     harness.shutdown().await
 }
 
-/// A start holds the washlet's request handler for as long as its image pull
-/// and compilation take. Heartbeats have to keep flowing while it does: the
-/// operator deletes a host it has not heard from inside its unreachable
-/// window, and every workload on that host goes with it.
-#[tokio::test]
-#[ignore = "requires Docker (NATS) or NATS_URL; run with `cargo test --include-ignored`"]
-async fn heartbeats_continue_while_a_start_is_in_flight() -> Result<()> {
-    const HEARTBEAT: Duration = Duration::from_millis(200);
-    let mut harness = TestHarness::builder()
-        .with_heartbeat_interval(HEARTBEAT)
-        .start()
-        .await?;
-    let registry = StallingRegistry::bind().await?;
-
-    let start = registry.spawn_start(&harness, "washlet-api-e2e-slow-start");
-
-    // Wait until the start is genuinely stuck on the pull, so the window below
-    // measures a busy host rather than an idle one.
-    wait_for(Duration::from_secs(10), || registry.reached() > 0)
-        .await
-        .context("no start reached the stalling registry")?;
-
-    // Drop whatever was published before the start: those heartbeats sit in the
-    // subscriber's buffer and would count toward the window on their own. The
-    // budget has to be long enough for the reader task to hand over what it has
-    // already taken off the socket, and `Ok(None)` means the subscription
-    // closed, which no amount of waiting will improve.
-    while let Ok(Some(_)) =
-        tokio::time::timeout(Duration::from_millis(50), harness.heartbeat_sub.next()).await
-    {}
-
-    // Count what the host publishes while that start is stuck on the pull.
-    let window = HEARTBEAT * 6;
-    let deadline = tokio::time::Instant::now() + window;
-    let mut heard = 0usize;
-    while let Ok(Some(_)) = tokio::time::timeout_at(deadline, harness.heartbeat_sub.next()).await {
-        heard += 1;
-    }
-
-    assert!(
-        heard >= 3,
-        "only {heard} heartbeats in {window:?} while a start was in flight; \
-         the request handler is holding the washlet's select loop"
-    );
-
-    start.abort();
-    harness.shutdown().await
-}
-
-/// Handling requests off the loop let starts overlap, so something has to cap
-/// how many images a host pulls and compiles at once. Only starts wait on it:
-/// a stop or a status stuck behind a slow start is a host that looks wedged.
-#[tokio::test]
-#[ignore = "requires Docker (NATS) or NATS_URL; run with `cargo test --include-ignored`"]
-async fn concurrent_workload_starts_are_bounded() -> Result<()> {
-    const LIMIT: usize = 2;
-    let harness = TestHarness::builder()
-        .with_max_concurrent_starts(LIMIT)
-        .start()
-        .await?;
-
-    // Each start that gets a permit reaches the registry and hangs there, so
-    // the connections it accepts count the starts in flight.
-    let registry = StallingRegistry::bind().await?;
-
-    let inflight: Vec<_> = (0..LIMIT + 2)
-        .map(|i| registry.spawn_start(&harness, &format!("washlet-api-e2e-bounded-{i}")))
-        .collect();
-
-    // Wait for the permitted starts to arrive rather than guessing at a delay,
-    // then hold to see whether any more follow them through.
-    wait_for(Duration::from_secs(10), || registry.reached() >= LIMIT)
-        .await
-        .context("the permitted starts never reached the registry")?;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-
-    let reached_now = registry.reached();
-    assert!(
-        reached_now <= LIMIT,
-        "{reached_now} starts reached the registry at once, past the cap of {LIMIT}"
-    );
-
-    // A status query must not be stuck behind the starts holding the permits.
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        harness.status("washlet-api-e2e-bounded-unknown"),
-    )
-    .await
-    .context("status queued behind the in-flight starts")??;
-
-    for task in inflight {
-        task.abort();
-    }
-    harness.shutdown().await
-}
-
 /// The shape a scheduler actually produces: a whole deployment's worth of
 /// `workload.start` messages landing together, several times over the cap. The
 /// permit holds most of them back, and what has to survive the wait is the
 /// host itself — it stays heard from, it answers, and it has claimed every id
 /// in the burst, so a stop arriving for a still-queued workload finds it.
+///
+/// Heartbeats matter most: a start takes as long as its image pull and
+/// compilation, and the operator deletes a host it has not heard from inside
+/// its unreachable window, along with every workload on it.
 ///
 /// The host's own behaviour once a herd is let through — no permit, every
 /// start running at once — is `integration_thundering_herd`, which drives
@@ -1125,14 +1033,11 @@ async fn a_burst_of_starts_keeps_the_host_answering() -> Result<()> {
     wait_for(Duration::from_secs(30), || registry.reached() >= LIMIT)
         .await
         .context("the permitted starts never reached the registry")?;
-    let reached = registry.reached();
-    assert!(
-        reached <= LIMIT,
-        "{reached} of a {BURST}-start burst reached the registry at once, past the cap of {LIMIT}"
-    );
 
     // Drop the heartbeats published before the burst: they sit in the
-    // subscriber's buffer and would count toward the window on their own.
+    // subscriber's buffer and would count toward the window on their own. The
+    // budget has to be long enough for the reader task to hand over what it has
+    // already taken off the socket.
     while let Ok(Some(_)) =
         tokio::time::timeout(Duration::from_millis(50), harness.heartbeat_sub.next()).await
     {}
@@ -1147,6 +1052,14 @@ async fn a_burst_of_starts_keeps_the_host_answering() -> Result<()> {
         heard >= 3,
         "only {heard} heartbeats in {window:?} while a {BURST}-start burst was outstanding; \
          the operator reaps a host it stops hearing from"
+    );
+
+    // Read after the window, so a start past the cap has had time to follow the
+    // permitted ones through.
+    let reached = registry.reached();
+    assert_eq!(
+        reached, LIMIT,
+        "{reached} of a {BURST}-start burst reached the registry at once, past the cap of {LIMIT}"
     );
 
     // Queued behind a permit is still claimed. Every id in the burst has to
