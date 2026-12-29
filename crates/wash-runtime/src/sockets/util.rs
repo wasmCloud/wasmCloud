@@ -623,20 +623,27 @@ mod tests {
         }
     }
 
+    /// Connecting to loopback pins the socket's source address there, and Linux
+    /// refuses the next peer with `EINVAL` when that source cannot route to it.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn test_udp_connect_reconnect() {
-        // Connect to one address, then connect to another without disconnecting.
-        // This exercises the Linux EINVAL retry path in udp_connect().
+    async fn reconnecting_off_loopback_picks_a_new_source_address() {
+        if crate::host::ports::tests::own_interface_address().is_none() {
+            eprintln!("no route off loopback; nothing to check");
+            return;
+        }
         let sock = udp_socket(SocketAddressFamily::Ipv4).unwrap();
-        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        udp_bind(&sock, bind_addr).unwrap();
+        udp_bind(&sock, "0.0.0.0:0".parse().unwrap()).unwrap();
+        let bound = sock.local_addr().unwrap();
 
-        let remote1: SocketAddr = "127.0.0.1:9999".parse().unwrap();
-        udp_connect(&sock, remote1).unwrap();
+        udp_connect(&sock, "127.0.0.1:9".parse().unwrap()).unwrap();
+        assert!(sock.local_addr().unwrap().ip().is_loopback());
 
-        let remote2: SocketAddr = "127.0.0.1:8888".parse().unwrap();
-        let result = udp_connect(&sock, remote2);
-        assert!(result.is_ok());
+        let peer: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        udp_connect(&sock, peer).unwrap();
+        assert_eq!(sock.peer_addr().unwrap(), peer);
+        assert!(!sock.local_addr().unwrap().ip().is_loopback());
+        assert_eq!(sock.local_addr().unwrap().port(), bound.port());
     }
 
     #[tokio::test]

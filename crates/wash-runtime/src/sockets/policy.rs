@@ -997,27 +997,38 @@ mod tests {
     /// Connect checks do not charge again after creation charged the descriptor.
     #[test]
     fn connect_does_not_spend_a_second_quota_slot() {
+        let quota = crate::host::quota::GuestConnectionQuota::new(
+            crate::host::quota::QuotaLimits {
+                outbound_http: 1,
+                outbound_sockets: 2,
+                inbound_sockets: 1,
+            },
+            None,
+        );
         let policy = SocketPolicy {
-            quota: Some(crate::host::quota::GuestConnectionQuota::new(
-                crate::host::quota::QuotaLimits {
-                    outbound_http: 1,
-                    outbound_sockets: 1,
-                    inbound_sockets: 1,
-                },
-                None,
-            )),
+            quota: Some(quota.clone()),
+            allowed_hosts: Arc::from([AllowedHost::Any]),
             ..enforcing(GuestKind::Component)
         };
         let create = policy.decide(SocketAddrUse::TcpCreate, addr("0.0.0.0:0"));
         assert_eq!(plane_of(&create), Some(Plane::Host));
-        let virtual_target = addr("127.0.0.1:6432");
-        let held: Vec<_> = (0..8)
-            .map(|_| policy.decide(SocketAddrUse::TcpConnect, virtual_target))
-            .collect();
-        assert!(
-            held.iter().all(|d| plane_of(d) == Some(Plane::Virtual)),
-            "connect policy must not charge an already-created socket"
-        );
+        assert_eq!(quota.outbound_sockets_available(), 1);
+
+        for (target, plane) in [
+            ("10.0.0.5:5432", Plane::Host),
+            ("127.0.0.1:6432", Plane::Virtual),
+        ] {
+            for reason in [SocketAddrUse::TcpConnect, SocketAddrUse::UdpConnect] {
+                // Held across the check: a slot it took would come back on drop.
+                let connect = policy.decide(reason, addr(target));
+                assert_eq!(plane_of(&connect), Some(plane), "{reason:?} {target}");
+                assert_eq!(
+                    quota.outbound_sockets_available(),
+                    1,
+                    "{reason:?} to {target} must not charge an already-created socket"
+                );
+            }
+        }
     }
 
     /// Nor is the sentinel: its grant is explicit on both sides, so count mode

@@ -48,6 +48,10 @@ async fn bind_lifecycle_and_drop_release_virtual_ports() {
             sock.bind(address.parse().unwrap(), &mut net).unwrap();
             assert!(!sock.needs_implicit_bind());
             assert!(!sock.is_bound());
+            // The virtual half alone would make the pair report unbound.
+            if let UdpSocket::Unspecified { net, .. } = &sock {
+                assert!(!net.is_bound());
+            }
             assert!(matches!(sock.local_address(), Err(ErrorCode::InvalidState)));
             assert!(matches!(
                 sock.bind(address.parse().unwrap(), &mut net),
@@ -173,6 +177,10 @@ async fn connect_reconnect_disconnect_update_both_halves() {
             sock.disconnect(&mut net).unwrap();
             assert!(sock.is_bound());
             assert!(!sock.is_connected());
+            // The virtual half alone would make the pair report disconnected.
+            if let UdpSocket::Unspecified { net, .. } = &sock {
+                assert!(!net.is_connected());
+            }
             assert!(matches!(
                 sock.remote_address(),
                 Err(ErrorCode::InvalidState)
@@ -244,16 +252,15 @@ async fn options_survive_bind_and_validate_boundaries() {
             ));
             sock.set_receive_buffer_size(4096).unwrap();
             sock.set_send_buffer_size(4096).unwrap();
-            assert!(sock.receive_buffer_size().unwrap() >= 4096);
-            assert!(sock.send_buffer_size().unwrap() >= 4096);
-            if let UdpSocket::Unspecified { net, lo } = &sock {
-                assert_eq!(
-                    net.unicast_hop_limit().unwrap(),
-                    lo.unicast_hop_limit().unwrap()
-                );
-                assert_eq!(lo.receive_buffer_size().unwrap(), 4096);
-                assert_eq!(lo.send_buffer_size().unwrap(), 4096);
-            }
+            // The OS may round a native size up, so check that it shrank.
+            assert!((4096..receive).contains(&sock.receive_buffer_size().unwrap()));
+            assert!((4096..send).contains(&sock.send_buffer_size().unwrap()));
+            let (UdpSocket::Loopback(lo) | UdpSocket::Unspecified { lo, .. }) = &sock else {
+                unreachable!()
+            };
+            assert_eq!(lo.receive_buffer_size().unwrap(), 4096);
+            assert_eq!(lo.send_buffer_size().unwrap(), 4096);
+            assert_eq!(lo.unicast_hop_limit().unwrap(), u8::MAX);
             sock.drop(&mut net).unwrap();
         }
     }

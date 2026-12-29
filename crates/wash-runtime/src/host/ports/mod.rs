@@ -348,17 +348,30 @@ pub use publish::{PublishRequest, PublishedPort, close_all, publish};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use core::net::{IpAddr, Ipv4Addr};
 
     /// One of this machine's own non-loopback addresses, if it has one: the
     /// source address the kernel would pick for a route out. No packet is sent.
-    fn own_interface_address() -> Option<IpAddr> {
+    pub(crate) fn own_interface_address() -> Option<IpAddr> {
         let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
         socket.connect("192.0.2.1:9").ok()?;
         let ip = socket.local_addr().ok()?.ip();
         (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+    }
+
+    /// Passes on something a test needs from the machine. Panics without it in
+    /// CI, where a test that skips itself would go unnoticed.
+    pub(crate) fn expect_in_ci<T>(found: Option<T>, what: &str) -> Option<T> {
+        if found.is_none() {
+            assert!(
+                std::env::var("CI").as_deref() != Ok("true"),
+                "this CI runner has no {what}"
+            );
+            eprintln!("this machine has no {what}; skipping what needs one");
+        }
+        found
     }
 
     /// A listener on every interface is reached through any of the machine's

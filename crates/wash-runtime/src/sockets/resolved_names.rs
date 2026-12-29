@@ -590,20 +590,21 @@ mod tests {
         let table = ResolvedNames::new(ResolvedNameLimits {
             lifetime: Some(Duration::from_secs(60)),
             max_names: 8,
-            max_associations: 2,
+            max_associations: 3,
         });
         let t50 = t0 + Duration::from_secs(50);
         let t70 = t0 + Duration::from_secs(70);
-        // The expired entry is the *newer-keyed* one's elder, but a live entry
-        // observed later must survive it.
-        table.record_at("old.internal", [ip("10.0.0.1")], t0, t0);
-        table.record_at("live.internal", [ip("10.0.0.2")], t50, t50);
-        table.record_at("new.internal", [ip("10.0.0.3")], t70, t70);
+        table.record_at("old-a.internal", [ip("10.0.0.1")], t0, t0);
+        table.record_at("old-b.internal", [ip("10.0.0.2")], t0, t0);
+        table.record_at("live.internal", [ip("10.0.0.3")], t50, t50);
+        table.record_at("new.internal", [ip("10.0.0.4")], t70, t70);
 
-        let allow = policy(&["*.internal"]);
+        // Eviction stops once one entry has made room, which would leave the
+        // other expired entry behind.
         assert_eq!(table.len(), (2, 2));
-        assert!(table.permits_at(&allow, sock("10.0.0.2:1"), t70));
+        let allow = policy(&["*.internal"]);
         assert!(table.permits_at(&allow, sock("10.0.0.3:1"), t70));
+        assert!(table.permits_at(&allow, sock("10.0.0.4:1"), t70));
     }
 
     #[test]

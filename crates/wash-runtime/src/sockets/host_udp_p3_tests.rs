@@ -327,21 +327,28 @@ async fn options_addresses_disconnect_and_drop_use_guest_resources() {
             HostUdpSocket::set_unicast_hop_limit(&mut v, Resource::new_borrow(socket), 0),
             ErrorCode::InvalidArgument,
         );
-        for size in [4096, 8192] {
-            HostUdpSocket::set_receive_buffer_size(&mut v, Resource::new_borrow(socket), size)
-                .unwrap();
-            HostUdpSocket::set_send_buffer_size(&mut v, Resource::new_borrow(socket), size)
-                .unwrap();
-            assert!(
-                HostUdpSocket::get_receive_buffer_size(&mut v, Resource::new_borrow(socket))
-                    .unwrap()
-                    >= size
-            );
-            assert!(
-                HostUdpSocket::get_send_buffer_size(&mut v, Resource::new_borrow(socket)).unwrap()
-                    >= size
-            );
+        // The OS may round a native size up, and its default is larger still,
+        // so only a value below the default shows the setter ran.
+        macro_rules! shrink {
+            ($set:ident, $get:ident) => {
+                let default = HostUdpSocket::$get(&mut v, Resource::new_borrow(socket)).unwrap();
+                for size in [4096, 8192] {
+                    HostUdpSocket::$set(&mut v, Resource::new_borrow(socket), size).unwrap();
+                    let got = HostUdpSocket::$get(&mut v, Resource::new_borrow(socket)).unwrap();
+                    if addr.ip().is_loopback() {
+                        assert_eq!(got, size, "{} of {local}", stringify!($get));
+                    } else {
+                        assert!(
+                            (size..default).contains(&got),
+                            "{} of {local} is {got}, was {default}",
+                            stringify!($get)
+                        );
+                    }
+                }
+            };
         }
+        shrink!(set_receive_buffer_size, get_receive_buffer_size);
+        shrink!(set_send_buffer_size, get_send_buffer_size);
         assert_code(
             HostUdpSocket::set_receive_buffer_size(&mut v, Resource::new_borrow(socket), 0),
             ErrorCode::InvalidArgument,

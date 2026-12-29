@@ -652,6 +652,7 @@ impl UdpSocket {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::host::ports::tests::{expect_in_ci, own_interface_address};
     use crate::sockets::WasiSocketsCtx;
     async fn make_ipv4_socket() -> NetworkUdpSocket {
         let ctx = WasiSocketsCtx::default();
@@ -673,12 +674,11 @@ mod tests {
         assert!(!socket.is_connected());
     }
 
-    /// Binding the unspecified address must not put a real datagram socket on
-    /// every interface. The virtual registration was always rewritten to
-    /// loopback; the OS socket was not, so a guest binding `0.0.0.0` was
-    /// reachable from off-host. The TCP path has always rewritten both.
+    /// Unlike TCP, an unspecified UDP bind stays unspecified at the OS, so the
+    /// socket is reachable on every interface. The peer filter is what keeps it
+    /// from serving strangers, and it starts out admitting nobody.
     #[tokio::test]
-    async fn unspecified_bind_never_serves_unsolicited_traffic() {
+    async fn an_unspecified_bind_stays_unspecified_behind_an_empty_peer_filter() {
         for (family, unspecified) in [
             (SocketAddressFamily::Ipv4, "0.0.0.0:0"),
             (SocketAddressFamily::Ipv6, "[::]:0"),
@@ -795,6 +795,22 @@ mod tests {
         assert!(
             matches!(socket, UdpSocket::Loopback(_)),
             "a loopback bind is virtual only"
+        );
+
+        let Some(ip) = expect_in_ci(own_interface_address(), "IPv4 route") else {
+            return;
+        };
+        let mut socket = UdpSocket::new(&ctx, SocketAddressFamily::Ipv4)
+            .await
+            .unwrap();
+        socket.bind(SocketAddr::new(ip, 0), &mut loopback).unwrap();
+        socket.finish_bind().unwrap();
+        let UdpSocket::Network(net) = &socket else {
+            panic!("binding {ip} should produce a Network socket");
+        };
+        assert!(
+            net.egress_peers().is_none(),
+            "a declared listener hears from strangers"
         );
     }
 
