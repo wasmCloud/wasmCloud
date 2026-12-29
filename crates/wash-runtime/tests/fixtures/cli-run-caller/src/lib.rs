@@ -9,9 +9,13 @@
 
 mod bindings;
 
+#[path = "../../shared/http_response.rs"]
+mod http_response;
+
 use bindings::exports::wasi::cli::run::Guest as RunGuest;
 use bindings::exports::wasi::http::handler::Guest as HttpGuest;
-use bindings::wasi::http::types::{ErrorCode, Fields, Request, Response};
+use bindings::wasi::http::types::{ErrorCode, Request, Response};
+use http_response::make_response;
 
 struct Component;
 
@@ -37,21 +41,6 @@ impl RunGuest for Component {
             monotonic_clock::wait_for(1_000_000).await;
         }
     }
-}
-
-fn make_response(status: u16, body: Vec<u8>) -> Response {
-    let headers = Fields::new();
-    let _ = headers.set(&"content-type".to_string(), &[b"application/json".to_vec()]);
-    let (mut tx, rx) = bindings::wit_stream::new();
-    let (trailers_tx, trailers_rx) = bindings::wit_future::new(|| Ok(None));
-    wit_bindgen::spawn_local(async move {
-        tx.write_all(body).await;
-        drop(tx);
-        let _ = trailers_tx.write(Ok(None)).await;
-    });
-    let (response, _result) = Response::new(headers, Some(rx), trailers_rx);
-    let _ = response.set_status_code(status);
-    response
 }
 
 mod export {

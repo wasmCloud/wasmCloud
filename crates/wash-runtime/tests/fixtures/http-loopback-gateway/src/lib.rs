@@ -10,11 +10,15 @@ mod bindings {
     wit_bindgen::generate!({ world: "http-loopback-gateway", generate_all });
 }
 
+#[path = "../../shared/http_response.rs"]
+mod http_response;
+
 use bindings::exports::wasi::http::handler::Guest as Handler;
-use bindings::wasi::http::types::{ErrorCode, Fields, Request, Response};
+use bindings::wasi::http::types::{ErrorCode, Request, Response};
 use bindings::wasi::sockets::types::{
     IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, TcpSocket,
 };
+use http_response::make_response;
 
 const ECHO_PORT: u16 = 9099;
 
@@ -29,7 +33,7 @@ impl Handler for Component {
         let reply = echo_roundtrip(payload)
             .await
             .map_err(|e| ErrorCode::InternalError(Some(e.to_string())))?;
-        Ok(make_response(reply))
+        Ok(make_response(200, reply))
     }
 }
 
@@ -58,19 +62,6 @@ async fn echo_roundtrip(payload: Vec<u8>) -> Result<Vec<u8>, &'static str> {
         return Err("empty reply");
     }
     Ok(reply)
-}
-
-fn make_response(body: Vec<u8>) -> Response {
-    let headers = Fields::new();
-    let (mut tx, rx) = bindings::wit_stream::new();
-    let (trailers_tx, trailers_rx) = bindings::wit_future::new(|| Ok(None));
-    wit_bindgen::spawn_local(async move {
-        tx.write_all(body).await;
-        drop(tx);
-        let _ = trailers_tx.write(Ok(None)).await;
-    });
-    let (response, _result) = Response::new(headers, Some(rx), trailers_rx);
-    response
 }
 
 bindings::export!(Component with_types_in bindings);

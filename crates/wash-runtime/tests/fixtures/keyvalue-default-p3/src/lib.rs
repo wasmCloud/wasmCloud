@@ -12,9 +12,13 @@ mod bindings {
     });
 }
 
+#[path = "../../shared/http_response.rs"]
+mod http_response;
+
 use bindings::exports::wasi::http::handler::Guest as Handler;
-use bindings::wasi::http::types::{ErrorCode, Fields, Request, Response};
+use bindings::wasi::http::types::{ErrorCode, Request, Response};
 use bindings::wasmcloud::keyvalue::{atomics, store};
+use http_response::make_response;
 
 struct Component;
 
@@ -22,28 +26,6 @@ const BUCKET: &str = "default-kv";
 const KEY: &str = "greeting";
 const COUNTER: &str = "hits";
 const BODY: &[u8] = b"woof from a plain p3 keyvalue guest";
-
-fn internal(msg: String) -> ErrorCode {
-    ErrorCode::InternalError(Some(msg))
-}
-
-fn respond(status: u16, body_bytes: Vec<u8>) -> Result<Response, ErrorCode> {
-    let headers = Fields::new();
-    let (mut tx, rx) = bindings::wit_stream::new();
-    let (trailers_tx, trailers_rx) = bindings::wit_future::new(|| todo!());
-
-    wit_bindgen::spawn_local(async move {
-        tx.write_all(body_bytes).await;
-        drop(tx);
-        let _ = trailers_tx.write(Ok(None)).await;
-    });
-
-    let (response, _result) = Response::new(headers, Some(rx), trailers_rx);
-    response
-        .set_status_code(status)
-        .map_err(|()| internal("failed to set status".into()))?;
-    Ok(response)
-}
 
 async fn run() -> Result<Vec<u8>, String> {
     // Open a bucket through the PLAIN `store` import — no label, so the host must
@@ -74,8 +56,8 @@ async fn run() -> Result<Vec<u8>, String> {
 impl Handler for Component {
     async fn handle(_request: Request) -> Result<Response, ErrorCode> {
         match run().await {
-            Ok(value) => respond(200, value),
-            Err(e) => respond(500, format!("error: {e}").into_bytes()),
+            Ok(value) => Ok(make_response(200, value)),
+            Err(e) => Ok(make_response(500, format!("error: {e}").into_bytes())),
         }
     }
 }
