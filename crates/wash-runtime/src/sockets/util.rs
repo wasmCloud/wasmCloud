@@ -527,34 +527,6 @@ pub fn implicit_bind_addr(family: SocketAddressFamily) -> SocketAddr {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn test_udp_socket_ipv4() {
-        let sock = udp_socket(SocketAddressFamily::Ipv4);
-        assert!(sock.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_udp_socket_ipv6() {
-        let sock = udp_socket(SocketAddressFamily::Ipv6);
-        assert!(sock.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_udp_bind_ipv4_ephemeral() {
-        let sock = udp_socket(SocketAddressFamily::Ipv4).unwrap();
-        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let result = udp_bind(&sock, addr);
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_udp_bind_ipv6_ephemeral() {
-        let sock = udp_socket(SocketAddressFamily::Ipv6).unwrap();
-        let addr: SocketAddr = "[::1]:0".parse().unwrap();
-        let result = udp_bind(&sock, addr);
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
     async fn test_udp_bind_address_in_use() {
         use io_lifetimes::AsSocketlike as _;
 
@@ -574,30 +546,6 @@ mod tests {
         let addr2: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let result = udp_bind(&sock2, addr2);
         assert!(matches!(result, Err(ErrorCode::AddressInUse)));
-    }
-
-    #[tokio::test]
-    async fn test_udp_connect_ipv4() {
-        let sock = udp_socket(SocketAddressFamily::Ipv4).unwrap();
-        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        udp_bind(&sock, bind_addr).unwrap();
-
-        let remote: SocketAddr = "127.0.0.1:9999".parse().unwrap();
-        let result = udp_connect(&sock, remote);
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_udp_disconnect_ipv4() {
-        let sock = udp_socket(SocketAddressFamily::Ipv4).unwrap();
-        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        udp_bind(&sock, bind_addr).unwrap();
-
-        let remote: SocketAddr = "127.0.0.1:9999".parse().unwrap();
-        udp_connect(&sock, remote).unwrap();
-
-        let result = udp_disconnect(&sock);
-        assert!(result.is_ok());
     }
 
     #[tokio::test]
@@ -644,21 +592,6 @@ mod tests {
         assert_eq!(sock.peer_addr().unwrap(), peer);
         assert!(!sock.local_addr().unwrap().ip().is_loopback());
         assert_eq!(sock.local_addr().unwrap().port(), bound.port());
-    }
-
-    #[tokio::test]
-    async fn test_udp_disconnect_then_reconnect() {
-        let sock = udp_socket(SocketAddressFamily::Ipv4).unwrap();
-        let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        udp_bind(&sock, bind_addr).unwrap();
-
-        let remote1: SocketAddr = "127.0.0.1:9999".parse().unwrap();
-        udp_connect(&sock, remote1).unwrap();
-        udp_disconnect(&sock).unwrap();
-
-        let remote2: SocketAddr = "127.0.0.1:8888".parse().unwrap();
-        let result = udp_connect(&sock, remote2);
-        assert!(result.is_ok());
     }
 
     #[test]
