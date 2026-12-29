@@ -31,9 +31,7 @@ use wash_runtime::{
 };
 
 use crate::common;
-use common::{
-    guests::ephemeral_callee, http_only_host_interfaces, start_host_with_p3_http_handler,
-};
+use common::{guests::ephemeral_callee, http_only_host_interfaces, start_host_with_dev_router};
 
 const EPHEMERAL_CALLER_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_caller_p3.wasm");
 /// A p3 HTTP handler reporting a per-instance request count.
@@ -64,7 +62,7 @@ async fn start_pair_with_caller_pool(
     callee_pool_size: i32,
     callee_max_invocations: i32,
 ) -> Result<(std::net::SocketAddr, impl HostApi)> {
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
 
     host.workload_start(WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
@@ -156,7 +154,7 @@ async fn start_http_component_with(
     host_header: &'static str,
     limits: Component,
 ) -> Result<(std::net::SocketAddr, impl HostApi)> {
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
 
     host.workload_start(WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),

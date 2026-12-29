@@ -22,7 +22,7 @@ use wash_runtime::types::{Component, LocalResources, Service, Workload, Workload
 use wash_runtime::wit::WitInterface;
 
 use crate::common;
-use common::{http_only_host_interfaces, start_host_with_p3_http_handler};
+use common::{http_only_host_interfaces, start_host_with_dev_router};
 
 const CLI_RUN_CALLER_WASM: &[u8] = include_bytes!("wasm/cli_run_caller.wasm");
 /// Exports `wasi:cli/run` and ends each run the way `EXIT_MODE` says.
@@ -77,7 +77,7 @@ fn cli_run_request(host: &str, mode: &str, pool_size: i32) -> WorkloadStartReque
 /// keeps answering afterwards.
 #[tokio::test]
 async fn test_run_endings_reach_the_caller() -> Result<()> {
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
     // No connection pooling: a GET retried on a stale pooled connection would
     // dispatch a second run.
     let client = reqwest::Client::builder()

@@ -37,7 +37,7 @@ use std::{collections::HashMap, time::Duration};
 use tokio::time::timeout;
 
 use common::{
-    http_only_host_interfaces, start_host_with_dynamic_router, start_host_with_p3_http_handler,
+    http_only_host_interfaces, start_host_with_dev_router, start_host_with_dynamic_router,
 };
 use wash_runtime::{
     host::HostApi,
@@ -135,7 +135,7 @@ async fn assert_repeated(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_lookup_denied_when_no_policy_declared_on_p2_and_p3() -> Result<()> {
     for (wasm, preview) in PREVIEWS {
-        let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+        let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
         let host_header = format!("{preview}-lookup-deny");
         let req = resolve_workload(wasm, &host_header, &[]);
         host.workload_start(req).await?;
@@ -148,7 +148,7 @@ async fn test_lookup_denied_when_no_policy_declared_on_p2_and_p3() -> Result<()>
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_lookup_allowed_by_star_on_p2_and_p3() -> Result<()> {
     for (wasm, preview) in PREVIEWS {
-        let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+        let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
         let host_header = format!("{preview}-lookup-star");
         let req = resolve_workload(wasm, &host_header, &["*"]);
         host.workload_start(req).await?;
@@ -168,7 +168,7 @@ async fn test_policy_admits_only_the_names_it_lists() -> Result<()> {
         (HTTP_IP_NAME_LOOKUP_WASM, "p2-lookup-listed"),
         (HTTP_IP_NAME_LOOKUP_P3_WASM, "p3-lookup-listed"),
     ] {
-        let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+        let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
         let req = resolve_workload(wasm, host_header, &["127.0.0.1"]);
         host.workload_start(req).await?;
 
@@ -191,7 +191,7 @@ async fn test_policy_admits_only_the_names_it_lists() -> Result<()> {
 /// with the suffix text, and the suffix buried in an attacker-owned parent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_wildcard_admits_only_its_suffix() -> Result<()> {
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
     let req = resolve_workload(
         HTTP_IP_NAME_LOOKUP_WASM,
         "lookup-wildcard",

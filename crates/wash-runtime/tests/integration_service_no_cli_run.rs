@@ -25,7 +25,7 @@ use wash_runtime::host::HostApi;
 use wash_runtime::types::{LocalResources, Service, Workload, WorkloadStartRequest};
 
 use crate::common;
-use common::{http_only_host_interfaces, json_u64_field, start_host_with_p3_http_handler};
+use common::{http_only_host_interfaces, json_u64_field, start_host_with_dev_router};
 
 const SVC_NO_RUN_WASM: &[u8] = include_bytes!("wasm/svc_no_run.wasm");
 
@@ -56,7 +56,7 @@ fn svc_no_run_request(host: &str) -> WorkloadStartRequest {
 /// keeps one instance alive across requests — no `cli/run` anywhere.
 #[tokio::test]
 async fn service_without_cli_run_serves_http_on_one_instance() -> Result<()> {
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
 
     host.workload_start(svc_no_run_request("svc-no-run"))
         .await

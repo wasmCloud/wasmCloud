@@ -26,8 +26,8 @@ use wash_runtime::types::{LocalResources, Service, Workload, WorkloadStartReques
 mod bench_common;
 use crate::common;
 use common::{
-    http_only_host_interfaces, json_u64_field, start_host_with_dynamic_router,
-    start_host_with_p3_http_handler,
+    http_only_host_interfaces, json_u64_field, start_host_with_dev_router,
+    start_host_with_dynamic_router,
 };
 
 const SVC_COUNTER_WASM: &[u8] = include_bytes!("wasm/svc_counter.wasm");
@@ -87,7 +87,7 @@ fn svc_counter_request(host: &str, max_restarts: u64) -> WorkloadStartRequest {
 /// same instance: the HTTP response sees a non-zero, growing `cli_ticks`.
 #[tokio::test]
 async fn test_service_http_co_drives_cli_run() -> Result<()> {
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
 
     host.workload_start(svc_counter_request("svc-counter", 0))
         .await
@@ -174,7 +174,7 @@ async fn test_service_http_co_drives_cli_run() -> Result<()> {
 /// `integration_trigger_service_messaging.rs`.
 #[tokio::test]
 async fn test_trigger_service_http_restarts_on_fault() -> Result<()> {
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
     host.workload_start(svc_counter_request("svc-boom", 3))
         .await
         .context("failed to start p3 service-http workload")?;

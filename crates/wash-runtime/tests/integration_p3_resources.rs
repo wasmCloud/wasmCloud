@@ -35,7 +35,7 @@ use wash_runtime::{
 };
 
 use crate::common;
-use common::{http_only_host_interfaces, start_host_with_p3_http_handler};
+use common::{http_only_host_interfaces, start_host_with_dev_router};
 
 const RES_CALLER_P3_WASM: &[u8] = include_bytes!("wasm/res_caller_p3.wasm");
 const RES_PRODUCER_P3_WASM: &[u8] = include_bytes!("wasm/res_producer_p3.wasm");
@@ -56,7 +56,7 @@ fn component(name: &str, bytes: &'static [u8]) -> Component {
 
 #[tokio::test]
 async fn test_p3_resource_handle_crosses_linker() -> Result<()> {
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
 
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),

@@ -24,7 +24,7 @@ use crate::common;
 use common::{
     component_workload_request, kv_plugin_caller_host_interfaces, req,
     start_host_with_component_plugin, start_host_with_component_plugin_by_host,
-    start_host_with_component_plugin_max_restarts, start_host_with_p3_http_handler,
+    start_host_with_component_plugin_max_restarts, start_host_with_dev_router,
 };
 
 const KV_PLUGIN_WASM: &[u8] = include_bytes!("wasm/kv_plugin.wasm");
@@ -86,7 +86,7 @@ async fn test_component_plugin_set_get_roundtrip() -> Result<()> {
 async fn test_component_plugin_missing_provider_errors() -> Result<()> {
     let host = "kv-missing";
     // A plain p3 host has no `acme:kv` provider.
-    let (_addr, h) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (_addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
     let resp = h.workload_start(caller_workload(host)).await?;
     assert_eq!(
         resp.workload_status.workload_state,

@@ -33,8 +33,7 @@ use wash_runtime::types::{
 
 use crate::common;
 use common::{
-    guests::ephemeral_callee, http_only_host_interfaces, json_u64_field,
-    start_host_with_p3_http_handler,
+    guests::ephemeral_callee, http_only_host_interfaces, json_u64_field, start_host_with_dev_router,
 };
 
 const HTTP_SLEEPER_WASM: &[u8] = include_bytes!("wasm/http_sleeper.wasm");
@@ -56,7 +55,7 @@ async fn start_sleeper_with(
     max_concurrency: i32,
     max_invocations: i32,
 ) -> Result<(std::net::SocketAddr, impl HostApi, String)> {
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
     let workload_id = uuid::Uuid::new_v4().to_string();
     host.workload_start(WorkloadStartRequest {
         workload_id: workload_id.clone(),
@@ -296,7 +295,7 @@ async fn stopping_a_workload_shuts_down_its_warm_instances() -> Result<()> {
 /// one instance serving them all.
 #[tokio::test]
 async fn linked_calls_share_the_warm_instances() -> Result<()> {
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
     host.workload_start(WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {

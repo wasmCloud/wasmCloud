@@ -22,7 +22,7 @@ const PRODUCER: &[u8] = include_bytes!("wasm/borrow_producer_p3.wasm");
 async fn service_reclaims_resource_components_between_requests() -> Result<()> {
     let engine = Engine::builder().with_pooling_allocator(true).build()?;
     let (address, host) =
-        common::start_host_with_p3_http_handler_engine("127.0.0.1:0", engine.clone()).await?;
+        common::start_host_with_dev_router_engine("127.0.0.1:0", engine.clone()).await?;
     let components = [
         ("middleware", MIDDLEWARE),
         ("consumer", CONSUMER),

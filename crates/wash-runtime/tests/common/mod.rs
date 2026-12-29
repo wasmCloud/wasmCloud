@@ -381,17 +381,59 @@ pub async fn start_bare_host_with_plugin_ports_and_restarts(
 pub async fn start_host_with_dev_router(
     addr: &str,
 ) -> Result<(std::net::SocketAddr, impl HostApi)> {
-    let engine = Engine::builder().build()?;
-    let ingress = Ingress::new(DevRouter::default(), addr.parse()?).await?;
+    start_host_with_dev_router_engine(addr, Engine::builder().build()?).await
+}
+
+/// [`start_host_with_dev_router`] on the caller's `engine`.
+#[cfg(all(
+    feature = "wasi-blobstore",
+    feature = "wasi-config",
+    feature = "wasi-keyvalue",
+    feature = "wasi-logging"
+))]
+pub async fn start_host_with_dev_router_engine(
+    addr: &str,
+    engine: Engine,
+) -> Result<(std::net::SocketAddr, impl HostApi)> {
+    let (bound_addr, host, _ingress) = start_dev_host(addr, engine).await?;
+    Ok((bound_addr, host))
+}
+
+/// [`start_host_with_dev_router`], also returning the [`Ingress`] so a test can
+/// drive host-side ingress hooks directly (e.g. deliver a message to a trigger
+/// service with `deliver_trigger_service_message`).
+#[cfg(all(
+    feature = "wasi-blobstore",
+    feature = "wasi-config",
+    feature = "wasi-keyvalue",
+    feature = "wasi-logging"
+))]
+pub async fn start_host_with_dev_ingress(
+    addr: &str,
+) -> Result<(std::net::SocketAddr, impl HostApi, Arc<Ingress<DevRouter>>)> {
+    start_dev_host(addr, Engine::builder().build()?).await
+}
+
+#[cfg(all(
+    feature = "wasi-blobstore",
+    feature = "wasi-config",
+    feature = "wasi-keyvalue",
+    feature = "wasi-logging"
+))]
+async fn start_dev_host(
+    addr: &str,
+    engine: Engine,
+) -> Result<(std::net::SocketAddr, impl HostApi, Arc<Ingress<DevRouter>>)> {
+    let ingress = Arc::new(Ingress::new(DevRouter::default(), addr.parse()?).await?);
     let bound_addr = ingress.addr();
     let host = with_standard_plugins(
         HostBuilder::new()
             .with_engine(engine)
-            .with_http_handler(Arc::new(ingress)),
+            .with_http_handler(ingress.clone()),
     )?
     .build()?;
     let host = host.start().await.context("Failed to start host")?;
-    Ok((bound_addr, host))
+    Ok((bound_addr, host, ingress))
 }
 
 /// Start a host with a "DynamicRouter" backed HTTP server and the standard
@@ -438,42 +480,6 @@ pub async fn start_host_with_tls(
         TlsConfig::new(cert_path, key_path),
     )
     .await?;
-    let bound_addr = ingress.addr();
-    let host = with_standard_plugins(
-        HostBuilder::new()
-            .with_engine(engine)
-            .with_http_handler(Arc::new(ingress)),
-    )?
-    .build()?;
-    let host = host.start().await.context("Failed to start host")?;
-    Ok((bound_addr, host))
-}
-
-/// Start a host with `wasip3` enabled on the engine, a `DevRouter` backed
-/// HTTP server, and the standard plugin set.
-#[cfg(all(
-    feature = "wasi-blobstore",
-    feature = "wasi-config",
-    feature = "wasi-keyvalue",
-    feature = "wasi-logging"
-))]
-pub async fn start_host_with_p3_http_handler(
-    addr: &str,
-) -> Result<(std::net::SocketAddr, impl HostApi)> {
-    start_host_with_p3_http_handler_engine(addr, Engine::builder().build()?).await
-}
-
-#[cfg(all(
-    feature = "wasi-blobstore",
-    feature = "wasi-config",
-    feature = "wasi-keyvalue",
-    feature = "wasi-logging"
-))]
-pub async fn start_host_with_p3_http_handler_engine(
-    addr: &str,
-    engine: Engine,
-) -> Result<(std::net::SocketAddr, impl HostApi)> {
-    let ingress = Ingress::new(DevRouter::default(), addr.parse()?).await?;
     let bound_addr = ingress.addr();
     let host = with_standard_plugins(
         HostBuilder::new()
@@ -684,29 +690,29 @@ pub async fn start_host_with_component_plugin_max_restarts(
     .await
 }
 
-/// Like [`start_host_with_p3_http_handler`] but also returns the [`Ingress`], so a test can
-/// drive host-side ingress hooks directly (e.g. deliver a message to a trigger service's
-/// messaging handler via `deliver_trigger_service_message`).
-#[cfg(all(
-    feature = "wasi-blobstore",
-    feature = "wasi-config",
-    feature = "wasi-keyvalue",
-    feature = "wasi-logging"
-))]
-pub async fn start_host_with_p3_handler(
-    addr: &str,
-) -> Result<(std::net::SocketAddr, impl HostApi, Arc<Ingress<DevRouter>>)> {
-    let engine = Engine::builder().build()?;
-    let ingress = Arc::new(Ingress::new(DevRouter::default(), addr.parse()?).await?);
-    let bound_addr = ingress.addr();
-    let host = with_standard_plugins(
-        HostBuilder::new()
-            .with_engine(engine)
-            .with_http_handler(ingress.clone()),
-    )?
-    .build()?;
-    let host = host.start().await.context("Failed to start host")?;
-    Ok((bound_addr, host, ingress))
+/// Start `request` and require it to reach `Running`.
+///
+/// A refused workload is `Ok` with [`WorkloadState::Error`] in its status, so
+/// `host.workload_start(..).await?` alone lets one through.
+///
+/// [`WorkloadState::Error`]: wash_runtime::types::WorkloadState::Error
+pub async fn start_running(
+    host: &impl wash_runtime::host::HostApi,
+    request: WorkloadStartRequest,
+) -> Result<()> {
+    let name = request.workload.name.clone();
+    let status = host
+        .workload_start(request)
+        .await
+        .with_context(|| format!("failed to start workload {name}"))?
+        .workload_status;
+    anyhow::ensure!(
+        status.workload_state == wash_runtime::types::WorkloadState::Running,
+        "workload {name} is {:?}, not running: {}",
+        status.workload_state,
+        status.message
+    );
+    Ok(())
 }
 
 /// Extract the numeric value of `"name":N` from a flat JSON body without

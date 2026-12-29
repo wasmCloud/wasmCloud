@@ -563,7 +563,7 @@ async fn deliver(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_abandoned_message_delivery_traps_and_restarts_the_service() -> Result<()> {
     let _serial = abandonment_env();
-    let (_addr, host, ingress) = common::start_host_with_p3_handler("127.0.0.1:0").await?;
+    let (_addr, host, ingress) = common::start_host_with_dev_ingress("127.0.0.1:0").await?;
     let workload_id = uuid::Uuid::new_v4().to_string();
     host.workload_start(WorkloadStartRequest {
         workload_id: workload_id.clone(),
@@ -647,7 +647,7 @@ async fn an_abandoned_message_delivery_traps_and_restarts_the_service() -> Resul
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chatty_messaging_handler_survives_being_abandoned() -> Result<()> {
     let _serial = abandonment_env();
-    let (_addr, host, ingress) = common::start_host_with_p3_handler("127.0.0.1:0").await?;
+    let (_addr, host, ingress) = common::start_host_with_dev_ingress("127.0.0.1:0").await?;
     let workload_id = uuid::Uuid::new_v4().to_string();
     host.workload_start(WorkloadStartRequest {
         workload_id: workload_id.clone(),

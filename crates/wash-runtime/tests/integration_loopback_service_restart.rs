@@ -14,7 +14,7 @@ use wash_runtime::host::HostApi;
 use wash_runtime::types::{Component, LocalResources, Service, Workload, WorkloadStartRequest};
 
 use crate::common;
-use common::{http_only_host_interfaces, start_host_with_p3_http_handler};
+use common::{http_only_host_interfaces, start_host_with_dev_router};
 
 const SVC_TCP_ECHO_P2_WASM: &[u8] = include_bytes!("wasm/svc_tcp_echo_p2.wasm");
 const SVC_TCP_ECHO_P3_WASM: &[u8] = include_bytes!("wasm/svc_tcp_echo.wasm");
@@ -63,7 +63,7 @@ async fn wait_for_echo(client: &reqwest::Client, addr: SocketAddr, host: &str) -
 /// Start `service` behind the gateway, trap it, and check that its restarted
 /// incarnation listens on the same loopback port.
 async fn rebinds_its_port_after_a_trap(service: &'static [u8], host: &str) -> Result<()> {
-    let (addr, runtime) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, runtime) = start_host_with_dev_router("127.0.0.1:0").await?;
     runtime
         .workload_start(WorkloadStartRequest {
             workload_id: uuid::Uuid::new_v4().to_string(),

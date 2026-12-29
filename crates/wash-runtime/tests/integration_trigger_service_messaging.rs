@@ -48,7 +48,7 @@ use wash_runtime::wit::WitInterface;
 
 use crate::common;
 use common::{
-    guests::messaging_dual_handler, http_only_host_interfaces, start_host_with_p3_handler,
+    guests::messaging_dual_handler, http_only_host_interfaces, start_host_with_dev_ingress,
 };
 
 const MSG_COUNTER_WASM: &[u8] = include_bytes!("wasm/msg_counter.wasm");
@@ -106,7 +106,7 @@ async fn deliver(
 #[tokio::test]
 async fn test_trigger_service_co_drives_messaging_handler() -> Result<()> {
     let workload_id = uuid::Uuid::new_v4().to_string();
-    let (addr, host, ingress) = start_host_with_p3_handler("127.0.0.1:0").await?;
+    let (addr, host, ingress) = start_host_with_dev_ingress("127.0.0.1:0").await?;
 
     host.workload_start(msg_counter_request(&workload_id, 0))
         .await
@@ -170,7 +170,7 @@ async fn test_trigger_service_co_drives_messaging_handler() -> Result<()> {
 #[tokio::test]
 async fn test_trigger_service_serves_only_v03_when_both_handlers_exported() -> Result<()> {
     let workload_id = uuid::Uuid::new_v4().to_string();
-    let (_addr, host, ingress) = start_host_with_p3_handler("127.0.0.1:0").await?;
+    let (_addr, host, ingress) = start_host_with_dev_ingress("127.0.0.1:0").await?;
 
     host.workload_start(service_request(
         &workload_id,
@@ -199,7 +199,7 @@ async fn test_trigger_service_serves_only_v03_when_both_handlers_exported() -> R
 #[tokio::test]
 async fn test_trigger_service_stop_drops_messaging_subscription() -> Result<()> {
     let workload_id = uuid::Uuid::new_v4().to_string();
-    let (_addr, host, ingress) = start_host_with_p3_handler("127.0.0.1:0").await?;
+    let (_addr, host, ingress) = start_host_with_dev_ingress("127.0.0.1:0").await?;
 
     host.workload_start(msg_counter_request(&workload_id, 0))
         .await
@@ -251,7 +251,7 @@ async fn test_trigger_service_stop_drops_messaging_subscription() -> Result<()> 
 #[tokio::test]
 async fn test_trigger_service_restarts_and_resubscribes_on_fault() -> Result<()> {
     let workload_id = uuid::Uuid::new_v4().to_string();
-    let (_addr, host, ingress) = start_host_with_p3_handler("127.0.0.1:0").await?;
+    let (_addr, host, ingress) = start_host_with_dev_ingress("127.0.0.1:0").await?;
     host.workload_start(msg_counter_request(&workload_id, 3))
         .await
         .context("failed to start msg-counter trigger service workload")?;

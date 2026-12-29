@@ -34,7 +34,7 @@ use wash_runtime::host::HostApi;
 use wash_runtime::types::{Component, LocalResources, Service, Workload, WorkloadStartRequest};
 
 mod common;
-use common::{http_only_host_interfaces, json_u64_field, start_host_with_p3_http_handler};
+use common::{http_only_host_interfaces, json_u64_field, start_host_with_dev_router};
 
 const HTTP_SLEEPER_WASM: &[u8] = include_bytes!("wasm/http_sleeper.wasm");
 
@@ -107,7 +107,7 @@ fn client() -> Result<reqwest::Client> {
 #[tokio::test]
 async fn a_wedged_pooled_instance_is_retired_and_replaced() -> Result<()> {
     short_http_timeout();
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
     host.workload_start(WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
@@ -157,7 +157,7 @@ async fn a_wedged_pooled_instance_is_retired_and_replaced() -> Result<()> {
 #[tokio::test]
 async fn a_wedged_service_keeps_serving_with_a_bounded_wait() -> Result<()> {
     short_http_timeout();
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
     host.workload_start(WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {

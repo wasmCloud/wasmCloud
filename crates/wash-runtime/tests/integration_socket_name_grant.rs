@@ -36,7 +36,7 @@ use std::{
 };
 use tokio::time::timeout;
 
-use common::{http_only_host_interfaces, start_host_with_p3_http_handler};
+use common::{http_only_host_interfaces, start_host_with_dev_router};
 use wash_runtime::{
     engine::Engine,
     host::{
@@ -226,7 +226,7 @@ async fn a_name_entry_lets_a_guest_resolve_and_connect_on_p2_and_p3() -> Result<
         return Ok(());
     };
     for (wasm, preview) in PREVIEWS {
-        let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+        let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
         let host_header = format!("{preview}-name-grant");
         host.workload_start(workload(wasm, &host_header, &[destination.entry()], &[]))
             .await?;
@@ -262,7 +262,7 @@ async fn a_lookup_grant_alone_does_not_permit_the_socket_on_p2_and_p3() -> Resul
         return Ok(());
     };
     for (wasm, preview) in PREVIEWS {
-        let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+        let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
         let host_header = format!("{preview}-lookup-only");
         host.workload_start(workload(
             wasm,
@@ -290,7 +290,7 @@ async fn an_entry_for_another_name_grants_nothing_on_p2_and_p3() -> Result<()> {
         return Ok(());
     };
     for (wasm, preview) in PREVIEWS {
-        let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+        let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
         let host_header = format!("{preview}-other-name");
         host.workload_start(workload(
             wasm,

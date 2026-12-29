@@ -22,7 +22,7 @@ use wash_runtime::host::HostApi;
 use wash_runtime::types::{Component, LocalResources, Service, Workload, WorkloadStartRequest};
 
 use crate::common;
-use common::{http_only_host_interfaces, json_u64_field, start_host_with_p3_http_handler};
+use common::{http_only_host_interfaces, json_u64_field, start_host_with_dev_router};
 
 const BRIDGE_SERVICE_WASM: &[u8] = include_bytes!("wasm/bridge_service.wasm");
 const BRIDGE_BACKEND_WASM: &[u8] = include_bytes!("wasm/bridge_backend.wasm");
@@ -97,7 +97,7 @@ async fn call(
 #[tokio::test]
 async fn test_bridge_async_call_primitives() -> Result<()> {
     let host = "bridge-add";
-    let (addr, h) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
     h.workload_start(bridge_workload(host)).await?;
     let client = reqwest::Client::new();
 
@@ -116,7 +116,7 @@ async fn test_bridge_async_call_primitives() -> Result<()> {
 #[tokio::test]
 async fn test_bridge_future_relocation() -> Result<()> {
     let host = "bridge-future";
-    let (addr, h) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
     h.workload_start(bridge_workload(host)).await?;
     let client = reqwest::Client::new();
 
@@ -137,7 +137,7 @@ async fn test_bridge_future_relocation() -> Result<()> {
 #[tokio::test]
 async fn test_service_survives_client_cancellation() -> Result<()> {
     let host = "bridge-cancel";
-    let (addr, h) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
     h.workload_start(bridge_workload(host)).await?;
     let client = reqwest::Client::new();
 
@@ -176,7 +176,7 @@ async fn test_service_survives_client_cancellation() -> Result<()> {
 #[tokio::test]
 async fn test_bridge_backend_is_stateless() -> Result<()> {
     let host = "bridge-bump";
-    let (addr, h) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
     h.workload_start(bridge_workload(host)).await?;
     let client = reqwest::Client::new();
 
@@ -196,7 +196,7 @@ async fn test_bridge_backend_is_stateless() -> Result<()> {
 #[tokio::test]
 async fn test_bridge_stream_relocation() -> Result<()> {
     let host = "bridge-stream";
-    let (addr, h) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
     h.workload_start(bridge_workload(host)).await?;
     let client = reqwest::Client::new();
 
@@ -216,7 +216,7 @@ async fn test_bridge_stream_relocation() -> Result<()> {
 #[tokio::test]
 async fn test_bridge_stream_empty_shapes() -> Result<()> {
     let host = "bridge-empty";
-    let (addr, h) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
     h.workload_start(bridge_workload(host)).await?;
     let client = reqwest::Client::new();
 
@@ -242,7 +242,7 @@ async fn test_bridge_stream_empty_shapes() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_bridge_isolation_under_blocking_backend() -> Result<()> {
     let host = "bridge-block";
-    let (addr, h) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
     h.workload_start(bridge_workload(host)).await?;
     let client = reqwest::Client::new();
 
@@ -285,7 +285,7 @@ async fn test_bridge_isolation_under_blocking_backend() -> Result<()> {
 #[tokio::test]
 async fn test_bridge_stream_backpressure_large() -> Result<()> {
     let host = "bridge-large";
-    let (addr, h) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
     h.workload_start(bridge_workload(host)).await?;
     let client = reqwest::Client::new();
 
@@ -305,7 +305,7 @@ async fn test_bridge_stream_backpressure_large() -> Result<()> {
 #[tokio::test]
 async fn test_bridge_reader_drops_early() -> Result<()> {
     let host = "bridge-drop";
-    let (addr, h) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
     h.workload_start(bridge_workload(host)).await?;
     let client = reqwest::Client::new();
 

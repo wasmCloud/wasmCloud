@@ -24,7 +24,7 @@ use wash_runtime::host::HostApi;
 use wash_runtime::types::{Component, LocalResources, Service, Workload, WorkloadStartRequest};
 
 use crate::common;
-use common::{http_only_host_interfaces, start_host_with_p3_http_handler};
+use common::{http_only_host_interfaces, start_host_with_dev_router};
 
 const SVC_TCP_ECHO_WASM: &[u8] = include_bytes!("wasm/svc_tcp_echo.wasm");
 const HTTP_LOOPBACK_GATEWAY_WASM: &[u8] = include_bytes!("wasm/http_loopback_gateway.wasm");
@@ -68,7 +68,7 @@ fn echo_workload(host: &str) -> WorkloadStartRequest {
 #[tokio::test]
 async fn test_tickless_loopback_service_answers_promptly() -> Result<()> {
     let host_name = "loopback-echo";
-    let (addr, host) = start_host_with_p3_http_handler("127.0.0.1:0").await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
     host.workload_start(echo_workload(host_name))
         .await
         .context("failed to start loopback echo workload")?;
