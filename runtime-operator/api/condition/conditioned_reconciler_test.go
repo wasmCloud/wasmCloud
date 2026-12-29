@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -63,11 +64,7 @@ func (in *conditionedResource) DeepCopyObject() runtime.Object {
 }
 
 func TestHandleFinalizer(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to add corev1 to scheme: %v", err)
-	}
-	scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+	scheme := conditionedScheme(t)
 	finalizerName := "test-finalizer"
 
 	tt := []struct {
@@ -80,6 +77,8 @@ func TestHandleFinalizer(t *testing.T) {
 		hasChanges   bool
 		hasFinalizer bool
 		hasError     bool
+		// deleted cases lose their last finalizer, which lets the object go.
+		deleted bool
 	}{
 		{
 			name: "acquisition",
@@ -116,7 +115,7 @@ func TestHandleFinalizer(t *testing.T) {
 			hasFinalizer: true,
 		},
 		{
-			name: "reconciliation failure",
+			name: "reconciliation sends no patch",
 			obj: conditionedResource{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace:  testNamespace,
@@ -139,8 +138,8 @@ func TestHandleFinalizer(t *testing.T) {
 					},
 				},
 			},
-			hasChanges:   true,
-			hasFinalizer: false,
+			hasChanges: true,
+			deleted:    true,
 		},
 		{
 			name: "deletion failure",
@@ -199,36 +198,34 @@ func TestHandleFinalizer(t *testing.T) {
 				t.Fatalf("object update: want %v, got %v", want, got)
 			}
 
-			freshObj := &corev1.Pod{}
-			if err := kubeClient.Get(context.Background(), client.ObjectKeyFromObject(&tc.obj), freshObj); err != nil {
-				if client.IgnoreNotFound(err) != nil {
-					t.Fatalf("failed to get object: %v", err)
-				}
-				// object deleted, nothing to check
-				return
-			}
-
-			hasFinalizer := false
-			for _, finalizer := range freshObj.GetFinalizers() {
-				if finalizer == finalizerName {
-					hasFinalizer = true
-					break
-				}
-			}
-
-			if want, got := tc.hasFinalizer, hasFinalizer; want != got {
-				t.Fatalf("finalizer presence: want %v, got %v", want, got)
-			}
+			checkStoredFinalizer(t, kubeClient, &tc.obj, finalizerName, tc.hasFinalizer, tc.deleted)
 		})
 	}
 }
 
-func TestConditionedReconciler(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to add corev1 to scheme: %v", err)
+// checkStoredFinalizer reads obj back and checks whether the store still holds
+// it, and whether it carries the finalizer.
+func checkStoredFinalizer(t *testing.T, c client.Client, obj *conditionedResource, finalizer string, wantFinalizer, wantDeleted bool) *conditionedResource {
+	t.Helper()
+	stored := &conditionedResource{}
+	err := c.Get(context.Background(), client.ObjectKeyFromObject(obj), stored)
+	if wantDeleted {
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("object should be gone once its last finalizer is removed, got err=%v, object=%+v", err, stored.ObjectMeta)
+		}
+		return nil
 	}
-	scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+	if err != nil {
+		t.Fatalf("failed to get object: %v", err)
+	}
+	if got := controllerutil.ContainsFinalizer(stored, finalizer); got != wantFinalizer {
+		t.Fatalf("finalizer presence: want %v, got %v", wantFinalizer, got)
+	}
+	return stored
+}
+
+func TestConditionedReconciler(t *testing.T) {
+	scheme := conditionedScheme(t)
 	finalizerName := "test-finalizer"
 
 	okCallback := func(ctx context.Context, obj *conditionedResource) error {
@@ -253,11 +250,11 @@ func TestConditionedReconciler(t *testing.T) {
 		condFunc  func(context.Context, *conditionedResource) error
 		checkFunc func(*testing.T, *ConditionedStatus)
 
-		hasChanges bool
-		hasError   bool
+		hasError bool
 
 		emitFinalizerError bool
-		hasNoFinalizer     bool
+		wantFinalizer      bool
+		wantDeleted        bool
 	}{
 		// finalizer handling
 		{
@@ -268,6 +265,7 @@ func TestConditionedReconciler(t *testing.T) {
 					Name:      testName,
 				},
 			},
+			wantFinalizer: true,
 		},
 		{
 			name: "finalizer setup reconciles conditions in the same pass",
@@ -277,8 +275,9 @@ func TestConditionedReconciler(t *testing.T) {
 					Name:      testName,
 				},
 			},
-			condType: testCondition,
-			condFunc: okCallback,
+			condType:      testCondition,
+			condFunc:      okCallback,
+			wantFinalizer: true,
 			checkFunc: func(t *testing.T, cs *ConditionedStatus) {
 				cond := cs.GetCondition(testCondition)
 				if cond.Status != ConditionTrue {
@@ -309,6 +308,7 @@ func TestConditionedReconciler(t *testing.T) {
 					},
 				},
 			},
+			wantDeleted: true,
 		},
 		{
 			name: "finalizer removal error",
@@ -323,28 +323,11 @@ func TestConditionedReconciler(t *testing.T) {
 				},
 			},
 			emitFinalizerError: true,
+			wantFinalizer:      true,
 			hasError:           true,
 		},
 
 		// condition handling
-		{
-			name: "condition true",
-			obj: conditionedResource{
-				ObjectMeta: metav1.ObjectMeta{
-					Namespace:  testNamespace,
-					Name:       testName,
-					Finalizers: []string{finalizerName},
-				},
-			},
-			condType: testCondition,
-			condFunc: okCallback,
-			checkFunc: func(t *testing.T, cs *ConditionedStatus) {
-				cond := cs.GetCondition(testCondition)
-				if cond.Status != ConditionTrue {
-					t.Fatalf("condition status: want %v, got %v", ConditionTrue, cond.Status)
-				}
-			},
-		},
 		{
 			name: "condition false",
 			obj: conditionedResource{
@@ -354,8 +337,9 @@ func TestConditionedReconciler(t *testing.T) {
 					Finalizers: []string{finalizerName},
 				},
 			},
-			condType: testCondition,
-			condFunc: errCallback,
+			condType:      testCondition,
+			condFunc:      errCallback,
+			wantFinalizer: true,
 			checkFunc: func(t *testing.T, cs *ConditionedStatus) {
 				cond := cs.GetCondition(testCondition)
 				if cond.Status != ConditionFalse {
@@ -372,8 +356,9 @@ func TestConditionedReconciler(t *testing.T) {
 					Finalizers: []string{finalizerName},
 				},
 			},
-			condType: testCondition,
-			condFunc: unknownCallback,
+			condType:      testCondition,
+			condFunc:      unknownCallback,
+			wantFinalizer: true,
 			checkFunc: func(t *testing.T, cs *ConditionedStatus) {
 				cond := cs.GetCondition(testCondition)
 				if cond.Status != ConditionUnknown {
@@ -388,20 +373,9 @@ func TestConditionedReconciler(t *testing.T) {
 
 	for _, tc := range tt {
 		t.Run(tc.name, func(t *testing.T) {
-			interceptor := interceptor.Funcs{
-				SubResourceUpdate: func(
-					ctx context.Context,
-					client client.Client,
-					_ string,
-					obj client.Object,
-					_ ...client.SubResourceUpdateOption) error {
-					//	fmt.Printf("SubResourceUpdate: %+v\n", obj)
-					return client.Update(ctx, obj)
-				},
-			}
-
+			var funcs interceptor.Funcs
 			if tc.emitClientError {
-				interceptor.Patch = func(
+				funcs.Patch = func(
 					ctx context.Context,
 					client client.WithWatch,
 					obj client.Object,
@@ -412,7 +386,7 @@ func TestConditionedReconciler(t *testing.T) {
 			}
 
 			kubeClient := fake.NewClientBuilder().
-				WithInterceptorFuncs(interceptor).
+				WithInterceptorFuncs(funcs).
 				WithScheme(scheme).
 				WithObjects(&tc.obj).
 				WithStatusSubresource(&tc.obj).Build()
@@ -445,31 +419,10 @@ func TestConditionedReconciler(t *testing.T) {
 				}
 			}
 
-			freshObj := &conditionedResource{}
-			if err := kubeClient.Get(context.Background(), client.ObjectKeyFromObject(&tc.obj), freshObj); err != nil {
-				if client.IgnoreNotFound(err) != nil {
-					t.Fatalf("failed to get object: %v", err)
-				}
-				// object deleted, nothing to check
-				return
-			}
-
+			stored := checkStoredFinalizer(t, kubeClient, &tc.obj, finalizerName, tc.wantFinalizer, tc.wantDeleted)
 			if tc.checkFunc != nil {
-				tc.checkFunc(t, freshObj.ConditionedStatus())
+				tc.checkFunc(t, stored.ConditionedStatus())
 			}
-
-			hasFinalizer := false
-			for _, finalizer := range freshObj.GetFinalizers() {
-				if finalizer == finalizerName {
-					hasFinalizer = true
-					break
-				}
-			}
-
-			if tc.hasNoFinalizer && hasFinalizer {
-				t.Fatalf("finalizer presence: want false, got true")
-			}
-
 		})
 	}
 }
@@ -479,11 +432,7 @@ func TestConditionedReconciler(t *testing.T) {
 func TestConditionedReconcilerOptimisticLock(t *testing.T) {
 	const concurrentCondition ConditionType = "Concurrent"
 	const finalizerName = "lock-test-finalizer"
-	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to add corev1 to scheme: %v", err)
-	}
-	scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+	scheme := conditionedScheme(t)
 
 	for _, mode := range []string{"per-pass", "controller", "none"} {
 		locked := mode != "none"
@@ -542,11 +491,7 @@ func TestConditionedReconcilerOptimisticLock(t *testing.T) {
 // never written.
 func TestConditionedReconcilerRetryStatusConflicts(t *testing.T) {
 	const concurrentCondition ConditionType = "Concurrent"
-	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to add corev1 to scheme: %v", err)
-	}
-	scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+	scheme := conditionedScheme(t)
 
 	for _, replace := range []bool{false, true} {
 		obj := &conditionedResource{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testName, UID: "original"}}
@@ -618,11 +563,7 @@ func TestConditionedReconcilerRetryStatusConflicts(t *testing.T) {
 // written, its post-hooks do not run, and it is requeued to start over.
 func TestConditionedReconcilerRetryStatusConflictsRefusedRebase(t *testing.T) {
 	const concurrentCondition ConditionType = "Concurrent"
-	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to add corev1 to scheme: %v", err)
-	}
-	scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+	scheme := conditionedScheme(t)
 	obj := &conditionedResource{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testName, UID: "original"}}
 	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(obj).WithStatusSubresource(obj).Build()
 
@@ -668,11 +609,7 @@ func TestConditionedReconcilerRetryStatusConflictsRefusedRebase(t *testing.T) {
 // An object that finishes deleting during a pass has no status left to write,
 // which is not a failure. NotFound on any other object is one.
 func TestConditionedReconcilerStatusPatchNotFound(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to add corev1 to scheme: %v", err)
-	}
-	scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+	scheme := conditionedScheme(t)
 
 	for _, deleting := range []bool{true, false} {
 		obj := &conditionedResource{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testName}}
@@ -711,11 +648,7 @@ func TestConditionedReconcilerStatusPatchNotFound(t *testing.T) {
 // for, so the one a pass stopped before is told apart from the one it set.
 func TestConditionedReconcilerTrackGeneration(t *testing.T) {
 	const later ConditionType = "Later"
-	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to add corev1 to scheme: %v", err)
-	}
-	scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+	scheme := conditionedScheme(t)
 	obj := &conditionedResource{
 		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testName, Generation: 3},
 	}
@@ -781,8 +714,7 @@ func TestConditionedReconcilerTrackGeneration(t *testing.T) {
 
 func TestConditionedReconcilerStampGeneration(t *testing.T) {
 	const later ConditionType = "Later"
-	scheme := runtime.NewScheme()
-	scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+	scheme := conditionedScheme(t)
 	obj := &conditionedResource{
 		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testName, Generation: 3},
 	}
@@ -860,8 +792,7 @@ func TestConditionedReconcilerStampGeneration(t *testing.T) {
 
 func TestConditionedReconcilerStampGenerationOverridesTrackGeneration(t *testing.T) {
 	const later ConditionType = "Later"
-	scheme := runtime.NewScheme()
-	scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+	scheme := conditionedScheme(t)
 	obj := &conditionedResource{
 		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testName, Generation: 3},
 	}
@@ -924,8 +855,7 @@ func TestForcedStatusUpdateSkipsEmptyPatch(t *testing.T) {
 	for _, locked := range []bool{false, true} {
 		for _, changed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("locked=%v/changed=%v", locked, changed), func(t *testing.T) {
-				scheme := runtime.NewScheme()
-				scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+				scheme := conditionedScheme(t)
 				obj := &conditionedResource{
 					ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testName},
 				}
@@ -983,8 +913,7 @@ func TestBatchStatusUpdatesPreserveOrderAndStops(t *testing.T) {
 		{name: "hard error", batch: true, stop: errors.New("api read failed"), want: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			scheme := runtime.NewScheme()
-			scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+			scheme := conditionedScheme(t)
 			obj := &conditionedResource{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testName},
 			}
@@ -1038,8 +967,7 @@ func TestReadyRequeueIntervalOnlyChangesStableHealthyObjects(t *testing.T) {
 		{name: "transition still requeues immediately", becomeReady: true, interval: 10 * time.Minute, want: time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			scheme := runtime.NewScheme()
-			scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+			scheme := conditionedScheme(t)
 			obj := &conditionedResource{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testName, Generation: 3},
 			}

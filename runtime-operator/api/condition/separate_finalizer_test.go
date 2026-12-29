@@ -6,10 +6,8 @@ import (
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -18,8 +16,7 @@ import (
 
 func TestSeparateFinalizerLifecycle(t *testing.T) {
 	const finalizer = "separate-finalizer"
-	scheme := runtime.NewScheme()
-	scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+	scheme := conditionedScheme(t)
 	obj := &conditionedResource{ObjectMeta: metav1.ObjectMeta{Name: testName, Namespace: testNamespace}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(obj).WithStatusSubresource(obj).Build()
 	r := NewConditionedReconciler(c, scheme, obj, time.Minute)
