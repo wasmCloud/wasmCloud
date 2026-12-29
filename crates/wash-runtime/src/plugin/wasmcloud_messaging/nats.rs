@@ -465,7 +465,7 @@ impl HostPlugin for NatsMessaging {
             let resolved_group = ConsumerGroup::resolve(
                 configured_group.map(ConfigStr::expose),
                 component_handle.workload_namespace(),
-                component_handle.workload_name(),
+                &component_handle.replica_set_name(),
                 &component_name,
             );
             let consumer_group = match configured_group {
@@ -477,11 +477,11 @@ impl HostPlugin for NatsMessaging {
                 &local_admission_wait,
                 &interface_admission_wait,
             ));
-            // The same namespace/workload/component triple the consumer group
-            // is built from above. It both attributes a shed message to
-            // something a manifest author recognizes and selects the gate, so
-            // replicas of this deployment on this host share one ceiling
-            // rather than getting one apiece.
+            // It both attributes a shed message to something a manifest author
+            // recognizes and selects the gate, so replicas of this deployment
+            // on this host share one ceiling rather than getting one apiece.
+            // The workload name is looser than the consumer group's above:
+            // unrelated workloads may share a ceiling, but not a queue group.
             let workload_name = admission_workload_name(
                 local_admission_group.as_deref(),
                 interface_admission_group.as_ref(),
@@ -1051,13 +1051,16 @@ async fn sync_with_server(client: &async_nats::Client) -> anyhow::Result<()> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    //! Locks in the plugin's state-machine invariants without Docker /
-    //! NATS / wasmtime: the seam between the plugin and its tracker, and
-    //! pure-data parsing. Anything that requires a real
-    //! `WorkloadComponent` / `ResolvedWorkload` is exercised by the
+    //! Locks in the plugin's state-machine invariants without Docker or a NATS
+    //! server: what a bind records in the tracker, and pure-data parsing.
+    //! Anything that requires a real `ResolvedWorkload` is exercised by the
     //! integration suite instead.
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::engine::workload::{
+        K8S_APP_NAME_ANNOTATION, WORKLOAD_DAEMONSET_ANNOTATION, WORKLOAD_DEPLOYMENT_ANNOTATION,
+        WORKLOAD_REPLICASET_ANNOTATION, WORKLOAD_REPLICASET_LEGACY_ANNOTATION,
+    };
     use crate::plugin::WorkloadTrackerItem;
     use std::time::Duration;
 
@@ -1149,13 +1152,184 @@ mod tests {
             .expect("cloned cancel token should observe the cancellation");
     }
 
-    #[test]
-    fn default_group_is_stable_for_component_replicas() {
-        let first = default_consumer_group("orders", "processor", "worker");
-        let second = default_consumer_group("orders", "processor", "worker");
+    /// A plugin on a client that finished its handshake and needs no server
+    /// after it: binding only records the group.
+    async fn plugin() -> NatsMessaging {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_, client) = tokio::try_join!(
+            crate::nats_credentials::tests::accept_connect(&listener),
+            async {
+                anyhow::Ok(async_nats::connect(format!("nats://{}", listener.local_addr()?)).await?)
+            },
+        )
+        .unwrap();
+        NatsMessaging::new(Arc::new(client))
+    }
 
-        assert_eq!(first, second);
-        assert!(first.starts_with("wasmcloud.orders.processor.worker."));
+    /// The group the plugin records when it binds a handler component `worker`
+    /// of the workload `name`, or `None` for broadcast.
+    async fn bound_group(
+        plugin: &NatsMessaging,
+        name: &str,
+        annotations: &[(&str, &str)],
+        consumer_group: Option<&str>,
+    ) -> Option<String> {
+        let engine = wasmtime::Engine::default();
+        let wasm = wat::parse_str(
+            r#"(component
+                (instance $handler)
+                (export "wasmcloud:messaging/handler@0.2.0" (instance $handler)))"#,
+        )
+        .unwrap();
+        let mut component = crate::engine::workload::WorkloadComponent::new(
+            format!("id-{name}"),
+            name,
+            "default",
+            "worker",
+            wasmtime::component::Component::new(&engine, &wasm).unwrap(),
+            wasmtime::component::Linker::new(&engine),
+            Vec::new(),
+            crate::types::LocalResources {
+                config: consumer_group
+                    .map(|group| (CONSUMER_GROUP_CONFIG.to_string(), group.to_string()))
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+            Arc::default(),
+            crate::engine::instance_pool::InstancePolicy::Ephemeral,
+        )
+        .with_annotations(
+            annotations
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<std::collections::HashMap<_, _>>(),
+        );
+        let id = component.id().to_string();
+        let interfaces = HashSet::from([WitInterface::from("wasmcloud:messaging/handler@0.2.0")]);
+        plugin
+            .on_workload_item_bind(
+                &mut WorkloadItem::Component(&mut component),
+                WitInterfaces::new(&interfaces),
+            )
+            .await
+            .unwrap();
+        plugin
+            .tracker
+            .read()
+            .await
+            .get_component_data(&id)
+            .unwrap()
+            .consumer_group
+            .name()
+            .map(String::from)
+    }
+
+    /// Every replica the operator starts is a workload of its own name. They
+    /// have to land in one group, or each of them handles every message.
+    #[tokio::test]
+    async fn replicas_of_one_controller_share_the_default_group() {
+        let plugin = plugin().await;
+        for annotation in [
+            WORKLOAD_DEPLOYMENT_ANNOTATION,
+            WORKLOAD_DAEMONSET_ANNOTATION,
+            WORKLOAD_REPLICASET_ANNOTATION,
+            WORKLOAD_REPLICASET_LEGACY_ANNOTATION,
+        ] {
+            let owner = [(annotation, "orders")];
+            let first = bound_group(&plugin, "orders-7f9c-aaaaa", &owner, None).await;
+            let second = bound_group(&plugin, "orders-7f9c-bbbbb", &owner, None).await;
+            assert!(first.is_some(), "{annotation}: replicas must be grouped");
+            assert_eq!(first, second, "{annotation}");
+        }
+    }
+
+    /// Unrelated workloads in one group would each miss the messages the other
+    /// is handed, so the default groups only what one controller owns.
+    #[tokio::test]
+    async fn unrelated_workloads_never_share_the_default_group() {
+        let plugin = plugin().await;
+        let app = [(K8S_APP_NAME_ANNOTATION, "shop")];
+        let deployment = [(WORKLOAD_DEPLOYMENT_ANNOTATION, "orders")];
+        let daemonset = [(WORKLOAD_DAEMONSET_ANNOTATION, "orders")];
+        let replicaset = [(WORKLOAD_REPLICASET_ANNOTATION, "orders")];
+        for (case, first, second) in [
+            (
+                "only the application name in common",
+                ("orders", &app[..]),
+                ("billing", &app[..]),
+            ),
+            (
+                "a deployment and a daemonset of one name",
+                ("orders-a", &deployment[..]),
+                ("orders-b", &daemonset[..]),
+            ),
+            (
+                "a deployment and a replicaset of one name",
+                ("orders-a", &deployment[..]),
+                ("orders-b", &replicaset[..]),
+            ),
+            (
+                "a deployment and a standalone workload of one name",
+                ("orders-a", &deployment[..]),
+                ("orders", &[][..]),
+            ),
+        ] {
+            assert_ne!(
+                bound_group(&plugin, first.0, first.1, None).await,
+                bound_group(&plugin, second.0, second.1, None).await,
+                "{case}"
+            );
+        }
+    }
+
+    /// Hosts of different versions serve one workload during an upgrade and
+    /// have to agree on its group, so the names are pinned: changing one splits
+    /// the group, and each half handles every message.
+    #[tokio::test]
+    async fn default_group_names_are_pinned() {
+        let plugin = plugin().await;
+        for (annotations, expected) in [
+            (&[][..], "wasmcloud.default.orders.worker.98ae1b4b02cb5f93"),
+            (
+                &[(WORKLOAD_DEPLOYMENT_ANNOTATION, "orders")][..],
+                "wasmcloud.default.deployment-orders.worker.2366c527e374f543",
+            ),
+            (
+                &[(WORKLOAD_DAEMONSET_ANNOTATION, "orders")][..],
+                "wasmcloud.default.daemonset-orders.worker.4d0023cd22bd1220",
+            ),
+            (
+                &[(WORKLOAD_REPLICASET_ANNOTATION, "orders")][..],
+                "wasmcloud.default.replicaset-orders.worker.fabccb00ea46636c",
+            ),
+        ] {
+            assert_eq!(
+                bound_group(&plugin, "orders", annotations, None)
+                    .await
+                    .as_deref(),
+                Some(expected),
+                "{annotations:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_configured_group_wins_over_the_controller() {
+        let plugin = plugin().await;
+        let owner = [(WORKLOAD_DEPLOYMENT_ANNOTATION, "orders")];
+        for (configured, expected) in [
+            ("shared-workers", Some("shared-workers")),
+            (BROADCAST_CONSUMER_GROUP, None),
+        ] {
+            assert_eq!(
+                bound_group(&plugin, "orders-7f9c-aaaaa", &owner, Some(configured))
+                    .await
+                    .as_deref(),
+                expected,
+                "{configured}"
+            );
+        }
     }
 
     #[test]
