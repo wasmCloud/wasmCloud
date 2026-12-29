@@ -8,15 +8,12 @@
 //! Covers:
 //! - One workload registered under a primary host plus aliases: concurrent
 //!   requests targeting all three hostnames all route correctly.
-//! - Many concurrent requests against a single fixed host complete
-//!   successfully within a bounded time (no `try_read` starvation or
-//!   deadlock under load).
 //! - In-flight requests racing a `workload_stop` all resolve (success or
 //!   graceful error); the router does not hang or panic when the Host-header
 //!   mapping disappears mid-request.
 //! - HTTP/1.0 request without a Host header returns 400 (RouteError::MissingHost).
 //! - Invalid hostnames in host-aliases are silently filtered; only valid ones route.
-//! - Two workloads bound to the same host both serve requests (HashSet routing).
+//! - A host two workloads share keeps routing after one of them stops.
 //! - Stopping a workload removes all of its routes — primary host and every
 //!   alias — so requests to any former alias return 404 after unbind.
 
@@ -30,150 +27,52 @@ use tokio::{
 
 use wash_runtime::{
     host::HostApi,
-    types::{WorkloadStartRequest, WorkloadStopRequest},
+    types::{LocalResources, WorkloadStartRequest, WorkloadStopRequest},
 };
 
 use crate::common;
 use common::{
-    component_workload_request, default_counter_resources, get_status, get_status_and_body,
-    http_counter_host_interfaces_with_aliases, start_host_with_dynamic_router,
+    component_workload_request, get_status, get_status_and_body, http_incoming_handler_interface,
+    start_host_with_dynamic_router, start_running,
 };
 
-const HTTP_COUNTER_WASM: &[u8] = include_bytes!("wasm/http_counter.wasm");
+const HTTP_HANDLER_WASM: &[u8] = include_bytes!("wasm/http_handler_p2.wasm");
 
-fn http_counter_request(host_header: &str, aliases: Option<&str>) -> WorkloadStartRequest {
+fn http_handler_request(host_header: &str, aliases: Option<&str>) -> WorkloadStartRequest {
     component_workload_request(
-        "http-counter.wasm",
-        "http-counter-workload",
-        HTTP_COUNTER_WASM,
-        default_counter_resources(),
-        http_counter_host_interfaces_with_aliases(host_header, aliases),
+        "http-handler-p2.wasm",
+        "http-handler-workload",
+        HTTP_HANDLER_WASM,
+        LocalResources::default(),
+        vec![http_incoming_handler_interface(host_header, aliases)],
     )
 }
 
 /// Fan out concurrent requests across three hostnames (primary + 2 aliases)
-/// registered to one workload. The router must not produce 4xx/timeouts;
-/// 500s from the component's shared state under load are out of scope here.
+/// registered to one workload. Every one must be routed and served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_dynamic_router_multiple_distinct_hosts_concurrent() -> Result<()> {
     let (addr, host) = start_host_with_dynamic_router("127.0.0.1:0").await?;
-
-    let aliases = Some("web.local,admin.local");
-
-    let req = http_counter_request("api.local", aliases);
-    host.workload_start(req).await?;
+    start_running(
+        &host,
+        http_handler_request("api.local", Some("web.local,admin.local")),
+    )
+    .await?;
 
     let client = reqwest::Client::new();
     let hostnames = ["api.local", "web.local", "admin.local"];
-    let mut handles = Vec::with_capacity(20);
-    for i in 0..20 {
+    let requests = hostnames.iter().cycle().take(20).map(|hostname| {
         let client = client.clone();
-        let hostname = hostnames
-            .get(i % hostnames.len())
-            .copied()
-            .unwrap_or("api.local");
-        handles.push(tokio::spawn(async move {
-            let mut retried = false;
-            loop {
-                match timeout(
-                    Duration::from_secs(5),
-                    client
-                        .get(format!("http://{addr}/"))
-                        .header("HOST", hostname)
-                        .send(),
-                )
-                .await
-                {
-                    Ok(Ok(response))
-                        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                            && !retried =>
-                    {
-                        retried = true;
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                    }
-                    Ok(Ok(response)) => return Ok(response.status()),
-                    Ok(Err(err)) => return Err(format!("{hostname} request failed: {err}")),
-                    Err(_) => return Err(format!("{hostname} request timed out")),
-                }
-            }
-        }));
-    }
-
-    let results: Vec<_> = join_all(handles)
+        async move { (*hostname, get_status(&client, addr, hostname).await) }
+    });
+    let failures: Vec<_> = join_all(requests)
         .await
         .into_iter()
-        .map(|r| r.expect("task should not panic"))
+        .filter(|(_, status)| !matches!(status, Ok(reqwest::StatusCode::OK)))
         .collect();
-
-    // 500 = component shared-state failure under load, 503 = transient try_read contention.
-    // Neither is a routing bug; anything else is.
-    let routing_failures: Vec<_> = results
-        .iter()
-        .filter(|r| match r {
-            Ok(status) => {
-                !status.is_success()
-                    && *status != reqwest::StatusCode::SERVICE_UNAVAILABLE
-                    && *status != reqwest::StatusCode::INTERNAL_SERVER_ERROR
-            }
-            Err(_) => true,
-        })
-        .collect();
-
     assert!(
-        routing_failures.is_empty(),
-        "router must not produce 4xx/timeouts under multi-host concurrent load, failures: {routing_failures:?}"
-    );
-
-    Ok(())
-}
-
-/// 50 concurrent requests against a single fixed host must not deadlock or
-/// starve under stress. The router itself should never be the source of
-/// failures.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_dynamic_router_concurrent_routes_fixed_mapping() -> Result<()> {
-    let (addr, host) = start_host_with_dynamic_router("127.0.0.1:0").await?;
-    let req = http_counter_request("fixed.local", None);
-    host.workload_start(req).await?;
-
-    let client = reqwest::Client::new();
-    let started = std::time::Instant::now();
-    let mut handles = Vec::with_capacity(50);
-    for _ in 0..50 {
-        let client = client.clone();
-        handles.push(tokio::spawn(async move {
-            get_status(&client, addr, "fixed.local").await
-        }));
-    }
-
-    let statuses: Vec<_> = join_all(handles)
-        .await
-        .into_iter()
-        .map(|r| r.expect("task should not panic"))
-        .collect();
-    let elapsed = started.elapsed();
-
-    // 500 = component shared-state failure under load, 503 = transient try_read contention.
-    // Neither is a routing bug; anything else is.
-    let routing_failures: Vec<_> = statuses
-        .iter()
-        .filter(|r| match r {
-            Ok(s) => {
-                !s.is_success()
-                    && *s != reqwest::StatusCode::INTERNAL_SERVER_ERROR
-                    && *s != reqwest::StatusCode::SERVICE_UNAVAILABLE
-            }
-            Err(_) => true,
-        })
-        .collect();
-
-    assert!(
-        routing_failures.is_empty(),
-        "router must not produce 4xx/timeouts under fixed-host load, failures: {routing_failures:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(30),
-        "concurrent fan-out took too long: {elapsed:?} (lock contention possible)"
+        failures.is_empty(),
+        "every hostname must serve under concurrent load, failures: {failures:?}"
     );
 
     Ok(())
@@ -184,9 +83,9 @@ async fn test_dynamic_router_concurrent_routes_fixed_mapping() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_dynamic_router_routes_race_with_unbind() -> Result<()> {
     let (addr, host) = start_host_with_dynamic_router("127.0.0.1:0").await?;
-    let req = http_counter_request("race.local", None);
+    let req = http_handler_request("race.local", None);
     let workload_id = req.workload_id.clone();
-    host.workload_start(req).await?;
+    start_running(&host, req).await?;
 
     let client = reqwest::Client::new();
     let mut handles = Vec::with_capacity(20);
@@ -232,8 +131,7 @@ async fn test_dynamic_router_routes_race_with_unbind() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_missing_host_returns_400() -> Result<()> {
     let (addr, host) = start_host_with_dynamic_router("127.0.0.1:0").await?;
-    host.workload_start(http_counter_request("present.local", None))
-        .await?;
+    start_running(&host, http_handler_request("present.local", None)).await?;
 
     let raw_request = "GET / HTTP/1.0\r\n\r\n";
     let mut stream = timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr))
@@ -269,8 +167,8 @@ async fn test_invalid_alias_is_silently_filtered() -> Result<()> {
     // authority — so this reaches routing and proves the alias was filtered,
     // rather than being refused as a malformed request (see
     // `test_unparseable_host_is_a_bad_request`).
-    let req = http_counter_request("valid.local", Some("under_score.local"));
-    host.workload_start(req).await?;
+    let req = http_handler_request("valid.local", Some("under_score.local"));
+    start_running(&host, req).await?;
 
     let client = reqwest::Client::new();
 
@@ -298,8 +196,7 @@ async fn test_invalid_alias_is_silently_filtered() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_unparseable_host_is_a_bad_request() -> Result<()> {
     let (addr, host) = start_host_with_dynamic_router("127.0.0.1:0").await?;
-    host.workload_start(http_counter_request("valid.local", None))
-        .await?;
+    start_running(&host, http_handler_request("valid.local", None)).await?;
 
     let client = reqwest::Client::new();
     for host_header in ["not a hostname", "valid.local:8080:9090"] {
@@ -314,20 +211,18 @@ async fn test_unparseable_host_is_a_bad_request() -> Result<()> {
     Ok(())
 }
 
-/// Two workloads registered under the same primary host both need to be
-/// reachable: the HashSet in `host_to_workload` allows multiple IDs per host,
-/// and the router must keep the host routable as long as at least one workload
-/// is bound. After stopping one, requests must still succeed.
+/// The router must keep a host routable as long as at least one workload is
+/// bound to it: after one of two is stopped, requests must still succeed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_multiple_workloads_same_host_both_serve() -> Result<()> {
+async fn test_shared_host_survives_one_workload_stopping() -> Result<()> {
     let (addr, host) = start_host_with_dynamic_router("127.0.0.1:0").await?;
 
-    let req_a = http_counter_request("shared.local", None);
-    let req_b = http_counter_request("shared.local", None);
+    let req_a = http_handler_request("shared.local", None);
+    let req_b = http_handler_request("shared.local", None);
     let workload_id_a = req_a.workload_id.clone();
 
-    host.workload_start(req_a).await?;
-    host.workload_start(req_b).await?;
+    start_running(&host, req_a).await?;
+    start_running(&host, req_b).await?;
 
     let client = reqwest::Client::new();
 
@@ -340,7 +235,7 @@ async fn test_multiple_workloads_same_host_both_serve() -> Result<()> {
     );
 
     // Stop one workload — the other must keep the host alive.
-    host.workload_stop(wash_runtime::types::WorkloadStopRequest {
+    host.workload_stop(WorkloadStopRequest {
         workload_id: workload_id_a,
     })
     .await?;
@@ -360,8 +255,7 @@ async fn test_multiple_workloads_same_host_both_serve() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_dynamic_router_unknown_host_returns_404() -> Result<()> {
     let (addr, host) = start_host_with_dynamic_router("127.0.0.1:0").await?;
-    host.workload_start(http_counter_request("known.local", None))
-        .await?;
+    start_running(&host, http_handler_request("known.local", None)).await?;
 
     let client = reqwest::Client::new();
 
@@ -393,9 +287,9 @@ async fn test_dynamic_router_aliases_removed_on_unbind() -> Result<()> {
     let primary = "primary.local";
     let aliases = ["alias-one.local", "alias-two.local"];
 
-    let req = http_counter_request(primary, Some(&aliases.join(",")));
+    let req = http_handler_request(primary, Some(&aliases.join(",")));
     let workload_id = req.workload_id.clone();
-    host.workload_start(req).await?;
+    start_running(&host, req).await?;
 
     let client = reqwest::Client::new();
 

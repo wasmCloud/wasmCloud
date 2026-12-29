@@ -3310,6 +3310,29 @@ fn new_pooling_config(
 mod tests {
     use super::*;
 
+    #[test]
+    fn targets_wasip3_reads_wasi_imports_and_exports() {
+        let engine = Engine::builder().build().unwrap();
+        for (wat, expected) in [
+            (r#"(import "wasi:cli/environment@0.3.0" (instance))"#, true),
+            (r#"(import "wasi:http/handler@0.3.0" (instance))"#, true),
+            (
+                r#"(instance $run) (export "wasi:cli/run@0.3.0" (instance $run))"#,
+                true,
+            ),
+            (
+                r#"(import "wasi:http/incoming-handler@0.2.0" (instance))"#,
+                false,
+            ),
+            (r#"(import "custom:thing/iface@0.3.0" (instance))"#, false),
+            ("", false),
+        ] {
+            let wasm = wat::parse_str(format!("(component {wat})")).unwrap();
+            let component = Component::new(engine.inner(), &wasm).unwrap();
+            assert_eq!(targets_wasip3(&component), expected, "component: {wat}");
+        }
+    }
+
     /// Heap refusals name the installed ceiling and a size that fits.
     #[test]
     fn a_heap_floor_refusal_names_the_flag_and_both_sizes() {

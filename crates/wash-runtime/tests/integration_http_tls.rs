@@ -6,18 +6,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use anyhow::{Context, Result};
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 use tokio::time::timeout;
 
-use wash_runtime::{
-    host::HostApi,
-    types::{LocalResources, WorkloadStartRequest},
-};
+use wash_runtime::types::{LocalResources, WorkloadStartRequest};
 
 use crate::common;
-use common::{component_workload_request, http_counter_host_interfaces, start_host_with_tls};
+use common::{
+    component_workload_request, http_only_host_interfaces, start_host_with_tls, start_running,
+};
 
-const HTTP_COUNTER_WASM: &[u8] = include_bytes!("wasm/http_counter.wasm");
+const HTTP_HANDLER_P2_WASM: &[u8] = include_bytes!("wasm/http_handler_p2.wasm");
 
 /// Generate a self-signed certificate and private key for `localhost`,
 /// write them to a temp directory, and return the paths.
@@ -53,26 +52,14 @@ fn build_tls_client(cert_path: &Path) -> Result<reqwest::Client> {
         .context("failed to build TLS client")
 }
 
-fn http_counter_request(host_header: &str) -> WorkloadStartRequest {
+/// A guest that answers "hello from p2", routed by the `foo` host name.
+fn hello_request() -> WorkloadStartRequest {
     component_workload_request(
-        "http-counter.wasm",
-        "http-counter-tls",
-        HTTP_COUNTER_WASM,
-        LocalResources {
-            memory_limit_mb: 256,
-            cpu_limit: 1,
-            config: HashMap::from([
-                ("test_key".to_string(), "test_value".to_string()),
-                ("counter_enabled".to_string(), "true".to_string()),
-            ]),
-            environment: HashMap::new(),
-            volume_mounts: vec![],
-            // http-counter calls example.com
-            allowed_hosts: vec!["example.com".parse().unwrap()].into(),
-            allowed_ip_name_lookups: Default::default(),
-            allowed_host_loopback_ports: Default::default(),
-        },
-        http_counter_host_interfaces(host_header),
+        "http-handler-p2.wasm",
+        "http-handler-tls",
+        HTTP_HANDLER_P2_WASM,
+        LocalResources::default(),
+        http_only_host_interfaces("foo"),
     )
 }
 
@@ -80,16 +67,10 @@ fn http_counter_request(host_header: &str) -> WorkloadStartRequest {
 async fn test_https_request_succeeds() -> Result<()> {
     let (_dir, cert_path, key_path) = generate_test_certs()?;
     let (addr, host) = start_host_with_tls(&cert_path, &key_path).await?;
-
-    let req = http_counter_request("foo");
-    host.workload_start(req)
-        .await
-        .context("Failed to start http-counter workload")?;
+    start_running(&host, hello_request()).await?;
 
     let client = build_tls_client(&cert_path)?;
-
-    // First request should initialize counter to 1
-    let first_response = timeout(
+    let response = timeout(
         Duration::from_secs(10),
         client
             .get(format!("https://localhost:{}/", addr.port()))
@@ -97,46 +78,15 @@ async fn test_https_request_succeeds() -> Result<()> {
             .send(),
     )
     .await
-    .context("First request timed out")?
-    .context("Failed to make first HTTPS request")?;
+    .context("HTTPS request timed out")?
+    .context("Failed to make HTTPS request")?;
 
     assert!(
-        first_response.status().is_success(),
-        "First HTTPS request failed with status {}",
-        first_response.status(),
+        response.status().is_success(),
+        "HTTPS request failed with status {}",
+        response.status(),
     );
-
-    let first_text = first_response.text().await?;
-    assert_eq!(
-        first_text.trim(),
-        "1",
-        "First request should return counter value of 1"
-    );
-
-    // Second request should increment counter
-    let second_response = timeout(
-        Duration::from_secs(10),
-        client
-            .get(format!("https://localhost:{}/", addr.port()))
-            .header("HOST", "foo")
-            .send(),
-    )
-    .await
-    .context("Second request timed out")?
-    .context("Failed to make second HTTPS request")?;
-
-    assert!(second_response.status().is_success());
-
-    let second_count: u64 = second_response
-        .text()
-        .await?
-        .trim()
-        .parse()
-        .expect("Response should be a valid number");
-    assert!(
-        second_count >= 1,
-        "Second request should return counter >= 1, got {second_count}"
-    );
+    assert_eq!(response.text().await?, "hello from p2");
 
     Ok(())
 }
@@ -148,9 +98,7 @@ async fn test_https_routes_http2_by_authority() -> Result<()> {
     let (_dir, cert_path, key_path) = generate_test_certs()?;
     let (addr, host) = start_host_with_tls(&cert_path, &key_path).await?;
 
-    host.workload_start(http_counter_request("foo"))
-        .await
-        .context("Failed to start http-counter workload")?;
+    start_running(&host, hello_request()).await?;
 
     let cert = reqwest::Certificate::from_pem(&std::fs::read(&cert_path)?)?;
     let client = reqwest::Client::builder()
@@ -173,7 +121,7 @@ async fn test_https_routes_http2_by_authority() -> Result<()> {
         "HTTP/2 request failed with status {}",
         response.status(),
     );
-    assert_eq!(response.text().await?.trim(), "1");
+    assert_eq!(response.text().await?, "hello from p2");
 
     Ok(())
 }

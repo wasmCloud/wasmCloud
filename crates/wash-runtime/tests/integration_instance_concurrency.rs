@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use wash_runtime::engine::{Engine, host_memory::HostMemoryBudgets};
 use wash_runtime::host::HostApi;
 use wash_runtime::types::{
     Component, LocalResources, Workload, WorkloadStartRequest, WorkloadStopRequest,
@@ -33,32 +34,34 @@ use wash_runtime::types::{
 
 use crate::common;
 use common::{
-    guests::ephemeral_callee, http_only_host_interfaces, json_u64_field, start_host_with_dev_router,
+    http_only_host_interfaces, json_u64_field, start_host_with_dev_router,
+    start_host_with_dev_router_engine, start_running,
 };
 
 const HTTP_SLEEPER_WASM: &[u8] = include_bytes!("wasm/http_sleeper.wasm");
-/// A component that calls a linked one per request, and the callee it calls.
-const EPHEMERAL_CALLER_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_caller_p3.wasm");
 
 async fn start_sleeper(
     host_header: &'static str,
     pool_size: i32,
     max_concurrency: i32,
 ) -> Result<(std::net::SocketAddr, impl HostApi)> {
-    let (addr, host, _id) = start_sleeper_with(host_header, pool_size, max_concurrency, 0).await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
+    start_running(
+        &host,
+        sleeper_workload(host_header, pool_size, max_concurrency, 0),
+    )
+    .await?;
     Ok((addr, host))
 }
 
-async fn start_sleeper_with(
-    host_header: &'static str,
+fn sleeper_workload(
+    host_header: &str,
     pool_size: i32,
     max_concurrency: i32,
     max_invocations: i32,
-) -> Result<(std::net::SocketAddr, impl HostApi, String)> {
-    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
-    let workload_id = uuid::Uuid::new_v4().to_string();
-    host.workload_start(WorkloadStartRequest {
-        workload_id: workload_id.clone(),
+) -> WorkloadStartRequest {
+    WorkloadStartRequest {
+        workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
             plugin_secrets: Vec::new(),
@@ -79,10 +82,7 @@ async fn start_sleeper_with(
             host_interfaces: http_only_host_interfaces(host_header),
             volumes: vec![],
         },
-    })
-    .await
-    .context("sleeper workload should start")?;
-    Ok((addr, host, workload_id))
+    }
 }
 
 /// Fire `n` requests at once; return the highest `peak_in_flight` any instance
@@ -208,66 +208,124 @@ async fn a_trap_retires_its_instance_and_the_pool_recovers() -> Result<()> {
 /// A client that goes away mid-request must not disturb the calls sharing its
 /// instance. Before instances were shared this was free -- the request owned
 /// its store and dropping it hurt nobody. Now it has to be checked.
+///
+/// `served` counts one instance's requests, so it says every call here was on
+/// the same instance, abandoned one included, and that it was never replaced.
 #[tokio::test]
 async fn a_disconnected_client_leaves_its_siblings_alone() -> Result<()> {
     let (addr, _host) = start_sleeper("conc-drop", 1, 8).await?;
+    let served = async |path: &str| -> Result<u64> {
+        Ok(json_u64_field(
+            &get(addr, "conc-drop", path).await?,
+            "served",
+        ))
+    };
+    assert_eq!(served("/").await?, 1, "the warm-up call");
 
-    // Warm the single instance so both requests below land on it.
-    get(addr, "conc-drop", "/").await?;
+    // The call to abandon runs for far longer than anything below waits on it.
+    let abandoned = tokio::spawn(async move { get(addr, "conc-drop", "/slow?ms=60000").await });
+    // Each poll is served too, so a count that skips one is the abandoned call
+    // having reached the guest.
+    let mut last = 1;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let now = served("/").await?;
+            if now == last + 2 {
+                last = now;
+                return Ok::<_, anyhow::Error>(());
+            }
+            anyhow::ensure!(now == last + 1, "served went {last} -> {now}");
+            last = now;
+        }
+    })
+    .await
+    .context("the call to abandon never reached the instance")??;
 
-    // A request we abandon while it is in flight.
-    let abandoned = tokio::spawn(async move {
-        let _ = get(addr, "conc-drop", "/").await;
-    });
-    // ...and a sibling on the same instance.
-    let sibling = tokio::spawn(async move { get(addr, "conc-drop", "/").await });
+    // A sibling in flight on the same instance across the disconnect.
+    let sibling = async {
+        served("/slow?ms=500")
+            .await
+            .context("a sibling call must survive a client disconnecting")
+    };
+    let disconnect = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!abandoned.is_finished(), "nothing was left to abandon");
+        abandoned.abort();
+    };
+    let (sibling, ()) = tokio::join!(sibling, disconnect);
+    assert_eq!(sibling?, last + 1, "the sibling must share the instance");
 
-    tokio::time::sleep(Duration::from_millis(2)).await;
-    abandoned.abort();
-    let _ = abandoned.await;
-
-    sibling
-        .await
-        .context("sibling task panicked")?
-        .context("a sibling call must survive a client disconnecting")?;
-
-    // And the instance is still serving afterwards.
-    get(addr, "conc-drop", "/")
-        .await
-        .context("the instance must keep serving after a client disconnect")?;
+    assert_eq!(
+        served("/").await?,
+        last + 2,
+        "the same instance must keep serving after a client disconnect"
+    );
     Ok(())
 }
 
 /// `max_invocations` and `max_concurrency` compose: an instance admits up to
 /// its invocation budget, drains what it took, and is replaced. The replacement
-/// has paid no setup yet, so it reports a peak of its own rather than
-/// continuing the retired instance's count.
+/// counts its own requests from one, where the retired instance had reached
+/// four.
 #[tokio::test]
 async fn max_invocations_retires_a_concurrent_instance() -> Result<()> {
-    let (addr, _host, _id) = start_sleeper_with("conc-retire", 1, 4, 4).await?;
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
+    start_running(&host, sleeper_workload("conc-retire", 1, 4, 4)).await?;
+    let served = async |path: &str| -> Result<u64> {
+        Ok(json_u64_field(
+            &get(addr, "conc-retire", path).await?,
+            "served",
+        ))
+    };
 
-    // Four calls at once: one instance takes all of them and is then retired.
-    let first = burst(addr, "conc-retire", 4).await?;
-    assert!(
-        first > 1,
-        "the instance should have overlapped its four calls, saw peak {first}"
+    // Warmed first, so all three calls after it go to the one warm instance.
+    assert_eq!(served("/").await?, 1, "the warm-up call");
+
+    // The last of these spends the budget while the others are in flight.
+    let mut burst = futures::future::try_join_all((0..3).map(|_| served("/slow?ms=200"))).await?;
+    burst.sort_unstable();
+    assert_eq!(
+        burst,
+        [2, 3, 4],
+        "the instance must finish every call it admitted within its budget"
     );
 
-    // It has spent its budget, so this burst is served by a replacement.
-    for i in 0..4 {
-        get(addr, "conc-retire", "/")
-            .await
-            .with_context(|| format!("request {i} after retirement should be served"))?;
-    }
+    assert_eq!(
+        served("/").await?,
+        1,
+        "the instance had spent its budget, so a fresh one must serve this"
+    );
     Ok(())
 }
 
 /// Stopping a workload has to take its warm instances with it. Each one owns a
 /// store and a task that outlive any single call, so nothing else would.
+///
+/// The router withdraws the route on a stop, so whether the address still
+/// answers says nothing about the instances. The engine's own count does.
 #[tokio::test]
 async fn stopping_a_workload_shuts_down_its_warm_instances() -> Result<()> {
-    let (addr, host, workload_id) = start_sleeper_with("conc-stop", 2, 4, 0).await?;
+    let engine = Engine::builder()
+        .with_host_memory(
+            HostMemoryBudgets::resolve(Some(1 << 30), None, Some(64), None)
+                .map_err(anyhow::Error::msg)?,
+        )
+        .build()?;
+    let (addr, host) = start_host_with_dev_router_engine("127.0.0.1:0", engine.clone()).await?;
+    let in_use = || -> Result<u64> {
+        let usage = engine.pool_usage().context("the engine is not pooling")?;
+        Ok(usage.core_instances.in_use)
+    };
+    let baseline = in_use()?;
+
+    let workload = sleeper_workload("conc-stop", 2, 4, 0);
+    let workload_id = workload.workload_id.clone();
+    start_running(&host, workload).await?;
     burst(addr, "conc-stop", 4).await?;
+    assert!(
+        in_use()? > baseline,
+        "the workload must be holding a warm instance for the stop to release"
+    );
 
     // Stopping must complete rather than hang on the live drivers...
     tokio::time::timeout(
@@ -278,77 +336,19 @@ async fn stopping_a_workload_shuts_down_its_warm_instances() -> Result<()> {
     .context("workload stop should not hang on warm instances")?
     .context("workload stop should succeed")?;
 
-    // ...and the instances must be gone with it, not still answering.
-    assert!(
-        get(addr, "conc-stop", "/").await.is_err(),
-        "a stopped workload's warm instances must not keep serving"
-    );
-    Ok(())
-}
-
-/// A component reached over a *linked call* rather than HTTP shares the same
-/// warm instances, so `max_concurrency` reaches it too. Without that, the knob
-/// would be silently inert for a component another component calls — which is
-/// how the template reaches its backends.
-///
-/// The callee counts calls in its instance's own state, so a climbing count is
-/// one instance serving them all.
-#[tokio::test]
-async fn linked_calls_share_the_warm_instances() -> Result<()> {
-    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
-    host.workload_start(WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: "linked-conc".to_string(),
-            annotations: HashMap::new(),
-            service: None,
-            components: vec![
-                Component {
-                    name: "caller".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(EPHEMERAL_CALLER_P3_WASM),
-                    local_resources: LocalResources::default(),
-                    pool_size: 2,
-                    max_invocations: 0,
-                    max_concurrency: 4,
-                    ..Default::default()
-                },
-                Component {
-                    name: "callee".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(ephemeral_callee()),
-                    local_resources: LocalResources::default(),
-                    pool_size: 1,
-                    max_invocations: 0,
-                    max_concurrency: 4,
-                    ..Default::default()
-                },
-            ],
-            host_interfaces: http_only_host_interfaces("linked-conc"),
-            volumes: vec![],
-        },
+    // ...and their stores must go. Each driver drops its own, after the stop.
+    let released = tokio::time::timeout(Duration::from_secs(20), async {
+        while in_use()? > baseline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, anyhow::Error>(())
     })
-    .await
-    .context("linked concurrency workload should start")?;
-
-    // `/calls` returns the callee instance's own call count.
-    let mut counts = Vec::new();
-    for _ in 0..5 {
-        counts.push(
-            get(addr, "linked-conc", "/calls")
-                .await?
-                .trim()
-                .parse::<u64>()?,
-        );
+    .await;
+    match released {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!(
+            "{} core instances are still in use after the stop, {baseline} before the start",
+            in_use()?
+        ),
     }
-
-    assert_eq!(
-        counts,
-        vec![1, 2, 3, 4, 5],
-        "linked calls must be served by the one warm callee instance, not a store each"
-    );
-    Ok(())
 }

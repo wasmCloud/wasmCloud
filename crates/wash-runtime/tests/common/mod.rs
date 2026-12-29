@@ -13,6 +13,7 @@ pub mod tls;
 #[cfg(feature = "wasmcloud-postgres")]
 pub mod postgres;
 
+pub mod egress;
 pub mod guests;
 pub mod streaming;
 
@@ -125,17 +126,8 @@ fn wasi_config_interface() -> WitInterface {
 /// Interfaces used by the `http-counter` component: HTTP, blobstore,
 /// keyvalue, logging, config.
 pub fn http_counter_host_interfaces(host_header: &str) -> Vec<WitInterface> {
-    http_counter_host_interfaces_with_aliases(host_header, None)
-}
-
-/// Same as `http_counter_host_interfaces` but with optional host aliases are
-/// passed through to the HTTP interface's `host-aliases` config entry.
-pub fn http_counter_host_interfaces_with_aliases(
-    host_header: &str,
-    aliases: Option<&str>,
-) -> Vec<WitInterface> {
     vec![
-        http_incoming_handler_interface(host_header, aliases),
+        http_incoming_handler_interface(host_header, None),
         wasi_blobstore_interface(),
         wasi_keyvalue_interface(),
         wasi_logging_interface(),
@@ -434,6 +426,34 @@ async fn start_dev_host(
     .build()?;
     let host = host.start().await.context("Failed to start host")?;
     Ok((bound_addr, host, ingress))
+}
+
+/// [`start_host_with_dev_router`] with `handler` serving the guests' outgoing
+/// HTTP requests instead of the network.
+#[cfg(all(
+    feature = "wasi-blobstore",
+    feature = "wasi-config",
+    feature = "wasi-keyvalue",
+    feature = "wasi-logging"
+))]
+pub async fn start_host_with_outgoing_handler(
+    addr: &str,
+    handler: impl wash_runtime::host::http::OutgoingHandler,
+) -> Result<(std::net::SocketAddr, impl HostApi)> {
+    let engine = Engine::builder().build()?;
+    let ingress = Ingress::builder(DevRouter::default(), addr.parse()?)
+        .outgoing_handler(handler)
+        .build()
+        .await?;
+    let bound_addr = ingress.addr();
+    let host = with_standard_plugins(
+        HostBuilder::new()
+            .with_engine(engine)
+            .with_http_handler(Arc::new(ingress)),
+    )?
+    .build()?;
+    let host = host.start().await.context("Failed to start host")?;
+    Ok((bound_addr, host))
 }
 
 /// Start a host with a "DynamicRouter" backed HTTP server and the standard

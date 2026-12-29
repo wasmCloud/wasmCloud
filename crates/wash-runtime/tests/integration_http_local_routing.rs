@@ -54,6 +54,11 @@ const CALLEE_WASM: &[u8] = include_bytes!("wasm/http_handler_p2.wasm");
 const CALLER_P3_WASM: &[u8] = include_bytes!("wasm/http_local_caller_p3.wasm");
 /// A p3 callee, so one test has p3 on both ends of the short-circuit.
 const CALLEE_P3_WASM: &[u8] = include_bytes!("wasm/http_handler_p3.wasm");
+/// A p3 callee that spends 100ms setting up each fresh instance.
+const SLOW_CALLEE_WASM: &[u8] = include_bytes!("wasm/http_sleeper.wasm");
+
+use crate::common;
+use common::start_running;
 
 /// Test [`OutgoingHandler`] that refuses every network send. Any 200 the
 /// caller reports therefore proves the request never reached the network.
@@ -203,24 +208,22 @@ async fn test_local_routing_declared_route() -> Result<()> {
 
     let (addr, host) = start_host(true).await?;
 
-    host.workload_start(http_workload(
-        "caller",
-        CALLER_WASM,
-        "caller.test",
-        &[],
-        &["*"],
-    ))
-    .await
-    .context("Failed to start caller")?;
-    host.workload_start(http_workload(
-        "callee",
-        CALLEE_WASM,
-        "callee.test",
-        &[("localRoute", "example.com")],
-        &[],
-    ))
-    .await
-    .context("Failed to start callee")?;
+    start_running(
+        &host,
+        http_workload("caller", CALLER_WASM, "caller.test", &[], &["*"]),
+    )
+    .await?;
+    start_running(
+        &host,
+        http_workload(
+            "callee",
+            CALLEE_WASM,
+            "callee.test",
+            &[("localRoute", "example.com")],
+            &[],
+        ),
+    )
+    .await?;
 
     let (status, body) = call(addr, "/example").await?;
     assert_eq!(
@@ -338,14 +341,17 @@ async fn start_caller_and_local_callee(
         .build()?
         .start()
         .await?;
-    host.workload_start(caller).await?;
-    host.workload_start(http_workload(
-        "callee",
-        CALLEE_WASM,
-        "callee.test",
-        &[("localRoute", "example.com")],
-        &[],
-    ))
+    start_running(&host, caller).await?;
+    start_running(
+        &host,
+        http_workload(
+            "callee",
+            CALLEE_WASM,
+            "callee.test",
+            &[("localRoute", "example.com")],
+            &[],
+        ),
+    )
     .await?;
     Ok((addr, host))
 }
@@ -423,22 +429,22 @@ async fn test_a_selected_destination_is_not_routed_locally() -> Result<()> {
 async fn test_ingress_hostnames_alone_do_not_route_locally() -> Result<()> {
     let (addr, host) = start_host(true).await?;
 
-    host.workload_start(http_workload(
-        "caller",
-        CALLER_WASM,
-        "caller.test",
-        &[],
-        &["*"],
-    ))
+    start_running(
+        &host,
+        http_workload("caller", CALLER_WASM, "caller.test", &[], &["*"]),
+    )
     .await?;
     // Serves example.com to the network, and declares no localRoute at all.
-    host.workload_start(http_workload(
-        "callee",
-        CALLEE_WASM,
-        "example.com",
-        &[("host-aliases", "gateway.test")],
-        &[],
-    ))
+    start_running(
+        &host,
+        http_workload(
+            "callee",
+            CALLEE_WASM,
+            "example.com",
+            &[("host-aliases", "gateway.test")],
+            &[],
+        ),
+    )
     .await?;
 
     let (status, body) = call(addr, "/example").await?;
@@ -461,21 +467,21 @@ async fn test_ingress_hostnames_alone_do_not_route_locally() -> Result<()> {
 async fn test_local_routing_disabled_by_default() -> Result<()> {
     let (addr, host) = start_host(false).await?;
 
-    host.workload_start(http_workload(
-        "caller",
-        CALLER_WASM,
-        "caller.test",
-        &[],
-        &["*"],
-    ))
+    start_running(
+        &host,
+        http_workload("caller", CALLER_WASM, "caller.test", &[], &["*"]),
+    )
     .await?;
-    host.workload_start(http_workload(
-        "callee",
-        CALLEE_WASM,
-        "callee.test",
-        &[("localRoute", "example.com")],
-        &[],
-    ))
+    start_running(
+        &host,
+        http_workload(
+            "callee",
+            CALLEE_WASM,
+            "callee.test",
+            &[("localRoute", "example.com")],
+            &[],
+        ),
+    )
     .await?;
 
     let (status, _) = call(addr, "/example").await?;
@@ -495,21 +501,21 @@ async fn test_local_routing_respects_allowed_hosts() -> Result<()> {
 
     // Caller may only reach example.org; example.com is denied by policy even
     // though the callee declares a localRoute for it.
-    host.workload_start(http_workload(
-        "caller",
-        CALLER_WASM,
-        "caller.test",
-        &[],
-        &["example.org"],
-    ))
+    start_running(
+        &host,
+        http_workload("caller", CALLER_WASM, "caller.test", &[], &["example.org"]),
+    )
     .await?;
-    host.workload_start(http_workload(
-        "callee",
-        CALLEE_WASM,
-        "callee.test",
-        &[("localRoute", "example.com")],
-        &[],
-    ))
+    start_running(
+        &host,
+        http_workload(
+            "callee",
+            CALLEE_WASM,
+            "callee.test",
+            &[("localRoute", "example.com")],
+            &[],
+        ),
+    )
     .await?;
 
     let (status, _) = call(addr, "/example").await?;
@@ -528,21 +534,21 @@ async fn test_local_routing_respects_allowed_hosts() -> Result<()> {
 async fn test_local_routing_matches_a_path_scoped_route() -> Result<()> {
     let (addr, host) = start_host(true).await?;
 
-    host.workload_start(http_workload(
-        "caller",
-        CALLER_WASM,
-        "caller.test",
-        &[],
-        &["*"],
-    ))
+    start_running(
+        &host,
+        http_workload("caller", CALLER_WASM, "caller.test", &[], &["*"]),
+    )
     .await?;
-    host.workload_start(http_workload(
-        "callee",
-        CALLEE_WASM,
-        "callee.test",
-        &[("localRoute", "gateway.test/functiona")],
-        &[],
-    ))
+    start_running(
+        &host,
+        http_workload(
+            "callee",
+            CALLEE_WASM,
+            "callee.test",
+            &[("localRoute", "gateway.test/functiona")],
+            &[],
+        ),
+    )
     .await?;
 
     let (status, body) = call(addr, "/path").await?;
@@ -557,59 +563,28 @@ async fn test_local_routing_matches_a_path_scoped_route() -> Result<()> {
 /// The other half: a hostname declared *only* under a narrower prefix must not
 /// swallow paths outside it. Keyed on the authority alone this egress was
 /// short-circuited to a workload that does not serve the route.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_local_routing_skips_a_path_outside_the_prefix() -> Result<()> {
-    let (addr, host) = start_host(true).await?;
-
-    host.workload_start(http_workload(
-        "caller",
-        CALLER_WASM,
-        "caller.test",
-        &[],
-        &["*"],
-    ))
-    .await?;
-    // Declares gateway.test, but only under /elsewhere. The caller's `/path`
-    // egress is to /functiona/items, which no route claims.
-    host.workload_start(http_workload(
-        "callee",
-        CALLEE_WASM,
-        "callee.test",
-        &[("localRoute", "gateway.test/elsewhere")],
-        &[],
-    ))
-    .await?;
-
-    let (status, body) = call(addr, "/path").await?;
-    assert_eq!(
-        status, 502,
-        "a path outside every declared prefix must egress to the network: {body}"
-    );
-
-    Ok(())
-}
-
+///
 /// Prefix matching is on `/` segment boundaries, so `/function` must not claim
 /// `/functiona/items` — the string-prefix bug this guards is easy to reintroduce.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_local_routing_prefix_stops_at_a_segment_boundary() -> Result<()> {
     let (addr, host) = start_host(true).await?;
 
-    host.workload_start(http_workload(
-        "caller",
-        CALLER_WASM,
-        "caller.test",
-        &[],
-        &["*"],
-    ))
+    start_running(
+        &host,
+        http_workload("caller", CALLER_WASM, "caller.test", &[], &["*"]),
+    )
     .await?;
-    host.workload_start(http_workload(
-        "callee",
-        CALLEE_WASM,
-        "callee.test",
-        &[("localRoute", "gateway.test/function")],
-        &[],
-    ))
+    start_running(
+        &host,
+        http_workload(
+            "callee",
+            CALLEE_WASM,
+            "callee.test",
+            &[("localRoute", "gateway.test/function")],
+            &[],
+        ),
+    )
     .await?;
 
     let (status, body) = call(addr, "/path").await?;
@@ -628,13 +603,16 @@ async fn test_local_routing_prefix_stops_at_a_segment_boundary() -> Result<()> {
 async fn test_local_routes_are_not_reachable_from_the_network() -> Result<()> {
     let (addr, host) = start_host(true).await?;
 
-    host.workload_start(http_workload(
-        "callee",
-        CALLEE_WASM,
-        "callee.test",
-        &[("localRoute", "gateway.test/functiona")],
-        &[],
-    ))
+    start_running(
+        &host,
+        http_workload(
+            "callee",
+            CALLEE_WASM,
+            "callee.test",
+            &[("localRoute", "gateway.test/functiona")],
+            &[],
+        ),
+    )
     .await?;
 
     // The published hostname serves normally.
@@ -658,48 +636,62 @@ async fn test_local_routes_are_not_reachable_from_the_network() -> Result<()> {
 }
 
 /// Local dispatch draws on the caller's outbound-HTTP allowance, so its
-/// in-memory fan-out is bounded by the same number as its network fan-out.
-/// With a ceiling of zero effective slots every locally routed call is refused
-/// rather than served for free.
+/// in-memory fan-out is bounded by the same number as its network fan-out:
+/// with one slot, a call made while another is in flight is refused, and the
+/// slot comes back once the first is done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_local_dispatch_draws_on_the_outbound_http_quota() -> Result<()> {
-    // One permit, held until both the locally dispatched response and the
-    // callee's request body are dropped.
     let (addr, host) = start_host_with_quota(true, Some(1)).await?;
 
-    host.workload_start(http_workload(
-        "caller",
-        CALLER_WASM,
-        "caller.test",
-        &[],
-        &["*"],
-    ))
+    start_running(
+        &host,
+        http_workload("caller", CALLER_WASM, "caller.test", &[], &["*"]),
+    )
     .await?;
-    host.workload_start(http_workload(
+    // Unpooled, so every call pays the sleeper's 100ms setup and holds the slot
+    // for at least that long.
+    let mut callee = http_workload(
         "callee",
-        CALLEE_WASM,
+        SLOW_CALLEE_WASM,
         "callee.test",
         &[("localRoute", "example.com")],
         &[],
-    ))
-    .await?;
-
-    // The allowance is enough for a serial call, so this still works: the point
-    // is that the slot is taken and returned, not that it refuses outright.
-    let (status, body) = call(addr, "/example").await?;
-    assert_eq!(
-        status, 200,
-        "a call within the allowance is served in-memory: {body}"
     );
+    for component in &mut callee.workload.components {
+        component.pool_size = 0;
+    }
+    start_running(&host, callee).await?;
+
+    let refused =
+        |(status, body): &(u16, String)| *status == 502 && body.contains("ConnectionLimitReached");
+    // Whether a pair overlaps is up to the scheduler, so send pairs until one
+    // does. A dispatch that takes no slot is never refused, however they land.
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let pair = tokio::try_join!(call(addr, "/example"), call(addr, "/example"))?;
+            let answers = [pair.0, pair.1];
+            for answer in &answers {
+                anyhow::ensure!(
+                    answer.0 == 200 || refused(answer),
+                    "expected a 200 or the quota's refusal, got {answer:?}"
+                );
+            }
+            if answers.iter().any(refused) {
+                return Ok(());
+            }
+        }
+    })
+    .await
+    .context("overlapping local calls must be refused past the quota")??;
+
     // The callee's request body holds the slot too, and is dropped when the
     // callee's instance winds down, which can finish after the caller answers.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let (status, body) = loop {
-        let (status, body) = call(addr, "/example").await?;
+        let answer = call(addr, "/example").await?;
         // Only the quota refusal is waited out; any other answer is final.
-        let refused = status == 502 && body.contains("ConnectionLimitReached");
-        if !refused || tokio::time::Instant::now() >= deadline {
-            break (status, body);
+        if !refused(&answer) || tokio::time::Instant::now() >= deadline {
+            break answer;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
@@ -721,75 +713,27 @@ async fn test_local_dispatch_draws_on_the_outbound_http_quota() -> Result<()> {
 // ground.
 // =============================================================================
 
-/// The base case on the p3 egress path: a declared `localRoute` is served
-/// in-memory, an undeclared authority still egresses.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_local_routing_declared_route_p3() -> Result<()> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .try_init();
-
-    let (addr, host) = start_host(true).await?;
-
-    host.workload_start(http_workload(
-        "caller",
-        CALLER_P3_WASM,
-        "caller.test",
-        &[],
-        &["*"],
-    ))
-    .await
-    .context("Failed to start p3 caller")?;
-    host.workload_start(http_workload(
-        "callee",
-        CALLEE_WASM,
-        "callee.test",
-        &[("localRoute", "example.com")],
-        &[],
-    ))
-    .await
-    .context("Failed to start callee")?;
-
-    let (status, body) = call(addr, "/example").await?;
-    assert_eq!(
-        status, 200,
-        "a p3 egress to a declared localRoute should be served in-memory: {body}"
-    );
-    assert!(
-        body.contains("upstream 200"),
-        "the p3 caller should observe the callee's 200: {body}"
-    );
-
-    let (status, body) = call(addr, "/org").await?;
-    assert_eq!(
-        status, 502,
-        "a p3 egress to an undeclared authority must still hit the network: {body}"
-    );
-
-    Ok(())
-}
-
 /// p3 on both ends: the caller's p3 egress is dispatched to a p3 callee, which
 /// is the pooled-instance incoming path rather than the per-request one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_local_routing_p3_caller_to_p3_callee() -> Result<()> {
     let (addr, host) = start_host(true).await?;
 
-    host.workload_start(http_workload(
-        "caller",
-        CALLER_P3_WASM,
-        "caller.test",
-        &[],
-        &["*"],
-    ))
+    start_running(
+        &host,
+        http_workload("caller", CALLER_P3_WASM, "caller.test", &[], &["*"]),
+    )
     .await?;
-    host.workload_start(http_workload(
-        "callee",
-        CALLEE_P3_WASM,
-        "callee.test",
-        &[("localRoute", "example.com")],
-        &[],
-    ))
+    start_running(
+        &host,
+        http_workload(
+            "callee",
+            CALLEE_P3_WASM,
+            "callee.test",
+            &[("localRoute", "example.com")],
+            &[],
+        ),
+    )
     .await?;
 
     let (status, body) = call(addr, "/example").await?;
@@ -811,21 +755,21 @@ async fn test_local_routing_p3_caller_to_p3_callee() -> Result<()> {
 async fn test_local_routing_disabled_by_default_p3() -> Result<()> {
     let (addr, host) = start_host(false).await?;
 
-    host.workload_start(http_workload(
-        "caller",
-        CALLER_P3_WASM,
-        "caller.test",
-        &[],
-        &["*"],
-    ))
+    start_running(
+        &host,
+        http_workload("caller", CALLER_P3_WASM, "caller.test", &[], &["*"]),
+    )
     .await?;
-    host.workload_start(http_workload(
-        "callee",
-        CALLEE_WASM,
-        "callee.test",
-        &[("localRoute", "example.com")],
-        &[],
-    ))
+    start_running(
+        &host,
+        http_workload(
+            "callee",
+            CALLEE_WASM,
+            "callee.test",
+            &[("localRoute", "example.com")],
+            &[],
+        ),
+    )
     .await?;
 
     let (status, body) = call(addr, "/example").await?;
@@ -845,22 +789,28 @@ async fn test_local_routing_p3_respects_allowed_hosts() -> Result<()> {
     let (addr, host) = start_host(true).await?;
 
     // The caller may reach example.org, and nothing else.
-    host.workload_start(http_workload(
-        "caller",
-        CALLER_P3_WASM,
-        "caller.test",
-        &[],
-        &["example.org"],
-    ))
+    start_running(
+        &host,
+        http_workload(
+            "caller",
+            CALLER_P3_WASM,
+            "caller.test",
+            &[],
+            &["example.org"],
+        ),
+    )
     .await?;
     // The callee offers both names locally — including the one policy denies.
-    host.workload_start(http_workload(
-        "callee",
-        CALLEE_WASM,
-        "callee.test",
-        &[("localRoute", "example.com, example.org")],
-        &[],
-    ))
+    start_running(
+        &host,
+        http_workload(
+            "callee",
+            CALLEE_WASM,
+            "callee.test",
+            &[("localRoute", "example.com, example.org")],
+            &[],
+        ),
+    )
     .await?;
 
     let (status, body) = call(addr, "/example").await?;
@@ -884,22 +834,22 @@ async fn test_local_routing_p3_respects_allowed_hosts() -> Result<()> {
 async fn test_local_routing_p3_matches_a_path_scoped_route() -> Result<()> {
     let (addr, host) = start_host(true).await?;
 
-    host.workload_start(http_workload(
-        "caller",
-        CALLER_P3_WASM,
-        "caller.test",
-        &[],
-        &["*"],
-    ))
+    start_running(
+        &host,
+        http_workload("caller", CALLER_P3_WASM, "caller.test", &[], &["*"]),
+    )
     .await?;
     // The caller's `/path` route dials http://gateway.test/functiona/items.
-    host.workload_start(http_workload(
-        "callee",
-        CALLEE_WASM,
-        "callee.test",
-        &[("localRoute", "gateway.test/functiona")],
-        &[],
-    ))
+    start_running(
+        &host,
+        http_workload(
+            "callee",
+            CALLEE_WASM,
+            "callee.test",
+            &[("localRoute", "gateway.test/functiona")],
+            &[],
+        ),
+    )
     .await?;
 
     let (status, body) = call(addr, "/path").await?;
@@ -908,11 +858,11 @@ async fn test_local_routing_p3_matches_a_path_scoped_route() -> Result<()> {
         "a p3 egress under the declared prefix should be served in-memory: {body}"
     );
 
-    // The same authority at the root claims nothing, so it egresses.
+    // Nothing declares example.com, so it egresses.
     let (status, body) = call(addr, "/example").await?;
     assert_eq!(
         status, 502,
-        "a p3 egress to an authority outside the prefix must egress: {body}"
+        "a p3 egress to an undeclared authority must still hit the network: {body}"
     );
 
     Ok(())

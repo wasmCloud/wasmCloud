@@ -31,7 +31,10 @@ use wash_runtime::{
 };
 
 use crate::common;
-use common::{guests::ephemeral_callee, http_only_host_interfaces, start_host_with_dev_router};
+use common::{
+    get_status_and_body, guests::ephemeral_callee, http_only_host_interfaces,
+    start_host_with_dev_router, start_host_with_dynamic_router, start_running,
+};
 
 const EPHEMERAL_CALLER_P3_WASM: &[u8] = include_bytes!("wasm/ephemeral_caller_p3.wasm");
 /// A p3 HTTP handler reporting a per-instance request count.
@@ -64,43 +67,45 @@ async fn start_pair_with_caller_pool(
 ) -> Result<(std::net::SocketAddr, impl HostApi)> {
     let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
 
-    host.workload_start(WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: host_header.to_string(),
-            annotations: HashMap::new(),
-            service: None,
-            components: vec![
-                Component {
-                    name: "ephemeral-caller".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(EPHEMERAL_CALLER_P3_WASM),
-                    local_resources: LocalResources::default(),
-                    pool_size: caller_pool_size,
-                    max_invocations: 0,
-                    max_concurrency: 1,
-                    ..Default::default()
-                },
-                Component {
-                    name: "ephemeral-callee".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(ephemeral_callee()),
-                    local_resources: LocalResources::default(),
-                    pool_size: callee_pool_size,
-                    max_invocations: callee_max_invocations,
-                    max_concurrency: 1,
-                    ..Default::default()
-                },
-            ],
-            host_interfaces: http_only_host_interfaces(host_header),
-            volumes: vec![],
+    start_running(
+        &host,
+        WorkloadStartRequest {
+            workload_id: uuid::Uuid::new_v4().to_string(),
+            workload: Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
+                namespace: "test".to_string(),
+                name: host_header.to_string(),
+                annotations: HashMap::new(),
+                service: None,
+                components: vec![
+                    Component {
+                        name: "ephemeral-caller".to_string(),
+                        digest: None,
+                        bytes: bytes::Bytes::from_static(EPHEMERAL_CALLER_P3_WASM),
+                        local_resources: LocalResources::default(),
+                        pool_size: caller_pool_size,
+                        max_invocations: 0,
+                        max_concurrency: 1,
+                        ..Default::default()
+                    },
+                    Component {
+                        name: "ephemeral-callee".to_string(),
+                        digest: None,
+                        bytes: bytes::Bytes::from_static(ephemeral_callee()),
+                        local_resources: LocalResources::default(),
+                        pool_size: callee_pool_size,
+                        max_invocations: callee_max_invocations,
+                        max_concurrency: 1,
+                        ..Default::default()
+                    },
+                ],
+                host_interfaces: http_only_host_interfaces(host_header),
+                volumes: vec![],
+            },
         },
-    })
-    .await
-    .context("warm-instance workload should start")?;
+    )
+    .await?;
 
     Ok((addr, host))
 }
@@ -115,48 +120,21 @@ async fn start_http_component(
     max_invocations: i32,
     max_concurrency: i32,
 ) -> Result<(std::net::SocketAddr, impl HostApi)> {
-    start_http_component_with(
-        host_header,
-        Component {
-            pool_size,
-            max_invocations,
-            max_concurrency,
-            ..Default::default()
-        },
-    )
-    .await
-}
-
-/// As [`start_http_component`], with one warm instance and the idle-reclaim
-/// knobs set: the pool gives instances back once a window passes without
-/// needing them, down to `reclaim_min_instances`.
-async fn start_reclaiming_http_component(
-    host_header: &'static str,
-    reclaim_window_seconds: i32,
-    reclaim_min_instances: i32,
-) -> Result<(std::net::SocketAddr, impl HostApi)> {
-    start_http_component_with(
-        host_header,
-        Component {
-            pool_size: 1,
-            max_concurrency: 1,
-            reclaim_window_seconds,
-            reclaim_min_instances,
-            ..Default::default()
-        },
-    )
-    .await
-}
-
-/// Start the counter component under the given instance limits. `limits`
-/// carries nothing but those: the name, bytes and resources are this helper's.
-async fn start_http_component_with(
-    host_header: &'static str,
-    limits: Component,
-) -> Result<(std::net::SocketAddr, impl HostApi)> {
     let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
+    let limits = Component {
+        pool_size,
+        max_invocations,
+        max_concurrency,
+        ..Default::default()
+    };
+    start_running(&host, http_component_workload(host_header, limits)).await?;
+    Ok((addr, host))
+}
 
-    host.workload_start(WorkloadStartRequest {
+/// The counter component under the given instance limits. `limits` carries
+/// nothing but those: the name, bytes and resources are this helper's.
+fn http_component_workload(host_header: &str, limits: Component) -> WorkloadStartRequest {
+    WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
@@ -175,11 +153,7 @@ async fn start_http_component_with(
             host_interfaces: http_only_host_interfaces(host_header),
             volumes: vec![],
         },
-    })
-    .await
-    .context("HTTP component workload should start")?;
-
-    Ok((addr, host))
+    }
 }
 
 /// Issue `n` sequential `GET /` requests, returning the `http_calls` count the
@@ -250,6 +224,15 @@ async fn call_counts(addr: std::net::SocketAddr, host_header: &str, n: usize) ->
     Ok(counts)
 }
 
+/// `calls()` takes nothing. `/` calls `run(21)`, so a parameter crosses to the
+/// callee's store as well as the result coming back.
+async fn assert_run_round_trips(addr: std::net::SocketAddr, host_header: &str) -> Result<()> {
+    let (status, body) = get_status_and_body(&reqwest::Client::new(), addr, host_header).await?;
+    assert!(status.is_success(), "got {status} with body {body:?}");
+    assert_eq!(body, "43", "run(21) must round-trip as 2 * 21 + 1");
+    Ok(())
+}
+
 /// Without pooling every linked call gets its own instance, so the callee's
 /// in-memory counter is back at zero each time. This is the default and pins
 /// the ephemeral contract: component state does not survive a call.
@@ -264,7 +247,8 @@ async fn unpooled_component_gets_a_fresh_instance_per_call() -> Result<()> {
         vec![1, 1, 1, 1, 1],
         "each call to an unpooled component must run in a fresh instance"
     );
-    Ok(())
+
+    assert_run_round_trips(addr, "warm-off").await
 }
 
 /// With `pool_size: 1` the instance is parked after each call and picked up by
@@ -280,7 +264,8 @@ async fn pooled_component_reuses_a_warm_instance() -> Result<()> {
         vec![1, 2, 3, 4, 5],
         "a pooled component must keep serving from the same warm instance"
     );
-    Ok(())
+
+    assert_run_round_trips(addr, "warm-on").await
 }
 
 /// `max_invocations` bounds how long any one instance lives: it serves that
@@ -329,34 +314,6 @@ async fn unpooled_component_serving_http_is_fresh_per_request() -> Result<()> {
         counts,
         vec![1, 1, 1, 1],
         "an HTTP component that did not opt in must get a fresh instance per request"
-    );
-    Ok(())
-}
-
-/// A warm store is reused indefinitely by default, so anything a request
-/// leaves behind in it — resource-table entries for the request, the response,
-/// their bodies — accumulates instead of being reclaimed with the store. This
-/// drives a few thousand requests through a single warm instance and checks it
-/// still serves correctly at the end, which a store leaking a table entry per
-/// request would not.
-#[tokio::test]
-async fn a_warm_instance_survives_many_requests() -> Result<()> {
-    const REQUESTS: usize = 3000;
-    let (addr, _host) = start_http_component("warm-soak", 1, 0, 1).await?;
-
-    let counts = http_call_counts(addr, "warm-soak", REQUESTS).await?;
-
-    // One instance served every request, and its count never restarted — so
-    // nothing forced a retirement partway through.
-    assert_eq!(
-        counts.first().copied(),
-        Some(1),
-        "the first request should land on a fresh instance"
-    );
-    assert_eq!(
-        counts.last().copied(),
-        Some(REQUESTS as u64),
-        "one warm instance must serve all {REQUESTS} requests without being retired"
     );
     Ok(())
 }
@@ -421,15 +378,36 @@ async fn both_opted_in_keeps_the_pair_warm() -> Result<()> {
 ///
 /// The counter is what says the instance went: it climbs while the same one
 /// serves, and restarts at `1` on the cold instance built after the sweep.
+///
+/// The cases sit out one idle spell together.
 #[tokio::test]
-async fn an_idle_pool_gives_its_warm_instance_back() -> Result<()> {
-    let (addr, _host) = start_reclaiming_http_component("warm-reclaim", 1, 0).await?;
+async fn an_idle_pool_reclaims_down_to_its_configured_floor() -> Result<()> {
+    // (host, reclaim_window_seconds, reclaim_min_instances, counts afterwards)
+    let cases = [
+        // The sweep gives back the instance the idle pool held.
+        ("warm-reclaim", 1, 0, [1, 2]),
+        // The floor is what a sweep never retires below.
+        ("warm-reclaim-floor", 1, 1, [3, 4]),
+        // No window set means no sweep, however long the traffic stays away.
+        ("warm-no-reclaim", 0, 0, [3, 4]),
+    ];
 
-    assert_eq!(
-        http_call_counts(addr, "warm-reclaim", 2).await?,
-        vec![1, 2],
-        "back-to-back requests must share the warm instance"
-    );
+    let (addr, host) = start_host_with_dynamic_router("127.0.0.1:0").await?;
+    for (name, reclaim_window_seconds, reclaim_min_instances, _) in cases {
+        let limits = Component {
+            pool_size: 1,
+            max_concurrency: 1,
+            reclaim_window_seconds,
+            reclaim_min_instances,
+            ..Default::default()
+        };
+        start_running(&host, http_component_workload(name, limits)).await?;
+        assert_eq!(
+            http_call_counts(addr, name, 2).await?,
+            [1, 2],
+            "{name}: back-to-back requests must share the warm instance"
+        );
+    }
 
     // A sweep needs two windows to give an instance back: the one that
     // follows the traffic still measures the peak that traffic set, and only
@@ -437,55 +415,12 @@ async fn an_idle_pool_gives_its_warm_instance_back() -> Result<()> {
     // so this waits out five of them for the two it needs.
     tokio::time::sleep(RECLAIM_IDLE).await;
 
-    assert_eq!(
-        http_call_counts(addr, "warm-reclaim", 2).await?,
-        vec![1, 2],
-        "the instance the idle pool held must have been given back"
-    );
-    Ok(())
-}
-
-/// `reclaim_min_instances` is the floor a sweep never retires below, so a
-/// component that would rather pay to keep an instance warm through the quiet
-/// can say so.
-#[tokio::test]
-async fn a_reclaim_floor_keeps_an_instance_through_the_quiet() -> Result<()> {
-    let (addr, _host) = start_reclaiming_http_component("warm-reclaim-floor", 1, 1).await?;
-
-    assert_eq!(
-        http_call_counts(addr, "warm-reclaim-floor", 2).await?,
-        vec![1, 2],
-        "back-to-back requests must share the warm instance"
-    );
-
-    tokio::time::sleep(RECLAIM_IDLE).await;
-
-    assert_eq!(
-        http_call_counts(addr, "warm-reclaim-floor", 2).await?,
-        vec![3, 4],
-        "the floor must hold an instance through an idle spell"
-    );
-    Ok(())
-}
-
-/// Leaving the window unset keeps what a component got before there was one:
-/// its warm instance stays warm however long the traffic stays away.
-#[tokio::test]
-async fn no_reclaim_window_keeps_a_warm_instance_indefinitely() -> Result<()> {
-    let (addr, _host) = start_reclaiming_http_component("warm-no-reclaim", 0, 0).await?;
-
-    assert_eq!(
-        http_call_counts(addr, "warm-no-reclaim", 2).await?,
-        vec![1, 2],
-        "back-to-back requests must share the warm instance"
-    );
-
-    tokio::time::sleep(RECLAIM_IDLE).await;
-
-    assert_eq!(
-        http_call_counts(addr, "warm-no-reclaim", 2).await?,
-        vec![3, 4],
-        "a component that asked for no reclaim must keep its warm instance"
-    );
+    for (name, _, _, expected) in cases {
+        assert_eq!(
+            http_call_counts(addr, name, 2).await?,
+            expected,
+            "{name}: counts after the idle spell"
+        );
+    }
     Ok(())
 }

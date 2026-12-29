@@ -200,6 +200,80 @@ async fn a_pooled_fault_answers_its_in_flight_http_request() -> anyhow::Result<(
     Ok(())
 }
 
+/// A warm store outlives its requests, so whatever one leaves in the resource
+/// table (the request, the response, their headers and bodies) stays there. A
+/// table with room for a few requests' worth shows a leak of one entry per
+/// request that the default capacity of a million would hide.
+#[tokio::test]
+async fn a_pooled_instance_keeps_no_table_entries_per_request() -> anyhow::Result<()> {
+    const CAPACITY: usize = 64;
+    const REQUESTS: u32 = 4 * CAPACITY as u32;
+
+    let runtime = crate::engine::Engine::builder()
+        .with_pooling_allocator(false)
+        .build()?;
+    let path = format!("{}/tests/wasm/svc_no_run.wasm", env!("CARGO_MANIFEST_DIR"));
+    let bytes = std::fs::read(&path).with_context(|| format!("fixture {path}"))?;
+    let (component, linker) = runtime.prepare_host_component(&bytes).await?;
+    let pre = linker.instantiate_pre(&component)?;
+    let data = SharedCtx::new(crate::engine::ctx::Ctx::builder("pooled", "pooled").build());
+    let mut store = Store::new(runtime.inner(), data);
+    crate::engine::store_settings::configure_store(
+        &mut store,
+        Default::default(),
+        crate::engine::abandon::AbandonedCallPolicy::Trap,
+    );
+    let instance = pre.instantiate_async(&mut store).await?;
+    store.data_mut().table.set_max_capacity(CAPACITY);
+
+    let request = || {
+        let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+        let call = crate::engine::abandon::DispatchedCall::new(
+            "pooled request",
+            std::time::Duration::from_secs(30),
+        );
+        let job = InstanceJob::Http(Box::new(ServiceHttpJob {
+            req: hyper::Request::builder()
+                .uri("http://pooled.test/")
+                .body(wasmtime_wasi_http::WasiBody::default())?,
+            resp_tx,
+            abandoned: call.flag(),
+        }));
+        anyhow::Ok((job, call, resp_rx))
+    };
+
+    let (first, _call, _resp_rx) = request()?;
+    let driver = InstanceDriver::spawn(ComponentInstance { store, instance }, &first, 1, None)
+        .map_err(|_| anyhow::anyhow!("the instance must take HTTP"))?;
+    for sent in 1..=REQUESTS {
+        let (mut job, _call, resp_rx) = request()?;
+        // One call at a time, so an admitted request finds the last one's
+        // cleanup finished.
+        let admitted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Err(refused) = driver.try_send(job) {
+                anyhow::ensure!(!driver.is_gone(), "the instance ended");
+                job = refused;
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            Ok(())
+        });
+        admitted
+            .await
+            .map_err(anyhow::Error::from)
+            .flatten()
+            .map_err(|e| e.context(format!("request {sent} was not admitted")))?;
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), resp_rx)
+            .await??
+            .map_err(|e| e.context(format!("request {sent} failed")))?;
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .map_err(|e| anyhow::anyhow!("request {sent}: {e:?}"))?
+            .to_bytes();
+        assert_eq!(body, format!("{{\"http_calls\":{sent}}}"));
+    }
+    Ok(())
+}
+
 /// The pooled twin of `a_service_fault_answers_its_in_flight_message_delivery`.
 #[tokio::test]
 async fn a_pooled_fault_answers_its_in_flight_message_delivery() -> anyhow::Result<()> {

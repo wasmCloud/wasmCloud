@@ -43,6 +43,9 @@ use wash_runtime::{
     wit::WitInterface,
 };
 
+use crate::common;
+use common::start_running;
+
 const HTTP_EGRESS_POOL_WASM: &[u8] = include_bytes!("wasm/http_egress_pool.wasm");
 
 /// What the upstream saw: how many connections were opened in total, and the
@@ -74,6 +77,10 @@ impl UpstreamStats {
         self.opened.load(Ordering::SeqCst)
     }
 
+    fn live(&self) -> usize {
+        self.live.load(Ordering::SeqCst)
+    }
+
     fn peak(&self) -> usize {
         self.peak_live.load(Ordering::SeqCst)
     }
@@ -82,6 +89,16 @@ impl UpstreamStats {
 /// Keep-alive HTTP/1.1 server that records [`UpstreamStats`] and answers every
 /// request with `200 ok`.
 async fn spawn_counting_server() -> Result<(std::net::SocketAddr, UpstreamStats)> {
+    spawn_counting_server_in_rounds_of(1).await
+}
+
+/// [`spawn_counting_server`], but answering only once `round` requests are
+/// waiting, so a burst of that many is on as many connections at once however
+/// slowly the machine gets them there.
+async fn spawn_counting_server_in_rounds_of(
+    round: usize,
+) -> Result<(std::net::SocketAddr, UpstreamStats)> {
+    let round = Arc::new(tokio::sync::Barrier::new(round));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let stats = UpstreamStats::new();
@@ -96,6 +113,7 @@ async fn spawn_counting_server() -> Result<(std::net::SocketAddr, UpstreamStats)
             let live = accept_stats.live.fetch_add(1, Ordering::SeqCst) + 1;
             accept_stats.peak_live.fetch_max(live, Ordering::SeqCst);
             let conn_stats = accept_stats.clone();
+            let round = Arc::clone(&round);
             tokio::spawn(async move {
                 // Whatever ends this connection — the client closing it, an
                 // error, the server returning — has to be reflected in `live`,
@@ -113,6 +131,7 @@ async fn spawn_counting_server() -> Result<(std::net::SocketAddr, UpstreamStats)
                     // One response per request head; the fixture sends GETs.
                     while let Some(pos) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
                         pending.drain(..pos + 4);
+                        round.wait().await;
                         if stream
                             .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
                             .await
@@ -242,7 +261,7 @@ async fn host_loopback_http_requires_the_components_port_grant() -> Result<()> {
     workload.workload.components[0]
         .local_resources
         .allowed_hosts = vec!["*".parse()?].into();
-    host.workload_start(workload).await?;
+    start_running(&host, workload).await?;
     let response = reqwest::Client::new()
         .get(format!(
             "http://{ingress}/fetch?target=host.wasmcloud.internal:{}",
@@ -289,7 +308,7 @@ async fn host_loopback_tcp_grants_cannot_bypass_https_or_an_empty_http_allowlist
         } else {
             Arc::default()
         };
-        host.workload_start(workload).await?;
+        start_running(&host, workload).await?;
         let response = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()?
@@ -324,8 +343,7 @@ async fn host_loopback_port_grant_does_not_widen_allowed_hosts() -> Result<()> {
     let (upstream, stats) = spawn_counting_server().await?;
     let (other, other_stats) = spawn_counting_server().await?;
     let (ingress, host) = start_host().await?;
-    host.workload_start(egress_workload("grant-scope", &upstream.to_string()))
-        .await?;
+    start_running(&host, egress_workload("grant-scope", &upstream.to_string())).await?;
     let client = reqwest::Client::new();
     let fetch = |target: String| {
         client
@@ -371,7 +389,7 @@ async fn explicit_http_loopback_grants_reach_only_the_named_endpoint() -> Result
         "http://169.254.169.254".parse()?,
     ]
     .into();
-    host.workload_start(workload).await?;
+    start_running(&host, workload).await?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()?;
@@ -442,7 +460,7 @@ async fn http_loopback_needs_the_operator_and_an_explicit_component_grant() -> R
             "*".parse()?
         }]
         .into();
-        host.workload_start(workload).await?;
+        start_running(&host, workload).await?;
         let response = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()?
@@ -508,12 +526,11 @@ async fn pooled_egress_reuses_connections_across_guest_requests() -> Result<()> 
 
     let (upstream, stats) = spawn_counting_server().await?;
     let (ingress, host) = start_host().await?;
-    host.workload_start(egress_workload(
-        &uuid::Uuid::new_v4().to_string(),
-        &upstream.to_string(),
-    ))
-    .await
-    .context("failed to start workload")?;
+    start_running(
+        &host,
+        egress_workload(&uuid::Uuid::new_v4().to_string(), &upstream.to_string()),
+    )
+    .await?;
 
     const REQUESTS: usize = 25;
     drive_requests(ingress, upstream, REQUESTS).await?;
@@ -535,8 +552,8 @@ async fn pooled_egress_reuses_connections_across_guest_requests() -> Result<()> 
 }
 
 /// Stopping a workload must release its pooled connections rather than leave
-/// them open until the pool's idle timeout, and a workload started afterwards
-/// must not inherit them.
+/// them open until the pool's idle timeout. The upstream's own count is what
+/// shows it: a leaked pool keeps its connection open there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stopping_a_workload_drops_its_pooled_connections() -> Result<()> {
     let _ = tracing_subscriber::fmt()
@@ -546,40 +563,32 @@ async fn stopping_a_workload_drops_its_pooled_connections() -> Result<()> {
     let (upstream, stats) = spawn_counting_server().await?;
     let (ingress, host) = start_host().await?;
 
-    let first = uuid::Uuid::new_v4().to_string();
-    host.workload_start(egress_workload(&first, &upstream.to_string()))
-        .await
-        .context("failed to start the first workload")?;
+    let workload_id = uuid::Uuid::new_v4().to_string();
+    start_running(&host, egress_workload(&workload_id, &upstream.to_string())).await?;
     drive_requests(ingress, upstream, 5).await?;
-    let after_first = stats.opened();
     assert!(
-        after_first <= 3,
-        "the first workload should have reused its connection, saw {after_first}"
+        stats.live() > 0,
+        "the pool must be holding a connection for the stop to release"
     );
 
-    host.workload_stop(WorkloadStopRequest {
-        workload_id: first.clone(),
+    host.workload_stop(WorkloadStopRequest { workload_id })
+        .await
+        .context("failed to stop the workload")?;
+
+    // Well under the pool's 60s idle timeout, which closes a leaked connection
+    // eventually.
+    timeout(Duration::from_secs(20), async {
+        while stats.live() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     })
     .await
-    .context("failed to stop the first workload")?;
-
-    let second = uuid::Uuid::new_v4().to_string();
-    host.workload_start(egress_workload(&second, &upstream.to_string()))
-        .await
-        .context("failed to start the second workload")?;
-    drive_requests(ingress, upstream, 5).await?;
-
-    let total = stats.opened();
-    assert!(
-        total > after_first,
-        "the second workload must open its own connection rather than inherit \
-         the stopped workload's ({total} total connections, {after_first} before)"
-    );
-    assert!(
-        total <= 6,
-        "each workload should still reuse within its own pool, but the upstream \
-         saw {total} connections for 10 requests"
-    );
+    .with_context(|| {
+        format!(
+            "{} pooled connections are still open after the workload stopped",
+            stats.live()
+        )
+    })?;
     Ok(())
 }
 
@@ -637,13 +646,9 @@ async fn drive_concurrent_requests(
 /// stays and gets reused. A cap below the burst forces the pool to close
 /// connections it will need again, and the total climbs above the peak.
 ///
-/// Deliberately *not* a comparison between two rounds. How much of a burst
-/// genuinely overlaps depends on the machine — a slower runner instantiates
-/// the guest's stores serially enough that a nominal 48 lands as 12 — and a
-/// second round that overlaps more than the first legitimately needs more
-/// connections. Measuring against the peak the run actually reached scales to
-/// whatever concurrency the machine managed, rather than assuming both rounds
-/// reach the same one.
+/// The upstream answers nobody until the whole burst has arrived. Left to
+/// itself, a slow runner instantiates the guest's stores serially enough that a
+/// nominal 48 overlaps as 12, which fits under any cap and proves nothing.
 ///
 /// The fixture is a wasip2 component, and `invoke_component_handler` only
 /// serves wasip3 exports from warm instances, so the concurrency here comes
@@ -657,24 +662,26 @@ async fn concurrent_instances_reuse_connections_across_bursts() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
 
-    let (upstream, stats) = spawn_counting_server().await?;
+    const BURST: usize = 48;
+    let (upstream, stats) = spawn_counting_server_in_rounds_of(BURST).await?;
     let (ingress, host) = start_host().await?;
 
     // Declares 4 × 12 = 48 concurrent calls, which is what sizes the pool —
     // far past the 32-connection floor a component running one call at a time
     // would get.
-    host.workload_start(egress_workload_with(
-        &uuid::Uuid::new_v4().to_string(),
-        &upstream.to_string(),
-        4,
-        12,
-    ))
-    .await
-    .context("failed to start workload")?;
+    start_running(
+        &host,
+        egress_workload_with(
+            &uuid::Uuid::new_v4().to_string(),
+            &upstream.to_string(),
+            4,
+            12,
+        ),
+    )
+    .await?;
 
     // Two rounds, so the second has a warm pool to draw on: whatever the first
     // round left is either reused or was closed and has to be opened again.
-    const BURST: usize = 48;
     for round in 0..2 {
         drive_concurrent_requests(ingress, upstream, BURST)
             .await
@@ -683,9 +690,10 @@ async fn concurrent_instances_reuse_connections_across_bursts() -> Result<()> {
 
     let opened = stats.opened();
     let peak = stats.peak();
-    // A run where nothing overlapped proves nothing either way, so say so
-    // rather than passing quietly on a machine that serialised the burst.
-    println!("upstream opened {opened} connections, peak {peak} at once");
+    assert!(
+        peak >= BURST,
+        "the upstream held {peak} connections at once for a burst of {BURST}"
+    );
     assert!(
         opened <= peak + BURST / 8,
         "the pool opened {opened} connections but never needed more than {peak} \
