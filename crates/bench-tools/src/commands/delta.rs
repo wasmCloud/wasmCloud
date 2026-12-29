@@ -286,25 +286,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn median_single() {
-        assert_eq!(median(&[100.0]), Some(100.0));
-    }
-
-    #[test]
-    fn median_odd() {
-        assert_eq!(median(&[99.0, 101.0, 100.0]), Some(100.0));
-    }
-
-    #[test]
-    fn median_even_picks_upper_mid() {
-        // `length / 2 | floor` semantics — for [1,2,3,4] the median is
-        // the 3rd element. Documented so a future refactor doesn't
-        // "fix" this into the arithmetic mean of the two middle values.
-        assert_eq!(median(&[1.0, 2.0, 3.0, 4.0]), Some(3.0));
-    }
-
-    #[test]
-    fn median_empty() {
-        assert_eq!(median(&[]), None);
+    fn median_picks_the_middle_or_upper_middle_value() {
+        for (name, values, expected) in [
+            ("empty", &[][..], None),
+            ("single", &[100.0], Some(100.0)),
+            ("odd, unsorted", &[99.0, 101.0, 100.0], Some(100.0)),
+            // `length / 2 | floor` semantics — for [1,2,3,4] the median is
+            // the 3rd element. Documented so a future refactor doesn't
+            // "fix" this into the arithmetic mean of the two middle values.
+            ("even", &[1.0, 2.0, 3.0, 4.0], Some(3.0)),
+        ] {
+            assert_eq!(median(values), expected, "{name}");
+        }
     }
 }

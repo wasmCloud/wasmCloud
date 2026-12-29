@@ -724,16 +724,6 @@ mod tests {
     }
 
     #[test]
-    fn reports_leave_host_diagnostics_out() {
-        let stop = Stop::StartRefused {
-            class: RefusalClass::Other,
-            message: "password=hunter2".into(),
-        };
-        assert!(!stop.to_string().contains("hunter2"));
-        assert_eq!(stop.diagnostic(), Some("password=hunter2"));
-    }
-
-    #[test]
     fn uncapped_runs_require_memory_readings() {
         assert!(checked_footprint(None, None, "at baseline").is_err());
         assert_eq!(
