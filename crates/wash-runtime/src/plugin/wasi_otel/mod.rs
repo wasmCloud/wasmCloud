@@ -662,8 +662,8 @@ impl<'a> bindings::wasi::otel::tracing::Host for ActiveCtx<'a> {
                 });
 
                 // Add events to the span
-                for (event_name, _event_time, event_attrs) in events {
-                    span.add_event(event_name, event_attrs);
+                for (event_name, event_time, event_attrs) in events {
+                    span.add_event_with_timestamp(event_name, event_time, event_attrs);
                 }
 
                 // Set status

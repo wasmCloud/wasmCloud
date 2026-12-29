@@ -64,8 +64,14 @@ fn span() -> t::SpanData {
         parent_span_id: "fedcba9876543210".into(),
         span_kind: t::SpanKind::Server,
         name: "request".into(),
-        start_time: time(),
-        end_time: time(),
+        start_time: Datetime {
+            seconds: 9,
+            nanoseconds: 0,
+        },
+        end_time: Datetime {
+            seconds: 11,
+            nanoseconds: 0,
+        },
         attributes: attributes(),
         events: vec![t::Event {
             name: "ready".into(),
@@ -373,10 +379,14 @@ async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
     assert_eq!(exported.span_kind, SpanKind::Server);
     assert_eq!(exported.attributes, vec![KeyValue::new("route", "/hello")]);
     assert_eq!(exported.status, Status::Ok);
-    assert_eq!(exported.start_time, UNIX_EPOCH + Duration::new(10, 20));
-    assert_eq!(exported.end_time, UNIX_EPOCH + Duration::new(10, 20));
+    assert_eq!(exported.start_time, UNIX_EPOCH + Duration::from_secs(9));
+    assert_eq!(exported.end_time, UNIX_EPOCH + Duration::from_secs(11));
     assert_eq!(exported.events.events.len(), 1);
     assert_eq!(exported.events.events[0].name, "ready");
+    assert_eq!(
+        exported.events.events[0].timestamp,
+        UNIX_EPOCH + Duration::new(10, 20)
+    );
     assert_eq!(exported.links.links.len(), 1);
     assert_eq!(
         exported.links.links[0].span_context.span_id().to_string(),
