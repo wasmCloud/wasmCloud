@@ -4,7 +4,8 @@
 // suppresses a `.cargo/audit.toml` ignore is carried only while Cargo.lock
 // still has every cargo subcomponent it names. A `not_affected` statement
 // whose ignore was removed after a dependency update becomes `fixed` for
-// `--to`. The release PR's approval reviews what was carried.
+// `--to`, and is dropped from the release after that. The release PR's
+// approval reviews what was carried.
 //
 // With `--publish FILE`, release-tag.yml writes the copy a release attaches,
 // which also names each released image by its digests.
@@ -61,7 +62,8 @@ function retire(statement, from, to, toIds, lock) {
   statement.products = toIds.map((id) => (subcomponents.length ? { '@id': id, subcomponents } : { '@id': id }));
 }
 
-// Returns a copy of `doc` covering `to` and the advisories it carried.
+// Returns a copy of `doc` covering `to`, the advisories it carried, and the
+// names of the `fixed` ones it dropped because `from` already published them.
 // `ignored` is the `.cargo/audit.toml` ignore list.
 export function carryVex(doc, from, to, artifacts, lock, now, ignored) {
   const drift = lockDrift(doc, from, artifacts, lock, ignored).map(describeDrift);
@@ -71,6 +73,13 @@ export function carryVex(doc, from, to, artifacts, lock, now, ignored) {
   const toIds = releaseProducts(to, artifacts);
   const next = structuredClone(doc);
   const carried = [];
+  // A release candidate's fixes still have to reach the final release. OpenVEX
+  // needs at least one statement, so keep the fixes if nothing else is left.
+  const published = (statement) => statement.status === 'fixed'
+    && !toIds.every((id) => statement.products.some((product) => product['@id'] === id));
+  const drops = !from.includes('-') && !next.statements.every(published);
+  const dropped = drops ? next.statements.filter(published).map((statement) => statement.vulnerability?.name) : [];
+  if (drops) next.statements = next.statements.filter((statement) => !published(statement));
   for (const statement of next.statements) {
     const name = statement.vulnerability?.name;
     const byId = new Map(statement.products.map((product) => [product['@id'], product]));
@@ -100,16 +109,20 @@ export function carryVex(doc, from, to, artifacts, lock, now, ignored) {
     ];
     carried.push({ name, status: statement.status, justification: statement.justification });
   }
-  if (carried.length) {
+  if (carried.length || dropped.length) {
     next.version = doc.version + 1;
     next.last_updated = now;
   }
-  return { doc: next, carried };
+  return { doc: next, carried, dropped };
 }
 
-// Markdown for the release PR body, one line per carried advisory.
-export function carriedSummary(carried, from, to) {
-  if (!carried.length) return '';
+// Markdown for the release PR body, one line per carried advisory and one
+// naming any that were dropped.
+export function carriedSummary(carried, from, to, dropped = []) {
+  const removed = dropped.length
+    ? [`Dropped from the VEX file, already published as fixed: ${dropped.map((name) => `\`${name}\``).join(', ')}.`, '']
+    : [];
+  if (!carried.length) return removed.join('\n');
   const lines = carried.map(({ name, status, justification }) =>
     `- \`${name}\`: ${status}${justification ? ` (\`${justification}\`)` : ''}`);
   return [
@@ -117,6 +130,7 @@ export function carriedSummary(carried, from, to) {
     '',
     ...lines,
     '',
+    ...removed,
   ].join('\n');
 }
 
@@ -196,10 +210,10 @@ function main(argv) {
   const { ignored, version, lock } = readCargo('.');
   assert.equal(version, values.to, `Cargo.toml is at ${version}; bump it to ${values.to} first`);
   const now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-  const { doc, carried } = carryVex(readVex('.'), values.from, values.to, readArtifacts('.'), lock, now, ignored);
+  const { doc, carried, dropped } = carryVex(readVex('.'), values.from, values.to, readArtifacts('.'), lock, now, ignored);
   writeFileSync(join('.', VEX_PATH), `${JSON.stringify(doc, null, 2)}\n`);
-  if (values.summary) writeFileSync(values.summary, carriedSummary(carried, values.from, values.to));
-  console.log(`carried ${carried.length} VEX statements from ${values.from} to ${values.to}`);
+  if (values.summary) writeFileSync(values.summary, carriedSummary(carried, values.from, values.to, dropped));
+  console.log(`carried ${carried.length} VEX statements from ${values.from} to ${values.to}, dropped ${dropped.length} already fixed`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
