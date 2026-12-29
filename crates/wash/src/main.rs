@@ -8,6 +8,7 @@ use std::{
     path::PathBuf,
 };
 
+use anyhow::Context as _;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use clap_complete::generate;
 use tracing::{Level, error, info, instrument, trace, warn};
@@ -160,10 +161,7 @@ impl CliCommand for WashCliCommand {
     async fn handle(&self, ctx: &CliContext) -> anyhow::Result<CommandOutput> {
         match self {
             WashCliCommand::Build(cmd) => cmd.handle(ctx).await,
-            WashCliCommand::Completion(cmd) => {
-                write_completions(cmd, &mut std::io::stdout());
-                Ok(CommandOutput::ok("", None))
-            }
+            WashCliCommand::Completion(cmd) => completions(cmd),
             WashCliCommand::Config(cmd) => cmd.handle(ctx).await,
             WashCliCommand::Dev(cmd) => cmd.handle(ctx).await,
             WashCliCommand::Inspect(cmd) => cmd.handle(ctx).await,
@@ -176,13 +174,16 @@ impl CliCommand for WashCliCommand {
     }
 }
 
-/// Write the completion script for the requested shell. This lives here rather than with the
+/// Generate the completion script for the requested shell. This lives here rather than with the
 /// command because it needs the full CLI.
-fn write_completions(cmd: &wash::cli::completion::CompletionCommand, out: &mut dyn std::io::Write) {
+fn completions(cmd: &wash::cli::completion::CompletionCommand) -> anyhow::Result<CommandOutput> {
     let mut wash_cmd = Cli::command();
-
     let cli_name = wash_cmd.get_name().to_owned();
-    generate(cmd.shell(), &mut wash_cmd, cli_name, out);
+    // `generate` panics when a write fails, so give it a buffer rather than stdout.
+    let mut script = Vec::new();
+    generate(cmd.shell(), &mut wash_cmd, cli_name, &mut script);
+    let script = String::from_utf8(script).context("completion script is not UTF-8")?;
+    Ok(CommandOutput::ok(script, None))
 }
 
 /// The stack wash's top-level future runs on. Linux (by default, through
@@ -418,12 +419,20 @@ fn exit_with_output(stdout: &mut impl std::io::Write, output: CommandOutput) -> 
     // still hold. Idempotent, so the success path's own call stands.
     wash_runtime::observability::flush();
     let (message, success) = output.render();
-    writeln!(stdout, "{message}").expect("failed to write output to stdout");
-    stdout.flush().expect("failed to flush stdout");
+    write_message(stdout, &message).expect("failed to write output");
     if success {
         std::process::exit(0);
     } else {
         std::process::exit(1);
+    }
+}
+
+/// Write a line and flush it. A reader that closed the pipe early, as `head` does, has all it
+/// wants, so that is not an error.
+fn write_message(out: &mut impl std::io::Write, message: &str) -> std::io::Result<()> {
+    match writeln!(out, "{message}").and_then(|()| out.flush()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
     }
 }
 
@@ -512,10 +521,8 @@ mod tests {
             let Some(WashCliCommand::Completion(command)) = cli.command else {
                 panic!("{name} did not parse as the completion command");
             };
-            let mut script = Vec::new();
-            write_completions(&command, &mut script);
-
-            let script = String::from_utf8_lossy(&script);
+            let output = completions(&command).expect("the script should generate");
+            let script = output.text();
             assert!(script.contains(marker), "{name}: no `{marker}`");
             // Whole words, since `with` contains `wit`. Not `host`, which the
             // help for `--non-interactive` also says.
@@ -523,6 +530,34 @@ mod tests {
             for subcommand in ["wit", "inspect"] {
                 assert!(words.contains(subcommand), "{name}: no `{subcommand}`");
             }
+
+            // The JSON form is one document that carries the same script.
+            let (json, _) = output.clone().with_output_kind(OutputKind::Json).render();
+            let json: serde_json::Value = serde_json::from_str(&json).expect("one JSON document");
+            assert_eq!(json["message"], script, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_closed_pipe_is_a_normal_end_of_output() {
+        struct Fails(std::io::ErrorKind);
+        impl std::io::Write for Fails {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Buffered as stdout is, so a short message fails on the flush and a long one on the write.
+        for message in ["short".to_string(), "long".repeat(10_000)] {
+            let mut closed = BufWriter::new(Fails(std::io::ErrorKind::BrokenPipe));
+            write_message(&mut closed, &message).expect("a closed pipe is not an error");
+
+            let mut full = BufWriter::new(Fails(std::io::ErrorKind::StorageFull));
+            let error = write_message(&mut full, &message).expect_err("a full disk is an error");
+            assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
         }
     }
 }
