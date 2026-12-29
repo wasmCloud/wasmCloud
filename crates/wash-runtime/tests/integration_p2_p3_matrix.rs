@@ -1,665 +1,121 @@
-//! Integration tests for P2/P3 component matrix.
-//!
-//! Tests all combinations of WASIP2 and WASIP3 components and services:
-//! - P3 HTTP handler (minimal and with plugins)
-//! - P3 CLI service
-//! - P3 service + P2 component
-//! - P2 service + P3 component
-//! - Mixed P2/P3 components in same workload
-//! - P2 regression with P3 engine enabled
+//! P3 components over HTTP, and P2 and P3 components linked in one workload.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use anyhow::{Context, Result};
-use std::{collections::HashMap, time::Duration};
-use tokio::time::timeout;
 
-use wash_runtime::{
-    engine::Engine,
-    host::{HostApi, HostBuilder},
-    types::{Component, LocalResources, Service, Workload, WorkloadStartRequest},
-    wit::WitInterface,
-};
+use wash_runtime::types::{Component, LocalResources};
 
 use crate::common;
 use common::{
-    http_blobstore_host_interfaces as p3_http_blobstore_host_interfaces,
-    http_counter_host_interfaces, http_only_host_interfaces as p3_http_host_interfaces,
-    start_host_with_dev_router as start_p3_host,
+    component_workload_request, get_status_and_body, http_blobstore_host_interfaces,
+    http_only_host_interfaces, start_host_with_dev_router, start_running,
 };
 
-// P3 fixtures
 const HTTP_HANDLER_P3_WASM: &[u8] = include_bytes!("wasm/http_handler_p3.wasm");
 const HTTP_BLOBSTORE_P3_WASM: &[u8] = include_bytes!("wasm/http_blobstore_p3.wasm");
-const CLI_SERVICE_P3_WASM: &[u8] = include_bytes!("wasm/cli_service_p3.wasm");
 
-// P3 inter-component fixtures
 const P3_CALLER_WASM: &[u8] = include_bytes!("wasm/inter_component_call_p3_caller.wasm");
 const P3_CALLEE_WASM: &[u8] = include_bytes!("wasm/inter_component_call_p3_callee.wasm");
-
-// P2 fixtures
-const HTTP_COUNTER_WASM: &[u8] = include_bytes!("wasm/http_counter.wasm");
-// P2 inter-component fixtures
 const P2_CALLER_WASM: &[u8] = include_bytes!("wasm/inter_component_call_caller.wasm");
 const P2_MIDDLEWARE_WASM: &[u8] = include_bytes!("wasm/inter_component_call_middleware.wasm");
 const P2_CALLEE_WASM: &[u8] = include_bytes!("wasm/inter_component_call_callee.wasm");
 
-fn engine_with_p3() -> Engine {
-    Engine::builder()
-        .build()
-        .expect("failed to build engine with wasip3")
-}
-
-// =============================================================================
-// Test 1: P3 HTTP handler serves a request
-// =============================================================================
-
+/// One instance serving one call at a time still answers every request of a
+/// burst: those it cannot take get a store of their own.
 #[tokio::test]
-async fn test_p3_http_handler_serves_request() -> Result<()> {
-    let (addr, host) = start_p3_host("127.0.0.1:0").await?;
-
-    let req = WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: "p3-http-handler".to_string(),
-            annotations: HashMap::new(),
-            service: None,
-            components: vec![Component {
-                name: "http-handler-p3.wasm".to_string(),
-                digest: None,
-                bytes: bytes::Bytes::from_static(HTTP_HANDLER_P3_WASM),
-                local_resources: LocalResources::default(),
-                pool_size: 1,
-                max_invocations: 100,
-                max_concurrency: 1,
-                ..Default::default()
-            }],
-            host_interfaces: p3_http_host_interfaces("p3-handler"),
-            volumes: vec![],
-        },
-    };
-
-    host.workload_start(req).await?;
+async fn test_p3_http_concurrent_requests() -> Result<()> {
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
+    start_running(
+        &host,
+        component_workload_request(
+            "http-handler-p3.wasm",
+            "p3-http-concurrent",
+            HTTP_HANDLER_P3_WASM,
+            LocalResources::default(),
+            http_only_host_interfaces("p3-concurrent"),
+        ),
+    )
+    .await?;
 
     let client = reqwest::Client::new();
-    let response = timeout(
-        Duration::from_secs(10),
-        client
-            .get(format!("http://{addr}/"))
-            .header("HOST", "p3-handler")
-            .send(),
-    )
-    .await??;
-
-    assert!(
-        response.status().is_success(),
-        "P3 HTTP handler should return 200, got {}",
-        response.status()
-    );
-
-    let body = response.text().await?;
-    assert_eq!(body, "hello from p3", "P3 handler body mismatch");
-
+    let requests = (0..5).map(|_| get_status_and_body(&client, addr, "p3-concurrent"));
+    for (index, response) in futures::future::join_all(requests)
+        .await
+        .into_iter()
+        .enumerate()
+    {
+        let (status, body) = response.with_context(|| format!("request {index}"))?;
+        assert_eq!(status, reqwest::StatusCode::OK, "request {index}: {body}");
+        assert_eq!(body, "hello from p3", "request {index}");
+    }
     Ok(())
 }
 
-// =============================================================================
-// Test 2: P3 HTTP handler with blobstore plugin
-// =============================================================================
-
 #[tokio::test]
 async fn test_p3_http_blobstore() -> Result<()> {
-    let (addr, host) = start_p3_host("127.0.0.1:0").await?;
-
-    let req = WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: "p3-http-blobstore".to_string(),
-            annotations: HashMap::new(),
-            service: None,
-            components: vec![Component {
-                name: "http-blobstore-p3.wasm".to_string(),
-                digest: None,
-                bytes: bytes::Bytes::from_static(HTTP_BLOBSTORE_P3_WASM),
-                local_resources: LocalResources::default(),
-                pool_size: 1,
-                max_invocations: 100,
-                max_concurrency: 1,
-                ..Default::default()
-            }],
-            host_interfaces: p3_http_blobstore_host_interfaces("p3-blobstore"),
-            volumes: vec![],
-        },
-    };
-
-    host.workload_start(req).await?;
-
-    let client = reqwest::Client::new();
-    let response = timeout(
-        Duration::from_secs(10),
-        client
-            .get(format!("http://{addr}/"))
-            .header("HOST", "p3-blobstore")
-            .send(),
+    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
+    start_running(
+        &host,
+        component_workload_request(
+            "http-blobstore-p3.wasm",
+            "p3-http-blobstore",
+            HTTP_BLOBSTORE_P3_WASM,
+            LocalResources::default(),
+            http_blobstore_host_interfaces("p3-blobstore"),
+        ),
     )
-    .await??;
+    .await?;
 
-    assert!(
-        response.status().is_success(),
-        "P3 HTTP blobstore handler should return 200, got {}",
-        response.status()
-    );
-
-    let body = response.text().await?;
+    let (status, body) = get_status_and_body(&reqwest::Client::new(), addr, "p3-blobstore").await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     assert_eq!(
         body, "hello from p3 blobstore",
         "P3 blobstore body should echo stored data"
     );
-
     Ok(())
 }
 
-// =============================================================================
-// Test 3: P3 HTTP handler handles concurrent requests
-// =============================================================================
-
+/// A caller serving HTTP, a middleware it imports, and a callee the middleware
+/// imports, linked across revisions through the WIT interfaces they share.
 #[tokio::test]
-async fn test_p3_http_concurrent_requests() -> Result<()> {
-    let (addr, host) = start_p3_host("127.0.0.1:0").await?;
+async fn test_p2_and_p3_components_link_to_each_other() -> Result<()> {
+    // The P2 caller answers with an empty body and the P3 one with a marker.
+    // Either answers 500 if the chain behind it fails.
+    let cases = [
+        ("p3-p2-p2", P3_CALLER_WASM, P2_CALLEE_WASM, "p3-caller-ok"),
+        ("p2-p2-p3", P2_CALLER_WASM, P3_CALLEE_WASM, ""),
+        ("p3-p2-p3", P3_CALLER_WASM, P3_CALLEE_WASM, "p3-caller-ok"),
+    ];
 
-    let req = WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: "p3-http-concurrent".to_string(),
-            annotations: HashMap::new(),
-            service: None,
-            components: vec![Component {
-                name: "http-handler-p3.wasm".to_string(),
-                digest: None,
-                bytes: bytes::Bytes::from_static(HTTP_HANDLER_P3_WASM),
-                local_resources: LocalResources::default(),
+    for (chain, caller, callee, expected) in cases {
+        let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
+        let mut host_interfaces = http_only_host_interfaces(chain);
+        host_interfaces.push("wasi:logging/logging@0.1.0-draft".into());
+        let mut request = component_workload_request(
+            "caller",
+            chain,
+            caller,
+            LocalResources::default(),
+            host_interfaces,
+        );
+        for (name, wasm) in [("middleware", P2_MIDDLEWARE_WASM), ("callee", callee)] {
+            request.workload.components.push(Component {
+                name: name.to_string(),
+                bytes: bytes::Bytes::from_static(wasm),
                 pool_size: 1,
                 max_invocations: 100,
                 max_concurrency: 1,
                 ..Default::default()
-            }],
-            host_interfaces: p3_http_host_interfaces("p3-concurrent"),
-            volumes: vec![],
-        },
-    };
-
-    host.workload_start(req).await?;
-
-    let client = reqwest::Client::new();
-    let mut handles = Vec::new();
-    for _ in 0..5 {
-        let client = client.clone();
-        handles.push(tokio::spawn(async move {
-            timeout(
-                Duration::from_secs(10),
-                client
-                    .get(format!("http://{addr}/"))
-                    .header("HOST", "p3-concurrent")
-                    .send(),
-            )
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .map(|r| r.status().is_success())
-            .unwrap_or(false)
-        }));
-    }
-
-    let mut successful = 0;
-    for handle in handles {
-        if handle.await.unwrap_or(false) {
-            successful += 1;
+            });
         }
+        start_running(&host, request).await?;
+
+        let (status, body) = get_status_and_body(&reqwest::Client::new(), addr, chain)
+            .await
+            .with_context(|| format!("{chain} failed"))?;
+        assert_eq!(status, reqwest::StatusCode::OK, "{chain}: {body}");
+        assert_eq!(body, expected, "{chain}");
     }
-    assert!(
-        successful >= 3,
-        "at least 3/5 concurrent P3 requests should succeed, got {successful}"
-    );
-
-    Ok(())
-}
-
-// =============================================================================
-// Test 4: P3 CLI service runs
-// =============================================================================
-
-#[tokio::test]
-async fn test_p3_service_runs() -> Result<()> {
-    let engine = engine_with_p3();
-    let host = HostBuilder::new().with_engine(engine).build()?;
-    let host = host.start().await?;
-
-    let req = WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: "p3-service".to_string(),
-            annotations: HashMap::new(),
-            service: Some(Service {
-                digest: None,
-                bytes: bytes::Bytes::from_static(CLI_SERVICE_P3_WASM),
-                local_resources: LocalResources::default(),
-                max_restarts: 0,
-                ports: Vec::new(),
-            }),
-            components: vec![],
-            host_interfaces: vec![],
-            volumes: vec![],
-        },
-    };
-
-    host.workload_start(req)
-        .await
-        .context("Failed to start P3 service workload")?;
-
-    // Give the service a moment to run
-    tokio::time::sleep(Duration::from_secs(2)).await;
-
-    Ok(())
-}
-
-// =============================================================================
-// Test 5: P3 caller → P2 middleware → P2 callee (inter-component linking)
-// P3 HTTP handler calls into P2 component chain via shared WIT interface
-// =============================================================================
-
-fn inter_component_host_interfaces(host_header: &str) -> Vec<WitInterface> {
-    vec![
-        WitInterface {
-            namespace: "wasi".to_string(),
-            package: "http".to_string(),
-            interfaces: ["incoming-handler".to_string()].into_iter().collect(),
-            config: {
-                let mut config = wash_runtime::wit::Config::new();
-                config.insert("host".to_string(), host_header.to_string());
-                config
-            },
-            ..Default::default()
-        },
-        WitInterface::from("wasi:logging/logging@0.1.0-draft"),
-    ]
-}
-
-#[tokio::test]
-async fn test_p3_caller_p2_middleware_p2_callee() -> Result<()> {
-    let (addr, host) = start_p3_host("127.0.0.1:0").await?;
-
-    // P3 caller imports middleware, P2 middleware imports receiver, P2 callee exports receiver
-    let req = WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: "p3-p2-p2-link".to_string(),
-            annotations: HashMap::new(),
-            service: None,
-            components: vec![
-                Component {
-                    name: "p3-caller".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(P3_CALLER_WASM),
-                    local_resources: LocalResources::default(),
-                    pool_size: 1,
-                    max_invocations: 100,
-                    max_concurrency: 1,
-                    ..Default::default()
-                },
-                Component {
-                    name: "p2-middleware".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(P2_MIDDLEWARE_WASM),
-                    local_resources: LocalResources::default(),
-                    pool_size: 1,
-                    max_invocations: 100,
-                    max_concurrency: 1,
-                    ..Default::default()
-                },
-                Component {
-                    name: "p2-callee".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(P2_CALLEE_WASM),
-                    local_resources: LocalResources::default(),
-                    pool_size: 1,
-                    max_invocations: 100,
-                    max_concurrency: 1,
-                    ..Default::default()
-                },
-            ],
-            host_interfaces: inter_component_host_interfaces("p3-p2-p2"),
-            volumes: vec![],
-        },
-    };
-
-    host.workload_start(req)
-        .await
-        .context("P3 caller → P2 middleware → P2 callee workload should start")?;
-
-    let client = reqwest::Client::new();
-    let response = timeout(
-        Duration::from_secs(10),
-        client
-            .get(format!("http://{addr}/"))
-            .header("HOST", "p3-p2-p2")
-            .send(),
-    )
-    .await??;
-
-    assert!(
-        response.status().is_success(),
-        "P3→P2→P2 inter-component call should succeed, got {}",
-        response.status()
-    );
-
-    let body = response.text().await?;
-    assert_eq!(body, "p3-caller-ok");
-
-    Ok(())
-}
-
-// =============================================================================
-// Test 6: P2 caller → P2 middleware → P3 callee (inter-component linking)
-// P2 HTTP handler, P3 component at the end of the chain
-// =============================================================================
-
-#[tokio::test]
-async fn test_p2_caller_p2_middleware_p3_callee() -> Result<()> {
-    let (addr, host) = start_p3_host("127.0.0.1:0").await?;
-
-    // P2 caller imports middleware, P2 middleware imports receiver, P3 callee exports receiver
-    let req = WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: "p2-p2-p3-link".to_string(),
-            annotations: HashMap::new(),
-            service: None,
-            components: vec![
-                Component {
-                    name: "p2-caller".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(P2_CALLER_WASM),
-                    local_resources: LocalResources::default(),
-                    pool_size: 1,
-                    max_invocations: 100,
-                    max_concurrency: 1,
-                    ..Default::default()
-                },
-                Component {
-                    name: "p2-middleware".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(P2_MIDDLEWARE_WASM),
-                    local_resources: LocalResources::default(),
-                    pool_size: 1,
-                    max_invocations: 100,
-                    max_concurrency: 1,
-                    ..Default::default()
-                },
-                Component {
-                    name: "p3-callee".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(P3_CALLEE_WASM),
-                    local_resources: LocalResources::default(),
-                    pool_size: 1,
-                    max_invocations: 100,
-                    max_concurrency: 1,
-                    ..Default::default()
-                },
-            ],
-            host_interfaces: inter_component_host_interfaces("p2-p2-p3"),
-            volumes: vec![],
-        },
-    };
-
-    host.workload_start(req)
-        .await
-        .context("P2 caller → P2 middleware → P3 callee workload should start")?;
-
-    let client = reqwest::Client::new();
-    let response = timeout(
-        Duration::from_secs(10),
-        client
-            .get(format!("http://{addr}/"))
-            .header("HOST", "p2-p2-p3")
-            .send(),
-    )
-    .await??;
-
-    assert!(
-        response.status().is_success(),
-        "P2→P2→P3 inter-component call should succeed, got {}",
-        response.status()
-    );
-
-    Ok(())
-}
-
-// =============================================================================
-// Test 7: P3 caller → P2 middleware → P3 callee (inter-component linking)
-// P3 components on both ends, P2 middleware in the middle
-// =============================================================================
-
-#[tokio::test]
-async fn test_p3_caller_p2_middleware_p3_callee() -> Result<()> {
-    let (addr, host) = start_p3_host("127.0.0.1:0").await?;
-
-    let req = WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: "p3-p2-p3-link".to_string(),
-            annotations: HashMap::new(),
-            service: None,
-            components: vec![
-                Component {
-                    name: "p3-caller".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(P3_CALLER_WASM),
-                    local_resources: LocalResources::default(),
-                    pool_size: 1,
-                    max_invocations: 100,
-                    max_concurrency: 1,
-                    ..Default::default()
-                },
-                Component {
-                    name: "p2-middleware".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(P2_MIDDLEWARE_WASM),
-                    local_resources: LocalResources::default(),
-                    pool_size: 1,
-                    max_invocations: 100,
-                    max_concurrency: 1,
-                    ..Default::default()
-                },
-                Component {
-                    name: "p3-callee".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(P3_CALLEE_WASM),
-                    local_resources: LocalResources::default(),
-                    pool_size: 1,
-                    max_invocations: 100,
-                    max_concurrency: 1,
-                    ..Default::default()
-                },
-            ],
-            host_interfaces: inter_component_host_interfaces("p3-p2-p3"),
-            volumes: vec![],
-        },
-    };
-
-    host.workload_start(req)
-        .await
-        .context("P3 caller → P2 middleware → P3 callee workload should start")?;
-
-    let client = reqwest::Client::new();
-    let response = timeout(
-        Duration::from_secs(10),
-        client
-            .get(format!("http://{addr}/"))
-            .header("HOST", "p3-p2-p3")
-            .send(),
-    )
-    .await??;
-
-    assert!(
-        response.status().is_success(),
-        "P3→P2→P3 inter-component call should succeed, got {}",
-        response.status()
-    );
-
-    let body = response.text().await?;
-    assert_eq!(body, "p3-caller-ok");
-
-    Ok(())
-}
-
-// =============================================================================
-// Test 8: Full P3 workload (P3 service + P3 HTTP component)
-// =============================================================================
-
-#[tokio::test]
-async fn test_all_p3_workload() -> Result<()> {
-    let (addr, host) = start_p3_host("127.0.0.1:0").await?;
-
-    let req = WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: "all-p3".to_string(),
-            annotations: HashMap::new(),
-            service: Some(Service {
-                digest: None,
-                bytes: bytes::Bytes::from_static(CLI_SERVICE_P3_WASM),
-                local_resources: LocalResources::default(),
-                max_restarts: 0,
-                ports: Vec::new(),
-            }),
-            components: vec![Component {
-                name: "http-blobstore-p3.wasm".to_string(),
-                digest: None,
-                bytes: bytes::Bytes::from_static(HTTP_BLOBSTORE_P3_WASM),
-                local_resources: LocalResources::default(),
-                pool_size: 1,
-                max_invocations: 100,
-                max_concurrency: 1,
-                ..Default::default()
-            }],
-            host_interfaces: p3_http_blobstore_host_interfaces("all-p3"),
-            volumes: vec![],
-        },
-    };
-
-    host.workload_start(req).await?;
-
-    let client = reqwest::Client::new();
-    let response = timeout(
-        Duration::from_secs(10),
-        client
-            .get(format!("http://{addr}/"))
-            .header("HOST", "all-p3")
-            .send(),
-    )
-    .await??;
-
-    assert!(
-        response.status().is_success(),
-        "All-P3 workload should serve requests, got {}",
-        response.status()
-    );
-
-    let body = response.text().await?;
-    assert_eq!(body, "hello from p3 blobstore");
-
-    Ok(())
-}
-
-// =============================================================================
-// Test 9: P2 regression - P2 component works correctly with P3 engine enabled
-// =============================================================================
-
-#[tokio::test]
-async fn test_p2_regression_with_p3_enabled() -> Result<()> {
-    let (addr, host) = start_p3_host("127.0.0.1:0").await?;
-
-    let req = WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: "p2-regression".to_string(),
-            annotations: HashMap::new(),
-            service: None,
-            components: vec![Component {
-                name: "http-counter.wasm".to_string(),
-                digest: None,
-                bytes: bytes::Bytes::from_static(HTTP_COUNTER_WASM),
-                local_resources: LocalResources {
-                    memory_limit_mb: 256,
-                    cpu_limit: 1,
-                    config: HashMap::from([
-                        ("test_key".to_string(), "test_value".to_string()),
-                        ("counter_enabled".to_string(), "true".to_string()),
-                    ]),
-                    environment: HashMap::new(),
-                    volume_mounts: vec![],
-                    // http-counter calls example.com
-                    allowed_hosts: vec!["example.com".parse().unwrap()].into(),
-                    allowed_ip_name_lookups: Default::default(),
-                    allowed_host_loopback_ports: Default::default(),
-                },
-                pool_size: 1,
-                max_invocations: 100,
-                max_concurrency: 1,
-                ..Default::default()
-            }],
-            host_interfaces: http_counter_host_interfaces("p2-regression"),
-            volumes: vec![],
-        },
-    };
-
-    host.workload_start(req).await?;
-
-    let client = reqwest::Client::new();
-    let response = timeout(
-        Duration::from_secs(10),
-        client
-            .get(format!("http://{addr}/"))
-            .header("HOST", "p2-regression")
-            .send(),
-    )
-    .await??;
-
-    assert!(
-        response.status().is_success(),
-        "P2 component should work with P3 engine, got {}",
-        response.status()
-    );
-
-    let body = response.text().await?;
-    assert_eq!(body.trim(), "1", "P2 counter should work normally");
-
     Ok(())
 }

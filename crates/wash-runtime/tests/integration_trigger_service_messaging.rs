@@ -1,4 +1,4 @@
-//! Spike: the TriggerService co-drives the async `wasmcloud:messaging/handler`
+//! The TriggerService co-drives the async `wasmcloud:messaging/handler`
 //! alongside a p3 `wasi:cli/run` on one long-lived instance.
 //!
 //! The `msg-counter` fixture exports BOTH `wasi:cli/run@0.3` and the async

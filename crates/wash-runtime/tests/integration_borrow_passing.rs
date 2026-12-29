@@ -1,5 +1,6 @@
-//! Lends a guest resource (`borrow<token>`) across the P3 dynamic linker (`call_concurrent`)
-//! through two sibling components. One HTTP request drives a single `token`
+//! Lends a guest resource (`borrow<token>`) across the dynamic linker through
+//! two sibling components, once for P2 and once for P3, whose calls take
+//! separate linker paths (P3's is `call_concurrent`). One HTTP request drives a single `token`
 //! through every hop:
 //!
 //! ```text
@@ -20,23 +21,41 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use anyhow::{Context, Result};
-use std::{collections::HashMap, time::Duration};
-use tokio::time::timeout;
 
-use wash_runtime::{
-    host::HostApi,
-    types::{Component, LocalResources, Workload, WorkloadStartRequest},
-};
+use wash_runtime::types::{Component, LocalResources};
 
 use crate::common;
-use common::{http_only_host_interfaces, start_host_with_dev_router};
+use common::{
+    component_workload_request, get_status_and_body, http_only_host_interfaces,
+    start_host_with_dev_router, start_running,
+};
 
-const BORROW_CALLER_P3_WASM: &[u8] = include_bytes!("wasm/borrow_caller_p3.wasm");
-const BORROW_MIDDLEWARE_P3_WASM: &[u8] = include_bytes!("wasm/borrow_middleware_p3.wasm");
-const BORROW_CONSUMER_P3_WASM: &[u8] = include_bytes!("wasm/borrow_consumer_p3.wasm");
-const BORROW_PRODUCER_P3_WASM: &[u8] = include_bytes!("wasm/borrow_producer_p3.wasm");
+/// One revision's four components.
+struct Chain {
+    revision: &'static str,
+    caller: &'static [u8],
+    middleware: &'static [u8],
+    consumer: &'static [u8],
+    producer: &'static [u8],
+}
 
-fn component(name: &str, bytes: &'static [u8]) -> Component {
+const P2: Chain = Chain {
+    revision: "p2",
+    caller: include_bytes!("wasm/borrow_caller_p2.wasm"),
+    middleware: include_bytes!("wasm/borrow_middleware_p2.wasm"),
+    consumer: include_bytes!("wasm/borrow_consumer_p2.wasm"),
+    producer: include_bytes!("wasm/borrow_producer_p2.wasm"),
+};
+
+const P3: Chain = Chain {
+    revision: "p3",
+    caller: include_bytes!("wasm/borrow_caller_p3.wasm"),
+    middleware: include_bytes!("wasm/borrow_middleware_p3.wasm"),
+    consumer: include_bytes!("wasm/borrow_consumer_p3.wasm"),
+    producer: include_bytes!("wasm/borrow_producer_p3.wasm"),
+};
+
+fn linked(name: &str, bytes: &'static [u8]) -> Component {
     Component {
         name: name.to_string(),
         digest: None,
@@ -50,47 +69,35 @@ fn component(name: &str, bytes: &'static [u8]) -> Component {
 }
 
 #[tokio::test]
+async fn test_p2_borrow_survives_two_linker_hops() -> Result<()> {
+    borrow_survives_two_linker_hops(P2).await
+}
+
+#[tokio::test]
 async fn test_p3_borrow_survives_two_linker_hops() -> Result<()> {
+    borrow_survives_two_linker_hops(P3).await
+}
+
+async fn borrow_survives_two_linker_hops(chain: Chain) -> Result<()> {
     let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
 
-    let req = WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: "p3-borrow-passing".to_string(),
-            annotations: HashMap::new(),
-            service: None,
-            components: vec![
-                component("borrow-caller", BORROW_CALLER_P3_WASM),
-                component("borrow-middleware", BORROW_MIDDLEWARE_P3_WASM),
-                component("borrow-consumer", BORROW_CONSUMER_P3_WASM),
-                component("borrow-producer", BORROW_PRODUCER_P3_WASM),
-            ],
-            host_interfaces: http_only_host_interfaces("p3-borrow"),
-            volumes: vec![],
-        },
-    };
+    let mut request = component_workload_request(
+        "borrow-caller",
+        chain.revision,
+        chain.caller,
+        LocalResources::default(),
+        http_only_host_interfaces(chain.revision),
+    );
+    request.workload.components.extend([
+        linked("borrow-middleware", chain.middleware),
+        linked("borrow-consumer", chain.consumer),
+        linked("borrow-producer", chain.producer),
+    ]);
+    start_running(&host, request).await?;
 
-    host.workload_start(req)
+    let (status, body) = get_status_and_body(&reqwest::Client::new(), addr, chain.revision)
         .await
-        .context("borrow-passing workload should start")?;
-
-    let client = reqwest::Client::new();
-    let response = timeout(
-        Duration::from_secs(10),
-        client
-            .get(format!("http://{addr}/"))
-            .header("HOST", "p3-borrow")
-            .send(),
-    )
-    .await
-    .context("request timed out")?
-    .context("request failed")?;
-
-    let status = response.status();
-    let body = response.text().await?;
+        .context("borrow-passing request failed")?;
     assert!(
         status.is_success(),
         "borrow-passing handler should return 2xx, got {status} (body: {body:?}); \

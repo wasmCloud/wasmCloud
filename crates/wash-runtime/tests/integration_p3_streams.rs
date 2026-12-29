@@ -1,27 +1,24 @@
 //! Integration tests for WASIP3 streaming.
 //!
-//! `test_p3_cross_component_stream_to_http`: a P3 HTTP handler
-//! (`stream-consumer-p3`) imports a `produce` function from a second P3
-//! component (`stream-producer-p3`) and forwards the returned `stream<u8>`
-//! to its response body. This exercises:
-//!   - the stream handle crossing the dynamic linker boundary intact,
-//!   - auto-linking every component in a workload
-//!     (`ResolvedWorkload::component_ids_except`),
-//!   - streaming a P3 response body straight through to hyper
-//!     (`host::http_p3::handle_component_request_p3`).
-//!
 //! `test_p3_incoming_handler_streams_incrementally`: a single paced handler
 //! (`stream-pacer-p3`) proves that the incoming-handler body actually
 //! streams — its chunks arrive spread over the time the guest took to produce
 //! them — rather than being buffered to completion before the response is sent.
 //!
 //! `test_p3_cross_component_stream_streams_incrementally`: the cross-component
-//! analog of the pacer test. The producer paces its bytes, and the test times
-//! their arrival at the client to prove the `stream<u8>` stays concurrent as
-//! it crosses the linker (the bytes arrive spread over time) rather than being
-//! buffered at the linker boundary. The pacer test alone can't show
-//! this — it never crosses the linker — and the byte-for-byte test above can't
-//! either, since a buffer-then-forward implementation would satisfy it too.
+//! analog. A P3 HTTP handler (`stream-consumer-p3`) imports a `produce`
+//! function from a second P3 component (`stream-producer-p3`) and forwards the
+//! returned `stream<u8>` to its response body. This exercises:
+//!   - the stream handle crossing the dynamic linker boundary intact,
+//!   - auto-linking every component in a workload
+//!     (`ResolvedWorkload::component_ids_except`),
+//!   - streaming a P3 response body straight through to hyper
+//!     (`host::http_p3::handle_component_request_p3`).
+//!
+//! The producer paces its bytes, and the test times their arrival at the
+//! client, so a linker that buffered the stream and then forwarded every byte
+//! correctly fails too. The pacer test can't show this: it never crosses the
+//! linker.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -32,93 +29,15 @@ use std::{
 };
 use tokio::time::timeout;
 
-use wash_runtime::{
-    host::HostApi,
-    types::{Component, LocalResources, Workload, WorkloadStartRequest},
-};
+use wash_runtime::types::{Component, LocalResources, Workload, WorkloadStartRequest};
 
 use crate::common;
 use common::streaming::time_arrivals;
-use common::{http_only_host_interfaces, start_host_with_dev_router};
+use common::{http_only_host_interfaces, start_host_with_dev_router, start_running};
 
 const STREAM_PRODUCER_P3_WASM: &[u8] = include_bytes!("wasm/stream_producer_p3.wasm");
 const STREAM_CONSUMER_P3_WASM: &[u8] = include_bytes!("wasm/stream_consumer_p3.wasm");
 const STREAM_PACER_P3_WASM: &[u8] = include_bytes!("wasm/stream_pacer_p3.wasm");
-
-#[tokio::test]
-async fn test_p3_cross_component_stream_to_http() -> Result<()> {
-    let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
-
-    // The consumer exports wasi:http/handler and is the workload's incoming
-    // entrypoint; the producer is linked in and supplies the byte stream.
-    let req = WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: "p3-cross-component-stream".to_string(),
-            annotations: HashMap::new(),
-            service: None,
-            components: vec![
-                Component {
-                    name: "stream-consumer".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(STREAM_CONSUMER_P3_WASM),
-                    local_resources: LocalResources::default(),
-                    pool_size: 1,
-                    max_invocations: 100,
-                    max_concurrency: 1,
-                    ..Default::default()
-                },
-                Component {
-                    name: "stream-producer".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(STREAM_PRODUCER_P3_WASM),
-                    local_resources: LocalResources::default(),
-                    pool_size: 1,
-                    max_invocations: 100,
-                    max_concurrency: 1,
-                    ..Default::default()
-                },
-            ],
-            host_interfaces: http_only_host_interfaces("p3-stream"),
-            volumes: vec![],
-        },
-    };
-
-    host.workload_start(req)
-        .await
-        .context("cross-component stream workload should start")?;
-
-    let client = reqwest::Client::new();
-    let response = timeout(
-        Duration::from_secs(10),
-        client
-            .get(format!("http://{addr}/"))
-            .header("HOST", "p3-stream")
-            .send(),
-    )
-    .await
-    .context("request timed out")?
-    .context("request failed")?;
-
-    assert!(
-        response.status().is_success(),
-        "cross-component stream handler should return 2xx, got {}",
-        response.status()
-    );
-
-    // Producer emits `n = 16` bytes 'a'..'p'; the consumer forwards them
-    // verbatim, so the streamed-through body must reassemble exactly.
-    let body = response.text().await?;
-    assert_eq!(
-        body, "abcdefghijklmnop",
-        "streamed body should match the producer's output byte-for-byte"
-    );
-
-    Ok(())
-}
 
 /// Proves the P3 incoming-handler path streams the response body through to
 /// hyper rather than buffering it.
@@ -164,9 +83,7 @@ async fn test_p3_incoming_handler_streams_incrementally() -> Result<()> {
         },
     };
 
-    host.workload_start(req)
-        .await
-        .context("pacer workload should start")?;
+    start_running(&host, req).await?;
 
     // Time from before the request: under buffering the response itself is
     // withheld until the body is complete, so `send()` blocks for the full
@@ -223,14 +140,13 @@ async fn test_p3_incoming_handler_streams_incrementally() -> Result<()> {
 ///
 /// This is the cross-component counterpart to
 /// `test_p3_incoming_handler_streams_incrementally`, which never crosses the
-/// linker, and a sharper check than `test_p3_cross_component_stream_to_http`,
-/// which only asserts the final bytes and so passes even on a buffered path.
+/// linker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_p3_cross_component_stream_streams_incrementally() -> Result<()> {
     let (addr, host) = start_host_with_dev_router("127.0.0.1:0").await?;
 
-    // Same two-component workload as the byte-for-byte test; here we measure
-    // *when* the producer's bytes arrive, not just that they all do.
+    // The consumer exports wasi:http/handler and is the workload's incoming
+    // entrypoint; the producer is linked in and supplies the byte stream.
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
@@ -267,9 +183,7 @@ async fn test_p3_cross_component_stream_streams_incrementally() -> Result<()> {
         },
     };
 
-    host.workload_start(req)
-        .await
-        .context("paced cross-component stream workload should start")?;
+    start_running(&host, req).await?;
 
     let start = Instant::now();
     let client = reqwest::Client::new();

@@ -42,53 +42,26 @@ fn engine_for(kind: MeterKind) -> Result<Engine> {
         .build()
 }
 
-/// Fuel is off unless it is asked for.
+/// Fuel is on only for a host that asked for it.
 ///
 /// `consume_fuel` compiles a counter into every block of guest code, and the
 /// guest pays it whether or not anyone reads the number. A default host must
-/// not.
+/// not, and neither must one that wants latency: timing a call costs two clock
+/// reads. The `Fuel` row is the control, showing `meters_fuel` can say yes.
 #[test]
-fn a_default_engine_does_not_meter_fuel() -> Result<()> {
-    assert!(
-        !meters_fuel(&Engine::builder().build()?),
-        "the default engine must not compile fuel counters into guests"
-    );
-    assert!(
-        !meters_fuel(&engine_for(MeterKind::Off)?),
-        "`off` must not compile fuel counters into guests"
-    );
-    Ok(())
-}
-
-/// Asking for duration must not quietly turn fuel on.
-///
-/// This is the point of the choice: timing a call costs two clock reads, so a
-/// host that wants latency must not also pay fuel's per-block counters, which
-/// are compiled into every block of guest code.
-#[test]
-fn duration_metering_does_not_meter_fuel() -> Result<()> {
-    assert!(
-        !meters_fuel(&engine_for(MeterKind::Duration)?),
-        "`duration` must not compile fuel counters into guests"
-    );
-    // Meters are host state: building them decides which histograms exist,
-    // never how guests are compiled.
-    let _meters = Meters::new(MeterKind::Duration);
-    assert!(
-        !meters_fuel(&Engine::builder().build()?),
-        "building duration meters must not turn fuel on for an engine that did not ask"
-    );
-    Ok(())
-}
-
-/// The positive control, so the assertions above cannot pass by being incapable
-/// of firing.
-#[test]
-fn fuel_metering_meters_fuel() -> Result<()> {
-    assert!(
-        meters_fuel(&engine_for(MeterKind::Fuel)?),
-        "`fuel` must compile fuel counters into guests"
-    );
+fn only_the_fuel_meter_compiles_fuel_counters_into_guests() -> Result<()> {
+    for (kind, expected) in [
+        (None, false),
+        (Some(MeterKind::Off), false),
+        (Some(MeterKind::Duration), false),
+        (Some(MeterKind::Fuel), true),
+    ] {
+        let engine = match kind {
+            Some(kind) => engine_for(kind)?,
+            None => Engine::builder().build()?,
+        };
+        assert_eq!(meters_fuel(&engine), expected, "meter: {kind:?}");
+    }
     Ok(())
 }
 

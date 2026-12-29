@@ -8,8 +8,8 @@
 //!   - stream relocation across the store boundary (both directions, varied
 //!     element types, nested) — the remaining endpoints
 //!
-//! Each endpoint returns `{"result":N,"expected":M}`; the test asserts the
-//! backend's computed result reached the service through the bridge unchanged.
+//! Each endpoint returns `{"result":N,"expected":M}`: what reached the service
+//! through the bridge, and what the fixture meant to send.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -18,11 +18,12 @@ use std::{collections::HashMap, time::Duration};
 use anyhow::{Context, Result};
 use tokio::time::timeout;
 
-use wash_runtime::host::HostApi;
 use wash_runtime::types::{Component, LocalResources, Service, Workload, WorkloadStartRequest};
 
 use crate::common;
-use common::{http_only_host_interfaces, json_u64_field, start_host_with_dev_router};
+use common::{
+    http_only_host_interfaces, json_u64_field, start_host_with_dev_router, start_running,
+};
 
 const BRIDGE_SERVICE_WASM: &[u8] = include_bytes!("wasm/bridge_service.wasm");
 const BRIDGE_BACKEND_WASM: &[u8] = include_bytes!("wasm/bridge_backend.wasm");
@@ -47,7 +48,7 @@ fn bridge_workload(host: &str) -> WorkloadStartRequest {
             // `wasmcloud:bridge/ops` export; the host instantiates it fresh per
             // call in its own store. `pool_size: 0` is what asks for that —
             // keeping instances warm would carry the backend's counter across
-            // calls, which `test_bridge_backend_is_stateless` asserts against.
+            // calls, which the `/bump` crossings assert against.
             components: vec![Component {
                 name: "bridge-backend".to_string(),
                 digest: None,
@@ -92,40 +93,51 @@ async fn call(
     ))
 }
 
-/// #2: a handle-free `async func` import is linked via `func_new_concurrent` and
-/// called across the bridge, returning the backend's computed result.
+/// What crosses the bridge, and the result the service must see for it.
+const CROSSINGS: &[(&str, u64)] = &[
+    // A handle-free `async func` import, linked via `func_new_concurrent`.
+    ("/add", 42),
+    // A `future<u64>` the backend returns, relocated into the service's store.
+    // The ephemeral store is kept alive until it resolves.
+    ("/delayed", 12345),
+    // Every call instantiates a fresh backend in its own store, so its
+    // process-global counter never gets past 1.
+    ("/bump", 1),
+    ("/bump", 1),
+    ("/bump", 1),
+    ("/bump", 1),
+    // Streams: service to component, component to service, a non-`u8` element
+    // type, and one nested inside a variant payload.
+    ("/consume", 49 * 1234),
+    ("/produce", 70_000),
+    ("/sum", 499_500),
+    ("/relay", 50_000),
+    // A writer dropped without writing closes cleanly in each direction, and
+    // the payload-less variant case crosses a stream-relocatable signature.
+    ("/consume-empty", 0),
+    ("/produce-empty", 0),
+    ("/relay-none", 0),
+    // 4 MiB through a relocation channel with room for a handful of chunks:
+    // the channel must back-pressure the writer and lose nothing.
+    ("/consume-large", 4 * 1024 * 1024),
+];
+
+/// Every call shape and stream direction reaches the backend's store and comes
+/// back unchanged.
 #[tokio::test]
-async fn test_bridge_async_call_primitives() -> Result<()> {
-    let host = "bridge-add";
+async fn test_values_cross_the_bridge_intact() -> Result<()> {
+    let host = "bridge-crossings";
     let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
-    h.workload_start(bridge_workload(host)).await?;
+    start_running(&h, bridge_workload(host)).await?;
     let client = reqwest::Client::new();
 
-    let (result, expected) = call(&client, &addr, host, "/add").await?;
-    assert_eq!(
-        result, expected,
-        "ops.add(40,2) should reach the service as 42"
-    );
-    assert_eq!(result, 42);
-    Ok(())
-}
-
-/// A `future<u64>` returned by the backend is relocated across the store
-/// boundary (result direction) and resolves to the backend's value in the
-/// service store — the ephemeral store is kept alive until the future resolves.
-#[tokio::test]
-async fn test_bridge_future_relocation() -> Result<()> {
-    let host = "bridge-future";
-    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
-    h.workload_start(bridge_workload(host)).await?;
-    let client = reqwest::Client::new();
-
-    let (result, expected) = call(&client, &addr, host, "/delayed").await?;
-    assert_eq!(
-        result, expected,
-        "backend future<u64> should reach the service"
-    );
-    assert_eq!(result, 12345);
+    for (path, want) in CROSSINGS {
+        let (result, expected) = call(&client, &addr, host, path)
+            .await
+            .with_context(|| format!("{path} failed"))?;
+        assert_eq!(expected, *want, "{path}: what the fixture sends");
+        assert_eq!(result, *want, "{path}: what crossed the bridge");
+    }
     Ok(())
 }
 
@@ -138,26 +150,29 @@ async fn test_bridge_future_relocation() -> Result<()> {
 async fn test_service_survives_client_cancellation() -> Result<()> {
     let host = "bridge-cancel";
     let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
-    h.workload_start(bridge_workload(host)).await?;
+    start_running(&h, bridge_workload(host)).await?;
     let client = reqwest::Client::new();
 
-    // Warm up first so the workload is resolved and serving — otherwise the
-    // abort below can land before the request ever reaches the service, and the
-    // disconnect path silently goes unexercised.
     let (result, _) = call(&client, &addr, host, "/add").await?;
     assert_eq!(result, 42, "service should be serving before the cancel");
 
-    // Fire a slow streaming request (4 MiB through the bounded bridge channel
-    // takes well past this abort), then abort it mid-flight.
-    let cancelled = tokio::spawn(async move {
-        let client = reqwest::Client::new();
-        client
-            .get(format!("http://{addr}/consume-large"))
-            .header("HOST", host)
-            .send()
-            .await
+    // A streaming call that cannot end by itself.
+    let cancelled = tokio::spawn({
+        let client = client.clone();
+        async move { call(&client, &addr, host, "/consume-stalled").await }
     });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Wait for its stream to have carried a chunk, so there is a call in
+    // progress to cancel.
+    timeout(Duration::from_secs(15), async {
+        while call(&client, &addr, host, "/stalled").await?.0 == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("the call to cancel never started streaming")??;
+    assert!(!cancelled.is_finished(), "nothing was left to cancel");
+    // Dropping the request closes its connection.
     cancelled.abort();
     let _ = cancelled.await;
 
@@ -170,68 +185,7 @@ async fn test_service_survives_client_cancellation() -> Result<()> {
     Ok(())
 }
 
-/// #3: every call instantiates a fresh backend in its own store, so the
-/// backend's process-global counter never persists — `bump()` is always 1, even
-/// across repeated calls, while the service instance itself stays long-lived.
-#[tokio::test]
-async fn test_bridge_backend_is_stateless() -> Result<()> {
-    let host = "bridge-bump";
-    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
-    h.workload_start(bridge_workload(host)).await?;
-    let client = reqwest::Client::new();
-
-    for _ in 0..4 {
-        let (result, _) = call(&client, &addr, host, "/bump").await?;
-        assert_eq!(
-            result, 1,
-            "a fresh stateless backend instance handles each call, so bump() is always 1"
-        );
-    }
-    Ok(())
-}
-
-/// #5: stream relocation across the store boundary in every shape — service ->
-/// component (`/consume`), component -> service (`/produce`), a non-`u8` element
-/// type (`/sum`), and a stream nested inside a variant payload (`/relay`).
-#[tokio::test]
-async fn test_bridge_stream_relocation() -> Result<()> {
-    let host = "bridge-stream";
-    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
-    h.workload_start(bridge_workload(host)).await?;
-    let client = reqwest::Client::new();
-
-    for path in ["/consume", "/produce", "/sum", "/relay"] {
-        let (result, expected) = call(&client, &addr, host, path).await?;
-        assert_eq!(
-            result, expected,
-            "{path}: stream should relocate across the store boundary intact (got {result}, want {expected})"
-        );
-    }
-    Ok(())
-}
-
-/// #5 edge shapes: a zero-byte stream in each direction (writer dropped without
-/// writing) closes cleanly through the relocation pump, and the payload-less
-/// variant case crosses a stream-relocatable signature intact.
-#[tokio::test]
-async fn test_bridge_stream_empty_shapes() -> Result<()> {
-    let host = "bridge-empty";
-    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
-    h.workload_start(bridge_workload(host)).await?;
-    let client = reqwest::Client::new();
-
-    for path in ["/consume-empty", "/produce-empty", "/relay-none"] {
-        let (result, expected) = call(&client, &addr, host, path).await?;
-        assert_eq!(expected, 0, "{path} is a zero-byte / payload-less shape");
-        assert_eq!(
-            result, expected,
-            "{path}: an empty shape must cross the bridge cleanly (got {result})"
-        );
-    }
-    Ok(())
-}
-
-/// #3: while a backend call busy-spins (monopolizing its own ephemeral store),
+/// While a backend call busy-spins (monopolizing its own ephemeral store),
 /// the long-lived service keeps serving other HTTP requests. If the backend
 /// shared the service's store, the spin would freeze the service's HTTP ingress
 /// and no concurrent request could complete until the spin finished — this test
@@ -243,7 +197,7 @@ async fn test_bridge_stream_empty_shapes() -> Result<()> {
 async fn test_bridge_isolation_under_blocking_backend() -> Result<()> {
     let host = "bridge-block";
     let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
-    h.workload_start(bridge_workload(host)).await?;
+    start_running(&h, bridge_workload(host)).await?;
     let client = reqwest::Client::new();
 
     // Kick off a long blocking backend call in the background.
@@ -278,27 +232,7 @@ async fn test_bridge_isolation_under_blocking_backend() -> Result<()> {
     Ok(())
 }
 
-/// #5 backpressure: ~4 MiB streamed through the bounded relocation channel (only
-/// a handful of chunks of capacity) must complete with the exact byte count —
-/// proving the stream is pumped incrementally with the channel back-pressuring
-/// the writer, not buffered whole.
-#[tokio::test]
-async fn test_bridge_stream_backpressure_large() -> Result<()> {
-    let host = "bridge-large";
-    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
-    h.workload_start(bridge_workload(host)).await?;
-    let client = reqwest::Client::new();
-
-    let (result, expected) = call(&client, &addr, host, "/consume-large").await?;
-    assert_eq!(expected, 4 * 1024 * 1024, "fixture streams 4 MiB");
-    assert_eq!(
-        result, expected,
-        "every byte of the large stream must arrive"
-    );
-    Ok(())
-}
-
-/// #5 early close: the service reads only the first chunk of a large
+/// Early close: the service reads only the first chunk of a large
 /// component-produced stream and drops its reader. The backend's writer side
 /// must unwind cleanly — the request completes (no trap) having delivered a
 /// partial, non-empty prefix.
@@ -306,7 +240,7 @@ async fn test_bridge_stream_backpressure_large() -> Result<()> {
 async fn test_bridge_reader_drops_early() -> Result<()> {
     let host = "bridge-drop";
     let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
-    h.workload_start(bridge_workload(host)).await?;
+    start_running(&h, bridge_workload(host)).await?;
     let client = reqwest::Client::new();
 
     // A 200 with a parseable body already proves no trap on early reader drop.

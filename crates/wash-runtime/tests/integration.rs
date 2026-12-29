@@ -15,6 +15,13 @@ mod integration_blobstore_custom_backend;
 mod integration_blobstore_default_p3;
 mod integration_blobstore_implements_p3;
 mod integration_blobstore_s3;
+#[cfg(all(
+    feature = "wasi-blobstore",
+    feature = "wasi-config",
+    feature = "wasi-keyvalue",
+    feature = "wasi-logging"
+))]
+mod integration_borrow_passing;
 mod integration_broker_p3;
 #[cfg(all(
     feature = "wasi-blobstore",
@@ -90,7 +97,6 @@ mod integration_ingress_release;
     feature = "wasi-logging"
 ))]
 mod integration_instance_concurrency;
-#[cfg(all(feature = "wasi-config", feature = "wasi-keyvalue"))]
 mod integration_inter_component_call;
 mod integration_internal_zone;
 mod integration_keyvalue_aba_implements_p3;
@@ -138,29 +144,8 @@ mod integration_oci_cache;
     feature = "wasi-keyvalue",
     feature = "wasi-logging"
 ))]
-mod integration_p2_borrow_passing;
-#[cfg(all(
-    feature = "wasi-blobstore",
-    feature = "wasi-config",
-    feature = "wasi-keyvalue",
-    feature = "wasi-logging"
-))]
 mod integration_p2_p3_matrix;
 mod integration_p2_udp_progress;
-#[cfg(all(
-    feature = "wasi-blobstore",
-    feature = "wasi-config",
-    feature = "wasi-keyvalue",
-    feature = "wasi-logging"
-))]
-mod integration_p3_borrow_passing;
-#[cfg(all(
-    feature = "wasi-blobstore",
-    feature = "wasi-config",
-    feature = "wasi-keyvalue",
-    feature = "wasi-logging"
-))]
-mod integration_p3_ephemeral;
 #[cfg(all(
     feature = "wasi-blobstore",
     feature = "wasi-config",
@@ -266,12 +251,6 @@ mod integration_warm_instances;
 mod integration_washlet_api;
 mod integration_wasi_override_versions;
 mod integration_wasi_overrides;
-#[cfg(all(
-    feature = "wasi-blobstore",
-    feature = "wasi-config",
-    feature = "wasi-keyvalue",
-    feature = "wasi-logging"
-))]
 mod integration_wasip3;
 mod integration_workload_published_port;
 

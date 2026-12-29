@@ -13,34 +13,27 @@ use std::time::Duration;
 
 use wash_runtime::{
     engine::Engine,
-    host::{HostApi, HostBuilder},
+    host::HostBuilder,
     types::{Component, Service, Workload, WorkloadStartRequest},
 };
 
-#[path = "common/guests.rs"]
-mod guests;
-use guests::{cron_component, cron_service};
+mod common;
+use common::{
+    guests::{cron_component, cron_service},
+    start_running,
+};
 
 #[tokio::test]
 async fn test_cron_service_integration() -> Result<()> {
     // Capture stderr to verify WASI component output
     let mut stderr_capture = BufferRedirect::stderr().expect("failed to redirect stderr");
 
-    println!("Starting cron-service integration test");
-
-    // Create engine
     let engine = Engine::builder().build()?;
 
-    // Build host with no plugins
     let host = HostBuilder::new().with_engine(engine.clone()).build()?;
 
-    println!("Created host with no plugins");
-
-    // Start the host
     let host = host.start().await.context("Failed to start host")?;
-    println!("Host started");
 
-    // Create a workload request with a service and component
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
@@ -71,13 +64,7 @@ async fn test_cron_service_integration() -> Result<()> {
         },
     };
 
-    // Start the workload
-    let _workload_response = host
-        .workload_start(req)
-        .await
-        .context("Failed to start cron-service workload")?;
-
-    println!("Workload started successfully");
+    start_running(&host, req).await?;
 
     // The service calls the component every 50 ms, so this is quick unless
     // something is broken.

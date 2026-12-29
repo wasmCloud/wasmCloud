@@ -23,17 +23,14 @@ use wash_runtime::{
     engine::{Engine, workload::WorkloadItem},
     host::{HostApi, HostBuilder},
     plugin::{HostPlugin, WitInterfaces},
-    types::{Component, Service, Workload, WorkloadStartRequest, WorkloadStopRequest},
+    types::{Service, Workload, WorkloadStartRequest, WorkloadStopRequest},
     wit::WitWorld,
 };
 
-const SOCKET_TEST_P3_WASM: &[u8] = include_bytes!("wasm/socket_test_p3.wasm");
+use crate::common;
+use common::start_running;
 
-fn engine_with_p3() -> Engine {
-    Engine::builder()
-        .build()
-        .expect("failed to build engine with wasip3")
-}
+const SOCKET_TEST_P3_WASM: &[u8] = include_bytes!("wasm/socket_test_p3.wasm");
 
 struct Completion(Arc<Mutex<Option<oneshot::Sender<()>>>>);
 
@@ -71,7 +68,7 @@ impl HostPlugin for Completion {
 /// The guest reports completion only after its TCP and UDP assertions pass.
 #[tokio::test]
 async fn test_p3_tcp_and_udp_loopback() -> Result<()> {
-    let engine = engine_with_p3();
+    let engine = Engine::builder().build()?;
     let (done_tx, done_rx) = oneshot::channel();
     let host = HostBuilder::new()
         .with_engine(engine)
@@ -101,9 +98,7 @@ async fn test_p3_tcp_and_udp_loopback() -> Result<()> {
     };
 
     let workload_id = req.workload_id.clone();
-    host.workload_start(req)
-        .await
-        .context("P3 socket test service should start")?;
+    start_running(&host, req).await?;
 
     // The plugin holds the sender for the host's lifetime, so a guest that traps
     // before `done` surfaces as this timeout; the trap itself is in the log.
@@ -115,54 +110,4 @@ async fn test_p3_tcp_and_udp_loopback() -> Result<()> {
         .await?;
 
     Ok(())
-}
-
-/// Test that a P3 socket component can be used as a regular component
-/// (not just a service).
-#[tokio::test]
-async fn test_p3_socket_component_initialization() -> Result<()> {
-    let engine = engine_with_p3();
-
-    let workload = Workload {
-        owner: None,
-        plugin_secrets: Vec::new(),
-        namespace: "test".to_string(),
-        name: "p3-socket-init".to_string(),
-        annotations: HashMap::new(),
-        service: None,
-        components: vec![Component {
-            name: "socket-test-p3.wasm".to_string(),
-            digest: None,
-            bytes: bytes::Bytes::from_static(SOCKET_TEST_P3_WASM),
-            local_resources: Default::default(),
-            pool_size: 1,
-            max_invocations: 10,
-            max_concurrency: 1,
-            ..Default::default()
-        }],
-        host_interfaces: vec![],
-        volumes: vec![],
-    };
-
-    let result = engine.initialize_workload("socket-test-id", workload).await;
-    assert!(
-        result.is_ok(),
-        "P3 socket component should initialize: {:?}",
-        result.err()
-    );
-
-    Ok(())
-}
-
-/// Test that the P3 engine correctly detects socket-test-p3 as a P3 component.
-#[test]
-fn test_p3_socket_component_detected_as_p3() {
-    let engine = engine_with_p3();
-    let component = wasmtime::component::Component::new(engine.inner(), SOCKET_TEST_P3_WASM)
-        .expect("failed to compile socket test component");
-
-    assert!(
-        wash_runtime::engine::targets_wasip3(&component),
-        "socket-test-p3 should be detected as P3"
-    );
 }

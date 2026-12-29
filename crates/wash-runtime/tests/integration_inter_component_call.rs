@@ -1,10 +1,9 @@
-//! Integration test for http-counter component with blobstore-filesystem plugin
+//! Three linked components, each logging through a plugin of the test's own.
 //!
-//! This test demonstrates component-to-component linking by:
-//! 1. Running the blobstore-filesystem plugin as a component that exports wasi:blobstore
-//! 2. Running the http-counter component that imports wasi:blobstore
-//! 3. Verifying that the http-counter can use the blobstore-filesystem implementation
-//! 4. Testing the component resolution system that links them together
+//! One request reaches the caller, which calls the middleware, which calls the
+//! callee. The middleware and callee each log, and the plugin fails the call
+//! unless the log arrives under a component it saw resolve, in that component's
+//! workload, and under a different context from the log before it.
 
 // The test plugin's trait impl panics on an unexpected context to fail the test
 // loudly; that's in a trait method, not a `#[test]` fn, so the clippy.toml
@@ -26,15 +25,16 @@ use wash_runtime::{
         workload::{ResolvedWorkload, WorkloadItem},
     },
     host::{
-        HostApi, HostBuilder,
+        HostBuilder,
         http::{DevRouter, Ingress},
     },
-    plugin::{
-        HostPlugin, WitInterfaces, wasi_config::DynamicConfig, wasi_keyvalue::InMemoryKeyValue,
-    },
+    plugin::{HostPlugin, WitInterfaces},
     types::{Component, LocalResources, Workload, WorkloadStartRequest},
     wit::{WitInterface, WitWorld},
 };
+
+use crate::common;
+use common::start_running;
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -64,6 +64,7 @@ pub struct PerComponentInfo {
 pub struct CustomLogging {
     tracker: Mutex<HashMap<String, PerComponentInfo>>,
     prev_ctx_id: Mutex<Option<Arc<str>>>,
+    logged: Mutex<HashSet<String>>,
 }
 
 impl<'a> bindings::wasi::logging::logging::Host for ActiveCtx<'a> {
@@ -92,6 +93,11 @@ impl<'a> bindings::wasi::logging::logging::Host for ActiveCtx<'a> {
         }
 
         *plugin.prev_ctx_id.lock().await = Some(self.id.clone());
+        plugin
+            .logged
+            .lock()
+            .await
+            .insert(self.component_id.to_string());
 
         match level {
             Level::Critical => tracing::error!(id = &*self.id, context, "{message}"),
@@ -156,10 +162,9 @@ impl HostPlugin for CustomLogging {
 
 #[tokio::test]
 async fn test_inter_component_call() -> Result<()> {
-    tracing_subscriber::fmt()
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .try_init()
-        .ok();
+        .try_init();
 
     // Create engine
     let engine = Engine::builder().build()?;
@@ -168,28 +173,13 @@ async fn test_inter_component_call() -> Result<()> {
     let ingress = Ingress::new(DevRouter::default(), "127.0.0.1:0".parse()?).await?;
     let addr = ingress.addr();
 
-    // Create keyvalue plugin for counter persistence (still using built-in)
-    let keyvalue_plugin = InMemoryKeyValue::new();
-
-    // Create logging plugin
-    let logging_plugin = CustomLogging::default();
-
-    // Create config plugin
-    let config_plugin = DynamicConfig::default();
-
-    // Build host WITHOUT the built-in blobstore plugin
-    // We'll use the blobstore-filesystem component instead
+    let logging = Arc::new(CustomLogging::default());
     let host = HostBuilder::new()
         .with_engine(engine.clone())
         .with_http_handler(Arc::new(ingress))
-        .with_plugin(Arc::new(keyvalue_plugin))?
-        .with_plugin(Arc::new(logging_plugin))?
-        .with_plugin(Arc::new(config_plugin))?
+        .with_plugin(logging.clone())?
         .build()?;
-
-    // Start the host (which starts all plugins)
     let host = host.start().await.context("Failed to start host")?;
-    println!("Host started, HTTP server listening on {addr}");
 
     let req = WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
@@ -277,14 +267,10 @@ async fn test_inter_component_call() -> Result<()> {
         },
     };
 
-    let _ = host
-        .workload_start(req)
-        .await
-        .context("Failed to start workload with component linking")?;
+    start_running(&host, req).await?;
 
     let client = reqwest::Client::new();
 
-    println!("Testing inter-component call");
     let response = timeout(
         Duration::from_secs(10),
         client
@@ -293,15 +279,15 @@ async fn test_inter_component_call() -> Result<()> {
             .send(),
     )
     .await
-    .context("First request timed out")?
-    .context("Failed to make first request")?;
+    .context("request timed out")?
+    .context("failed to make request")?;
 
     let status = response.status();
-    println!("First Response Status: {status}");
-
-    assert!(
-        status.is_success(),
-        "First request failed with status {status}",
+    assert!(status.is_success(), "request failed with status {status}");
+    assert_eq!(
+        logging.logged.lock().await.len(),
+        2,
+        "the middleware and the callee must each log as themselves"
     );
 
     Ok(())

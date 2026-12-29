@@ -67,7 +67,6 @@ fn named_pg(name: &str, url: &str) -> WitInterface {
     }
 }
 
-/// Build a single connection pool from one URL (used for admin DB setup).
 /// A workload's named `wasmcloud:postgres` import, with nothing of its own: its
 /// `url` is the operator's.
 fn pg_label(name: &str) -> WitInterface {
@@ -77,6 +76,7 @@ fn pg_label(name: &str) -> WitInterface {
     }
 }
 
+/// Build a single connection pool from one URL (used for admin DB setup).
 async fn connect(url: &str) -> Result<PgId> {
     let registry = WasmcloudPostgres::multiplexer()
         .build_registry(&HashSet::from([named_pg("admin", url)]))

@@ -122,7 +122,7 @@ impl Started {
     }
 }
 
-/// Start one host under `kind` with a single p2 HTTP component on it, so its
+/// Start one host under `kind` with a single p3 HTTP component on it, so its
 /// stores go through the stamping path this test is about.
 async fn start_workload(kind: MeterKind, name: &str) -> Result<Started> {
     let engine = Engine::builder()

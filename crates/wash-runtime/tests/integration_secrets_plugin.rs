@@ -78,8 +78,6 @@ async fn test_secret_delivered_and_revealed() -> Result<()> {
 /// with different values each resolve to their own value, proving the plugin
 /// keys bind-time config by the calling workload's identity rather than sharing
 /// one global map.
-///
-/// Multi-threaded: the by-host router uses `block_in_place`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_secrets_isolated_per_workload() -> Result<()> {
     let (addr, h) = start_host_with_dynamic_router("127.0.0.1:0").await?;
@@ -109,8 +107,6 @@ async fn test_secrets_isolated_per_workload() -> Result<()> {
 /// Stopping one workload delivers `on-workload-unbind` for it without disturbing
 /// the others: a surviving workload keeps resolving its own secret, and the
 /// stopped workload is no longer routable.
-///
-/// Multi-threaded: the by-host router uses `block_in_place`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_secret_survives_other_workload_stop() -> Result<()> {
     let (addr, h) = start_host_with_dynamic_router("127.0.0.1:0").await?;
@@ -161,7 +157,6 @@ async fn test_secret_survives_other_workload_stop() -> Result<()> {
     Ok(())
 }
 
-/// A workload that declares the same secret key across two separate
 /// Two entries of one binding that *agree* are one binding, and deploy.
 ///
 /// Resolution stamps the folded config onto every entry of a binding, so a
@@ -203,6 +198,7 @@ async fn test_split_secret_config_across_entries_binds() -> Result<()> {
     Ok(())
 }
 
+/// A workload that declares the same secret key across two separate
 /// `wasmcloud:secrets` bindings is rejected at bind time: `store.get` takes
 /// only a key, with no way to say which binding it's asking on behalf of, so
 /// one binding's value must never silently shadow the other's.

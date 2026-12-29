@@ -12,14 +12,21 @@
 //!
 //! Edge shapes: `/consume-empty` (arg stream closed with zero bytes),
 //! `/produce-empty` (zero-byte result stream), `/relay-none` (the variant case
-//! with no payload through a relocatable signature). Unknown paths are 404.
+//! with no payload through a relocatable signature). `/consume-stalled` never
+//! ends by itself, and `/stalled` counts the calls that got that far. Unknown
+//! paths are 404.
 
 mod bindings;
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bindings::exports::wasi::cli::run::Guest as RunGuest;
 use bindings::exports::wasi::http::handler::Guest as HttpGuest;
 use bindings::wasi::http::types::{ErrorCode, Fields, Request, Response};
 use bindings::wasmcloud::bridge::ops;
+
+/// `/consume-stalled` calls whose first chunk has been taken off the stream.
+static STALLED: AtomicU64 = AtomicU64::new(0);
 
 struct Component;
 
@@ -110,6 +117,22 @@ impl HttpGuest for Component {
             });
             let v = ops::relay(ops::Chunked::Data(rx)).await;
             format!("{{\"result\":{v},\"expected\":50000}}")
+        } else if path.starts_with("/consume-stalled") {
+            // A stream the backend is left waiting on: one chunk, then nothing
+            // for an hour. The call cannot end by itself, so a test can cancel
+            // it knowing it is in progress.
+            let (mut tx, rx) = bindings::wit_stream::new();
+            wit_bindgen::spawn_local(async move {
+                tx.write_all(vec![b'q'; 16]).await;
+                STALLED.fetch_add(1, Ordering::SeqCst);
+                bindings::wasi::clocks::monotonic_clock::wait_for(3_600_000_000_000).await;
+                drop(tx);
+            });
+            let v = ops::consume(rx).await;
+            format!("{{\"result\":{v},\"expected\":16}}")
+        } else if path.starts_with("/stalled") {
+            let v = STALLED.load(Ordering::SeqCst);
+            format!("{{\"result\":{v},\"expected\":{v}}}")
         } else if path.starts_with("/consume-empty") {
             // Zero-byte argument stream: the writer drops before writing, so the
             // backend's read must observe a clean immediate close (total 0).
