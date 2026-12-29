@@ -262,76 +262,46 @@ mod tests {
     }
 
     #[test]
-    fn get_project_name_ignores_trailing_slash_in_repo_url() {
-        let cmd = NewCommand {
-            git: "https://github.com/wasmCloud/wasmCloud.git/".to_string(),
-            name: None,
-            subfolder: None,
-            git_ref: None,
-        };
-
-        assert_eq!(cmd.get_project_name(), "wasmCloud");
-    }
-
-    #[test]
-    fn get_project_name_ignores_trailing_slash_in_subfolder() {
-        let cmd = NewCommand {
-            git: "https://github.com/wasmCloud/wasmCloud.git".to_string(),
-            name: None,
-            subfolder: Some("templates/http-hello-world/".to_string()),
-            git_ref: None,
-        };
-
-        assert_eq!(cmd.get_project_name(), "http-hello-world");
-    }
-
-    #[test]
-    fn get_project_name_uses_last_segment_of_windows_repo_path() {
-        let cmd = NewCommand {
-            git: r"C:\src\templates\http-hello-world.git".to_string(),
-            name: None,
-            subfolder: None,
-            git_ref: None,
-        };
-
-        assert_eq!(cmd.get_project_name(), "http-hello-world");
-    }
-
-    #[test]
-    fn get_project_name_uses_last_segment_of_windows_subfolder_path() {
-        let cmd = NewCommand {
-            git: "https://github.com/wasmCloud/wasmCloud.git".to_string(),
-            name: None,
-            subfolder: Some(r"templates\http-hello-world\".to_string()),
-            git_ref: None,
-        };
-
-        assert_eq!(cmd.get_project_name(), "http-hello-world");
-    }
-
-    #[test]
-    fn get_project_name_skips_dot_segments_in_subfolder() {
-        for subfolder in ["templates/hello/.", "templates/hello/./"] {
+    fn project_name_is_the_last_segment_that_names_something() {
+        const REPO: &str = "https://github.com/wasmCloud/wasmCloud.git";
+        for (git, subfolder, expected) in [
+            // Trailing slashes
+            (
+                "https://github.com/wasmCloud/wasmCloud.git/",
+                None,
+                "wasmCloud",
+            ),
+            (
+                REPO,
+                Some("templates/http-hello-world/"),
+                "http-hello-world",
+            ),
+            // Windows paths
+            (
+                r"C:\src\templates\http-hello-world.git",
+                None,
+                "http-hello-world",
+            ),
+            (
+                REPO,
+                Some(r"templates\http-hello-world\"),
+                "http-hello-world",
+            ),
+            // Dot segments
+            (REPO, Some("templates/hello/."), "hello"),
+            (REPO, Some("templates/hello/./"), "hello"),
+            // A subfolder that names nothing falls back to the repository
+            (REPO, Some("."), "wasmCloud"),
+            (REPO, Some("./"), "wasmCloud"),
+            (REPO, Some(""), "wasmCloud"),
+        ] {
             let cmd = NewCommand {
-                git: "https://github.com/wasmCloud/wasmCloud.git".to_string(),
+                git: git.to_string(),
                 name: None,
-                subfolder: Some(subfolder.to_string()),
+                subfolder: subfolder.map(str::to_string),
                 git_ref: None,
             };
-            assert_eq!(cmd.get_project_name(), "hello", "{subfolder}");
-        }
-    }
-
-    #[test]
-    fn get_project_name_falls_back_to_repo_for_a_dot_subfolder() {
-        for subfolder in [".", "./", ""] {
-            let cmd = NewCommand {
-                git: "https://github.com/wasmCloud/wasmCloud.git".to_string(),
-                name: None,
-                subfolder: Some(subfolder.to_string()),
-                git_ref: None,
-            };
-            assert_eq!(cmd.get_project_name(), "wasmCloud", "{subfolder:?}");
+            assert_eq!(cmd.get_project_name(), expected, "{git} {subfolder:?}");
         }
     }
 }

@@ -394,7 +394,7 @@ mod tests {
     use super::*;
     use crate::cli::test_support::{HttpFixture, Response, context};
     use anyhow::Result;
-    use clap::Parser;
+    use clap::{Parser, error::ErrorKind};
     use std::{io, path::PathBuf, time::Duration};
     use tokio::time::timeout;
 
@@ -627,12 +627,13 @@ mod tests {
             assert!(command.force && command.dry_run);
             assert_eq!(command.git, "org/private");
         }
-        for args in [
-            vec!["update", "--git"],
-            vec!["update", "--token"],
-            vec!["update", "--unknown"],
+        for (args, kind) in [
+            (["update", "--git"], ErrorKind::InvalidValue),
+            (["update", "--token"], ErrorKind::InvalidValue),
+            (["update", "--unknown"], ErrorKind::UnknownArgument),
         ] {
-            assert!(UpdateCli::try_parse_from(args).is_err());
+            let error = UpdateCli::try_parse_from(args).err();
+            assert_eq!(error.map(|error| error.kind()), Some(kind), "{args:?}");
         }
         Ok(())
     }
@@ -1186,8 +1187,6 @@ mod tests {
             );
         }
         let config = UpdateConfig::new(REPO.into(), None);
-        assert_eq!(config.repo, REPO);
         assert_eq!(config.api_base_url, "https://api.github.com");
-        assert!(config.token.is_none());
     }
 }

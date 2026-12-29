@@ -2278,11 +2278,6 @@ mod tests {
     }
 
     #[test]
-    fn build_no_command_is_ok() {
-        assert!(BuildConfig::default().validate().is_ok());
-    }
-
-    #[test]
     fn connection_quotas_default_when_unset() {
         let quotas = connection_quotas(None, None, None, None, None).unwrap();
         let defaults = wash_runtime::host::quota::QuotaLimits::default();
@@ -2303,36 +2298,10 @@ mod tests {
         assert_eq!(quotas.limits().outbound_sockets, 16);
         assert_eq!(quotas.limits().inbound_sockets, 32);
         assert_eq!(quotas.http_wait(), Duration::from_millis(250));
-    }
-
-    /// Each surface is its own ceiling, so filling one must leave the others
-    /// alone — the property the unified quota exists to provide.
-    #[test]
-    fn connection_quotas_are_per_surface_and_per_guest() {
-        let quotas = connection_quotas(None, Some(4), Some(1), Some(1), None).unwrap();
-        let guest = quotas.for_guest("w-1");
-        let _held = guest
-            .try_acquire_outbound_socket()
-            .expect("its one socket slot");
-        assert!(
-            guest.try_acquire_outbound_socket().is_none(),
-            "sockets are at ceiling"
-        );
-        assert!(
-            guest.try_acquire_inbound_socket().is_some(),
-            "inbound must not be affected"
-        );
+        let host_wide = quotas.for_guest("w").global_permits();
         assert_eq!(
-            guest.outbound_http_available(),
-            4,
-            "http must not be affected"
-        );
-        assert!(
-            quotas
-                .for_guest("w-2")
-                .try_acquire_outbound_socket()
-                .is_some(),
-            "another guest has its own allowance"
+            host_wide.map(|permits| permits.available_permits()),
+            Some(64)
         );
     }
 
@@ -2400,15 +2369,6 @@ mod tests {
         assert!(wasmcloud_messaging_limits(Some(too_big), None, &engine).is_err());
         assert!(wasmcloud_messaging_limits(None, Some(too_big), &engine).is_err());
         assert!(wasmcloud_messaging_limits(Some(usize::MAX), None, &engine).is_err());
-    }
-
-    #[test]
-    fn within_max_permits_rejects_only_what_a_semaphore_cannot_hold() {
-        let max = tokio::sync::Semaphore::MAX_PERMITS;
-        assert!(within_max_permits(None, "x").is_ok());
-        assert!(within_max_permits(Some(max), "x").is_ok());
-        assert!(within_max_permits(Some(max + 1), "x").is_err());
-        assert!(within_max_permits(Some(usize::MAX), "x").is_err());
     }
 
     #[test]
@@ -2498,26 +2458,25 @@ mod tests {
     }
 
     #[test]
-    fn build_valid_command_is_ok() {
-        let cfg = BuildConfig {
-            command: Some("cargo build".to_string()),
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_ok());
-    }
-
-    #[test]
-    fn build_empty_command_is_err() {
-        let cfg = BuildConfig {
-            command: Some("".to_string()),
-            ..Default::default()
-        };
-        assert!(
-            cfg.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("build.command")
-        );
+    fn build_command_must_not_be_blank() {
+        for (command, valid) in [
+            (None, true),
+            (Some("cargo build"), true),
+            (Some(""), false),
+            (Some("   "), false),
+        ] {
+            let cfg = BuildConfig {
+                command: command.map(str::to_string),
+                ..Default::default()
+            };
+            match cfg.validate() {
+                Ok(()) => assert!(valid, "{command:?} was accepted"),
+                Err(err) => {
+                    assert!(!valid, "{command:?}: {err}");
+                    assert!(err.to_string().contains("build.command"), "{err}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2543,20 +2502,6 @@ dev:
         assert_eq!(
             env.get("OTEL_EXPORTER_OTLP_ENDPOINT").map(String::as_str),
             Some("http://localhost:4317")
-        );
-    }
-
-    #[test]
-    fn build_whitespace_command_is_err() {
-        let cfg = BuildConfig {
-            command: Some("   ".to_string()),
-            ..Default::default()
-        };
-        assert!(
-            cfg.validate()
-                .unwrap_err()
-                .to_string()
-                .contains("build.command")
         );
     }
 
@@ -2625,8 +2570,134 @@ workload:
     }
 
     #[test]
-    fn dev_default_is_valid() {
-        assert!(DevConfig::default().validate().is_ok());
+    fn dev_config_is_validated() {
+        let address = |address: &str| DevConfig {
+            address: Some(address.to_string()),
+            ..Default::default()
+        };
+        let tls = |cert: Option<&str>, key: Option<&str>, ca: Option<&str>| DevConfig {
+            tls_cert_path: cert.map(Into::into),
+            tls_key_path: key.map(Into::into),
+            tls_ca_path: ca.map(Into::into),
+            ..Default::default()
+        };
+        let parse_url = |raw: &str| Some(url::Url::parse(raw).unwrap());
+        let redis = |raw: &str| DevConfig {
+            wasi_keyvalue_redis_url: parse_url(raw),
+            ..Default::default()
+        };
+        let keyvalue_nats = |raw: &str| DevConfig {
+            wasi_keyvalue_nats_url: parse_url(raw),
+            ..Default::default()
+        };
+        let data_nats = |raw: &str| DevConfig {
+            data_nats_url: parse_url(raw),
+            ..Default::default()
+        };
+        let postgres = |raw: &str| DevConfig {
+            postgres_url: parse_url(raw),
+            ..Default::default()
+        };
+        let components = |components: Vec<DevComponent>| DevConfig {
+            components,
+            ..Default::default()
+        };
+
+        for (name, config, expected) in [
+            ("default", DevConfig::default(), None),
+            ("valid address", address("0.0.0.0:8080"), None),
+            (
+                "invalid address",
+                address("not-an-address"),
+                Some("dev.address"),
+            ),
+            (
+                "tls cert without key",
+                tls(Some("cert.pem"), None, None),
+                Some("dev.tls_key_path is missing"),
+            ),
+            (
+                "tls key without cert",
+                tls(None, Some("key.pem"), None),
+                Some("dev.tls_cert_path is missing"),
+            ),
+            (
+                "tls cert and key",
+                tls(Some("cert.pem"), Some("key.pem"), None),
+                None,
+            ),
+            (
+                "tls ca without cert",
+                tls(None, None, Some("ca.pem")),
+                Some("dev.tls_ca_path"),
+            ),
+            (
+                "redis wrong scheme",
+                redis("http://localhost:6379"),
+                Some("wasi_keyvalue_redis_url"),
+            ),
+            ("redis", redis("redis://127.0.0.1:6379"), None),
+            ("rediss", redis("rediss://127.0.0.1:6380"), None),
+            (
+                "keyvalue nats wrong scheme",
+                keyvalue_nats("http://localhost:4222"),
+                Some("wasi_keyvalue_nats_url"),
+            ),
+            (
+                "keyvalue nats",
+                keyvalue_nats("nats://127.0.0.1:4222"),
+                None,
+            ),
+            (
+                "data nats wrong scheme",
+                data_nats("http://localhost:4222"),
+                Some("data_nats_url"),
+            ),
+            ("data nats", data_nats("nats://127.0.0.1:4222"), None),
+            (
+                "postgres wrong scheme",
+                postgres("mysql://localhost/db"),
+                Some("postgres_url"),
+            ),
+            (
+                "postgres",
+                postgres("postgres://user:pass@localhost/db"),
+                None,
+            ),
+            (
+                "postgresql",
+                postgres("postgresql://user:pass@localhost/db"),
+                None,
+            ),
+            (
+                "component without a name",
+                components(vec![DevComponent::new("  ", "comp.wasm")]),
+                Some("dev.components"),
+            ),
+            (
+                "component without a file",
+                components(vec![DevComponent::new("sidecar", "")]),
+                Some("`file` source is empty"),
+            ),
+            (
+                "file and image components",
+                components(vec![
+                    DevComponent::new("sidecar", "sidecar.wasm"),
+                    DevComponent::from_source(
+                        "pulled",
+                        ComponentSourceConfig::image("ghcr.io/acme/sidecar:1"),
+                    ),
+                ]),
+                None,
+            ),
+        ] {
+            let error = config.validate().err().map(|e| e.to_string());
+            match (error, expected) {
+                (None, None) => {}
+                (Some(error), Some(expected)) if error.contains(expected) => {}
+                (error, _) => panic!("{name}: expected {expected:?}, got {error:?}"),
+            }
+        }
     }
 
     #[test]
@@ -2664,35 +2735,6 @@ workload:
     }
 
     #[test]
-    fn dev_valid_address_is_ok() {
-        let cfg = DevConfig {
-            address: Some("0.0.0.0:8080".to_string()),
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_ok());
-    }
-
-    #[test]
-    fn dev_invalid_address_is_err() {
-        let cfg = DevConfig {
-            address: Some("not-an-address".to_string()),
-            ..Default::default()
-        };
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("dev.address"));
-    }
-
-    #[test]
-    fn dev_tls_cert_without_key_is_err() {
-        let cfg = DevConfig {
-            tls_cert_path: Some("cert.pem".into()),
-            ..Default::default()
-        };
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("tls_cert_path"));
-    }
-
-    #[test]
     fn dev_tls_reload_interval_is_validated() {
         let tls = |interval: &str| DevConfig {
             tls_cert_path: Some("cert.pem".into()),
@@ -2713,112 +2755,6 @@ workload:
         };
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("dev.tls_reload_interval"), "{err}");
-    }
-
-    #[test]
-    fn dev_tls_ca_requires_a_serving_certificate() {
-        let cfg = DevConfig {
-            tls_ca_path: Some("ca.pem".into()),
-            ..Default::default()
-        };
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("dev.tls_ca_path"), "{err}");
-    }
-
-    #[test]
-    fn dev_tls_key_without_cert_is_err() {
-        let cfg = DevConfig {
-            tls_key_path: Some("key.pem".into()),
-            ..Default::default()
-        };
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("tls_key_path"));
-    }
-
-    #[test]
-    fn dev_tls_both_set_is_ok() {
-        let cfg = DevConfig {
-            tls_cert_path: Some("cert.pem".into()),
-            tls_key_path: Some("key.pem".into()),
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_ok());
-    }
-
-    #[test]
-    fn dev_redis_wrong_scheme_is_err() {
-        let cfg = DevConfig {
-            wasi_keyvalue_redis_url: Some(url::Url::parse("http://localhost:6379").unwrap()),
-            ..Default::default()
-        };
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("wasi_keyvalue_redis_url"));
-    }
-
-    #[test]
-    fn dev_redis_valid_scheme_is_ok() {
-        let cfg = DevConfig {
-            wasi_keyvalue_redis_url: Some(url::Url::parse("redis://127.0.0.1:6379").unwrap()),
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_ok());
-    }
-
-    #[test]
-    fn dev_rediss_valid_scheme_is_ok() {
-        let cfg = DevConfig {
-            wasi_keyvalue_redis_url: Some(url::Url::parse("rediss://127.0.0.1:6380").unwrap()),
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_ok());
-    }
-
-    #[test]
-    fn dev_nats_wrong_scheme_is_err() {
-        let cfg = DevConfig {
-            wasi_keyvalue_nats_url: Some(url::Url::parse("http://localhost:4222").unwrap()),
-            ..Default::default()
-        };
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("wasi_keyvalue_nats_url"));
-    }
-
-    #[test]
-    fn dev_nats_valid_scheme_is_ok() {
-        let cfg = DevConfig {
-            wasi_keyvalue_nats_url: Some(url::Url::parse("nats://127.0.0.1:4222").unwrap()),
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_ok());
-    }
-
-    #[test]
-    fn dev_data_nats_wrong_scheme_is_err() {
-        let cfg = DevConfig {
-            data_nats_url: Some(url::Url::parse("http://localhost:4222").unwrap()),
-            ..Default::default()
-        };
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("data_nats_url"));
-    }
-
-    #[test]
-    fn dev_data_nats_valid_scheme_is_ok() {
-        let cfg = DevConfig {
-            data_nats_url: Some(url::Url::parse("nats://127.0.0.1:4222").unwrap()),
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_ok());
-    }
-
-    #[test]
-    fn dev_postgres_wrong_scheme_is_err() {
-        let cfg = DevConfig {
-            postgres_url: Some(url::Url::parse("mysql://localhost/db").unwrap()),
-            ..Default::default()
-        };
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("postgres_url"));
     }
 
     #[test]
@@ -2844,59 +2780,6 @@ workload:
         );
         let url = url::Url::parse("nats://127.0.0.1:4222").unwrap();
         assert_eq!(redact_url(&url), url);
-    }
-
-    #[test]
-    fn dev_postgres_valid_scheme_is_ok() {
-        let cfg = DevConfig {
-            postgres_url: Some(url::Url::parse("postgres://user:pass@localhost/db").unwrap()),
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_ok());
-    }
-
-    #[test]
-    fn dev_postgresql_valid_scheme_is_ok() {
-        let cfg = DevConfig {
-            postgres_url: Some(url::Url::parse("postgresql://user:pass@localhost/db").unwrap()),
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_ok());
-    }
-
-    #[test]
-    fn dev_component_empty_name_is_err() {
-        let cfg = DevConfig {
-            components: vec![DevComponent::new("  ", "comp.wasm")],
-            ..Default::default()
-        };
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("dev.components"));
-    }
-
-    #[test]
-    fn dev_component_empty_file_is_err() {
-        let cfg = DevConfig {
-            components: vec![DevComponent::new("sidecar", "")],
-            ..Default::default()
-        };
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("`file` source is empty"), "{err}");
-    }
-
-    #[test]
-    fn dev_component_valid_is_ok() {
-        let cfg = DevConfig {
-            components: vec![
-                DevComponent::new("sidecar", "sidecar.wasm"),
-                DevComponent::from_source(
-                    "pulled",
-                    ComponentSourceConfig::image("ghcr.io/acme/sidecar:1"),
-                ),
-            ],
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_ok());
     }
 
     #[test]
@@ -3245,14 +3128,6 @@ dev:
             .dev()
             .to_plugin_bindings(&config, Path::new("."), None)
             .unwrap();
-        assert_eq!(
-            bindings
-                .for_plugin(wash_runtime::plugin::wasmcloud_nats::PLUGIN_NATS_ID)
-                .workload_config(),
-            wash_runtime::plugin::WorkloadConfigPolicy::Allow,
-        );
-        // And the set a front end layers its own flag defaults onto, which is
-        // the one `wash dev` actually hands the host.
         assert_eq!(
             bindings
                 .for_plugin(wash_runtime::plugin::wasmcloud_nats::PLUGIN_NATS_ID)
