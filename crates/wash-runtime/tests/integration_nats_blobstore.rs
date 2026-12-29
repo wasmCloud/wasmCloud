@@ -286,23 +286,36 @@ async fn test_nats_blobstore_reads_the_requested_range() -> Result<()> {
     // An object spanning several of the 128 KiB chunks NATS stores it in.
     const CHUNK: usize = 128 * 1024;
     let object = "a".repeat(CHUNK) + &"b".repeat(CHUNK) + "c";
-    async_nats::jetstream::new(harness.nats_client.clone())
+    let store = async_nats::jetstream::new(harness.nats_client.clone())
         .get_object_store("my-container-real")
-        .await?
-        .put("hi.txt", &mut object.as_bytes())
         .await?;
+    store.put("hi.txt", &mut object.as_bytes()).await?;
 
+    let chunk = CHUNK as u64;
     for (start, end, expected) in [
-        (0, usize::MAX, object.as_str()),
-        (CHUNK - 2, CHUNK + 1, "aabb"),
-        (2 * CHUNK - 1, usize::MAX, "bc"),
-        (object.len(), usize::MAX, ""),
+        (0, u64::MAX, object.as_str()),
+        (chunk - 2, chunk + 1, "aabb"),
+        (2 * chunk - 1, u64::MAX, "bc"),
+        (object.len() as u64, u64::MAX, ""),
         (3, 1, ""),
     ] {
         let path = format!("/op/read-range?{start}-{end}");
         let (status, body) = blobstore_request(&client, harness.addr, &path).await?;
         let expected = format!("{} {expected} {expected}", expected.len());
-        assert!((status, body) == (200, expected), "{path}: {status}");
+        assert_eq!(status, 200, "{path}: {body}");
+        assert!(
+            body == expected,
+            "{path}: body mismatch (got {} bytes, expected {} bytes)",
+            body.len(),
+            expected.len()
+        );
+    }
+
+    store.put("hi.txt", &mut "".as_bytes()).await?;
+    for (start, end) in [(0u64, 0), (0, u64::MAX)] {
+        let path = format!("/op/read-range?{start}-{end}");
+        let (status, body) = blobstore_request(&client, harness.addr, &path).await?;
+        assert_eq!((status, body.as_str()), (200, "0  "), "{path}");
     }
 
     harness.cleanup().await
