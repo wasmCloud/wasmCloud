@@ -19,9 +19,6 @@
 //! records the exact versions of dependencies that were resolved, ensuring reproducible builds.
 //! The lock file is automatically created and updated by `wash wit fetch` and related commands.
 //!
-//! For backward compatibility, wash also supports reading from `.wash/wasmcloud.lock`, but
-//! new lock files are always created as `wkg.lock` at the project root.
-//!
 //! # Examples
 //!
 //! ## Fetch all dependencies
@@ -2562,33 +2559,6 @@ world example
         );
         let wit_ref = WitRef::parse("wasi:http/types").unwrap();
         assert_eq!(wit_ref.world_path(None).as_deref(), Some("wasi:http/types"));
-    }
-
-    #[tokio::test]
-    async fn test_lock_file_detection() {
-        let (_temp, project_dir, _wit_dir) = setup_test_project().await;
-
-        // Test that wkg.lock is preferred
-        let wkg_lock = project_dir.join("wkg.lock");
-        let legacy_lock = project_dir.join(".wash").join("wasmcloud.lock");
-
-        fs::create_dir_all(project_dir.join(".wash")).expect("failed to create .wash dir");
-        fs::write(&wkg_lock, "").expect("failed to create wkg.lock");
-        fs::write(&legacy_lock, "").expect("failed to create wasmcloud.lock");
-
-        assert!(wkg_lock.exists());
-        assert!(legacy_lock.exists());
-
-        // wkg.lock should be preferred
-        let preferred = if wkg_lock.exists() {
-            &wkg_lock
-        } else if legacy_lock.exists() {
-            &legacy_lock
-        } else {
-            panic!("no lock file found");
-        };
-
-        assert_eq!(preferred, &wkg_lock);
     }
 
     #[tokio::test]
