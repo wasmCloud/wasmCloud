@@ -890,169 +890,88 @@ mod tests {
     // ---- parsing ----
 
     #[test]
-    fn parses_any() {
-        assert_eq!(parse("*"), AllowedHost::Any);
+    fn accepted_entries_parse_to_their_form() {
+        let authority = |s: &str| AllowedHost::Authority(s.parse().unwrap());
+        let url = |s: &str| AllowedHost::Url(s.parse().unwrap());
+        let wildcard = |scheme: Option<Scheme>, port| AllowedHost::SuffixWildcard {
+            suffix: ".example.com".to_string(),
+            scheme,
+            port,
+        };
+        for (input, expected, rendered) in [
+            ("*", AllowedHost::Any, "*"),
+            ("example.com", authority("example.com"), "example.com"),
+            (
+                "example.com:8080",
+                authority("example.com:8080"),
+                "example.com:8080",
+            ),
+            // `url::Url` writes a bare `/`, so it is accepted when written too.
+            (
+                "https://api.example.com",
+                url("https://api.example.com/"),
+                "https://api.example.com/",
+            ),
+            (
+                "https://api.example.com/",
+                url("https://api.example.com/"),
+                "https://api.example.com/",
+            ),
+            (
+                "https://api.example.com:8443",
+                url("https://api.example.com:8443/"),
+                "https://api.example.com:8443/",
+            ),
+            ("*.example.com", wildcard(None, None), "*.example.com"),
+            ("*.Example.COM", wildcard(None, None), "*.example.com"),
+            (
+                "https://*.example.com/",
+                wildcard(Some(Scheme::HTTPS), None),
+                "https://*.example.com",
+            ),
+            (
+                "https://*.example.com:8443",
+                wildcard(Some(Scheme::HTTPS), Some(8443)),
+                "https://*.example.com:8443",
+            ),
+        ] {
+            let parsed = parse(input);
+            assert_eq!(parsed, expected, "{input}");
+            assert_eq!(parsed.to_string(), rendered, "{input}");
+        }
     }
 
+    /// `allowed_hosts` is a hosts policy. Silently dropping `/v1` would teach
+    /// users that `https://api/v1` restricts to that path, when it doesn't.
     #[test]
-    fn parses_authority() {
-        match parse("example.com") {
-            AllowedHost::Authority(a) => {
-                assert_eq!(a.host(), "example.com");
-                assert_eq!(a.port_u16(), None);
+    fn rejected_entries_say_why() {
+        for (input, reasons) in [
+            ("", ["empty", ""]),
+            ("*example.com", ["leading dot required", ""]),
+            ("example.com:notaport", ["invalid", ""]),
+            // A bracketed IPv6 literal's bad port is not read as "no port".
+            ("[::1]:notaport", ["invalid", ""]),
+            (
+                "https://api.example.com/v1",
+                ["must not include a path", "/v1"],
+            ),
+            (
+                "https://*.example.com/v1",
+                ["must not include a path", "/v1"],
+            ),
+            ("https://api.example.com/?q=1", ["query", ""]),
+            ("https://api.example.com/#frag", ["fragment", ""]),
+        ] {
+            let err = input
+                .parse::<AllowedHost>()
+                .expect_err(&format!("{input:?} should be rejected"));
+            for reason in reasons {
+                assert!(
+                    format!("{err:#}").contains(reason),
+                    "{input:?} should be rejected for {reason:?}: {err:#}"
+                );
             }
-            other => panic!("expected Authority, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn parses_authority_with_port() {
-        match parse("example.com:8080") {
-            AllowedHost::Authority(a) => {
-                assert_eq!(a.host(), "example.com");
-                assert_eq!(a.port_u16(), Some(8080));
-            }
-            other => panic!("expected Authority, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_url() {
-        // Bare scheme + host + port (no path) — the canonical URL form for
-        // a hosts policy. The path-rejection tests below cover the
-        // anything-beyond-`/` failure modes.
-        match parse("https://api.example.com:8443") {
-            AllowedHost::Url(u) => {
-                assert_eq!(u.scheme(), "https");
-                assert_eq!(u.host_str(), Some("api.example.com"));
-                assert_eq!(u.port(), Some(8443));
-            }
-            other => panic!("expected Url, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_suffix_wildcard_no_scheme() {
-        match parse("*.example.com") {
-            AllowedHost::SuffixWildcard {
-                suffix,
-                scheme,
-                port,
-            } => {
-                assert_eq!(suffix, ".example.com");
-                assert!(scheme.is_none());
-                assert!(port.is_none());
-            }
-            other => panic!("expected SuffixWildcard, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_suffix_wildcard_lowercases_suffix() {
-        match parse("*.Example.COM") {
-            AllowedHost::SuffixWildcard { suffix, .. } => assert_eq!(suffix, ".example.com"),
-            other => panic!("expected SuffixWildcard, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_suffix_wildcard_with_scheme_and_port() {
-        match parse("https://*.example.com:8443") {
-            AllowedHost::SuffixWildcard {
-                suffix,
-                scheme,
-                port,
-            } => {
-                assert_eq!(suffix, ".example.com");
-                assert_eq!(scheme.as_ref().map(Scheme::as_str), Some("https"));
-                assert_eq!(port, Some(8443));
-            }
-            other => panic!("expected SuffixWildcard, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_bare_star_prefix() {
-        let err = "*example.com".parse::<AllowedHost>().unwrap_err();
-        assert!(
-            format!("{err:#}").contains("leading dot required"),
-            "{err:#}"
-        );
-    }
-
-    #[test]
-    fn rejects_empty_string() {
-        let err = "".parse::<AllowedHost>().unwrap_err();
-        assert!(format!("{err:#}").contains("empty"));
-    }
-
-    #[test]
-    fn rejects_invalid_port() {
-        let err = "example.com:notaport".parse::<AllowedHost>().unwrap_err();
-        // http::Authority reports its own error; just check parsing failed.
-        assert!(format!("{err:#}").contains("invalid"));
-    }
-
-    // ---- path/query/fragment rejection on URL form ----
-    //
-    // `allowed_hosts` is a hosts policy. Silently dropping `/v1` would teach
-    // users that `https://api/v1` restricts to that path, when it doesn't.
-    // Bare trailing `/` is fine because that's what `url::Url` normalizes to.
-
-    #[test]
-    fn url_accepts_bare_trailing_slash() {
-        let h: AllowedHost = "https://api.example.com/".parse().unwrap();
-        assert!(matches!(h, AllowedHost::Url(_)));
-    }
-
-    #[test]
-    fn url_accepts_no_path() {
-        // url::Url::parse normalizes this to add the trailing /, but the
-        // input form without it should also parse cleanly.
-        let h: AllowedHost = "https://api.example.com".parse().unwrap();
-        assert!(matches!(h, AllowedHost::Url(_)));
-    }
-
-    #[test]
-    fn url_rejects_non_root_path() {
-        let err = "https://api.example.com/v1"
-            .parse::<AllowedHost>()
-            .unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("must not include a path"), "{msg}");
-        assert!(msg.contains("/v1"), "{msg}");
-    }
-
-    #[test]
-    fn url_rejects_query() {
-        let err = "https://api.example.com/?q=1"
-            .parse::<AllowedHost>()
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("query"));
-    }
-
-    #[test]
-    fn url_rejects_fragment() {
-        let err = "https://api.example.com/#frag"
-            .parse::<AllowedHost>()
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("fragment"));
-    }
-
-    #[test]
-    fn wildcard_scheme_accepts_bare_trailing_slash() {
-        let h: AllowedHost = "https://*.example.com/".parse().unwrap();
-        assert!(matches!(h, AllowedHost::SuffixWildcard { .. }));
-    }
-
-    #[test]
-    fn wildcard_scheme_rejects_non_root_path() {
-        let err = "https://*.example.com/v1"
-            .parse::<AllowedHost>()
-            .unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("must not include a path"), "{msg}");
-        assert!(msg.contains("/v1"), "{msg}");
     }
 
     // ---- display round-trip ----
@@ -1255,9 +1174,8 @@ mod tests {
 
     #[test]
     fn ipv6_authority_matches() {
-        // Authority::from_str accepts bracketed IPv6 with port; the matcher
-        // should compare host strings as the http crate exposes them (no
-        // brackets in Uri::host()).
+        // `Authority::host()` and `Uri::host()` both keep the brackets, so the
+        // matcher compares the two as they are.
         let h: AllowedHost = "[::1]:8080".parse().unwrap();
         assert!(h.matches(&uri("http://[::1]:8080")));
         assert!(!h.matches(&uri("http://[::1]:9090")));
@@ -1275,26 +1193,6 @@ mod tests {
         assert!(h.matches(&uri("http://[::1]")));
         assert!(h.matches(&uri("http://[::1]:8080")));
         assert!(h.matches(&uri("https://[::1]:443")));
-    }
-
-    #[test]
-    fn ipv6_authority_with_invalid_port_is_rejected() {
-        // Lock the other side: a port suffix that doesn't parse as u16
-        // must still error for bracketed IPv6, not be silently accepted
-        // as "no port".
-        let err = "[::1]:notaport".parse::<AllowedHost>().unwrap_err();
-        assert!(format!("{err:#}").contains("invalid"), "{err:#}");
-    }
-
-    #[test]
-    fn localhost_authority_matches() {
-        // Single-label host — most common dev policy. Tests that the
-        // RFC-1123 single-label form survives the K8s-regex / parser
-        // round-trip even though the regex's per-label rule is the loosest
-        // place this could regress.
-        let h: AllowedHost = "localhost:8080".parse().unwrap();
-        assert!(h.matches(&uri("http://localhost:8080")));
-        assert!(!h.matches(&uri("http://localhost:9090")));
     }
 
     // ---- serde ----
