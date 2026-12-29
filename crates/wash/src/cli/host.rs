@@ -2125,21 +2125,50 @@ impl CliCommand for HostCommand {
     }
 }
 
+/// Parses `wash host` arguments for the tests in this file.
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-#[allow(clippy::unwrap_used)]
-mod tls_tests {
-    use super::*;
-    use clap::Parser;
+mod test_cli {
+    use clap::{Parser, error::ErrorKind};
 
-    #[derive(Parser)]
+    use super::HostCommand;
+
+    /// `HostCommand` is an `Args` group, so give it a `Parser` to parse under.
+    #[derive(Debug, Parser)]
     struct TestCli {
         #[command(flatten)]
         host: HostCommand,
     }
 
+    pub(super) fn try_parse(args: &[&str]) -> Result<HostCommand, clap::Error> {
+        TestCli::try_parse_from(std::iter::once("wash-host").chain(args.iter().copied()))
+            .map(|cli| cli.host)
+    }
+
+    #[track_caller]
+    pub(super) fn parse(args: &[&str]) -> HostCommand {
+        try_parse(args).unwrap_or_else(|error| panic!("{args:?} should parse: {error}"))
+    }
+
+    /// Asserts that `args` are refused, and for the expected reason: a bare
+    /// failure would also pass on a misspelled flag.
+    #[track_caller]
+    pub(super) fn assert_refused(args: &[&str], kind: ErrorKind) {
+        match try_parse(args) {
+            Ok(_) => panic!("{args:?} should be refused"),
+            Err(error) => assert_eq!(error.kind(), kind, "{args:?}: {error}"),
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[allow(clippy::unwrap_used)]
+mod tls_tests {
+    use super::{test_cli::parse, *};
+
     fn host() -> HostCommand {
-        TestCli::parse_from(["wash-host"]).host
+        parse(&[])
     }
 
     #[test]
@@ -2230,21 +2259,13 @@ mod tls_tests {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod nats_tests {
-    use clap::Parser;
+    use clap::error::ErrorKind;
 
-    use super::HostCommand;
+    use super::{
+        HostCommand,
+        test_cli::{assert_refused, parse, try_parse},
+    };
     use wash_runtime::plugin::{WorkloadConfigPolicy, bindings::never_narrows, wasmcloud_nats};
-
-    /// `HostCommand` is an `Args` group, so give it a `Parser` to parse under.
-    #[derive(Debug, Parser)]
-    struct TestCli {
-        #[command(flatten)]
-        host: HostCommand,
-    }
-
-    fn parse(args: &[&str]) -> HostCommand {
-        TestCli::parse_from(std::iter::once("wash-host").chain(args.iter().copied())).host
-    }
 
     #[test]
     fn configured_host_id_sets_control_and_connection_identity() -> anyhow::Result<()> {
@@ -2512,10 +2533,7 @@ mod nats_tests {
     fn host_duration_flags_reject_negative_and_calendar_values() {
         for value in ["-1s", "1month", "1y", "30m1h", "1h1h"] {
             let flag = format!("--registry-pull-timeout={value}");
-            assert!(
-                TestCli::try_parse_from(["wash-host", &flag]).is_err(),
-                "{value}"
-            );
+            assert_refused(&[&flag], ErrorKind::ValueValidation);
         }
     }
 
@@ -2528,15 +2546,15 @@ mod nats_tests {
             let user = format!("--{plane}-nats-user=a-user");
             let password = format!("--{plane}-nats-password-file=a.password");
             for args in [
-                vec![&creds, &nkey],
+                vec![creds.as_str(), &nkey],
                 vec![&creds, &token],
                 vec![&nkey, &user, &password],
                 vec![&token, &user, &password],
-                vec![&user],
-                vec![&password],
             ] {
-                let args = std::iter::once("wash-host").chain(args.iter().map(|a| a.as_str()));
-                assert!(TestCli::try_parse_from(args).is_err(), "{plane}");
+                assert_refused(&args, ErrorKind::ArgumentConflict);
+            }
+            for lone in [&user, &password] {
+                assert_refused(&[lone], ErrorKind::MissingRequiredArgument);
             }
         }
     }
@@ -2561,10 +2579,9 @@ mod nats_tests {
             let cert = format!("--{plane}-nats-tls-cert=tls.crt");
             let key = format!("--{plane}-nats-tls-key=tls.key");
             for lone in [&cert, &key] {
-                let argv = ["wash-host", lone.as_str()];
-                assert!(TestCli::try_parse_from(argv).is_err(), "{argv:?}");
+                assert_refused(&[lone], ErrorKind::MissingRequiredArgument);
             }
-            assert!(TestCli::try_parse_from(["wash-host", cert.as_str(), key.as_str()]).is_ok());
+            parse(&[&cert, &key]);
         }
     }
 
@@ -2573,17 +2590,15 @@ mod nats_tests {
     #[test]
     fn ingress_tls_options_require_a_certificate() {
         for lone in ["--tls-ca-path=ca.crt", "--tls-reload-interval=30s"] {
-            let argv = ["wash-host", lone];
-            assert!(TestCli::try_parse_from(argv).is_err(), "{argv:?}");
+            assert_refused(&[lone], ErrorKind::MissingRequiredArgument);
         }
         for interval in ["0s", "1ns", "999ms"] {
-            let argv = [
-                "wash-host",
+            let err = try_parse(&[
                 "--tls-cert-path=tls.crt",
                 "--tls-key-path=tls.key",
                 &format!("--tls-reload-interval={interval}"),
-            ];
-            let err = TestCli::try_parse_from(argv).unwrap_err();
+            ])
+            .unwrap_err();
             assert!(err.to_string().contains("must be at least 1s"));
         }
         let host = parse(&[
@@ -2615,15 +2630,9 @@ mod nats_tests {
             let jwt_as_token = format!("--{plane}-nats-jwt-as-token");
             let nkey = format!("--{plane}-nats-nkey=a.nk");
             let token = format!("--{plane}-nats-token-file=a.token");
-            for args in [
-                vec![&jwt_as_token],
-                vec![&jwt_as_token, &nkey],
-                vec![&jwt_as_token, &token],
-            ] {
-                let argv: Vec<&str> = std::iter::once("wash-host")
-                    .chain(args.iter().map(|a| a.as_str()))
-                    .collect();
-                assert!(TestCli::try_parse_from(&argv).is_err(), "{argv:?}");
+            assert_refused(&[&jwt_as_token], ErrorKind::MissingRequiredArgument);
+            for other in [&nkey, &token] {
+                assert_refused(&[&jwt_as_token, other], ErrorKind::ArgumentConflict);
             }
         }
     }
@@ -2950,22 +2959,12 @@ mod shutdown_tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use clap::Parser;
-
-    use super::HostCommand;
-
-    #[derive(Debug, Parser)]
-    struct TestCli {
-        #[command(flatten)]
-        host: HostCommand,
-    }
-
-    fn parse(args: &[&str]) -> HostCommand {
-        TestCli::parse_from(std::iter::once("wash-host").chain(args.iter().copied())).host
-    }
+    use super::test_cli::parse;
 
     /// The chart renders this in whole seconds with a unit suffix. It has to
-    /// parse as written there.
+    /// parse as written there, and without a probe address: a host behind
+    /// something that health-checks it by other means still has traffic to stop
+    /// arriving.
     #[test]
     fn the_chart_spelling_of_the_drain_delay_parses() {
         assert_eq!(
@@ -2979,18 +2978,6 @@ mod shutdown_tests {
     #[test]
     fn no_one_waits_for_a_drain_by_default() {
         assert!(parse(&[]).drain_delay.is_zero());
-    }
-
-    /// The wait is not conditional on the probe listener: a host behind
-    /// something that health-checks it by other means still has traffic to stop
-    /// arriving, and a flag that parsed and then did nothing would say nothing
-    /// about it.
-    #[test]
-    fn a_drain_delay_stands_on_its_own() {
-        assert_eq!(
-            parse(&["--drain-delay=30s"]).drain_delay,
-            Duration::from_secs(30)
-        );
     }
 
     /// With no flag, no directory is allowed.
@@ -3014,19 +3001,10 @@ mod shutdown_tests {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod policy_mode_tests {
-    use clap::Parser;
-
-    use super::{GuestMemoryMode, HostCommand, SocketEgressMode, WasmProposal};
-
-    #[derive(Debug, Parser)]
-    struct TestCli {
-        #[command(flatten)]
-        host: HostCommand,
-    }
-
-    fn parse(args: &[&str]) -> HostCommand {
-        TestCli::parse_from(std::iter::once("wash-host").chain(args.iter().copied())).host
-    }
+    use super::{
+        GuestMemoryMode, SocketEgressMode, WasmProposal,
+        test_cli::{parse, try_parse},
+    };
 
     #[test]
     fn hostcall_fuel_flag_is_parsed_by_the_host_command() -> anyhow::Result<()> {
@@ -3100,7 +3078,7 @@ mod policy_mode_tests {
             [WasmProposal::Gc, WasmProposal::ComponentModelThreading]
         );
 
-        let err = TestCli::try_parse_from(["wash-host", "--wasm-proposal=nonsense"])
+        let err = try_parse(&["--wasm-proposal=nonsense"])
             .unwrap_err()
             .to_string();
         assert!(err.contains("component-model-threading"), "{err}");
@@ -3268,23 +3246,13 @@ impl ProcessMemoryPolicy {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod process_memory_policy_tests {
-    use super::*;
+    use super::{test_cli::try_parse, *};
+
     #[test]
     fn strict_process_memory_is_exposed_by_the_cli() -> anyhow::Result<()> {
-        use clap::Parser;
-        #[derive(Parser)]
-        struct TestCli {
-            #[command(flatten)]
-            host: HostCommand,
-        }
-        let cli = TestCli::try_parse_from([
-            "wash-host",
-            "--strict-process-memory",
-            "--max-process-memory",
-            "1GiB",
-        ])?;
-        assert!(cli.host.strict_process_memory);
-        assert_eq!(cli.host.max_process_memory.as_deref(), Some("1GiB"));
+        let host = try_parse(&["--strict-process-memory", "--max-process-memory", "1GiB"])?;
+        assert!(host.strict_process_memory);
+        assert_eq!(host.max_process_memory.as_deref(), Some("1GiB"));
         Ok(())
     }
 
