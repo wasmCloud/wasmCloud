@@ -159,6 +159,7 @@ if (name === 'cargo' && args[0] === 'build' && args.includes('wash')) {
       });
     },
     records() {
+      if (!existsSync(env.BENCH_TEST_RECORDS)) return [];
       return readFileSync(env.BENCH_TEST_RECORDS, 'utf8').trim().split('\n').map(JSON.parse);
     },
   };
@@ -233,9 +234,14 @@ test('instruction comparisons interleave three single-process samples per side',
 test('rejects invalid sample and iteration counts before running a benchmark', (t) => {
   const c = comparison(t);
   for (const value of ['0', '-1', 'invalid']) {
-    assert.notEqual(c.runBench('gungraun', { WASMCLOUD_BENCH_SAMPLES: value }).status, 0);
-    assert.notEqual(c.run({ WASMCLOUD_BENCH_COMPARE_ITERS: value }, 'gungraun').status, 0);
+    const samples = c.runBench('gungraun', { WASMCLOUD_BENCH_SAMPLES: value });
+    assert.notEqual(samples.status, 0, value);
+    assert.match(samples.stderr, /WASMCLOUD_BENCH_SAMPLES must be a positive integer/, value);
+    const iterations = c.run({ WASMCLOUD_BENCH_COMPARE_ITERS: value }, 'gungraun');
+    assert.notEqual(iterations.status, 0, value);
+    assert.match(iterations.stderr, /WASMCLOUD_BENCH_COMPARE_ITERS must be a positive integer/, value);
   }
+  assert.deepEqual(c.records().filter((record) => record.kind === 'bench'), []);
 });
 
 test('keeps per-ref compilers and guests when no controls are selected', (t) => {

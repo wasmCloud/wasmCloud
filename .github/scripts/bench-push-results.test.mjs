@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -101,11 +101,25 @@ if (args[0] === 's3' && args[1] === 'cp') {
     writeFileSync(join(bundle, 'results.jsonl'), JSON.stringify({ ...row, sha: 'b'.repeat(40) }) + '\n');
     const forged = spawnSync(process.execPath, [script, 'validate', bundle], { env, encoding: 'utf8' });
     assert.notEqual(forged.status, 0);
+    assert.match(forged.stderr, /artifact row does not match/);
 
-    rmSync(join(bundle, 'results.jsonl'));
-    symlinkSync(join(root, 'history.json'), join(bundle, 'results.jsonl'));
-    const invalid = spawnSync(process.execPath, [script, 'validate', bundle], { env, encoding: 'utf8' });
-    assert.notEqual(invalid.status, 0);
+    // Each link target is a valid artifact, so only the file type checks can
+    // refuse it. A followed link would publish a file from the credentialed job.
+    writeFileSync(join(bundle, 'results.jsonl'), JSON.stringify(row) + '\n');
+    writeFileSync(join(bundle, 'run.log'), 'log\n');
+    for (const file of ['metadata.json', 'results.jsonl', 'run.log']) {
+      const path = join(bundle, file);
+      const target = join(root, `linked-${file}`);
+      renameSync(path, target);
+      symlinkSync(target, path);
+      const linked = spawnSync(process.execPath, [script, 'validate', bundle], { env, encoding: 'utf8' });
+      assert.notEqual(linked.status, 0, file);
+      assert.ok(linked.stderr.includes(`invalid artifact file: ${file}`), linked.stderr);
+      rmSync(path);
+      renameSync(target, path);
+    }
+    const restored = spawnSync(process.execPath, [script, 'validate', bundle], { env, encoding: 'utf8' });
+    assert.equal(restored.status, 0, restored.stderr);
 
     // A preset under its own group lands beside the base bench's files from
     // the same run, not on top of them.
@@ -157,6 +171,7 @@ test('validates k6 rows against the resolved run', () => {
     writeFileSync(join(root, 'results.jsonl'), JSON.stringify({ ...row, run_attempt: '1' }) + '\n');
     const stale = spawnSync(process.execPath, [script, 'validate', root], { env, encoding: 'utf8' });
     assert.notEqual(stale.status, 0);
+    assert.match(stale.stderr, /artifact row does not match/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -22,6 +22,9 @@ const REPO_VALUES = [
   'scripts/k6bench/values.yaml',
 ];
 
+// Helm 3.17 and older word this `Additional property X is not allowed`.
+const UNKNOWN = (key) => new RegExp(`additional propert(y|ies) '?${key}'? (is )?not allowed`, 'i');
+
 function render(group) {
   const values = { runtime: { hostGroups: [{ name: 'default', ...group }] } };
   try {
@@ -46,17 +49,19 @@ describe('runtime-operator values schema', () => {
     it(`refuses a host group's misspelled \`${typo}\``, () => {
       const r = render({ [typo]: {} });
       assert.ok(r.error, `rendered with ${typo}`);
-      // Helm 3.17 and older word this `Additional property X is not allowed`.
-      assert.match(r.stderr, new RegExp(`additional propert(y|ies) '?${typo}'? (is )?not allowed`, 'i'));
+      assert.match(r.stderr, UNKNOWN(typo));
     });
   }
 
+  // A template `fail` reaches `helm lint` only as an INFO line; a schema
+  // violation fails it.
   it('fails helm lint on a misspelled block', () => {
     const r = spawnSync('helm', ['lint', CHART_DIR, '-f', '-'], {
       input: JSON.stringify({ runtime: { hostGroups: [{ name: 'default', pluginSecret: {} }] } }),
       encoding: 'utf8',
     });
     assert.notEqual(r.status, 0, r.stdout);
+    assert.match(r.stdout + r.stderr, UNKNOWN('pluginSecret'));
   });
 
   it('leaves the removed `wasmcloudNats` to its migration message', () => {
