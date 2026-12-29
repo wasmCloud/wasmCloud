@@ -10,7 +10,7 @@
 //! | Key | Value | Unset |
 //! | --- | --- | --- |
 //! | `subscriptions` | Comma-separated subjects, NATS wildcards allowed (`orders.*`, `audit.>`) | Receive everything |
-//! | `consumer_group` | Queue-group name, or `broadcast` for no grouping (NATS only) | A name derived from namespace/workload/component |
+//! | `consumer_group` | Queue-group name, or `broadcast` for no grouping (NATS only) | A name derived from the namespace, the deployment, daemonset or replicaset (else the workload), and the component |
 //! | `max_in_flight` | Messages this component may process at once, across every replica of it on this host | The host's per-component default |
 //! | `admission_wait` | How long to wait for a slot before shedding (`45s`, `2m`, or bare seconds) | [`DEFAULT_ADMISSION_WAIT`] |
 //! | `admission_group` | Name to group replicas under for admission concurrency gates | A name derived from stable workload / deployment |

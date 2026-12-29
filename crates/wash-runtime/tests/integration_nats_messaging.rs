@@ -19,7 +19,7 @@ use testcontainers::{
 };
 
 use wash_runtime::{
-    engine::Engine,
+    engine::{Engine, workload::WORKLOAD_DEPLOYMENT_ANNOTATION},
     host::{
         HostApi, HostBuilder,
         http::{DevRouter, Ingress},
@@ -123,7 +123,8 @@ async fn setup_with_limits(
 #[derive(Default)]
 struct MessagingHandlerWorkloadConfig {
     workload_name: Option<String>,
-    pool_size: Option<i32>,
+    /// The deployment the workload is a replica of, as the operator names it.
+    deployment: Option<String>,
     /// The component's `max_in_flight`, carried in its `LocalResources.config`
     /// the way the messaging plugin's other per-component settings are. `None`
     /// leaves it unset, which resolves to the host default.
@@ -134,7 +135,7 @@ struct MessagingHandlerWorkloadConfig {
 fn messaging_handler_workload(
     MessagingHandlerWorkloadConfig {
         workload_name,
-        pool_size,
+        deployment,
         max_in_flight,
     }: MessagingHandlerWorkloadConfig,
 ) -> WorkloadStartRequest {
@@ -145,7 +146,10 @@ fn messaging_handler_workload(
             plugin_secrets: Vec::new(),
             namespace: "test".to_string(),
             name: workload_name.unwrap_or_else(|| "unnamed".into()),
-            annotations: HashMap::new(),
+            annotations: deployment
+                .map(|name| (WORKLOAD_DEPLOYMENT_ANNOTATION.to_string(), name))
+                .into_iter()
+                .collect(),
             service: None,
             components: vec![Component {
                 name: "messaging-handler".to_string(),
@@ -164,7 +168,7 @@ fn messaging_handler_workload(
                     allowed_ip_name_lookups: Default::default(),
                     allowed_host_loopback_ports: Default::default(),
                 },
-                pool_size: pool_size.unwrap_or(1),
+                pool_size: 1,
                 max_invocations: 100,
                 max_concurrency: 1,
                 ..Default::default()
@@ -264,19 +268,22 @@ async fn test_distinct_workloads_recieve_duplicate_messages() -> Result<()> {
     Ok(())
 }
 
-/// Multiple components in the same workload should share messages (i.e. round robin)
-/// for a given subscription
+/// The replicas of one deployment share its messages: each is a workload of
+/// its own name, and exactly one of them handles a given message.
 #[tokio::test]
 #[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
-async fn test_component_replicas_consume_each_message_once() -> Result<()> {
-    // One distinct workload with a component with 2 in pool
-    // (only one component will receive the message)
-    let harness = setup(vec![messaging_handler_workload(
-        MessagingHandlerWorkloadConfig {
-            pool_size: Some(2),
+async fn test_deployment_replicas_consume_each_message_once() -> Result<()> {
+    let replica = |name: &str| {
+        messaging_handler_workload(MessagingHandlerWorkloadConfig {
+            workload_name: Some(name.into()),
+            deployment: Some("orders".into()),
             ..Default::default()
-        },
-    )])
+        })
+    };
+    let harness = setup(vec![
+        replica("orders-7f9c-aaaaa"),
+        replica("orders-7f9c-bbbbb"),
+    ])
     .await?;
 
     let inbox = harness.nats_client.new_inbox();
@@ -303,7 +310,7 @@ async fn test_component_replicas_consume_each_message_once() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(1), replies.next())
             .await
             .is_err(),
-        "more than one component replica handled the same message"
+        "more than one replica of the deployment handled the same message"
     );
 
     Ok(())
