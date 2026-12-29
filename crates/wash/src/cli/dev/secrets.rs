@@ -271,6 +271,7 @@ fn secret(entry: ParsedSecret<'_>, project_dir: &Path) -> anyhow::Result<EgressS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wash_runtime::host::egress_credential::SecretRoute;
 
     const TEST_VALUE: &str = "synthetic-credential-0123456789";
 
@@ -415,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_variable_is_named_but_a_value_never_shown() {
+    fn a_missing_variable_is_named() {
         let err = mint(
             &[DevSecret {
                 from_env: Some("WASH_DEV_SECRET_THAT_IS_NOT_SET".into()),
@@ -430,6 +431,47 @@ mod tests {
             format!("{err:#}").contains("WASH_DEV_SECRET_THAT_IS_NOT_SET"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn a_refused_value_is_never_shown() {
+        const SHORT: &str = "s3cr3t";
+        const LARGE: &str = "l4rge-s3cr3t";
+        let project = tempfile::tempdir().unwrap();
+        write_secret(&project.path().join("short"), SHORT);
+        write_secret(
+            &project.path().join("large"),
+            LARGE.repeat(usize::try_from(MAX_FILE_LEN).unwrap() / LARGE.len() + 1),
+        );
+        let refused_file = |name: &str| {
+            mint(
+                &[DevSecret {
+                    from_file: Some(name.into()),
+                    ..entry()
+                }],
+                project.path(),
+            )
+            .err()
+            .unwrap()
+        };
+
+        for (name, err, value, reason) in [
+            (
+                "captured",
+                captured(SecretBytes::new(SHORT.as_bytes().to_vec()))
+                    .err()
+                    .unwrap(),
+                SHORT,
+                "shorter than",
+            ),
+            ("short file", refused_file("short"), SHORT, "shorter than"),
+            ("large file", refused_file("large"), LARGE, "larger than"),
+        ] {
+            for shown in [format!("{err:#}"), format!("{err:?}")] {
+                assert!(shown.contains(reason), "{name}: {shown}");
+                assert!(!shown.contains(value), "{name} shows its value");
+            }
+        }
     }
 
     #[test]
@@ -561,6 +603,13 @@ mod tests {
         )
         .unwrap();
         assert!(minted[0].secret.placeholder().starts_with("ghp_wash_ph_"));
+        assert_eq!(
+            minted[0].secret.routes(),
+            [
+                SecretRoute::new(Some("GET".parse().unwrap()), "/repos").unwrap(),
+                SecretRoute::new(None, "/search").unwrap(),
+            ]
+        );
     }
 
     #[test]
