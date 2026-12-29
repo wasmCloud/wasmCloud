@@ -507,8 +507,10 @@ pub struct SpanParts {
 }
 
 /// Extract a span's attributes, events and links for recording. Links keep
-/// their span context.
+/// their span context. An event whose time is past what [`SystemTime`] holds is
+/// placed at the span's end.
 pub fn extract_span_parts(span: &wasi_tracing::SpanData) -> SpanParts {
+    let end_time = convert_datetime(&span.end_time);
     let mut decoder = AttributeDecoder::default();
     let attributes = convert_key_values(&mut decoder, &span.attributes);
     let events = span
@@ -517,7 +519,7 @@ pub fn extract_span_parts(span: &wasi_tracing::SpanData) -> SpanParts {
         .map(|e| {
             (
                 e.name.clone(),
-                convert_datetime(&e.time),
+                time_since_epoch(e.time.seconds, e.time.nanoseconds).unwrap_or(end_time),
                 convert_key_values(&mut decoder, &e.attributes),
             )
         })
@@ -648,6 +650,40 @@ mod tests {
         assert!(attributes.iter().all(is_array));
         assert!(events.iter().flat_map(|(_, _, kvs)| kvs).all(is_array));
         assert!(!links.iter().flat_map(|l| &l.attributes).any(is_array));
+    }
+
+    #[test]
+    fn an_event_past_system_time_is_placed_at_the_span_end() {
+        let span = t::SpanData {
+            span_context: context(),
+            parent_span_id: String::new(),
+            span_kind: t::SpanKind::Internal,
+            name: "request".into(),
+            start_time: time(),
+            end_time: Datetime {
+                seconds: 11,
+                nanoseconds: 0,
+            },
+            attributes: vec![],
+            events: vec![t::Event {
+                name: "ready".into(),
+                time: Datetime {
+                    seconds: u64::MAX,
+                    nanoseconds: 0,
+                },
+                attributes: vec![],
+            }],
+            links: vec![],
+            status: t::Status::Unset,
+            instrumentation_scope: scope(),
+            dropped_attributes: 0,
+            dropped_events: 0,
+            dropped_links: 0,
+        };
+        assert_eq!(
+            extract_span_parts(&span).events,
+            vec![("ready".into(), UNIX_EPOCH + Duration::from_secs(11), vec![])]
+        );
     }
 
     #[test]
