@@ -1025,7 +1025,7 @@ mod tests {
     use super::*;
     use bindings::wasi::blobstore::{
         blobstore::Host as Blobstore,
-        container::HostContainer as Container,
+        container::{HostContainer as Container, HostStreamObjectNames as Names},
         types::{HostIncomingValue as Incoming, HostOutgoingValue as Outgoing},
     };
 
@@ -1110,6 +1110,13 @@ mod tests {
         read_range(ctx, container, name, 0, u64::MAX).await
     }
 
+    async fn has(ctx: &mut ActiveCtx<'_>, container: &Resource<String>, name: &str) -> bool {
+        Container::has_object(ctx, borrow(container), name.into())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn a_failed_move_keeps_the_source() {
         let store = Arc::new(InMemoryBlobstore::default());
@@ -1179,133 +1186,225 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_default_max_object_size() {
-        let blobstore = InMemoryBlobstore::new(None);
-        assert_eq!(blobstore.max_object_size, 1_000_000);
-    }
-
-    #[test]
-    fn test_custom_max_object_size() {
-        let blobstore = InMemoryBlobstore::new(Some(512));
-        assert_eq!(blobstore.max_object_size, 512);
-    }
-
-    #[test]
-    fn test_default_impl_matches_new() {
-        let blobstore = InMemoryBlobstore::default();
-        assert_eq!(blobstore.max_object_size, 1_000_000);
-    }
-
-    #[test]
-    fn test_timestamps_are_monotonic() {
-        let t1 = InMemoryBlobstore::get_timestamp();
-        let t2 = InMemoryBlobstore::get_timestamp();
-        assert!(t2 >= t1);
-    }
-
     #[tokio::test]
-    async fn test_workload_isolation() {
-        let blobstore = InMemoryBlobstore::new(None);
-
-        // Two workloads should have independent storage
-        {
-            let mut storage = blobstore.storage.write().await;
-            let w1 = storage.entry("workload-1".to_string()).or_default();
-            w1.insert(
-                "bucket-a".to_string(),
-                ContainerData {
-                    name: "bucket-a".to_string(),
-                    created_at: 0,
-                    objects: HashMap::from([(
-                        "key".to_string(),
-                        ObjectData {
-                            name: "key".to_string(),
-                            container: "bucket-a".to_string(),
-                            data: b"w1-data".to_vec(),
-                            created_at: 0,
-                        },
-                    )]),
-                },
-            );
-
-            let w2 = storage.entry("workload-2".to_string()).or_default();
-            w2.insert(
-                "bucket-a".to_string(),
-                ContainerData {
-                    name: "bucket-a".to_string(),
-                    created_at: 0,
-                    objects: HashMap::new(),
-                },
-            );
-        }
-
-        let storage = blobstore.storage.read().await;
-        // workload-1 has an object, workload-2 does not (same container name, different data)
-        assert_eq!(storage["workload-1"]["bucket-a"].objects.len(), 1);
-        assert_eq!(storage["workload-2"]["bucket-a"].objects.len(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_container_crud() {
-        let blobstore = InMemoryBlobstore::new(None);
-        let workload = "test-workload".to_string();
-
-        // Create container
-        {
-            let mut storage = blobstore.storage.write().await;
-            let ws = storage.entry(workload.clone()).or_default();
-            ws.insert(
-                "my-container".to_string(),
-                ContainerData {
-                    name: "my-container".to_string(),
-                    created_at: InMemoryBlobstore::get_timestamp(),
-                    objects: HashMap::new(),
-                },
-            );
-        }
-
-        // Verify exists
-        {
-            let storage = blobstore.storage.read().await;
-            assert!(storage[&workload].contains_key("my-container"));
-        }
-
-        // Add object to container
-        {
-            let mut storage = blobstore.storage.write().await;
-            let container = storage
-                .get_mut(&workload)
+    async fn objects_are_created_read_copied_moved_and_deleted() {
+        let store = Arc::new(InMemoryBlobstore::default());
+        let mut shared = context(&store, "workload").await;
+        let mut ctx = extract_active_ctx(&mut shared);
+        let source = create(&mut ctx, "source").await;
+        let archive = create(&mut ctx, "archive").await;
+        assert!(
+            Blobstore::create_container(&mut ctx, "source".into())
+                .await
                 .unwrap()
-                .get_mut("my-container")
-                .unwrap();
-            container.objects.insert(
-                "file.txt".to_string(),
-                ObjectData {
-                    name: "file.txt".to_string(),
-                    container: "my-container".to_string(),
-                    data: b"hello world".to_vec(),
-                    created_at: InMemoryBlobstore::get_timestamp(),
-                },
+                .is_err(),
+            "the container already exists"
+        );
+
+        write(&mut ctx, &source, "data", b"first").await;
+        let info = Container::object_info(&mut ctx, borrow(&source), "data".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (info.container.as_str(), info.name.as_str(), info.size),
+            ("source", "data", 5)
+        );
+        assert!(info.created_at > 0);
+
+        // A copy keeps its own data when the source is overwritten
+        Blobstore::copy_object(
+            &mut ctx,
+            object("source", "data"),
+            object("archive", "copied"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        write(&mut ctx, &source, "data", b"second").await;
+        assert_eq!(read(&mut ctx, &source, "data").await.unwrap(), b"second");
+        assert_eq!(read(&mut ctx, &archive, "copied").await.unwrap(), b"first");
+
+        Blobstore::move_object(
+            &mut ctx,
+            object("source", "data"),
+            object("archive", "moved"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!has(&mut ctx, &source, "data").await);
+        assert!(read(&mut ctx, &source, "data").await.is_err());
+        assert_eq!(read(&mut ctx, &archive, "moved").await.unwrap(), b"second");
+
+        Container::delete_object(&mut ctx, borrow(&archive), "copied".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!has(&mut ctx, &archive, "copied").await);
+        assert!(has(&mut ctx, &archive, "moved").await);
+
+        Blobstore::delete_container(&mut ctx, "archive".into())
+            .await
+            .unwrap()
+            .unwrap();
+        for (name, exists) in [("source", true), ("archive", false)] {
+            assert_eq!(
+                Blobstore::container_exists(&mut ctx, name.into())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                exists,
+                "{name}"
             );
         }
+        assert!(read(&mut ctx, &archive, "moved").await.is_err());
+    }
 
-        // Read back object data
-        {
-            let storage = blobstore.storage.read().await;
-            let obj = &storage[&workload]["my-container"].objects["file.txt"];
-            assert_eq!(obj.data, b"hello world");
+    #[tokio::test]
+    async fn workloads_with_the_same_container_name_are_isolated() {
+        let store = Arc::new(InMemoryBlobstore::default());
+        let mut first_shared = context(&store, "workload-1").await;
+        let mut second_shared = context(&store, "workload-2").await;
+        let mut first = extract_active_ctx(&mut first_shared);
+        let mut second = extract_active_ctx(&mut second_shared);
+
+        let first_container = create(&mut first, "shared").await;
+        write(&mut first, &first_container, "private", b"first").await;
+        write(&mut first, &first_container, "same", b"first").await;
+        assert!(
+            !Blobstore::container_exists(&mut second, "shared".into())
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert!(
+            Blobstore::get_container(&mut second, "shared".into())
+                .await
+                .unwrap()
+                .is_err()
+        );
+
+        let second_container = create(&mut second, "shared").await;
+        assert!(!has(&mut second, &second_container, "private").await);
+        assert!(
+            read(&mut second, &second_container, "private")
+                .await
+                .is_err()
+        );
+        assert!(
+            Container::object_info(&mut second, borrow(&second_container), "private".into())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let names = Container::list_objects(&mut second, borrow(&second_container))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            Names::read_stream_object_names(&mut second, names, 10)
+                .await
+                .unwrap()
+                .unwrap(),
+            (vec![], true)
+        );
+        for moving in [false, true] {
+            let (src, dest) = (object("shared", "private"), object("shared", "stolen"));
+            let result = if moving {
+                Blobstore::move_object(&mut second, src, dest).await
+            } else {
+                Blobstore::copy_object(&mut second, src, dest).await
+            };
+            assert!(result.unwrap().is_err(), "moving={moving}");
         }
 
-        // Delete container
-        {
-            let mut storage = blobstore.storage.write().await;
-            storage.get_mut(&workload).unwrap().remove("my-container");
-        }
+        write(&mut second, &second_container, "same", b"second").await;
+        assert_eq!(
+            read(&mut first, &first_container, "same").await.unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            read(&mut second, &second_container, "same").await.unwrap(),
+            b"second"
+        );
 
-        {
-            let storage = blobstore.storage.read().await;
-            assert!(!storage[&workload].contains_key("my-container"));
+        // Nothing the second workload moves or deletes reaches the first
+        Blobstore::move_object(
+            &mut second,
+            object("shared", "same"),
+            object("shared", "renamed"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        Container::delete_object(&mut second, borrow(&second_container), "same".into())
+            .await
+            .unwrap()
+            .unwrap();
+        Container::delete_objects(
+            &mut second,
+            borrow(&second_container),
+            vec!["private".into()],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        Container::clear(&mut second, borrow(&second_container))
+            .await
+            .unwrap()
+            .unwrap();
+        Blobstore::delete_container(&mut second, "shared".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            Container::info(&mut second, second_container)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        for name in ["private", "same"] {
+            assert_eq!(
+                read(&mut first, &first_container, name).await.unwrap(),
+                b"first",
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn writes_are_limited_to_the_max_object_size() {
+        let cases = [
+            ("custom", InMemoryBlobstore::new(Some(4)), 4),
+            (
+                "new without a limit",
+                InMemoryBlobstore::new(None),
+                1_000_000,
+            ),
+            ("default", InMemoryBlobstore::default(), 1_000_000),
+        ];
+        for (name, store, limit) in cases {
+            let mut shared = context(&Arc::new(store), "workload").await;
+            let mut ctx = extract_active_ctx(&mut shared);
+
+            for (size, accepted) in [(limit, true), (limit + 1, false)] {
+                let outgoing = Outgoing::new_outgoing_value(&mut ctx).await.unwrap();
+                let stream = Outgoing::outgoing_value_write_body(&mut ctx, outgoing)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let written = ctx
+                    .table
+                    .get_mut(&stream)
+                    .unwrap()
+                    .write(vec![0; size].into());
+                assert_eq!(
+                    written.is_ok(),
+                    accepted,
+                    "{name}: {size} bytes: {written:?}"
+                );
+            }
         }
     }
 
@@ -1313,19 +1412,8 @@ mod tests {
     /// workload's storage back, since nothing would ever remove it again.
     #[tokio::test]
     async fn a_write_after_unbind_does_not_recreate_storage() {
-        use bindings::wasi::blobstore::blobstore::Host;
-
-        let blobstore = Arc::new(InMemoryBlobstore::new(None));
-        blobstore
-            .storage
-            .write()
-            .await
-            .insert("workload".to_string(), HashMap::new());
-        let plugin: Arc<dyn HostPlugin + Send + Sync> = blobstore.clone();
-        let ctx = crate::engine::ctx::Ctx::builder("workload", "component")
-            .with_plugins(HashMap::from([(WASI_BLOBSTORE_ID, plugin)]))
-            .build();
-        let mut shared = SharedCtx::new(ctx);
+        let blobstore = Arc::new(InMemoryBlobstore::default());
+        let mut shared = context(&blobstore, "workload").await;
         let mut active = extract_active_ctx(&mut shared);
 
         let empty = HashSet::new();
@@ -1334,7 +1422,7 @@ mod tests {
             .await
             .unwrap();
 
-        Host::create_container(&mut active, "container".to_string())
+        Blobstore::create_container(&mut active, "container".to_string())
             .await
             .unwrap()
             .unwrap();
