@@ -1354,6 +1354,8 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        write(&mut second, &second_container, "private", b"second").await;
+        write(&mut second, &second_container, "same", b"second").await;
         Container::delete_object(&mut second, borrow(&second_container), "same".into())
             .await
             .unwrap()
@@ -1366,10 +1368,18 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        for (name, exists) in [("same", false), ("private", false), ("renamed", true)] {
+            assert_eq!(
+                has(&mut second, &second_container, name).await,
+                exists,
+                "{name}"
+            );
+        }
         Container::clear(&mut second, borrow(&second_container))
             .await
             .unwrap()
             .unwrap();
+        assert!(!has(&mut second, &second_container, "renamed").await);
         Blobstore::delete_container(&mut second, "shared".into())
             .await
             .unwrap()
