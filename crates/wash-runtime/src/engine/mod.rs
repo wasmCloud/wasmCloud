@@ -3807,30 +3807,54 @@ mod tests {
         assert_eq!(engine.inner().get_native_unwind_info(), Some(cfg!(windows)));
     }
 
-    // A custom base config can now be combined with the pooling allocator and
-    // instance limits, which previously errored out of `build()`.
+    /// A custom base config combines with the pooling allocator and instance
+    /// limits: both are installed, and the config's own settings survive.
     #[test]
     fn custom_config_layers_with_pooling() {
         let mut cfg = wasmtime::Config::default();
-        cfg.cranelift_opt_level(wasmtime::OptLevel::Speed);
+        cfg.cranelift_opt_level(wasmtime::OptLevel::None);
 
-        Engine::builder()
+        let engine = Engine::builder()
             .with_config(cfg)
             .with_pooling_allocator(true)
             .with_max_memories(64)
             .build()
             .expect("custom config + pooling should build");
+        assert_eq!(
+            engine.inner().get_cranelift_opt_level(),
+            Some(wasmtime::OptLevel::None)
+        );
+        let supported = is_pooling_allocator_supported().unwrap_or(false);
+        assert_eq!(
+            engine.total_memories(),
+            supported.then(|| pooling_env_instances("WASMTIME_POOLING_TOTAL_MEMORIES", 64))
+        );
     }
 
-    // A single extra proposal can be enabled on top of a custom config without
-    // replacing the whole config.
+    /// One extra proposal goes on top of a custom config without replacing it.
     #[test]
     fn wasm_proposal_layers_with_custom_config() {
-        Engine::builder()
-            .with_config(wasmtime::Config::default())
-            .with_wasm_proposal(WasmProposal::Gc)
-            .build()
-            .expect("custom config + GC proposal should build");
+        use wasmtime::WasmFeatures;
+
+        let build = |proposal: Option<WasmProposal>| {
+            let mut cfg = wasmtime::Config::default();
+            cfg.wasm_tail_call(false);
+            let mut builder = Engine::builder()
+                .with_config(cfg)
+                .without_max_process_memory();
+            if let Some(proposal) = proposal {
+                builder = builder.with_wasm_proposal(proposal);
+            }
+            let engine = builder.build().expect("custom config should build");
+            engine.inner().get_wasm_features()
+        };
+        assert!(!build(None).contains(WasmFeatures::CM_THREADING));
+        let features = build(Some(WasmProposal::ComponentModelThreading));
+        assert!(features.contains(WasmFeatures::CM_THREADING));
+        assert!(
+            !features.contains(WasmFeatures::TAIL_CALL),
+            "the base config's own setting survives"
+        );
     }
 
     /// Linear memories, fiber stacks and component instances share one count;
@@ -3926,18 +3950,6 @@ mod tests {
             );
             assert_eq!(engine.total_memories(), Some(config.get_total_memories()));
         }
-    }
-
-    // An externally-supplied pooling config is accepted and applied.
-    #[test]
-    fn external_pooling_config_builds() {
-        let mut pool = PoolingAllocationConfig::default();
-        pool.total_component_instances(32);
-
-        Engine::builder()
-            .with_pooling_config(pool)
-            .build()
-            .expect("external pooling config should build");
     }
 
     /// Only a count derived against the commit limit is allowed that limit's
@@ -4040,34 +4052,21 @@ mod tests {
         Ok(())
     }
 
-    // Proposal names parse case-insensitively and accept `_`/`-` interchangeably;
-    // unknown names are rejected.
+    /// Proposal names parse in any case, with `_` for `-`, and with
+    /// surrounding whitespace. The canonical names are in `contract_tests`.
     #[test]
-    fn wasm_proposal_from_str() {
-        assert_eq!("gc".parse(), Ok(WasmProposal::Gc));
-        assert_eq!("GC".parse(), Ok(WasmProposal::Gc));
-        assert_eq!(" threads ".parse(), Ok(WasmProposal::Threads));
-        assert_eq!(
-            "exception_handling".parse(),
-            Ok(WasmProposal::ExceptionHandling)
-        );
-        assert_eq!(
-            "component-model-async".parse(),
-            Ok(WasmProposal::ComponentModelAsync)
-        );
-        assert_eq!(
-            "component-model-map".parse(),
-            Ok(WasmProposal::ComponentModelMap)
-        );
-        assert_eq!(
-            "component-model-threading".parse(),
-            Ok(WasmProposal::ComponentModelThreading)
-        );
-        assert_eq!(
-            "COMPONENT_MODEL_THREADING".parse(),
-            Ok(WasmProposal::ComponentModelThreading)
-        );
-        assert!("nonsense".parse::<WasmProposal>().is_err());
+    fn wasm_proposal_names_parse_in_any_spelling() {
+        for (name, proposal) in [
+            ("GC", WasmProposal::Gc),
+            (" threads ", WasmProposal::Threads),
+            ("exception_handling", WasmProposal::ExceptionHandling),
+            (
+                "COMPONENT_MODEL_THREADING",
+                WasmProposal::ComponentModelThreading,
+            ),
+        ] {
+            assert_eq!(name.parse(), Ok(proposal), "{name:?}");
+        }
     }
 
     // Component-model cooperative threading (`context.set 1` / `context.get 1`,

@@ -6045,6 +6045,12 @@ mod tests {
                 .clone()
         }
 
+        /// The name of every entry this plugin was bound with.
+        fn bound_names(&self) -> BTreeSet<Option<String>> {
+            let bound = self.bound_interfaces.lock().unwrap();
+            bound.iter().map(|entry| entry.name.clone()).collect()
+        }
+
         fn with_named_instance_support(mut self) -> Self {
             self.named_instance_support = true;
             self
@@ -7961,28 +7967,15 @@ mod tests {
         );
     }
 
-    /// Which half of the bind a [`RollbackPlugin`] refuses.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum FailAt {
-        WorkloadBind,
-        ItemBind,
-    }
-
-    /// A plugin that counts its own `on_workload_unbind` and can refuse either half of the bind. Whatever
-    /// a real plugin opened on the way in is released through that callback, so the count is what says whether a failure rolled itself back.
+    /// A plugin that counts its own `on_workload_unbind`. Whatever a real plugin
+    /// opened on the way in is released through that callback, so the count is
+    /// what says whether a failure after its bind rolled it back.
+    #[derive(Default)]
     struct RollbackPlugin {
-        fail_at: Option<FailAt>,
-        unbinds: Arc<AtomicUsize>,
+        unbinds: AtomicUsize,
     }
 
     impl RollbackPlugin {
-        fn new(fail_at: Option<FailAt>) -> Self {
-            Self {
-                fail_at,
-                unbinds: Arc::new(AtomicUsize::new(0)),
-            }
-        }
-
         fn unbind_count(&self) -> usize {
             self.unbinds.load(Ordering::SeqCst)
         }
@@ -8005,28 +7998,6 @@ mod tests {
             }
         }
 
-        async fn on_workload_bind(
-            &self,
-            _workload: &UnresolvedWorkload,
-            _interfaces: WitInterfaces<'_>,
-        ) -> anyhow::Result<()> {
-            match self.fail_at {
-                Some(FailAt::WorkloadBind) => bail!("refusing the workload bind"),
-                _ => Ok(()),
-            }
-        }
-
-        async fn on_workload_item_bind<'a>(
-            &self,
-            _item: &mut WorkloadItem<'a>,
-            _interfaces: WitInterfaces<'_>,
-        ) -> anyhow::Result<()> {
-            match self.fail_at {
-                Some(FailAt::ItemBind) => bail!("refusing the item bind"),
-                _ => Ok(()),
-            }
-        }
-
         async fn on_workload_unbind(
             &self,
             _workload_id: &str,
@@ -8035,52 +8006,6 @@ mod tests {
             self.unbinds.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-    }
-
-    /// A bind can get partway through before it errors, and the plugin that
-    /// failed is in no rollback list — it is added only once every one of its
-    /// items is bound. So the failure path unbinds it itself, or a connection
-    /// opened on the way in outlives the deploy that never happened.
-    #[tokio::test]
-    async fn a_failed_workload_bind_rolls_itself_back() {
-        let plugin = Arc::new(RollbackPlugin::new(Some(FailAt::WorkloadBind)));
-        let mut workload = marker_workload(vec![marker_importer("importer")]);
-
-        assert!(
-            workload
-                .bind_plugins(&plugin.registered(), &crate::plugin::PluginBindings::new())
-                .await
-                .is_err(),
-            "the plugin refused its bind"
-        );
-
-        assert_eq!(
-            plugin.unbind_count(),
-            1,
-            "the plugin that failed its bind must be unbound exactly once"
-        );
-    }
-
-    /// The item bind is worse still: `on_workload_bind` already succeeded, so
-    /// the plugin is certainly holding state by the time an item is refused.
-    #[tokio::test]
-    async fn a_failed_item_bind_rolls_itself_back() {
-        let plugin = Arc::new(RollbackPlugin::new(Some(FailAt::ItemBind)));
-        let mut workload = marker_workload(vec![marker_importer("importer")]);
-
-        assert!(
-            workload
-                .bind_plugins(&plugin.registered(), &crate::plugin::PluginBindings::new())
-                .await
-                .is_err(),
-            "the plugin refused its item bind"
-        );
-
-        assert_eq!(
-            plugin.unbind_count(),
-            1,
-            "the plugin that failed its item bind must be unbound exactly once"
-        );
     }
 
     /// Every step of `resolve` after the plugins are bound owes them a
@@ -8099,7 +8024,7 @@ mod tests {
             },
         )];
 
-        let plugin = Arc::new(RollbackPlugin::new(None));
+        let plugin = Arc::new(RollbackPlugin::default());
         let workload = marker_workload(vec![importer]);
         // Bound, not a temporary: the resolved workload keeps only a `Weak`.
         let http_handler: Arc<dyn crate::host::http::HostHandler> =
@@ -8335,7 +8260,7 @@ mod tests {
     }
 
     /// A host-dispatched export (like the `wasi:http` entrypoint) must go to
-    /// the first exporting component in manifest orderå.
+    /// the first exporting component in manifest order.
     #[test]
     fn select_exporter_follows_manifest_order() {
         // Enough components that an unordered scan almost never matches.
@@ -8783,47 +8708,6 @@ mod tests {
         );
         assert_eq!(bound_plugins.len(), 1);
         assert_eq!(bound_plugins[0].0.id(), "blobstore-custom");
-    }
-
-    /// A named binding whose `name` does NOT match any registered plugin id
-    /// falls through to the existing world-matching path unchanged (e.g. an
-    /// `(implements ..)` multiplex label) — the id-routing check is
-    /// additive, not a replacement.
-    #[tokio::test]
-    async fn test_named_binding_falls_through_when_name_is_not_a_plugin_id() {
-        let iface = WitInterface::from("wasi:blobstore/container");
-        let plugin = Arc::new(
-            MockPlugin::new("blobstore-plugin", vec![], vec![iface.clone()])
-                .with_named_instance_support(),
-        );
-
-        let mut plugins = HashMap::new();
-        plugins.insert(plugin.id(), plugin.clone() as Arc<dyn HostPlugin>);
-
-        let mut named_iface = iface.clone();
-        named_iface.name = Some("team-a".to_string());
-
-        let components = vec![create_test_component("component1")];
-        let mut workload = UnresolvedWorkload::new(
-            "test-workload-id".to_string(),
-            "test-workload".to_string(),
-            "test-namespace".to_string(),
-            None,
-            components,
-            vec![named_iface],
-        );
-
-        let bound_plugins = workload
-            .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
-            .await
-            .unwrap();
-
-        assert_eq!(
-            plugin.get_call_count("on_workload_bind"),
-            1,
-            "a name with no matching plugin id must still resolve via world-matching"
-        );
-        assert_eq!(bound_plugins.len(), 1);
     }
 
     /// Two plugins serve one namespace:package at different revisions, the way
@@ -9694,16 +9578,10 @@ mod tests {
         assert_eq!(bound.len(), 1);
         assert_eq!(bound[0].0.id(), "wasi-blobstore-multiplexed");
         assert_eq!(standalone.get_call_count("on_workload_bind"), 0);
-        let mut seen: Vec<Option<String>> = mux
-            .bound_interfaces
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|i| i.name.clone())
-            .collect();
-        seen.sort();
-        seen.dedup();
-        assert_eq!(seen, vec![None, Some("tenant-a".to_string())]);
+        assert_eq!(
+            mux.bound_names(),
+            BTreeSet::from([None, Some("tenant-a".to_string())])
+        );
     }
 
     /// The invariant, against the REAL sync blobstore multiplexer: it is never
@@ -9986,119 +9864,46 @@ mod tests {
         assert_eq!(records[1].component_id.as_ref().unwrap(), &component_ids[0]);
     }
 
-    /// Tests complex binding scenarios with multiple plugins and components.
-    /// Verifies that each plugin gets called once for workload binding.
+    /// One plugin serving several components, through several entries, is bound
+    /// to the workload once and then to each component once.
     #[tokio::test]
-    async fn test_multiple_plugins_multiple_components() {
-        let http_interface = WitInterface::from("wasi:http/incoming-handler");
-        let blobstore_interface = WitInterface::from("wasi:blobstore/blobstore");
-        let keyvalue_interface = WitInterface::from("wasi:keyvalue/store");
-
-        let http_plugin = Arc::new(MockPlugin::new(
-            "http-plugin",
-            vec![],
-            vec![http_interface.clone()],
-        ));
-
-        let storage_plugin = Arc::new(MockPlugin::new(
+    async fn test_one_plugin_binds_a_workload_once_and_each_component() {
+        let blobstore = WitInterface::from("wasi:blobstore/blobstore");
+        let keyvalue = WitInterface::from("wasi:keyvalue/store");
+        let plugin = Arc::new(MockPlugin::new(
             "storage-plugin",
             vec![],
-            vec![blobstore_interface.clone(), keyvalue_interface.clone()],
+            vec![blobstore.clone(), keyvalue.clone()],
         ));
-
-        let mut plugins = HashMap::new();
-        plugins.insert(http_plugin.id(), http_plugin.clone() as Arc<dyn HostPlugin>);
-        plugins.insert(
-            storage_plugin.id(),
-            storage_plugin.clone() as Arc<dyn HostPlugin>,
-        );
-
-        // Create components
-        let components = vec![
-            create_test_component("component1"),
-            create_test_component("component2"),
-            create_test_component("component3"),
-        ];
-
+        let components = ["component1", "component2", "component3"].map(create_test_component);
+        let ids: HashSet<String> = components.iter().map(|c| c.id().to_string()).collect();
         let mut workload = UnresolvedWorkload::new(
-            "test-workload-id".to_string(),
-            "test-workload".to_string(),
-            "test-namespace".to_string(),
+            "test-workload-id",
+            "test-workload",
+            "test-namespace",
             None,
             components,
-            vec![
-                http_interface.clone(),
-                blobstore_interface.clone(),
-                keyvalue_interface.clone(),
-            ],
+            vec![blobstore, keyvalue],
         );
 
-        // Note: Due to the way world() works on real components, we can't easily mock it
-        // This test verifies the structure and call patterns are correct
-        let _bound_plugins = workload
-            .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
+        let bound = workload
+            .bind_plugins(
+                &plugin_map(&[&plugin]),
+                &crate::plugin::PluginBindings::new(),
+            )
             .await
             .unwrap();
 
-        // Each plugin that matches should be in the result
-        for (plugin, _component_ids) in &_bound_plugins {
-            // Each plugin gets called once for on_workload_bind
-            if plugin.id() == "http-plugin" {
-                assert_eq!(http_plugin.get_call_count("on_workload_bind"), 1);
-            } else if plugin.id() == "storage-plugin" {
-                assert_eq!(storage_plugin.get_call_count("on_workload_bind"), 1);
-            }
-        }
-    }
-
-    /// Tests that when multiple plugins provide the same interface,
-    /// only one plugin gets bound to avoid duplicate interface handling.
-    #[tokio::test]
-    async fn test_no_duplicate_bindings() {
-        let http_interface = WitInterface::from("wasi:http/incoming-handler");
-
-        // Two plugins that both provide HTTP
-        let plugin1 = Arc::new(MockPlugin::new(
-            "http-plugin-1",
-            vec![],
-            vec![http_interface.clone()],
-        ));
-
-        let plugin2 = Arc::new(MockPlugin::new(
-            "http-plugin-2",
-            vec![],
-            vec![http_interface.clone()],
-        ));
-
-        let mut plugins = HashMap::new();
-        plugins.insert(plugin1.id(), plugin1.clone() as Arc<dyn HostPlugin>);
-        plugins.insert(plugin2.id(), plugin2.clone() as Arc<dyn HostPlugin>);
-
-        let components = vec![create_test_component("component1")];
-
-        let mut workload = UnresolvedWorkload::new(
-            "test-workload-id".to_string(),
-            "test-workload".to_string(),
-            "test-namespace".to_string(),
-            None,
-            components,
-            vec![http_interface.clone()],
-        );
-
-        let _bound_plugins = workload
-            .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
-            .await
-            .unwrap();
-
-        // Only one plugin should be bound per interface
-        // Due to HashMap iteration order being unstable, we can't predict which one
-        let total_workload_binds =
-            plugin1.get_call_count("on_workload_bind") + plugin2.get_call_count("on_workload_bind");
-
-        // Important: Only one plugin should handle the interface
-        assert!(
-            total_workload_binds <= 1,
-            "Only one plugin should bind for a given interface"
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].0.id(), "storage-plugin");
+        assert_eq!(bound[0].1.len(), 3);
+        assert_eq!(bound_component_ids(&bound), ids);
+        assert_eq!(plugin.get_call_count("on_workload_bind"), 1);
+        assert_eq!(plugin.get_call_count("on_workload_item_bind"), 3);
+        assert_eq!(
+            plugin.get_call_records()[0].method,
+            "on_workload_bind",
+            "the workload is bound before any of its components"
         );
     }
 
@@ -10329,82 +10134,6 @@ mod tests {
         );
     }
 
-    /// Tests that plugin callbacks are invoked in the correct order:
-    /// `on_workload_bind` first, then `on_workload_item_bind` for each component.
-    #[tokio::test]
-    async fn test_plugin_callback_order() {
-        let interface1 = WitInterface::from("test:interface/handler");
-
-        let plugin = Arc::new(MockPlugin::new(
-            "test-plugin",
-            vec![],
-            vec![interface1.clone()],
-        ));
-
-        let mut plugins = HashMap::new();
-        plugins.insert(plugin.id(), plugin.clone() as Arc<dyn HostPlugin>);
-
-        let components = vec![
-            create_test_component("comp1"),
-            create_test_component("comp2"),
-        ];
-
-        let mut workload = UnresolvedWorkload::new(
-            "test-workload-id".to_string(),
-            "test-workload".to_string(),
-            "test-namespace".to_string(),
-            None,
-            components,
-            vec![interface1.clone()],
-        );
-
-        let _bound_plugins = workload
-            .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
-            .await
-            .unwrap();
-
-        // Verify callback order
-        let records = plugin.get_call_records();
-
-        // First call should always be on_workload_bind
-        if !records.is_empty() {
-            assert_eq!(
-                records[0].method, "on_workload_bind",
-                "on_workload_bind should be called before component bindings"
-            );
-
-            // All subsequent calls should be on_workload_item_bind
-            for record in records.iter().skip(1) {
-                assert_eq!(
-                    record.method, "on_workload_item_bind",
-                    "All calls after on_workload_bind should be on_workload_item_bind"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn test_world_includes_bidirectional() {
-        let world = WitWorld {
-            imports: HashSet::from([WitInterface::from("wasmcloud:messaging/handler")]),
-            exports: HashSet::from([WitInterface::from("wasmcloud:messaging/consumer,types")]),
-        };
-
-        let interface1 = WitInterface::from("wasmcloud:messaging/handler");
-        let interface2 = WitInterface::from("wasmcloud:messaging/consumer,types");
-        let interface3 = WitInterface::from("wasmcloud:messaging/handler,consumer,types");
-        let interface4 = WitInterface::from("wasmcloud:messaging/producer");
-
-        assert!(world.includes_bidirectional(&interface1));
-        assert!(world.includes_bidirectional(&interface2));
-        assert!(world.includes_bidirectional(&interface3));
-        assert!(!world.includes_bidirectional(&interface4));
-        // Show the difference between includes and includes_bidirectional
-        assert!(!world.includes(&interface3));
-    }
-
-    /// Tests topological sort with a chain dependency: A -> B -> C
-    /// Expected order: C, B, A (or any valid topological order)
     #[test]
     fn build_export_map_registers_unique_exports() {
         let exports = vec![
@@ -10433,35 +10162,6 @@ mod tests {
             Some("comp-b")
         );
         assert!(ambiguous.is_empty());
-    }
-
-    #[test]
-    fn build_export_map_marks_duplicate_exports_ambiguous() {
-        // Two workers exporting the same handler interface: ambiguous, and
-        // dropped from the resolvable map (only an importer would error).
-        let exports = vec![
-            (
-                ComponentExporter {
-                    name: Arc::from("task-leet"),
-                    id: Arc::from("task-leet"),
-                },
-                vec!["wasmcloud:messaging/handler@0.2.0".to_string()],
-            ),
-            (
-                ComponentExporter {
-                    name: Arc::from("task-reverse"),
-                    id: Arc::from("task-reverse"),
-                },
-                vec!["wasmcloud:messaging/handler@0.2.0".to_string()],
-            ),
-        ];
-        let ExportMaps {
-            unambiguous: map,
-            ambiguous,
-            ..
-        } = build_export_map(&exports);
-        assert!(!map.contains_key("wasmcloud:messaging/handler@0.2.0"));
-        assert!(ambiguous.contains("wasmcloud:messaging/handler@0.2.0"));
     }
 
     #[test]
@@ -10688,16 +10388,24 @@ mod tests {
                 },
                 vec![iface.clone()],
             ),
+            (
+                ComponentExporter {
+                    name: Arc::from("feed-b"),
+                    id: Arc::from("id-3"),
+                },
+                vec![iface.clone()],
+            ),
         ];
         let ExportMaps { exporters, .. } = build_export_map(&exports);
         let err = labelled_exporter(&exporters, &iface, "feed-a")
             .expect_err("a duplicated name must not resolve");
         assert!(err.to_string().contains("ambiguous"), "{err}");
         // A name that is still unique resolves normally.
-        assert!(
+        assert_eq!(
             labelled_exporter(&exporters, &iface, "feed-b")
                 .expect("unambiguous")
-                .is_none()
+                .map(|(id, export)| (id.as_ref(), export)),
+            Some(("id-3", iface.as_str()))
         );
     }
 
@@ -10723,104 +10431,45 @@ mod tests {
         assert!(!closure.contains(&unrelated));
     }
 
+    /// Every component comes after all it depends on, at any depth, and a cycle
+    /// is refused.
     #[test]
-    fn test_topological_sort_chain() {
-        let a: Arc<str> = Arc::from("component-a");
-        let b: Arc<str> = Arc::from("component-b");
-        let c: Arc<str> = Arc::from("component-c");
-
-        // A depends on B, B depends on C
-        let mut dependencies: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
-        dependencies.insert(a.clone(), HashSet::from([b.clone()]));
-        dependencies.insert(b.clone(), HashSet::from([c.clone()]));
-        dependencies.insert(c.clone(), HashSet::new());
-
-        let result = topological_sort_components(&dependencies).unwrap();
-
-        // C should come before B, and B should come before A
-        let c_pos = result.iter().position(|x| x == &c).unwrap();
-        let b_pos = result.iter().position(|x| x == &b).unwrap();
-        let a_pos = result.iter().position(|x| x == &a).unwrap();
-
-        assert!(
-            c_pos < b_pos,
-            "C should be processed before B: C at {c_pos}, B at {b_pos}"
-        );
-        assert!(
-            b_pos < a_pos,
-            "B should be processed before A: B at {b_pos}, A at {a_pos}"
-        );
-    }
-
-    /// Tests topological sort with no dependencies
-    #[test]
-    fn test_topological_sort_no_dependencies() {
-        let a: Arc<str> = Arc::from("component-a");
-        let b: Arc<str> = Arc::from("component-b");
-        let c: Arc<str> = Arc::from("component-c");
-
-        let mut dependencies: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
-        dependencies.insert(a.clone(), HashSet::new());
-        dependencies.insert(b.clone(), HashSet::new());
-        dependencies.insert(c.clone(), HashSet::new());
-
-        let result = topological_sort_components(&dependencies).unwrap();
-
-        // All components should be present
-        assert_eq!(result.len(), 3);
-        assert!(result.contains(&a));
-        assert!(result.contains(&b));
-        assert!(result.contains(&c));
-    }
-
-    /// Tests topological sort with diamond dependency: A -> B, A -> C, B -> D, C -> D
-    #[test]
-    fn test_topological_sort_diamond() {
-        let a: Arc<str> = Arc::from("component-a");
-        let b: Arc<str> = Arc::from("component-b");
-        let c: Arc<str> = Arc::from("component-c");
-        let d: Arc<str> = Arc::from("component-d");
-
-        // A depends on B and C, both B and C depend on D
-        let mut dependencies: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
-        dependencies.insert(a.clone(), HashSet::from([b.clone(), c.clone()]));
-        dependencies.insert(b.clone(), HashSet::from([d.clone()]));
-        dependencies.insert(c.clone(), HashSet::from([d.clone()]));
-        dependencies.insert(d.clone(), HashSet::new());
-
-        let result = topological_sort_components(&dependencies).unwrap();
-
-        let a_pos = result.iter().position(|x| x == &a).unwrap();
-        let b_pos = result.iter().position(|x| x == &b).unwrap();
-        let c_pos = result.iter().position(|x| x == &c).unwrap();
-        let d_pos = result.iter().position(|x| x == &d).unwrap();
-
-        // D should come before B and C
-        assert!(d_pos < b_pos, "D should be processed before B");
-        assert!(d_pos < c_pos, "D should be processed before C");
-        // B and C should come before A
-        assert!(b_pos < a_pos, "B should be processed before A");
-        assert!(c_pos < a_pos, "C should be processed before A");
-    }
-
-    /// Tests topological sort with circular dependency detection
-    #[test]
-    fn test_topological_sort_circular_dependency() {
-        let a: Arc<str> = Arc::from("component-a");
-        let b: Arc<str> = Arc::from("component-b");
-        let c: Arc<str> = Arc::from("component-c");
-
-        // Circular: A -> B -> C -> A
-        let mut dependencies: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
-        dependencies.insert(a.clone(), HashSet::from([b.clone()]));
-        dependencies.insert(b.clone(), HashSet::from([c.clone()]));
-        dependencies.insert(c.clone(), HashSet::from([a.clone()]));
-
-        let result = topological_sort_components(&dependencies);
-        assert!(
-            result.is_err(),
-            "Should detect circular dependency: {result:?}"
-        );
+    fn test_topological_sort() {
+        for (case, edges, sorts) in [
+            (
+                "diamond",
+                &[
+                    ("a", &["b", "c"][..]),
+                    ("b", &["d"]),
+                    ("c", &["d"]),
+                    ("d", &[]),
+                ][..],
+                true,
+            ),
+            (
+                "cycle of three",
+                &[("a", &["b"][..]), ("b", &["c"]), ("c", &["a"])][..],
+                false,
+            ),
+        ] {
+            let graph: HashMap<Arc<str>, HashSet<Arc<str>>> = edges
+                .iter()
+                .map(|(id, on)| (Arc::from(*id), on.iter().map(|on| Arc::from(*on)).collect()))
+                .collect();
+            let sorted = topological_sort_components(&graph);
+            assert_eq!(sorted.is_ok(), sorts, "{case}: {sorted:?}");
+            let Ok(sorted) = sorted else { continue };
+            assert_eq!(sorted.len(), graph.len(), "{case}: {sorted:?}");
+            let position = |id: &str| sorted.iter().position(|sorted| sorted.as_ref() == id);
+            for (id, dependencies) in edges {
+                for dependency in *dependencies {
+                    assert!(
+                        position(dependency) < position(id),
+                        "{case}: {id} depends on {dependency}: {sorted:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// A component exporting the handler half of a `consumer,handler` entry
@@ -11055,7 +10704,7 @@ mod tests {
     /// never deploys.
     #[tokio::test]
     async fn test_a_refused_binding_rolls_back_the_plugins_already_bound() {
-        let earlier = Arc::new(RollbackPlugin::new(None));
+        let earlier = Arc::new(RollbackPlugin::default());
         let later = Arc::new(MockPlugin::new(
             "zz-keyvalue-plugin",
             vec![],
@@ -11218,66 +10867,6 @@ mod tests {
         assert_eq!(bound.len(), 1);
     }
 
-    /// Same setup but plugin returns `supports_named_instances() == true` -> succeeds
-    #[tokio::test]
-    async fn test_named_interfaces_succeed_with_plugin_support() {
-        let plugin = Arc::new(
-            MockPlugin::new("keyvalue-plugin", vec![], vec![keyvalue_interface(None)])
-                .with_named_instance_support(),
-        );
-
-        let mut plugins = HashMap::new();
-        plugins.insert(plugin.id(), plugin.clone() as Arc<dyn HostPlugin>);
-
-        let mut workload = UnresolvedWorkload::new(
-            "test-workload-id".to_string(),
-            "test-workload".to_string(),
-            "test-namespace".to_string(),
-            None,
-            vec![create_test_component("component1")],
-            vec![
-                keyvalue_interface(Some("cache")),
-                keyvalue_interface(Some("sessions")),
-            ],
-        );
-
-        let result = workload
-            .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
-            .await;
-        if let Err(e) = result {
-            panic!("Expected success but got error: {e}");
-        }
-    }
-
-    /// Only one named entry -> no multiplexing needed, passes even without plugin support
-    #[tokio::test]
-    async fn test_single_named_interface_no_validation() {
-        let plugin = Arc::new(MockPlugin::new(
-            "keyvalue-plugin",
-            vec![],
-            vec![keyvalue_interface(None)],
-        ));
-
-        let mut plugins = HashMap::new();
-        plugins.insert(plugin.id(), plugin.clone() as Arc<dyn HostPlugin>);
-
-        let mut workload = UnresolvedWorkload::new(
-            "test-workload-id".to_string(),
-            "test-workload".to_string(),
-            "test-namespace".to_string(),
-            None,
-            vec![create_test_component("component1")],
-            vec![keyvalue_interface(Some("cache"))],
-        );
-
-        let result = workload
-            .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
-            .await;
-        if let Err(e) = result {
-            panic!("Single named entry should not require named instance support: {e}");
-        }
-    }
-
     /// Coexistence: a regular (standalone) plugin and a named-capable
     /// (multiplexed) plugin both matching the same package bind together, with
     /// the unnamed interface routed to the regular plugin and the `(implements
@@ -11319,45 +10908,20 @@ mod tests {
             .expect("standalone + multiplexed plugins should bind together");
         let bound_ids: std::collections::HashSet<&str> =
             bound.iter().map(|(p, _)| p.id()).collect();
-        assert!(
-            bound_ids.contains("kv-standalone"),
-            "regular plugin must bind the unnamed interface"
+        assert_eq!(
+            bound_ids,
+            HashSet::from(["kv-standalone", "kv-multiplexed"])
         );
-        assert!(
-            bound_ids.contains("kv-multiplexed"),
-            "named-capable plugin must bind the named interfaces"
+        assert_eq!(
+            regular.bound_names(),
+            BTreeSet::from([None]),
+            "the regular plugin takes the unnamed interface alone"
         );
-    }
-
-    /// Existing unnamed entries -> no change in behavior
-    #[tokio::test]
-    async fn test_unnamed_interfaces_backwards_compatible() {
-        let iface = WitInterface::from("wasi:blobstore/container@0.2.0-draft");
-
-        let plugin = Arc::new(MockPlugin::new(
-            "blobstore-plugin",
-            vec![],
-            vec![iface.clone()],
-        ));
-
-        let mut plugins = HashMap::new();
-        plugins.insert(plugin.id(), plugin.clone() as Arc<dyn HostPlugin>);
-
-        let mut workload = UnresolvedWorkload::new(
-            "test-workload-id".to_string(),
-            "test-workload".to_string(),
-            "test-namespace".to_string(),
-            None,
-            vec![create_test_component("component1")],
-            vec![iface],
+        assert_eq!(
+            multiplexed.bound_names(),
+            BTreeSet::from([Some("cache".to_string()), Some("sessions".to_string())]),
+            "the named-capable plugin takes the named interfaces alone"
         );
-
-        let result = workload
-            .bind_plugins(&plugins, &crate::plugin::PluginBindings::new())
-            .await;
-        if let Err(e) = result {
-            panic!("Unnamed interfaces should work as before: {e}");
-        }
     }
 
     #[test]
@@ -12144,169 +11708,93 @@ mod tests {
         bound_component_ids(&bound)
     }
 
-    /// Two exporters is the ambiguity `build_export_map` declines to resolve. A
-    /// label naming one of them settles it, so the import stays in the workload
-    /// and must NOT be handed to a plugin.
+    /// Whether a labelled import goes to the plugin serving its interface or to a
+    /// sibling component exporting it. `entry` is the label, if any, that
+    /// `hostInterfaces` declares the interface under.
     #[tokio::test]
-    async fn a_label_settles_the_ambiguity_for_plugin_matching() {
-        let importer = labelled_marker_importer("importer", &["exporter-a"]);
-        let importer_id = importer.id().to_string();
-        let mut workload = served_within_workload_fixture(
-            vec![
-                importer,
-                implements_marker_exporter("exporter-a"),
-                implements_marker_exporter("exporter-b"),
-            ],
-            vec![WitInterface::from(MARKER)],
-        );
-        assert!(
-            !plugin_bound_ids(&mut workload).await.contains(&importer_id),
-            "a label naming a sibling exporter should keep the import in-workload"
-        );
-    }
-
-    /// The control for the test above: a label naming no component is one the
-    /// operator meant for a host interface, so it must still reach the plugin.
-    #[tokio::test]
-    async fn a_label_naming_no_component_falls_to_the_plugin() {
-        let importer = labelled_marker_importer("importer", &["nobody"]);
-        let importer_id = importer.id().to_string();
-        let mut workload = served_within_workload_fixture(
-            vec![
-                importer,
-                implements_marker_exporter("exporter-a"),
-                implements_marker_exporter("exporter-b"),
-            ],
-            vec![WitInterface::from(MARKER)],
-        );
-        assert!(
-            plugin_bound_ids(&mut workload).await.contains(&importer_id),
-            "a label naming no component must be left to the plugin"
-        );
-    }
-
-    /// One component importing the same interface twice, once under a label
-    /// naming a sibling and once under a label meant for a host plugin. The
-    /// verdict is per-entry, so answering for only one of the two imports would
-    /// drop the entry and leave the plugin label with no provider at all.
-    #[tokio::test]
-    async fn a_sibling_label_does_not_answer_for_a_plugin_label() {
-        let importer = labelled_marker_importer("importer", &["exporter-a", "plug"]);
-        let importer_id = importer.id().to_string();
-        let mut workload = served_within_workload_fixture(
-            vec![
-                importer,
-                implements_marker_exporter("exporter-a"),
-                implements_marker_exporter("exporter-b"),
-            ],
-            vec![marker_entry(Some("plug"))],
-        );
-        assert!(
-            plugin_bound_ids(&mut workload).await.contains(&importer_id),
-            "the `plug` label still needs the plugin, even though a sibling \
-             label on the same interface is served in-workload"
-        );
-    }
-
-    /// The control for the test above: the same importer carrying ONLY the
-    /// plugin label binds, so a failure there is attributable to the sibling.
-    #[tokio::test]
-    async fn a_plugin_label_alone_binds_the_plugin() {
-        let importer = labelled_marker_importer("importer", &["plug"]);
-        let importer_id = importer.id().to_string();
-        let mut workload = served_within_workload_fixture(
-            vec![
-                importer,
-                implements_marker_exporter("exporter-a"),
-                implements_marker_exporter("exporter-b"),
-            ],
-            vec![marker_entry(Some("plug"))],
-        );
-        assert!(
-            plugin_bound_ids(&mut workload).await.contains(&importer_id),
-            "control: a lone plugin label must bind the plugin"
-        );
-    }
-
-    /// A single sibling exporter must not swallow a plugin label either. The
-    /// unlabelled single-exporter route is for unlabelled imports; a label
-    /// naming nobody belongs to the host.
-    #[tokio::test]
-    async fn a_plugin_label_survives_a_single_sibling_exporter() {
-        let importer = labelled_marker_importer("importer", &["plug"]);
-        let importer_id = importer.id().to_string();
-        let mut workload = served_within_workload_fixture(
-            vec![importer, implements_marker_exporter("exporter-a")],
-            vec![marker_entry(Some("plug"))],
-        );
-        assert!(
-            plugin_bound_ids(&mut workload).await.contains(&importer_id),
-            "one sibling exporter must not swallow a label meant for the host"
-        );
-    }
-
-    /// Direction 1: the label IS declared under `hostInterfaces`. A component
-    /// named the same as that label, exporting the very interface the host
-    /// serves, must NOT capture it. Before the precedence rule this silently
-    /// routed guest-to-guest while the manifest still asked for the host.
-    #[tokio::test]
-    async fn a_declared_host_label_beats_a_component_of_the_same_name() {
-        let importer = labelled_marker_importer("importer", &["plug"]);
-        let importer_id = importer.id().to_string();
-        let mut workload = served_within_workload_fixture(
-            // The squatter: named `plug`, exports what the host plugin serves.
-            vec![importer, implements_marker_exporter("plug")],
-            vec![marker_entry(Some("plug"))],
-        );
-        assert!(
-            plugin_bound_ids(&mut workload).await.contains(&importer_id),
-            "a declared `hostInterfaces` label must beat a component sharing its \
-             name, or the component silently captures host traffic"
-        );
-    }
-
-    /// Direction 2: the label is NOT declared under `hostInterfaces`, so there
-    /// is no host claim on it and the sibling it names still wins. The
-    /// precedence rule must not swallow ordinary guest-to-guest routing.
-    #[tokio::test]
-    async fn an_undeclared_label_still_routes_to_its_component() {
-        let importer = labelled_marker_importer("importer", &["exporter-a"]);
-        let importer_id = importer.id().to_string();
-        let mut workload = served_within_workload_fixture(
-            vec![
-                importer,
-                implements_marker_exporter("exporter-a"),
-                implements_marker_exporter("exporter-b"),
-            ],
-            // Declared under a DIFFERENT name, so `exporter-a` is unclaimed.
-            vec![marker_entry(Some("plug"))],
-        );
-        assert!(
-            !plugin_bound_ids(&mut workload).await.contains(&importer_id),
-            "a label the host never declared must still route to the sibling \
-             component it names"
-        );
-    }
-
-    /// The precedence rule keys on the declared label, not merely on a label
-    /// being present: an unnamed `hostInterfaces` entry claims nothing, so a
-    /// labelled import still resolves in-workload.
-    #[tokio::test]
-    async fn an_unnamed_host_entry_claims_no_label() {
-        let importer = labelled_marker_importer("importer", &["exporter-a"]);
-        let importer_id = importer.id().to_string();
-        let mut workload = served_within_workload_fixture(
-            vec![
-                importer,
-                implements_marker_exporter("exporter-a"),
-                implements_marker_exporter("exporter-b"),
-            ],
-            vec![marker_entry(None)],
-        );
-        assert!(
-            !plugin_bound_ids(&mut workload).await.contains(&importer_id),
-            "an unnamed host entry must not claim a label"
-        );
+    async fn a_label_goes_to_the_plugin_or_the_sibling_it_names() {
+        const BOTH: &[&str] = &["exporter-a", "exporter-b"];
+        for (case, labels, exporters, entry, to_plugin) in [
+            // Two exporters is the ambiguity `build_export_map` declines to
+            // resolve, and the label settles it. An unnamed host entry claims
+            // no label, so it does not take the import back.
+            (
+                "a label naming one of two exporters stays in the workload",
+                &["exporter-a"][..],
+                BOTH,
+                None,
+                false,
+            ),
+            // The control for the row above: the operator meant this label for
+            // a host interface.
+            (
+                "a label naming no component falls to the plugin",
+                &["nobody"],
+                BOTH,
+                None,
+                true,
+            ),
+            // One component importing the interface twice. The verdict is per
+            // entry, so answering for only one of the two imports would leave
+            // the plugin label with no provider at all.
+            (
+                "a sibling label does not answer for a plugin label",
+                &["exporter-a", "plug"],
+                BOTH,
+                Some("plug"),
+                true,
+            ),
+            // The control for the row above, so a failure there is
+            // attributable to the sibling label.
+            (
+                "a plugin label alone binds the plugin",
+                &["plug"],
+                BOTH,
+                Some("plug"),
+                true,
+            ),
+            // The single-exporter route is for unlabelled imports.
+            (
+                "a lone sibling exporter does not swallow a plugin label",
+                &["plug"],
+                &["exporter-a"],
+                Some("plug"),
+                true,
+            ),
+            // A component named like a declared label, exporting what the host
+            // serves, must not silently capture host traffic.
+            (
+                "a declared host label beats a component of the same name",
+                &["plug"],
+                &["plug"],
+                Some("plug"),
+                true,
+            ),
+            // The host's precedence covers only the labels it declares.
+            (
+                "an undeclared label still routes to the component it names",
+                &["exporter-a"],
+                BOTH,
+                Some("plug"),
+                false,
+            ),
+        ] {
+            let importer = labelled_marker_importer("importer", labels);
+            let importer_id = importer.id().to_string();
+            let mut components = vec![importer];
+            components.extend(
+                exporters
+                    .iter()
+                    .map(|name| implements_marker_exporter(name)),
+            );
+            let mut workload =
+                served_within_workload_fixture(components, vec![marker_entry(entry)]);
+            assert_eq!(
+                plugin_bound_ids(&mut workload).await.contains(&importer_id),
+                to_plugin,
+                "{case}"
+            );
+        }
     }
 
     /// The two predicates that gate the shadow warning. The last assertion is

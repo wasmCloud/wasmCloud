@@ -88,22 +88,6 @@ fn walkdir(dir: &std::path::Path) -> Vec<PathBuf> {
 }
 
 #[tokio::test]
-async fn a_component_with_invalid_bytes_fails_initialization() {
-    let mut input = workload();
-    input.components.push(component("broken", b"invalid"));
-    let Err(err) = engine()
-        .initialize_workload("invalid-component", input)
-        .await
-    else {
-        panic!("invalid component bytes should be refused");
-    };
-    assert!(
-        format!("{err:#}").contains("failed to create component from bytes"),
-        "{err:#}"
-    );
-}
-
-#[tokio::test]
 async fn a_service_with_invalid_bytes_fails_initialization() {
     let mut input = workload();
     input.service = Some(service(b"invalid"));
@@ -139,20 +123,6 @@ async fn an_empty_dir_is_unavailable_when_the_scratch_root_is_a_file() {
 }
 
 #[tokio::test]
-async fn a_missing_host_path_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut input = workload();
-    input.volumes.push(host_path(&dir.path().join("missing")));
-    let Err(err) = engine().initialize_workload("missing-path", input).await else {
-        panic!("a missing host path should be refused");
-    };
-    assert!(
-        format!("{err:#}").contains("does not exist or is not a directory"),
-        "{err:#}"
-    );
-}
-
-#[tokio::test]
 async fn a_host_path_naming_a_file_is_refused_before_the_policy() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("file");
@@ -170,97 +140,59 @@ async fn a_host_path_naming_a_file_is_refused_before_the_policy() {
     assert_eq!(meters.host_path_denied(), 0);
 }
 
+/// Whatever refuses a start once its scratch directory exists, the directory
+/// goes with it.
 #[tokio::test]
 async fn a_start_that_fails_after_scratch_was_created_removes_it() {
-    let dir = super::scratch::test_root().unwrap();
-    let engine = Engine::builder()
-        .with_pooling_allocator(false)
-        .with_scratch_root(dir.path())
-        .without_max_process_memory()
-        .build()
-        .unwrap();
-    let valid = wat::parse_str("(component)").unwrap();
-    let mut input = workload();
-    input.volumes.push(empty_dir("scratch"));
-    input.components.push(component("valid", &valid));
-    input.components.push(component("broken", b"invalid"));
-    let Err(err) = engine.initialize_workload("failed-start", input).await else {
-        panic!("a workload with invalid component bytes should be refused");
-    };
-    assert!(
-        format!("{err:#}").contains("failed to create component from bytes"),
-        "{err:#}"
-    );
-    let left_behind: Vec<PathBuf> = walkdir(dir.path())
-        .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("workload-"))
-        })
-        .collect();
-    assert!(left_behind.is_empty(), "{left_behind:?}");
-}
-
-#[tokio::test]
-async fn a_start_whose_service_is_refused_after_compiling_removes_its_scratch() {
-    let dir = super::scratch::test_root().unwrap();
-    let engine = Engine::builder()
-        .with_pooling_allocator(false)
-        .with_scratch_root(dir.path())
-        .without_max_process_memory()
-        .build()
-        .unwrap();
-    let no_run = wat::parse_str("(component)").unwrap();
-    let mut input = workload();
-    input.volumes.push(empty_dir("scratch"));
-    input.service = Some(service(&no_run));
-    let Err(err) = engine.initialize_workload("refused-service", input).await else {
-        panic!("a service without a run export should be refused");
-    };
-    assert!(
-        format!("{err:#}").contains("Service must export"),
-        "{err:#}"
-    );
-    let left_behind: Vec<PathBuf> = walkdir(dir.path())
-        .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("workload-"))
-        })
-        .collect();
-    assert!(left_behind.is_empty(), "{left_behind:?}");
-}
-
-#[tokio::test]
-async fn a_volume_that_fails_after_scratch_was_created_removes_it() {
-    let dir = super::scratch::test_root().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
-    let engine = Engine::builder()
-        .with_pooling_allocator(false)
-        .with_scratch_root(dir.path())
-        .without_max_process_memory()
-        .build()
-        .unwrap();
-    let mut input = workload();
-    input.volumes.push(empty_dir("scratch"));
-    input
-        .volumes
-        .push(host_path(&elsewhere.path().join("missing")));
-    let Err(err) = engine.initialize_workload("failed-volume", input).await else {
-        panic!("a missing host path should be refused");
-    };
-    assert!(format!("{err:#}").contains("does not exist"), "{err:#}");
-    let left_behind: Vec<PathBuf> = walkdir(dir.path())
-        .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("workload-"))
-        })
-        .collect();
-    assert!(left_behind.is_empty(), "{left_behind:?}");
+    let valid = wat::parse_str("(component)").unwrap();
+    let mut broken_component = workload();
+    broken_component.components = vec![component("valid", &valid), component("broken", b"invalid")];
+    let mut refused_service = workload();
+    refused_service.service = Some(service(&valid));
+    let mut missing_volume = workload();
+    missing_volume.volumes = vec![host_path(&elsewhere.path().join("missing"))];
+
+    for (case, mut input, expected) in [
+        (
+            "invalid component bytes",
+            broken_component,
+            "failed to create component from bytes",
+        ),
+        (
+            "a service without a run export",
+            refused_service,
+            SINGLE_INTERFACE,
+        ),
+        (
+            "a missing host path",
+            missing_volume,
+            "does not exist or is not a directory",
+        ),
+    ] {
+        let dir = super::scratch::test_root().unwrap();
+        let engine = Engine::builder()
+            .with_pooling_allocator(false)
+            .with_scratch_root(dir.path())
+            .without_max_process_memory()
+            .build()
+            .unwrap();
+        // First, so that it is prepared before anything is refused.
+        input.volumes.insert(0, empty_dir("scratch"));
+        let Err(err) = engine.initialize_workload("failed-start", input).await else {
+            panic!("{case} should be refused");
+        };
+        assert!(format!("{err:#}").contains(expected), "{case}: {err:#}");
+        let left_behind: Vec<PathBuf> = walkdir(dir.path())
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("workload-"))
+            })
+            .collect();
+        assert!(left_behind.is_empty(), "{case}: {left_behind:?}");
+    }
 }
 
 fn mounts_for(volume: &str) -> LocalResources {
@@ -423,27 +355,26 @@ async fn a_service_exporting_wasi_cli_run_is_accepted() {
 }
 
 #[tokio::test]
-async fn a_service_with_no_exports_is_refused() {
-    let bytes = wat::parse_str("(component)").unwrap();
-    let Err(err) = initialize_service(&bytes).await else {
-        panic!("a service exporting nothing should be refused");
-    };
-    assert!(format!("{err:#}").contains(SINGLE_INTERFACE), "{err:#}");
-}
-
-#[tokio::test]
-async fn a_service_with_two_instance_exports_is_refused() {
-    let bytes = wat::parse_str(
-        "(component \
-            (instance $a) (instance $b) \
-            (export \"contract:one/a\" (instance $a)) \
-            (export \"contract:two/b\" (instance $b)))",
-    )
-    .unwrap();
-    let Err(err) = initialize_service(&bytes).await else {
-        panic!("a service exporting two interfaces should be refused");
-    };
-    assert!(format!("{err:#}").contains(SINGLE_INTERFACE), "{err:#}");
+async fn a_service_without_exactly_one_instance_export_is_refused() {
+    for (case, wat) in [
+        ("no exports", "(component)"),
+        (
+            "two instance exports",
+            "(component \
+                (instance $a) (instance $b) \
+                (export \"contract:one/a\" (instance $a)) \
+                (export \"contract:two/b\" (instance $b)))",
+        ),
+    ] {
+        let bytes = wat::parse_str(wat).unwrap();
+        let Err(err) = initialize_service(&bytes).await else {
+            panic!("a service with {case} should be refused");
+        };
+        assert!(
+            format!("{err:#}").contains(SINGLE_INTERFACE),
+            "{case}: {err:#}"
+        );
+    }
 }
 
 #[tokio::test]

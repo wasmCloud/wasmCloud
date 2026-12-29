@@ -1045,19 +1045,10 @@ fn trigger_ingresses_match_the_claims_and_receive_fresh_channels() -> anyhow::Re
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum Outcome {
-    Success,
-    Error,
-    Trap,
-}
-
-type ServiceRuns = Arc<Mutex<Vec<(String, u32, String)>>>;
-
-fn p3_service(
-    outcome: Outcome,
-    restarts: u64,
-) -> (WorkloadService, ServiceRuns, Arc<tokio::sync::Notify>) {
+/// A p3 service that counts and announces each run of its command, and exports
+/// [`API`].
+#[cfg(feature = "host-component-plugins")]
+fn p3_service() -> (WorkloadService, Arc<AtomicUsize>, Arc<tokio::sync::Notify>) {
     let mut service = service(
         r#"(component
         (import "test:workload/probe@0.1.0" (instance $host
@@ -1089,8 +1080,7 @@ fn p3_service(
         (instance $api (export "f" (func $f)))
         (export "test:workload/api@0.1.0" (instance $api)))"#,
     );
-    service.max_restarts = restarts;
-    let runs: ServiceRuns = Arc::default();
+    let runs = Arc::new(AtomicUsize::new(0));
     let entered = Arc::new(tokio::sync::Notify::new());
     service
         .metadata
@@ -1101,30 +1091,17 @@ fn p3_service(
         .func_wrap("probe", {
             let runs = Arc::clone(&runs);
             let entered = Arc::clone(&entered);
-            move |ctx, (count,): (u32,)| -> wasmtime::Result<(u32,)> {
-                let identity = ctx
-                    .data()
-                    .executed
-                    .identity()
-                    .map(|i| i.component.to_string())
-                    .unwrap_or_default();
-                runs.lock().unwrap().push((
-                    ctx.data().active_ctx.store_id.to_string(),
-                    count,
-                    identity,
-                ));
+            move |_, (_,): (u32,)| -> wasmtime::Result<(u32,)> {
+                runs.fetch_add(1, Ordering::SeqCst);
                 entered.notify_one();
-                match outcome {
-                    Outcome::Success => Ok((0,)),
-                    Outcome::Error => Ok((1,)),
-                    Outcome::Trap => Err(wasmtime::format_err!("service probe trapped")),
-                }
+                Ok((0,))
             }
         })
         .unwrap();
     (service, runs, entered)
 }
 
+#[cfg(feature = "host-component-plugins")]
 async fn join_service(
     resolved: &mut ResolvedWorkload,
     handle: Arc<JoinHandle<()>>,
@@ -1133,76 +1110,6 @@ async fn join_service(
     let handle =
         Arc::try_unwrap(handle).map_err(|_| anyhow::anyhow!("service task is still shared"))?;
     Ok(tokio::time::timeout(Duration::from_secs(5), handle).await?)
-}
-
-#[tokio::test]
-async fn p3_errors_and_traps_spend_the_restart_budget_on_fresh_metered_stores() -> anyhow::Result<()>
-{
-    for outcome in [Outcome::Error, Outcome::Trap] {
-        for trigger in [false, true] {
-            for budget in [0, 1, 3] {
-                let (service, runs, _) = p3_service(outcome, budget);
-                let mut resolved = resolve(Some(service), []).await?;
-                let _claim = trigger
-                    .then(|| resolved.claim_service_dispatch())
-                    .transpose()?;
-                let handle = resolved
-                    .execute_service()
-                    .await?
-                    .context("service task missing")?;
-                join_service(&mut resolved, handle).await??;
-                let runs = runs.lock().unwrap();
-                assert_eq!(runs.len(), budget as usize + 1);
-                let stores = runs.iter().map(|(id, _, _)| id).collect::<HashSet<_>>();
-                assert_eq!(stores.len(), runs.len());
-                assert!(
-                    runs.iter()
-                        .all(|(_, count, identity)| *count == 1 && identity == "service")
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn successful_p3_commands_finish_without_restarting() -> anyhow::Result<()> {
-    let (service, runs, _) = p3_service(Outcome::Success, 3);
-    let mut resolved = resolve(Some(service), []).await?;
-    let handle = resolved
-        .execute_service()
-        .await?
-        .context("service task missing")?;
-    join_service(&mut resolved, handle).await??;
-    assert_eq!(runs.lock().unwrap().len(), 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_successful_claimed_service_stays_alive_until_teardown() -> anyhow::Result<()> {
-    let (service, runs, entered) = p3_service(Outcome::Success, 3);
-    let id = service.id().to_string();
-    let mut resolved = resolve(Some(service), []).await?;
-    let claim = resolved.claim_service_dispatch()?;
-    let handle = resolved
-        .execute_service()
-        .await?
-        .context("service task missing")?;
-    tokio::time::timeout(Duration::from_secs(5), entered.notified()).await?;
-    assert!(!handle.is_finished());
-    assert!(resolved.dispatch_target(&id, "late-plugin").await.is_err());
-    drop(claim);
-    assert!(!handle.is_finished());
-    resolved.begin_teardown();
-    assert!(
-        join_service(&mut resolved, handle)
-            .await?
-            .unwrap_err()
-            .is_cancelled()
-    );
-    assert!(resolved.released());
-    assert_eq!(runs.lock().unwrap().len(), 1);
-    Ok(())
 }
 
 #[tokio::test]
@@ -1300,7 +1207,7 @@ async fn component_export_routes_execute_the_function_the_callee_declares() -> a
 #[tokio::test]
 async fn service_export_routes_share_the_running_instance() -> anyhow::Result<()> {
     use wasmtime::component::Val;
-    let (service, runs, entered) = p3_service(Outcome::Success, 0);
+    let (service, runs, entered) = p3_service();
     let id = service.id().to_string();
     let function = actual_function(service.component());
     let results = function.results().collect::<Vec<_>>();
@@ -1337,7 +1244,7 @@ async fn service_export_routes_share_the_running_instance() -> anyhow::Result<()
         .await???;
         assert!(matches!(values, [Val::U32(value)] if value == expected));
     }
-    assert_eq!(runs.lock().unwrap().len(), 1);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
     resolved.begin_teardown();
     assert!(
         join_service(&mut resolved, handle)

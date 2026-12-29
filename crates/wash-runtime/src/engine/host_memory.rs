@@ -2640,9 +2640,7 @@ mod tests {
     }
 
     #[test]
-    fn unset_knobs_resolve_to_wasmtimes_own_defaults() {
-        // The whole safety property of this change: setting nothing must leave
-        // the host exactly as it was.
+    fn unset_knobs_resolve_to_the_default_pool_and_a_derived_budget() {
         let resolved =
             HostMemoryBudgets::resolve(None, None, None, None).expect("defaults are valid");
         assert_eq!(resolved.default_heap_memory, WASMTIME_DEFAULT_HEAP_MEMORY);
@@ -3186,40 +3184,45 @@ mod tests {
     /// refuses anything.
     #[test]
     fn enforcing_a_budget_that_leaves_the_host_no_room_is_called_out() {
-        let limit = detected_memory_limit().expect("a test machine has a readable memory limit");
+        for limit in [512 * MIB, 16 * 1024 * MIB, 4 * 1024 * 1024 * MIB] {
+            let budget = |bytes| HostMemoryBudgets::resolve(Some(bytes), None, None, None).unwrap();
+            let shown = render_bytes(limit);
 
-        // The whole limit.
-        let whole = HostMemoryBudgets::resolve(Some(limit), None, None, None).unwrap();
-        let advisory = whole
-            .enforcement_advisory()
-            .expect("a budget equal to the real limit leaves the host nothing");
-        assert!(
-            advisory.contains("max-guest-memory") && advisory.contains("OOM"),
-            "the advisory must name the knob and the consequence: {advisory}"
-        );
+            let advisory = budget(limit)
+                .enforcement_advisory_within(Some(limit))
+                .unwrap_or_else(|| panic!("a budget of the whole {shown} leaves the host nothing"));
+            assert!(
+                advisory.contains("max-guest-memory") && advisory.contains("OOM"),
+                "the advisory must name the knob and the consequence: {advisory}"
+            );
 
-        // Half of it: room to spare, nothing to say.
-        let modest = HostMemoryBudgets::resolve(Some(limit / 2), None, None, None).unwrap();
-        assert_eq!(modest.enforcement_advisory(), None);
+            // Half of it: room to spare, nothing to say.
+            assert_eq!(
+                budget(limit / 2).enforcement_advisory_within(Some(limit)),
+                None,
+                "{shown}"
+            );
+        }
     }
 
     /// The derived budget is three quarters of the limit, so a host that named
-    /// no budget must never trip the advisory — otherwise every host would be
-    /// warned, by default, about a number it did not choose.
+    /// no budget must not trip the advisory — otherwise every host would be
+    /// warned, by default, about a number it did not choose. The exception is
+    /// a limit the 256MiB floor does not fit in, where the warning is right.
     #[test]
-    fn a_derived_budget_is_never_warned_about() {
-        let derived = HostMemoryBudgets::resolve(None, None, None, None).unwrap();
-        // Only meaningful where the derivation was not clamped: the 256MiB
-        // floor can legitimately exceed a tiny container's limit, and being
-        // told so is correct.
-        let limit = detected_memory_limit().expect("a test machine has a readable memory limit");
-        if derived.max_guest_memory > MIN_DERIVED_MAX_GUEST_MEMORY
-            && derived.max_guest_memory < MAX_DERIVED_MAX_GUEST_MEMORY
-        {
+    fn a_derived_budget_is_warned_about_only_under_its_floor() {
+        for (limit, warned) in [
+            (128 * MIB, true),
+            (512 * MIB, false),
+            (16 * 1024 * MIB, false),
+            // Past where the derivation is capped.
+            (4 * 1024 * 1024 * MIB, false),
+        ] {
+            let derived = HostMemoryBudgets::derived_within(Some(limit));
             assert_eq!(
-                derived.enforcement_advisory(),
-                None,
-                "a derived budget is {} of a {} limit and reserves its own headroom",
+                derived.enforcement_advisory_within(Some(limit)).is_some(),
+                warned,
+                "a derived budget of {} under a {} limit",
                 render_bytes(derived.max_guest_memory),
                 render_bytes(limit),
             );

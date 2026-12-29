@@ -942,9 +942,13 @@ mod tests {
 
         flag.arm();
         assert!(!calls.survey(Duration::from_secs(3600)).any_past_grace);
-        // Re-arming must not push the abandonment instant forward.
+        // Re-arming must not push the abandonment instant forward. The clock
+        // counts milliseconds, so let it move on first.
+        let first = flag.armed_at();
+        assert!(first.is_some());
+        std::thread::sleep(Duration::from_millis(5));
         flag.arm();
-        assert!(calls.survey(Duration::ZERO).any_past_grace);
+        assert_eq!(flag.armed_at(), first);
     }
 
     /// One fire proves at most one window of execution however wide the gap
