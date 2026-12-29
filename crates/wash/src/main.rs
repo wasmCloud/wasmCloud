@@ -451,6 +451,7 @@ fn find_project_root() -> PathBuf {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use clap::error::ErrorKind;
     use wash_runtime::observability::MeterKind;
 
     #[test]
@@ -476,14 +477,15 @@ mod tests {
 
     #[test]
     fn both_meter_flags_conflict() {
-        Cli::try_parse_from([
+        let error = Cli::try_parse_from([
             "wash",
             "--enable-meters",
             "--meters",
-            "epoch",
+            "off",
             "inspect",
             "component.wasm",
         ])
         .expect_err("the deprecated flag and its replacement should conflict");
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{error}");
     }
 }
