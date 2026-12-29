@@ -265,6 +265,12 @@ impl AllowedHost {
             Some(port) => Some(port) == request_port,
             None => true,
         };
+        let scheme_permitted = || match self.scheme() {
+            Some(policy_scheme) => {
+                request_scheme.is_some_and(|req| policy_scheme.eq_ignore_ascii_case(req))
+            }
+            None => true,
+        };
 
         match self {
             AllowedHost::Any => true,
@@ -289,18 +295,12 @@ impl AllowedHost {
                 let Some(policy_host) = url.host_str() else {
                     return false;
                 };
-                if !policy_host.eq_ignore_ascii_case(request_host) {
-                    return false;
-                }
-                if let Some(req_scheme) = request_scheme
-                    && !url.scheme().eq_ignore_ascii_case(req_scheme)
-                {
-                    return false;
-                }
-                port_permitted()
+                policy_host.eq_ignore_ascii_case(request_host)
+                    && scheme_permitted()
+                    && port_permitted()
             }
 
-            AllowedHost::SuffixWildcard { suffix, scheme, .. } => {
+            AllowedHost::SuffixWildcard { suffix, .. } => {
                 // Require `host` to end with `.suffix-without-dot` AND have
                 // at least one char before the dot. `suffix` already has
                 // the leading dot baked in.
@@ -308,15 +308,7 @@ impl AllowedHost {
                 let Some(prefix) = host_lower.strip_suffix(suffix.as_str()) else {
                     return false;
                 };
-                if prefix.is_empty() {
-                    return false;
-                }
-                if let (Some(pol_scheme), Some(req_scheme)) = (scheme.as_ref(), request_scheme)
-                    && !pol_scheme.as_str().eq_ignore_ascii_case(req_scheme)
-                {
-                    return false;
-                }
-                port_permitted()
+                !prefix.is_empty() && scheme_permitted() && port_permitted()
             }
         }
     }
@@ -1216,6 +1208,60 @@ mod tests {
         let h = entry("api.example.com:443");
         assert!(h.matches(&uri("https://api.example.com/")));
         assert!(!h.matches(&uri("http://api.example.com/")));
+    }
+
+    #[test]
+    fn scheme_pinned_entries_reject_schemeless_uris() {
+        // Authority-form URIs (`host[:port]` with no scheme) must not bypass
+        // the scheme requirement on URL or scheme-pinned wildcard entries.
+        // Build via `Uri::builder().authority(...)` so port-less authorities
+        // have `host() == Some(...)` instead of parsing as a relative path.
+        let authority_uri = |authority: &str| {
+            let built = Uri::builder().authority(authority).build().unwrap();
+            assert!(
+                built.host().is_some() && built.scheme_str().is_none(),
+                "expected scheme-less URI with host for {authority:?}, got {built:?}"
+            );
+            built
+        };
+        for (text, authority, permitted) in [
+            ("https://api.example.com", "api.example.com:443", false),
+            ("https://api.example.com:443", "api.example.com:443", false),
+            (
+                "https://api.example.com:8443",
+                "api.example.com:8443",
+                false,
+            ),
+            ("postgres://db.internal", "db.internal:5432", false),
+            ("postgres://db.internal", "db.internal", false),
+            ("tls://10.0.0.5:4222", "10.0.0.5:4222", false),
+            ("http://localhost:80", "localhost:80", false),
+            (
+                "http://host.wasmcloud.internal:3000",
+                "host.wasmcloud.internal:3000",
+                false,
+            ),
+            ("https://*.example.com", "api.example.com:443", false),
+            ("https://*.example.com:443", "api.example.com:443", false),
+            ("https://*.example.com:8443", "api.example.com:8443", false),
+            ("postgres://*.example.com", "db.example.com:5432", false),
+            ("postgres://*.example.com", "db.example.com", false),
+            // Entries that pin no scheme still match authority-form URIs when
+            // host and port agree.
+            ("api.example.com:443", "api.example.com:443", true),
+            ("api.example.com:443", "api.example.com", false),
+            ("api.example.com", "api.example.com:443", true),
+            ("api.example.com", "api.example.com", true),
+            ("*.example.com:443", "api.example.com:443", true),
+            ("*.example.com:443", "api.example.com", false),
+            ("*.example.com", "api.example.com:443", true),
+            ("*.example.com", "api.example.com", true),
+            ("*", "api.example.com:443", true),
+            ("*", "api.example.com", true),
+        ] {
+            let req = authority_uri(authority);
+            assert_eq!(entry(text).matches(&req), permitted, "{text} {authority}");
+        }
     }
 
     #[test]
