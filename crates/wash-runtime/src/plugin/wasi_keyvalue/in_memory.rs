@@ -482,131 +482,168 @@ impl HostPlugin for InMemoryKeyValue {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use bindings::wasi::keyvalue::{
+        atomics::Host as Atomics,
+        batch::Host as Batch,
+        store::{Host, HostBucket},
+    };
 
-    #[tokio::test]
-    async fn test_workload_isolation() {
-        let kv = InMemoryKeyValue::new();
+    /// A context for `workload` with the empty storage that bind gives it.
+    async fn context(kv: &Arc<InMemoryKeyValue>, workload: &str) -> SharedCtx {
+        kv.storage
+            .write()
+            .await
+            .insert(workload.to_string(), HashMap::new());
+        let plugin: Arc<dyn HostPlugin + Send + Sync> = kv.clone();
 
-        // Two workloads writing to the same bucket name should be isolated
-        {
-            let mut storage = kv.storage.write().await;
-            let w1 = storage.entry("workload-1".to_string()).or_default();
-            w1.insert(
-                "default".to_string(),
-                BucketData {
-                    data: HashMap::from([("key".to_string(), b"w1-value".to_vec())]),
-                },
-            );
+        SharedCtx::new(
+            crate::engine::ctx::Ctx::builder(workload, "component")
+                .with_plugins(HashMap::from([(WASI_KEYVALUE_ID, plugin)]))
+                .build(),
+        )
+    }
 
-            let w2 = storage.entry("workload-2".to_string()).or_default();
-            w2.insert(
-                "default".to_string(),
-                BucketData {
-                    data: HashMap::from([("key".to_string(), b"w2-value".to_vec())]),
-                },
-            );
-        }
+    fn borrow(bucket: &Resource<BucketHandle>) -> Resource<BucketHandle> {
+        Resource::new_borrow(bucket.rep())
+    }
 
-        let storage = kv.storage.read().await;
-        assert_eq!(storage["workload-1"]["default"].data["key"], b"w1-value");
-        assert_eq!(storage["workload-2"]["default"].data["key"], b"w2-value");
+    async fn open(ctx: &mut ActiveCtx<'_>, name: &str) -> Resource<BucketHandle> {
+        Host::open(ctx, name.into()).await.unwrap().unwrap()
+    }
+
+    async fn get(
+        ctx: &mut ActiveCtx<'_>,
+        bucket: &Resource<BucketHandle>,
+        key: &str,
+    ) -> Option<Vec<u8>> {
+        HostBucket::get(ctx, borrow(bucket), key.into())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn set(
+        ctx: &mut ActiveCtx<'_>,
+        bucket: &Resource<BucketHandle>,
+        key: &str,
+        value: &[u8],
+    ) {
+        HostBucket::set(ctx, borrow(bucket), key.into(), value.to_vec())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn delete(ctx: &mut ActiveCtx<'_>, bucket: &Resource<BucketHandle>, key: &str) {
+        HostBucket::delete(ctx, borrow(bucket), key.into())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
-    async fn test_bucket_set_get_delete() {
-        let kv = InMemoryKeyValue::new();
-        let workload = "test-workload".to_string();
+    async fn values_are_set_read_and_deleted_per_bucket() {
+        let kv = Arc::new(InMemoryKeyValue::new());
+        let mut shared = context(&kv, "workload").await;
+        let mut ctx = extract_active_ctx(&mut shared);
+        let bucket = open(&mut ctx, "bucket-a").await;
+        let other = open(&mut ctx, "bucket-b").await;
+        assert_eq!(get(&mut ctx, &bucket, "key").await, None);
 
-        // Open/create bucket and set a key
-        {
-            let mut storage = kv.storage.write().await;
-            let ws = storage.entry(workload.clone()).or_default();
-            ws.insert(
-                "my-bucket".to_string(),
-                BucketData {
-                    data: HashMap::new(),
-                },
-            );
-            ws.get_mut("my-bucket")
-                .unwrap()
-                .data
-                .insert("counter".to_string(), b"42".to_vec());
-        }
+        set(&mut ctx, &bucket, "key", b"old").await;
+        set(&mut ctx, &bucket, "key", b"a").await;
+        assert_eq!(get(&mut ctx, &other, "key").await, None);
+        set(&mut ctx, &other, "key", b"b").await;
 
-        // Get the value back
-        {
-            let storage = kv.storage.read().await;
-            let val = storage[&workload]["my-bucket"].data.get("counter");
-            assert_eq!(val, Some(&b"42".to_vec()));
-        }
+        // Opening a bucket again keeps its data
+        let reopened = open(&mut ctx, "bucket-a").await;
+        assert_eq!(get(&mut ctx, &reopened, "key").await.unwrap(), b"a");
+        assert_eq!(get(&mut ctx, &other, "key").await.unwrap(), b"b");
 
-        // Delete the key
-        {
-            let mut storage = kv.storage.write().await;
-            storage
-                .get_mut(&workload)
-                .unwrap()
-                .get_mut("my-bucket")
-                .unwrap()
-                .data
-                .remove("counter");
-        }
-
-        // Confirm deleted
-        {
-            let storage = kv.storage.read().await;
-            assert!(!storage[&workload]["my-bucket"].data.contains_key("counter"));
-        }
+        delete(&mut ctx, &bucket, "key").await;
+        assert_eq!(get(&mut ctx, &bucket, "key").await, None);
+        assert_eq!(get(&mut ctx, &other, "key").await.unwrap(), b"b");
     }
 
     #[tokio::test]
-    async fn test_multiple_buckets_per_workload() {
-        let kv = InMemoryKeyValue::new();
-        let workload = "wl".to_string();
+    async fn workloads_with_the_same_bucket_name_are_isolated() {
+        let kv = Arc::new(InMemoryKeyValue::new());
+        let mut first_shared = context(&kv, "workload-1").await;
+        let mut second_shared = context(&kv, "workload-2").await;
+        let mut first = extract_active_ctx(&mut first_shared);
+        let mut second = extract_active_ctx(&mut second_shared);
+        let first_bucket = open(&mut first, "shared").await;
+        let second_bucket = open(&mut second, "shared").await;
 
-        {
-            let mut storage = kv.storage.write().await;
-            let ws = storage.entry(workload.clone()).or_default();
-            ws.insert(
-                "bucket-a".to_string(),
-                BucketData {
-                    data: HashMap::from([("k".to_string(), b"a".to_vec())]),
-                },
-            );
-            ws.insert(
-                "bucket-b".to_string(),
-                BucketData {
-                    data: HashMap::from([("k".to_string(), b"b".to_vec())]),
-                },
-            );
+        set(&mut first, &first_bucket, "key", b"first").await;
+        assert_eq!(get(&mut second, &second_bucket, "key").await, None);
+        assert!(
+            !HostBucket::exists(&mut second, borrow(&second_bucket), "key".into())
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert!(
+            HostBucket::list_keys(&mut second, borrow(&second_bucket), None)
+                .await
+                .unwrap()
+                .unwrap()
+                .keys
+                .is_empty()
+        );
+        assert_eq!(
+            Batch::get_many(&mut second, borrow(&second_bucket), vec!["key".into()])
+                .await
+                .unwrap()
+                .unwrap(),
+            [None]
+        );
+
+        set(&mut second, &second_bucket, "key", b"second").await;
+        assert_eq!(
+            get(&mut first, &first_bucket, "key").await.unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            get(&mut second, &second_bucket, "key").await.unwrap(),
+            b"second"
+        );
+
+        // Nothing the second workload writes or deletes reaches the first
+        Atomics::increment(&mut second, borrow(&second_bucket), "count".into(), 1)
+            .await
+            .unwrap()
+            .unwrap();
+        Batch::set_many(
+            &mut second,
+            borrow(&second_bucket),
+            vec![("batch".into(), b"second".to_vec())],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        for key in ["count", "batch"] {
+            assert_eq!(get(&mut first, &first_bucket, key).await, None, "{key}");
         }
-
-        let storage = kv.storage.read().await;
-        assert_eq!(storage[&workload]["bucket-a"].data["k"], b"a");
-        assert_eq!(storage[&workload]["bucket-b"].data["k"], b"b");
+        delete(&mut second, &second_bucket, "key").await;
+        Batch::delete_many(&mut second, borrow(&second_bucket), vec!["key".into()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            get(&mut first, &first_bucket, "key").await.unwrap(),
+            b"first"
+        );
     }
 
     /// A call still running when its workload unbinds cannot bring the
     /// workload's storage back, since nothing would ever remove it again.
     #[tokio::test]
     async fn a_write_after_unbind_does_not_recreate_storage() {
-        use bindings::wasi::keyvalue::store::{Host, HostBucket};
-
         let kv = Arc::new(InMemoryKeyValue::new());
-        kv.storage
-            .write()
-            .await
-            .insert("workload".to_string(), HashMap::new());
-        let plugin: Arc<dyn HostPlugin + Send + Sync> = kv.clone();
-        let ctx = crate::engine::ctx::Ctx::builder("workload", "component")
-            .with_plugins(HashMap::from([(WASI_KEYVALUE_ID, plugin)]))
-            .build();
-        let mut shared = SharedCtx::new(ctx);
+        let mut shared = context(&kv, "workload").await;
         let mut active = extract_active_ctx(&mut shared);
-        let bucket = Host::open(&mut active, "bucket".to_string())
-            .await
-            .unwrap()
-            .unwrap();
+        let bucket = open(&mut active, "bucket").await;
 
         let empty = HashSet::new();
         kv.on_workload_unbind("workload", WitInterfaces::new(&empty))
@@ -617,10 +654,7 @@ mod tests {
             .await
             .unwrap();
         assert!(set.is_err(), "the bucket went with its workload");
-        Host::open(&mut active, "other".to_string())
-            .await
-            .unwrap()
-            .unwrap();
+        open(&mut active, "other").await;
         assert!(kv.storage.read().await.is_empty());
     }
 }
