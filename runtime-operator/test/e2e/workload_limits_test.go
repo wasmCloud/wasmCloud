@@ -76,14 +76,6 @@ var _ = Describe("Workload Limits", Ordered, func() {
 		if !CurrentSpecReport().Failed() {
 			return
 		}
-		dump := func(label string, args ...string) {
-			out, err := utils.Run(exec.Command("kubectl", args...))
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "=== %s ===\n%s\n", label, out)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "=== %s (FAILED: %s) ===\n", label, err)
-			}
-		}
 		dump("Pods", "get", "pods", "-n", namespace, "-o", "wide")
 		// The Workload CRs carry the limits as the controller rendered them:
 		// the first place to look when the host behaves like they are unset.
@@ -112,8 +104,8 @@ spec:
   replicas: %d
   template:
     spec:
-      # The default hostgroup is the insecure one, so it can pull the fixture
-      # from the plain-HTTP in-cluster registry.
+      # The registry hostgroup serves only the registry, over TLS, which the
+      # gateway cannot reach.
       hostSelector:
         hostgroup: default
       hostInterfaces:
@@ -133,19 +125,8 @@ spec:
 `, workloadName, namespace, replicas, workloadHost, workloadName, fixtureImage,
 			poolSize, maxConcurrency, maxInvocations)
 
-		cmd := exec.Command("kubectl", "apply", "-f", "-")
-		cmd.Stdin = strings.NewReader(manifest)
-		_, err := utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "failed to apply the WorkloadDeployment")
-
-		By("waiting for the WorkloadDeployment to become Ready")
-		Eventually(func(g Gomega) {
-			out, err := utils.Run(exec.Command("kubectl", "get", "workloaddeployment",
-				workloadName, "-n", namespace,
-				"-o", "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}"))
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(out).To(Equal("True"))
-		}).WithTimeout(3 * time.Minute).Should(Succeed())
+		applyManifest(namespace, manifest)
+		waitForWorkloadDeploymentReady(namespace, workloadName)
 
 		By("verifying replicas reached the controller")
 		// `replicas` is the one limit observable without touching the guest.
@@ -287,14 +268,6 @@ var _ = Describe("Workload Messaging Limits", Ordered, func() {
 		if !CurrentSpecReport().Failed() {
 			return
 		}
-		dump := func(label string, args ...string) {
-			out, err := utils.Run(exec.Command("kubectl", args...))
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "=== %s ===\n%s\n", label, out)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "=== %s (FAILED: %s) ===\n", label, err)
-			}
-		}
 		dump("Workload CRs", "get", "workloads.runtime.wasmcloud.dev",
 			"-n", namespace, "-o", "yaml")
 		dump("Hostgroup logs", "logs", "-n", namespace,
@@ -355,19 +328,8 @@ spec:
 `, workloadName, namespace, workloadHost, subject, fixture, fixtureImage,
 			poolSize, maxConcurrency, maxInvocations)
 
-		cmd := exec.Command("kubectl", "apply", "-f", "-")
-		cmd.Stdin = strings.NewReader(manifest)
-		_, err := utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "failed to apply the WorkloadDeployment")
-
-		By("waiting for the WorkloadDeployment to become Ready")
-		Eventually(func(g Gomega) {
-			out, err := utils.Run(exec.Command("kubectl", "get", "workloaddeployment",
-				workloadName, "-n", namespace,
-				"-o", "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}"))
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(out).To(Equal("True"))
-		}).WithTimeout(3 * time.Minute).Should(Succeed())
+		applyManifest(namespace, manifest)
+		waitForWorkloadDeploymentReady(namespace, workloadName)
 
 		By("waiting for the workload to serve HTTP, so the counters are readable")
 		Eventually(func(g Gomega) {
@@ -376,9 +338,9 @@ spec:
 		}).WithTimeout(2 * time.Minute).Should(Succeed())
 
 		By("publishing bursts of messages and reading what the instance reports")
-		// Two rounds, each proving itself: the burst spends the instance's
-		// budget, so the second round can only report anything if the pool
-		// retired that instance and built a replacement.
+		// Two rounds on one instance: maxInvocations is above every call this
+		// spec makes, so the instance that served the first round is still there
+		// for the second, and its count carries on from the first.
 		peak, served := 0, 0
 		for round := 0; round < 2; round++ {
 			publishBurst(subject, burst, deliveryMillis, round)
@@ -387,26 +349,18 @@ spec:
 			// poll rather than sleeping a guessed interval. A probe arriving
 			// while the burst is still in flight is answered by a store of its
 			// own and reports zeroes, which is what the retry is for.
-			roundPeak, roundServed := 0, 0
+			//
+			// msg_served is what shows this round's deliveries: msg_peak lives as
+			// long as the instance, so round 2 would read round 1's.
+			servedBefore := served
 			Eventually(func(g Gomega) {
 				reply, err := probeOnce(workloadHost)
 				g.Expect(err).NotTo(HaveOccurred())
-				if reply.MsgPeak > roundPeak {
-					roundPeak = reply.MsgPeak
-				}
-				if reply.MsgServed > roundServed {
-					roundServed = reply.MsgServed
-				}
-				g.Expect(roundPeak).To(BeNumerically(">", 0),
+				peak = max(peak, reply.MsgPeak)
+				served = max(served, reply.MsgServed)
+				g.Expect(served).To(BeNumerically(">", servedBefore),
 					"no delivery has been observed in round %d", round)
 			}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
-
-			if roundPeak > peak {
-				peak = roundPeak
-			}
-			if roundServed > served {
-				served = roundServed
-			}
 		}
 		_, _ = fmt.Fprintf(GinkgoWriter,
 			"observed msg_peak=%d msg_served=%d\n", peak, served)
@@ -481,10 +435,7 @@ spec:
         optional: true
 `, name, namespace, count, subject, body)
 
-	cmd := exec.Command("kubectl", "apply", "-f", "-")
-	cmd.Stdin = strings.NewReader(pod)
-	_, err := utils.Run(cmd)
-	Expect(err).NotTo(HaveOccurred(), "failed to create the nats publisher pod")
+	applyManifest(namespace, pod)
 
 	Eventually(func(g Gomega) {
 		out, err := utils.Run(exec.Command("kubectl", "get", "pod", name,

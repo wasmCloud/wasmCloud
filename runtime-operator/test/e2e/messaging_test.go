@@ -19,7 +19,6 @@ package e2e
 import (
 	"fmt"
 	"os/exec"
-	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -44,9 +43,9 @@ import (
 // runs on both wash.yml legs (the release and all-features fixture hosts) and
 // self-skips only where the registry flow is off.
 //
-// On failure, the spec dumps hostgroup pod logs (with RUST_LOG bumped to
-// debug for `wash_runtime`) so the NatsMessaging plugin's instrumentation
-// makes it possible to localize where the resolve path broke.
+// On failure, the spec dumps hostgroup pod logs, to localize where the resolve
+// path broke. Set RUNTIME_LOG_LEVEL=debug to include the NatsMessaging plugin's
+// instrumentation.
 
 // messagingRevision is one (fixture, WIT revision) pair to run the round trip
 // against. Each gets its own workload, subject, and client pod so the cases stay
@@ -101,67 +100,20 @@ var _ = Describe("Messaging Subscription", Ordered, func() {
 			Skip("in-cluster registry disabled; skipping messaging e2e")
 		}
 
-		// Earlier specs (Finalizer) may have scaled the hostgroup to zero;
-		// scale back up and wait for a host to be Ready so this spec is
-		// independent of test ordering.
-		//
-		// NOTE: deliberately *not* bumping RUST_LOG via `kubectl set env`
-		// here — that triggers a rolling update, and during the brief window
-		// where both old and new pods exist, workload assignment races and
-		// can produce flaky "no responders" failures unrelated to the bug
-		// under test. If you need plugin debug logs, either (a) re-run
-		// after the test fails to inspect the still-running pod, or (b)
-		// rebuild the chart with a runtime.podSpec.containers[].env override.
-		By("ensuring at least one hostgroup pod is running")
-		cmd := exec.Command("kubectl", "scale", "deployment/hostgroup-default",
-			"--replicas=1", "-n", namespace)
-		_, err := utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to scale hostgroup")
-
-		cmd = exec.Command("kubectl", "rollout", "status",
-			"-n", namespace,
-			"deployment/hostgroup-default",
-			"--timeout=2m")
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "hostgroup rollout did not complete")
-
-		// `kubectl rollout status` only waits for the Kubernetes Deployment
-		// to come up, pod Ready means the wash binary is running, not that
-		// it has connected to NATS, sent a heartbeat, and had a Host CR
-		// registered for it. Under Ginkgo's default randomized spec order
-		// this matters: when the messaging spec runs first (immediately
-		// after Helm install), the Host CR may not exist yet, so the
-		// Workload reconciler reports "no suitable host found" and the
-		// workload silently never lands on a host.Wait for an actual Host
-		// so the rest of this spec can trust that workload placement will succeed.
-		By("waiting for a Host CR to be registered")
-		verifyHostRegistered := func(g Gomega) {
-			cmd := exec.Command("kubectl", "get", "hosts.runtime.wasmcloud.dev",
-				"-n", namespace, "-o", "jsonpath={.items}")
-			output, err := utils.Run(cmd)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(output).NotTo(Equal("[]"), "no Host CR registered yet")
-		}
-		Eventually(verifyHostRegistered).WithTimeout(2 * time.Minute).Should(Succeed())
+		// Deliberately *not* bumping RUST_LOG via `kubectl set env` here: that
+		// triggers a rolling update, and during the brief window where both old
+		// and new pods exist, workload assignment races and can produce flaky
+		// "no responders" failures unrelated to the bug under test.
+		ensureDefaultHostGroup()
 	})
 
 	AfterEach(func() {
 		// On failure, dump everything that might explain why the messaging
-		// round-trip didn't complete: host logs (with debug instrumentation),
-		// operator logs, pod state, and the relevant CRs. The bug in #5074
-		// surfaces in any of: host failed to bind, host bound but didn't
+		// round-trip didn't complete: host logs, operator logs, pod state,
+		// and the relevant CRs. The bug in #5074 surfaces in any of: host failed to bind, host bound but didn't
 		// subscribe, or the WD never landed on a host at all.
 		if !CurrentSpecReport().Failed() {
 			return
-		}
-
-		dump := func(label string, args ...string) {
-			out, err := utils.Run(exec.Command("kubectl", args...))
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "=== %s ===\n%s\n", label, out)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "=== %s (FAILED: %s) ===\n", label, err)
-			}
 		}
 
 		dump("Pods", "get", "pods", "-n", namespace, "-o", "wide")
@@ -214,8 +166,7 @@ spec:
   replicas: 1
   template:
     spec:
-      # Pin to the insecure default hostgroup; the registry hostgroup stays on
-      # HTTPS and can't pull this fixture from the in-cluster (plain-HTTP) registry.
+      # The registry hostgroup is there to serve only the registry.
       hostSelector:
         hostgroup: default
       hostInterfaces:
@@ -231,21 +182,8 @@ spec:
           image: %s
 `, rev.workloadName(), namespace, rev.witVersion, rev.subject, rev.fixture, registryRef(rev.fixture))
 
-			cmd := exec.Command("kubectl", "apply", "-f", "-")
-			cmd.Stdin = strings.NewReader(manifest)
-			_, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Failed to apply messaging WorkloadDeployment")
-
-			By("waiting for WorkloadDeployment to become Ready")
-			verifyWorkloadReady := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "workloaddeployment", rev.workloadName(),
-					"-n", namespace,
-					"-o", "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}")
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("True"))
-			}
-			Eventually(verifyWorkloadReady).WithTimeout(3 * time.Minute).Should(Succeed())
+			applyManifest(namespace, manifest)
+			waitForWorkloadDeploymentReady(namespace, rev.workloadName())
 
 			// Note: reaching Ready=True is necessary but not sufficient — the bug
 			// exhibits exactly that state. The next probe is the real assertion.
@@ -310,10 +248,7 @@ spec:
         optional: true
 `, podName, namespace, rev.subject, echoPayload)
 
-			cmd = exec.Command("kubectl", "apply", "-f", "-")
-			cmd.Stdin = strings.NewReader(podManifest)
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Failed to create nats-echo-client pod")
+			applyManifest(namespace, podManifest)
 
 			By("waiting for nats-echo-client pod to terminate")
 			verifyTerminated := func(g Gomega) {
@@ -328,7 +263,7 @@ spec:
 			Eventually(verifyTerminated).WithTimeout(45 * time.Second).Should(Succeed())
 
 			By("collecting the NATS client pod logs")
-			cmd = exec.Command("kubectl", "logs", podName, "-n", namespace)
+			cmd := exec.Command("kubectl", "logs", podName, "-n", namespace)
 			output, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Failed to fetch NATS client pod logs")
 

@@ -195,14 +195,6 @@ var _ = Describe("Thundering Herd", Ordered, func() {
 		if !CurrentSpecReport().Failed() {
 			return
 		}
-		dump := func(label string, args ...string) {
-			out, err := utils.Run(exec.Command("kubectl", args...))
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "=== %s ===\n%s\n", label, out)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "=== %s (FAILED: %s) ===\n", label, err)
-			}
-		}
 		dump("Hosts", "get", "hosts.runtime.wasmcloud.dev", "-n", namespace, "-o", "wide")
 		dump("Workloads", "get", "workloads.runtime.wasmcloud.dev", "-n", namespace, "-o", "wide")
 		dump("Events", "get", "events", "-n", namespace, "--sort-by=.lastTimestamp")
@@ -289,10 +281,7 @@ spec:
           image: %s
 `, deploymentName, namespace, replicas, workloadHost, image)
 
-		cmd := exec.Command("kubectl", "apply", "-f", "-")
-		cmd.Stdin = strings.NewReader(manifest)
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "failed to apply the herd WorkloadDeployment")
+		applyManifest(namespace, manifest)
 
 		// Watched for the whole convergence rather than sampled after it: both
 		// failures this guards against are transient by nature. A host that

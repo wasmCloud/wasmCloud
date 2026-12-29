@@ -20,8 +20,8 @@ import (
 //   - admission: the CEL XValidation rules on WorkloadSpec.hostInterfaces accept
 //     two same-package entries because they carry distinct names (and still
 //     reject true duplicates / a second unnamed entry);
-//   - reconcile/dedup: EnsureHostInterface keeps the two named entries DISTINCT
-//     on the derived Workload CR (different names never merge); and
+//   - reconcile: the operator copies both named entries onto the derived
+//     Workload CR; and
 //   - host: the multiplexed keyvalue plugin (registered in `wash host` under the
 //     `wasm_component_model_implements` feature) binds the component's `team-a`
 //     and `team-b` `(implements ..)` imports to separate backends — without it
@@ -30,10 +30,7 @@ import (
 // The byte-level isolation check (write `from-a` via team-a, `from-b` via
 // team-b, read back `isolated`) is covered in-process by
 // crates/wash-runtime/tests/integration_keyvalue_implements.rs; this spec proves
-// the operator and host wire that routing up in a real cluster. The
-// merge/canon-version logic has direct unit tests in
-// api/runtime/v1alpha1/workload_types_test.go, and envtest (`make test`)
-// validates the CEL rules against a live apiserver.
+// the operator and host wire that routing up in a real cluster.
 //
 // The component under test is the keyvalue-implements fixture
 // (crates/wash-runtime/tests/fixtures/keyvalue-implements): it exports
@@ -57,41 +54,12 @@ var _ = Describe("Implements Named Host Interfaces", Ordered, func() {
 		}
 		componentImage = registryRef("keyvalue-implements")
 
-		// Scale a hostgroup pod up and wait for a Host CR so workload placement
-		// is independent of spec ordering (see messaging_test.go for the
-		// rationale on why pod-Ready alone isn't enough).
-		By("ensuring at least one hostgroup pod is running")
-		cmd := exec.Command("kubectl", "scale", "deployment/hostgroup-default",
-			"--replicas=1", "-n", namespace)
-		_, err := utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to scale hostgroup")
-
-		cmd = exec.Command("kubectl", "rollout", "status",
-			"-n", namespace, "deployment/hostgroup-default", "--timeout=2m")
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "hostgroup rollout did not complete")
-
-		By("waiting for a Host CR to be registered")
-		Eventually(func(g Gomega) {
-			cmd := exec.Command("kubectl", "get", "hosts.runtime.wasmcloud.dev",
-				"-n", namespace, "-o", "jsonpath={.items}")
-			output, err := utils.Run(cmd)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(output).NotTo(Equal("[]"), "no Host CR registered yet")
-		}).WithTimeout(2 * time.Minute).Should(Succeed())
+		ensureDefaultHostGroup()
 	})
 
 	AfterEach(func() {
 		if !CurrentSpecReport().Failed() {
 			return
-		}
-		dump := func(label string, args ...string) {
-			out, err := utils.Run(exec.Command("kubectl", args...))
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "=== %s ===\n%s\n", label, out)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "=== %s (FAILED: %s) ===\n", label, err)
-			}
 		}
 		// Reaching Ready requires the host to pull the component, decode its
 		// `(implements ..)` imports, and bind team-a/team-b — so the hostgroup
@@ -136,8 +104,8 @@ spec:
   replicas: 1
   template:
     spec:
-      # Pin to the insecure default hostgroup; the registry hostgroup stays on
-      # HTTPS and can't pull this fixture from the in-cluster (plain-HTTP) registry.
+      # The registry hostgroup serves only the registry, over TLS, which the
+      # gateway cannot reach.
       hostSelector:
         hostgroup: default
       hostInterfaces:
@@ -169,27 +137,12 @@ spec:
           image: %s
 `, workloadName, namespace, componentImage)
 
-		cmd := exec.Command("kubectl", "apply", "-f", "-")
-		cmd.Stdin = strings.NewReader(manifest)
-		_, err := utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(),
-			"admission should accept two distinctly-named entries of wasi:keyvalue")
-
-		By("waiting for the WorkloadDeployment to become Ready")
-		Eventually(func(g Gomega) {
-			cmd := exec.Command("kubectl", "get", "workloaddeployment", workloadName,
-				"-n", namespace,
-				"-o", "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}")
-			output, err := utils.Run(cmd)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(output).To(Equal("True"))
-		}).WithTimeout(3 * time.Minute).Should(Succeed())
+		applyManifest(namespace, manifest)
+		waitForWorkloadDeploymentReady(namespace, workloadName)
 
 		By("verifying both named interfaces survive onto the derived Workload CR")
-		// The operator's EnsureHostInterface merges only entries sharing a
-		// routing identity (namespace, package, name) and a compatible version.
-		// team-a and team-b differ only by name, so they must NOT merge — both
-		// names must be present on the materialized Workload.
+		// team-a and team-b differ only by name. The operator copies the template's
+		// entries as they are, so both names must be on the Workload.
 		Eventually(func(g Gomega) {
 			cmd := exec.Command("kubectl", "get", "workloads.runtime.wasmcloud.dev",
 				"-n", namespace,

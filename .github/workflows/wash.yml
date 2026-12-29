@@ -898,8 +898,6 @@ jobs:
           # above): `make e2e-images` pushes them rather than rebuilding.
           E2E_IMAGES_MODE: push
           E2E_FIXTURES_DIR: ${{ runner.temp }}/e2e-fixtures
-          PROMETHEUS_INSTALL_SKIP: "true"
-          CERT_MANAGER_INSTALL_SKIP: "true"
           # The runner takes the cluster with it, so the suite's teardown has
           # nothing to leave clean for. It also empties the namespace before the
           # diagnostics below can read it.

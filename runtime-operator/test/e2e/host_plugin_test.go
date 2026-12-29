@@ -71,9 +71,8 @@ var _ = Describe("Host Component Plugin", Ordered, func() {
 		// Deployment with a `--host-plugin` arg and rolling the pod, so the host
 		// fetches and registers the plugin at startup. AfterAll restores a
 		// plugin-free host so this stays independent of spec ordering.
-		// buildBaseHelmSets already makes the default hostgroup insecure (it
-		// pulls fixtures from the plain-HTTP in-cluster registry), so the same
-		// path fetches the plugin.
+		// buildBaseHelmSets already has every host trust the in-cluster
+		// registry's CA, so the same path fetches the plugin.
 		By("configuring the default hostGroup with a host component plugin")
 		// The plugin is pulled at host startup, before any workload exists, so
 		// it cannot use a workload's image pull secret. The host takes those
@@ -92,34 +91,13 @@ var _ = Describe("Host Component Plugin", Ordered, func() {
 			"failed to load the host component plugin onto the default hostGroup")
 
 		By("waiting for the hostgroup to roll out with the plugin")
-		cmd := exec.Command("kubectl", "rollout", "status",
-			"-n", namespace, "deployment/hostgroup-default", "--timeout=3m")
-		_, err := utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(),
-			"hostgroup did not become ready with the plugin loaded — "+
-				"a host that cannot fetch/build a configured plugin fails to start")
-
-		By("waiting for a Host CR to be registered")
-		Eventually(func(g Gomega) {
-			cmd := exec.Command("kubectl", "get", "hosts.runtime.wasmcloud.dev",
-				"-n", namespace, "-o", "jsonpath={.items}")
-			output, err := utils.Run(cmd)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(output).NotTo(Equal("[]"), "no Host CR registered yet")
-		}).WithTimeout(2 * time.Minute).Should(Succeed())
+		waitForDefaultHostGroupRollout()
+		waitForHostRegistered()
 	})
 
 	AfterEach(func() {
 		if !CurrentSpecReport().Failed() {
 			return
-		}
-		dump := func(label string, args ...string) {
-			out, err := utils.Run(exec.Command("kubectl", args...))
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "=== %s ===\n%s\n", label, out)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "=== %s (FAILED: %s) ===\n", label, err)
-			}
 		}
 		// The hostgroup logs are the most direct evidence of where it broke:
 		// plugin image pull, plugin build (exports no capability), or the
@@ -167,9 +145,7 @@ spec:
   replicas: 1
   template:
     spec:
-      # Pin to the default hostgroup — the one carrying the plugin, and insecure
-      # so it can pull the caller from the in-cluster (plain-HTTP) registry. The
-      # registry hostgroup stays on HTTPS and has no plugin.
+      # Pin to the default hostgroup, the one carrying the plugin.
       hostSelector:
         hostgroup: default
       hostInterfaces:
@@ -190,22 +166,11 @@ spec:
           image: %s
 `, workloadName, namespace, workloadHost, workloadName, callerImage)
 
-		cmd := exec.Command("kubectl", "apply", "-f", "-")
-		cmd.Stdin = strings.NewReader(manifest)
-		_, err := utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "failed to apply the caller WorkloadDeployment")
+		applyManifest(namespace, manifest)
 
-		By("waiting for the WorkloadDeployment to become Ready")
 		// Ready proves the host bound the component's acme:kv import to the
-		// plugin — without a matching provider the workload never instantiates.
-		Eventually(func(g Gomega) {
-			cmd := exec.Command("kubectl", "get", "workloaddeployment", workloadName,
-				"-n", namespace,
-				"-o", "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}")
-			output, err := utils.Run(cmd)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(output).To(Equal("True"))
-		}).WithTimeout(3 * time.Minute).Should(Succeed())
+		// plugin: without a matching provider the workload never instantiates.
+		waitForWorkloadDeploymentReady(namespace, workloadName)
 
 		By("writing a key through the plugin (/set)")
 		Eventually(func(g Gomega) {
