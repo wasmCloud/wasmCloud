@@ -595,64 +595,65 @@ mod tests {
     }
 
     #[test]
-    fn test_is_valid_remote_address_rejects_unspecified() {
-        let addr: SocketAddr = "0.0.0.0:1234".parse().unwrap();
-        assert!(!is_valid_remote_address(addr));
+    fn remote_and_unicast_address_checks() {
+        for (address, remote, unicast) in [
+            ("127.0.0.1:8080", true, true),
+            ("127.0.0.1:0", false, true),
+            ("0.0.0.0:1234", false, true),
+            ("[::1]:8080", true, true),
+            ("[::]:1234", false, true),
+            ("[::ffff:0.0.0.0]:1234", false, true),
+            ("224.0.0.1:1234", true, false),
+            ("255.255.255.255:1234", true, false),
+            ("[ff02::1]:1234", true, false),
+            ("[::ffff:224.0.0.1]:1234", true, false),
+        ] {
+            let addr: SocketAddr = address.parse().unwrap();
+            assert_eq!(is_valid_remote_address(addr), remote, "remote {address}");
+            assert_eq!(
+                is_valid_unicast_address(addr.ip()),
+                unicast,
+                "unicast {address}"
+            );
+        }
     }
 
     #[test]
-    fn test_is_valid_remote_address_rejects_port_zero() {
-        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        assert!(!is_valid_remote_address(addr));
-    }
-
-    #[test]
-    fn test_is_valid_remote_address_accepts_valid() {
-        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        assert!(is_valid_remote_address(addr));
-    }
-
-    #[test]
-    fn test_is_valid_address_family_ipv4() {
-        let v4: IpAddr = "127.0.0.1".parse().unwrap();
-        assert!(is_valid_address_family(v4, SocketAddressFamily::Ipv4));
-        assert!(!is_valid_address_family(v4, SocketAddressFamily::Ipv6));
-    }
-
-    #[test]
-    fn test_is_valid_address_family_ipv6() {
-        let v6: IpAddr = "::1".parse().unwrap();
-        assert!(is_valid_address_family(v6, SocketAddressFamily::Ipv6));
-        assert!(!is_valid_address_family(v6, SocketAddressFamily::Ipv4));
-
-        // IPv4-mapped IPv6 addresses should be rejected for IPv6 sockets
-        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
-        assert!(!is_valid_address_family(mapped, SocketAddressFamily::Ipv6));
+    fn address_family_checks() {
+        for (address, ipv4, ipv6) in [
+            ("127.0.0.1", true, false),
+            ("::1", false, true),
+            ("::", false, true),
+            // IPv4-mapped, then the deprecated IPv4-compatible form.
+            ("::ffff:127.0.0.1", false, false),
+            ("::127.0.0.1", false, false),
+        ] {
+            let ip: IpAddr = address.parse().unwrap();
+            assert_eq!(
+                is_valid_address_family(ip, SocketAddressFamily::Ipv4),
+                ipv4,
+                "{address} on an IPv4 socket"
+            );
+            assert_eq!(
+                is_valid_address_family(ip, SocketAddressFamily::Ipv6),
+                ipv6,
+                "{address} on an IPv6 socket"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn test_tcp_bind_ipv4_ephemeral() {
-        let sock = tokio::net::TcpSocket::new_v4().unwrap();
-        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let result = tcp_bind(&sock, addr);
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_tcp_bind_ipv6_ephemeral() {
-        let sock = tokio::net::TcpSocket::new_v6().unwrap();
-        let addr: SocketAddr = "[::1]:0".parse().unwrap();
-        let result = tcp_bind(&sock, addr);
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_tcp_bind_assigns_port() {
-        let sock = tokio::net::TcpSocket::new_v4().unwrap();
-        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        tcp_bind(&sock, addr).unwrap();
-        let bound = sock.local_addr().unwrap();
-        assert_ne!(bound.port(), 0);
-        assert!(bound.ip().is_loopback());
+    async fn tcp_bind_assigns_a_port_on_the_requested_address() {
+        for (sock, address) in [
+            (tokio::net::TcpSocket::new_v4(), "127.0.0.1:0"),
+            (tokio::net::TcpSocket::new_v6(), "[::1]:0"),
+        ] {
+            let sock = sock.unwrap();
+            let addr: SocketAddr = address.parse().unwrap();
+            tcp_bind(&sock, addr).unwrap();
+            let bound = sock.local_addr().unwrap();
+            assert_eq!(bound.ip(), addr.ip());
+            assert_ne!(bound.port(), 0, "{address}");
+        }
     }
 }

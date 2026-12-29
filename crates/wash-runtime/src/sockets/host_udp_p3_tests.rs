@@ -389,22 +389,22 @@ async fn options_addresses_disconnect_and_drop_use_guest_resources() {
 }
 
 #[tokio::test]
-async fn invalid_virtual_destination_is_rejected_before_delivery() {
+async fn wrong_family_destination_is_rejected() {
     let mut data = Data::default();
     let (sender, _) = bind(&mut data, "127.0.0.1:0").await;
     let mut store = store(data);
-    for destination in ["127.0.0.1:0", "0.0.0.0:9", "[::1]:9"] {
-        assert_code(
-            send(
-                &mut store,
-                sender,
-                vec![1],
-                Some(destination.parse().unwrap()),
-            )
-            .await,
-            ErrorCode::InvalidArgument,
-        );
-    }
+    // The other malformed destinations are refused before the policy; see
+    // `malformed_destination_is_rejected_before_the_policy`.
+    assert_code(
+        send(
+            &mut store,
+            sender,
+            vec![1],
+            Some("[::1]:9".parse().unwrap()),
+        )
+        .await,
+        ErrorCode::InvalidArgument,
+    );
 }
 
 #[tokio::test]
