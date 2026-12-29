@@ -26,10 +26,10 @@
 //!
 //! One test per ingress: HTTP to a pooled instance and to a service, a linked
 //! call to a cold ephemeral store and to a pooled instance, a message delivery,
-//! and a capability call into a plugin. The counterweight test at the bottom
-//! drives steady healthy traffic that must never be touched: with no CPU
-//! budget anywhere, a store is only ever acted on when a call on it is
-//! actually abandoned.
+//! and a capability call into a plugin. The counterweights are the healthy
+//! guests that must never be touched, abandoned or not: with no CPU budget
+//! anywhere, a store is only ever acted on when a call on it is actually
+//! abandoned.
 //!
 //! These live in their own binary because every deadline here is cached
 //! process-wide on first read, and this file wants them all very short.
@@ -61,7 +61,7 @@ use wash_runtime::types::{Component, LocalResources, Service, Workload, Workload
 mod common;
 use common::{
     guests::ephemeral_callee, http_only_host_interfaces, json_u64_field,
-    start_host_with_dynamic_router,
+    start_host_with_dynamic_router, start_running,
 };
 
 const HTTP_SLEEPER_WASM: &[u8] = include_bytes!("wasm/http_sleeper.wasm");
@@ -166,23 +166,24 @@ async fn start_sleeper(host: &impl HostApi, name: &str, as_service: bool) -> Res
             }],
         )
     };
-    host.workload_start(WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: name.to_string(),
-            annotations: HashMap::new(),
-            service,
-            components,
-            host_interfaces: http_only_host_interfaces(name),
-            volumes: vec![],
+    start_running(
+        host,
+        WorkloadStartRequest {
+            workload_id: uuid::Uuid::new_v4().to_string(),
+            workload: Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
+                namespace: "test".to_string(),
+                name: name.to_string(),
+                annotations: HashMap::new(),
+                service,
+                components,
+                host_interfaces: http_only_host_interfaces(name),
+                volumes: vec![],
+            },
         },
-    })
+    )
     .await
-    .with_context(|| format!("sleeper workload {name} should start"))?;
-    Ok(())
 }
 
 /// Start an `ephemeral-caller-p3` -> `ephemeral_callee` workload under
@@ -190,44 +191,45 @@ async fn start_sleeper(host: &impl HostApi, name: &str, as_service: bool) -> Res
 /// serves each call from a cold ephemeral store, `1` from a warm pooled
 /// instance.
 async fn start_linked(host: &impl HostApi, name: &str, callee_pool: i32) -> Result<()> {
-    host.workload_start(WorkloadStartRequest {
-        workload_id: uuid::Uuid::new_v4().to_string(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: name.to_string(),
-            annotations: HashMap::new(),
-            service: None,
-            components: vec![
-                Component {
-                    name: "ephemeral-caller".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(EPHEMERAL_CALLER_P3_WASM),
-                    local_resources: LocalResources::default(),
-                    pool_size: 1,
-                    max_invocations: 0,
-                    max_concurrency: 4,
-                    ..Default::default()
-                },
-                Component {
-                    name: "ephemeral-callee".to_string(),
-                    digest: None,
-                    bytes: bytes::Bytes::from_static(ephemeral_callee()),
-                    local_resources: LocalResources::default(),
-                    pool_size: callee_pool,
-                    max_invocations: 0,
-                    max_concurrency: 4,
-                    ..Default::default()
-                },
-            ],
-            host_interfaces: http_only_host_interfaces(name),
-            volumes: vec![],
+    start_running(
+        host,
+        WorkloadStartRequest {
+            workload_id: uuid::Uuid::new_v4().to_string(),
+            workload: Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
+                namespace: "test".to_string(),
+                name: name.to_string(),
+                annotations: HashMap::new(),
+                service: None,
+                components: vec![
+                    Component {
+                        name: "ephemeral-caller".to_string(),
+                        digest: None,
+                        bytes: bytes::Bytes::from_static(EPHEMERAL_CALLER_P3_WASM),
+                        local_resources: LocalResources::default(),
+                        pool_size: 1,
+                        max_invocations: 0,
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    Component {
+                        name: "ephemeral-callee".to_string(),
+                        digest: None,
+                        bytes: bytes::Bytes::from_static(ephemeral_callee()),
+                        local_resources: LocalResources::default(),
+                        pool_size: callee_pool,
+                        max_invocations: 0,
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                ],
+                host_interfaces: http_only_host_interfaces(name),
+                volumes: vec![],
+            },
         },
-    })
+    )
     .await
-    .with_context(|| format!("linked workload {name} should start"))?;
-    Ok(())
 }
 
 /// GET `path` and return `(status, body)`.
@@ -262,6 +264,13 @@ async fn served(
 /// replaced. No host-side timeout can reach this call — the fixture's `/spin`
 /// runs forever and never lets one be polled — so the request completing at all
 /// is the epoch deadline doing it.
+///
+/// This is what a component driven into an unbounded loop by its *input* looks
+/// like, a backtracking regular expression say, so it also covers the
+/// amplification. `max_concurrency` is 4, so three more requests are admitted
+/// onto the wedged instance and queue for a run loop that is stuck mid-poll and
+/// will never read them. Trapping the store is what fails them; without it they
+/// hang until their clients give up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_spinning_pooled_instance_is_trapped_and_replaced() -> Result<()> {
     let _serial = abandonment_env();
@@ -273,26 +282,24 @@ async fn a_spinning_pooled_instance_is_trapped_and_replaced() -> Result<()> {
     assert_eq!(served(&client, addr, "spin-pooled").await?, 1);
 
     let started = Instant::now();
-    let outcome = client
-        .get(format!("http://{addr}/spin"))
-        .header("HOST", "spin-pooled")
-        .send()
-        .await;
+    let outcomes =
+        futures::future::join_all((0..4).map(|_| get(&client, addr, "spin-pooled", "/spin"))).await;
     let elapsed = started.elapsed();
     assert!(
         elapsed < SPIN_BOUND,
-        "the spinning call must be ended by abandonment, took {elapsed:?}"
+        "the spinning calls must be ended by abandonment, took {elapsed:?}"
     );
-    if let Ok(resp) = outcome {
+    // A transport error is a failed call too. Only one that was answered has a
+    // status to check.
+    for (status, _) in outcomes.iter().flatten() {
         assert!(
-            resp.status().is_server_error(),
-            "a trapped call must fail, got {}",
-            resp.status()
+            status.is_server_error(),
+            "a call on a trapped instance must fail, got {status}"
         );
     }
 
-    // The spun instance had served 2 requests; had it survived, this would read
-    // 3. A fresh instance reading 1 is the trap and reap, observed.
+    // Had the spun instance survived, its count would read on from the calls it
+    // was given. A fresh instance reading 1 is the trap and reap, observed.
     let count = eventually(SPIN_BOUND, async || {
         served(&client, addr, "spin-pooled").await
     })
@@ -372,66 +379,6 @@ async fn a_spinning_service_is_trapped_and_restarted() -> Result<()> {
         2,
         "a trapped service must not disturb another workload's instance"
     );
-    Ok(())
-}
-
-/// The same failure, arrived at the way it actually happens: a component driven
-/// into an unbounded loop by its *input*.
-///
-/// `/redos` matches a crafted string against `^(a+)+$` with the naive
-/// backtracking a JS or PCRE engine uses — 2^n steps, ~10^15 at the default `n`.
-/// Nothing about the component is looping on purpose, and the attacker controls
-/// only a query parameter. It makes no host calls, so it never yields, so no
-/// host-side timeout is ever polled: on a runtime without abandonment this
-/// request never returns and its instance is lost for the life of the process.
-///
-/// This also covers the amplification. `max_concurrency` is 4, so `try_send`
-/// admits three more requests onto the wedged instance and queues them for a run
-/// loop that is stuck mid-poll and will never read them. Trapping the store is
-/// what fails them; without it they hang until their clients give up.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_component_wedged_by_its_input_is_trapped_and_replaced() -> Result<()> {
-    let _serial = abandonment_env();
-    let (addr, host) = start_host_with_dynamic_router("127.0.0.1:0").await?;
-    start_sleeper(&host, "redos", false).await?;
-    let client = client()?;
-
-    assert_eq!(served(&client, addr, "redos").await?, 1);
-
-    // Three more alongside it, to fill `max_concurrency` on the same instance.
-    let started = Instant::now();
-    let mut inflight = tokio::task::JoinSet::new();
-    for _ in 0..4 {
-        let (client, addr) = (client.clone(), addr);
-        inflight.spawn(async move {
-            client
-                .get(format!("http://{addr}/redos"))
-                .header("HOST", "redos")
-                .send()
-                .await
-                .map(|r| r.status().as_u16())
-        });
-    }
-    let outcomes = inflight.join_all().await;
-    let elapsed = started.elapsed();
-
-    assert!(
-        elapsed < SPIN_BOUND,
-        "the wedged requests must be ended by abandonment, took {elapsed:?}"
-    );
-    // A transport error is a pass; the assertion is that the request failed.
-    // Only a request that came back has a status to check.
-    for status in outcomes.iter().flatten() {
-        assert!(
-            (500..600).contains(status),
-            "a request wedged by its input must fail, got {status}"
-        );
-    }
-
-    // The instance was reaped, so the component still serves: a fresh instance
-    // answers, counting from one.
-    let count = eventually(SPIN_BOUND, async || served(&client, addr, "redos").await).await?;
-    assert_eq!(count, 1, "the component must recover on a fresh instance");
     Ok(())
 }
 
@@ -565,28 +512,30 @@ async fn an_abandoned_message_delivery_traps_and_restarts_the_service() -> Resul
     let _serial = abandonment_env();
     let (_addr, host, ingress) = common::start_host_with_dev_ingress("127.0.0.1:0").await?;
     let workload_id = uuid::Uuid::new_v4().to_string();
-    host.workload_start(WorkloadStartRequest {
-        workload_id: workload_id.clone(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: "msg-spin".to_string(),
-            annotations: HashMap::new(),
-            service: Some(Service {
-                digest: None,
-                bytes: bytes::Bytes::from_static(MSG_COUNTER_WASM),
-                local_resources: LocalResources::default(),
-                max_restarts: 2,
-                ports: Vec::new(),
-            }),
-            components: vec![],
-            host_interfaces: vec![],
-            volumes: vec![],
+    start_running(
+        &host,
+        WorkloadStartRequest {
+            workload_id: workload_id.clone(),
+            workload: Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
+                namespace: "test".to_string(),
+                name: "msg-spin".to_string(),
+                annotations: HashMap::new(),
+                service: Some(Service {
+                    digest: None,
+                    bytes: bytes::Bytes::from_static(MSG_COUNTER_WASM),
+                    local_resources: LocalResources::default(),
+                    max_restarts: 2,
+                    ports: Vec::new(),
+                }),
+                components: vec![],
+                host_interfaces: vec![],
+                volumes: vec![],
+            },
         },
-    })
-    .await
-    .context("msg-counter service should start")?;
+    )
+    .await?;
 
     // The handler echoes its running count as the error string: delivery works
     // and this instance has served one message.
@@ -649,28 +598,30 @@ async fn a_chatty_messaging_handler_survives_being_abandoned() -> Result<()> {
     let _serial = abandonment_env();
     let (_addr, host, ingress) = common::start_host_with_dev_ingress("127.0.0.1:0").await?;
     let workload_id = uuid::Uuid::new_v4().to_string();
-    host.workload_start(WorkloadStartRequest {
-        workload_id: workload_id.clone(),
-        workload: Workload {
-            owner: None,
-            plugin_secrets: Vec::new(),
-            namespace: "test".to_string(),
-            name: "msg-chatter".to_string(),
-            annotations: HashMap::new(),
-            service: Some(Service {
-                digest: None,
-                bytes: bytes::Bytes::from_static(MSG_COUNTER_WASM),
-                local_resources: LocalResources::default(),
-                max_restarts: 2,
-                ports: Vec::new(),
-            }),
-            components: vec![],
-            host_interfaces: vec![],
-            volumes: vec![],
+    start_running(
+        &host,
+        WorkloadStartRequest {
+            workload_id: workload_id.clone(),
+            workload: Workload {
+                owner: None,
+                plugin_secrets: Vec::new(),
+                namespace: "test".to_string(),
+                name: "msg-chatter".to_string(),
+                annotations: HashMap::new(),
+                service: Some(Service {
+                    digest: None,
+                    bytes: bytes::Bytes::from_static(MSG_COUNTER_WASM),
+                    local_resources: LocalResources::default(),
+                    max_restarts: 2,
+                    ports: Vec::new(),
+                }),
+                components: vec![],
+                host_interfaces: vec![],
+                volumes: vec![],
+            },
         },
-    })
-    .await
-    .context("msg-counter service should start")?;
+    )
+    .await?;
 
     assert_eq!(
         deliver(&ingress, &workload_id, "first").await?,
@@ -688,16 +639,17 @@ async fn a_chatty_messaging_handler_survives_being_abandoned() -> Result<()> {
 
     // Stay quiet while the handler hops: a delivery in this window would re-arm
     // the epoch deadline and shield the hops from firing at all, and an
-    // otherwise-idle store is precisely the scenario. `CHATTER` covers the
-    // fixture's hops with room to spare.
-    // The fixture hops for ~6.4s (16 x 400ms), and a trap needs only the
-    // deadline plus the grace, so waiting ~2x the hop budget leaves the count
-    // below unambiguous.
+    // otherwise-idle store is precisely the scenario.
+    //
+    // A trap needs the deadline (2s), the grace (1s), then a grace's worth of
+    // execution credit (1s at best, more on a slow runner). The fixture hops for
+    // ~5.6s (14 x 400ms) to leave room for it. The delivery above spent the
+    // deadline; this waits out the rest.
     //
     // One delivery and one exact assertion rather than a poll: every delivery
     // increments the counter, so a retry loop would walk a restarted handler up
     // to the expected count and pass on the failure it exists to catch.
-    tokio::time::sleep(Duration::from_secs(12)).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
 
     // Untouched, the handler counted its own delivery, making this the third on
     // the same instance.
@@ -739,15 +691,17 @@ async fn an_abandoned_capability_call_escalates_to_a_plugin_restart() -> Result<
     let _serial = abandonment_env();
     let (addr, host) =
         start_host_with_component_plugin("127.0.0.1:0", "kv-plugin", KV_PLUGIN_WASM).await?;
-    host.workload_start(component_workload_request(
-        "kv-caller",
-        "kv-caller",
-        KV_PLUGIN_CALLER_WASM,
-        LocalResources::default(),
-        kv_plugin_caller_host_interfaces("kv-caller"),
-    ))
-    .await
-    .context("kv caller workload should start")?;
+    start_running(
+        &host,
+        component_workload_request(
+            "kv-caller",
+            "kv-caller",
+            KV_PLUGIN_CALLER_WASM,
+            LocalResources::default(),
+            kv_plugin_caller_host_interfaces("kv-caller"),
+        ),
+    )
+    .await?;
     let client = client()?;
 
     // Seed state in the plugin's singleton store.
@@ -820,15 +774,17 @@ async fn a_chatty_capability_call_does_not_restart_the_plugin() -> Result<()> {
     let _serial = abandonment_env();
     let (addr, host) =
         start_host_with_component_plugin("127.0.0.1:0", "kv-plugin", KV_PLUGIN_WASM).await?;
-    host.workload_start(component_workload_request(
-        "kv-caller",
-        "kv-caller",
-        KV_PLUGIN_CALLER_WASM,
-        LocalResources::default(),
-        kv_plugin_caller_host_interfaces("kv-caller"),
-    ))
-    .await
-    .context("kv caller workload should start")?;
+    start_running(
+        &host,
+        component_workload_request(
+            "kv-caller",
+            "kv-caller",
+            KV_PLUGIN_CALLER_WASM,
+            LocalResources::default(),
+            kv_plugin_caller_host_interfaces("kv-caller"),
+        ),
+    )
+    .await?;
     let client = client()?;
 
     // State in the plugin's singleton store, which a restart would destroy.
@@ -850,10 +806,11 @@ async fn a_chatty_capability_call_does_not_restart_the_plugin() -> Result<()> {
         );
     }
 
-    // The fixture hops for ~12s, outlasting the deadline (2s), grace (1s) and
-    // escalation (3s) combined, so a trap has every opportunity to land. Wait
-    // it out so the plugin is idle again before asking.
-    tokio::time::sleep(Duration::from_secs(16)).await;
+    // A trap needs the deadline (2s), the grace (1s), then the escalation's
+    // worth of execution credit (3s at best, more on a slow runner). The fixture
+    // hops for ~9s to leave room for it. The call above spent the deadline; wait
+    // out the rest so the plugin is idle again before asking.
+    tokio::time::sleep(Duration::from_secs(10)).await;
 
     // Untouched: the same incarnation still serves, and still remembers.
     let (status, body) = get(&client, addr, "kv-caller", "/get?key=a").await?;
@@ -881,14 +838,20 @@ async fn a_chatty_capability_call_does_not_restart_the_plugin() -> Result<()> {
 /// yields throughout, so its stretch keeps resetting and the store is left
 /// alone. The bystander requests are the assertion: same instance throughout,
 /// `served` climbing unbroken rather than restarting at 1.
+///
+/// The `healthy` workload is a pooled instance with the same steady traffic and
+/// nothing abandoned: there is no CPU budget, so however many deadline periods
+/// of work it does, it must never be touched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_gives_up_does_not_disturb_a_healthy_slow_guest() -> Result<()> {
     let _serial = abandonment_env();
     let (addr, host) = start_host_with_dynamic_router("127.0.0.1:0").await?;
     start_sleeper(&host, "slow-svc", true).await?;
+    start_sleeper(&host, "healthy", false).await?;
     let client = client()?;
 
     assert_eq!(served(&client, addr, "slow-svc").await?, 1);
+    assert_eq!(served(&client, addr, "healthy").await?, 1);
 
     // A request the guest spends far longer on than deadline + grace, whose
     // client walks away almost at once — dropping the future is a disconnect.
@@ -905,24 +868,31 @@ async fn a_client_that_gives_up_does_not_disturb_a_healthy_slow_guest() -> Resul
     }
     drop(gave_up);
 
-    // Well past deadline + grace, the same instance must still be serving.
+    // Well past deadline + grace, the same instances must still be serving.
     let until = Instant::now() + Duration::from_millis(abandon_ms);
-    let mut previous = 1;
-    while Instant::now() < until {
-        let now = served(&client, addr, "slow-svc")
-            .await
-            .context("a healthy service must keep serving after a client disconnects")?;
+    let steady = async |name: &str, gap: Duration| -> Result<()> {
+        let mut previous = 1;
+        while Instant::now() < until {
+            let now = served(&client, addr, name)
+                .await
+                .with_context(|| format!("{name} must keep serving"))?;
+            anyhow::ensure!(
+                now > previous,
+                "{name} was trapped while healthy: served {previous} -> {now}"
+            );
+            previous = now;
+            tokio::time::sleep(gap).await;
+        }
         anyhow::ensure!(
-            now > previous,
-            "the service was restarted by an abandoned-but-healthy call: served {previous} -> {now}"
+            previous > 5,
+            "expected steady traffic to {name}, only saw {previous}"
         );
-        previous = now;
-        tokio::time::sleep(Duration::from_millis(400)).await;
-    }
-    anyhow::ensure!(
-        previous > 5,
-        "expected the bystander traffic to keep flowing, only saw {previous}"
-    );
+        Ok(())
+    };
+    tokio::try_join!(
+        steady("slow-svc", Duration::from_millis(400)),
+        steady("healthy", Duration::from_millis(200)),
+    )?;
     Ok(())
 }
 
@@ -1095,42 +1065,5 @@ async fn a_guest_awaiting_in_short_hops_survives_being_abandoned() -> Result<()>
         previous = now;
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    Ok(())
-}
-
-/// A busy but *healthy* instance must never be touched, however long it lives.
-///
-/// There is no CPU budget and no heuristic left to get wrong here: a store is
-/// only ever acted on when a call on it is abandoned, and steady successful
-/// traffic abandons nothing. Driving many deadline-periods' worth of requests
-/// is what pins that down — each does ~5ms of guest work and yields, and the
-/// instance must survive with its `served` count climbing unbroken; a trap
-/// would show up as a failed request and a count restarting.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_healthy_instance_under_steady_traffic_is_never_trapped() -> Result<()> {
-    let _serial = abandonment_env();
-    // Several deadline periods, so a spurious once-per-period trap cannot hide.
-    const DRIVE: Duration = Duration::from_secs(DEADLINE_SECS * 3);
-    const GAP: Duration = Duration::from_millis(200);
-
-    let (addr, host) = start_host_with_dynamic_router("127.0.0.1:0").await?;
-    start_sleeper(&host, "healthy", false).await?;
-    let client = client()?;
-
-    let started = Instant::now();
-    let mut previous = 0;
-    while started.elapsed() < DRIVE {
-        let served = served(&client, addr, "healthy")
-            .await
-            .with_context(|| format!("request failed at t={:?}", started.elapsed()))?;
-        anyhow::ensure!(
-            served > previous,
-            "the instance was replaced at t={:?}: served went {previous} -> {served}",
-            started.elapsed()
-        );
-        previous = served;
-        tokio::time::sleep(GAP).await;
-    }
-    anyhow::ensure!(previous > 5, "expected steady traffic, only saw {previous}");
     Ok(())
 }

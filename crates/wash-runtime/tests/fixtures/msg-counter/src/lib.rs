@@ -25,9 +25,9 @@ use bindings::wasmcloud::messaging::types::{BrokerMessage, HandleMessageError};
 static MSG_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// How the `chatter` subject spends its time: long enough to outlive a test's
-/// delivery deadline and grace several times over, in hops short enough that a
-/// detector reading only the gaps between wakes cannot see them.
-const CHATTER_HOPS: u32 = 16;
+/// delivery deadline and grace, in hops short enough that a detector reading
+/// only the gaps between wakes cannot see them.
+const CHATTER_HOPS: u32 = 14;
 const CHATTER_HOP_MS: u64 = 400;
 
 struct Component;

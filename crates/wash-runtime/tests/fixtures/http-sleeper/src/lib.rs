@@ -117,27 +117,6 @@ impl HttpGuest for Component {
             }
         }
 
-        // The realistic shape of the same failure: a component whose *input* —
-        // not its code — drives it into an unbounded loop. `/redos?n=N` matches
-        // a crafted string against `^(a+)+$` with the naive backtracking a JS or
-        // PCRE engine uses, which is exponential in `n`. No host calls, so the
-        // guest never yields, exactly as with `/spin` — but here nothing is
-        // deliberately looping and nothing looks wrong in review.
-        if path.starts_with("/redos") {
-            // 2^n backtracks. The default is far past "slow" and into "never
-            // finishes": ~10^15 steps, months of CPU.
-            let n = query_u64(&path, "n=").unwrap_or(50) as usize;
-            // `n` 'a's then a byte the pattern cannot match, so every one of the
-            // 2^(n-1) ways to split the run is tried before the match fails.
-            let mut subject = vec![b'a'; n];
-            subject.push(b'!');
-            let matched = redos_match(&subject, 0);
-            return Ok(make_response(
-                200,
-                format!("{{\"matched\":{matched}}}").into_bytes(),
-            ));
-        }
-
         let now = IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
         PEAK_IN_FLIGHT.fetch_max(now, Ordering::SeqCst);
 
@@ -177,28 +156,6 @@ fn query_u64(path: &str, key: &str) -> Option<u64> {
     let (_, rest) = path.split_once(key)?;
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok()
-}
-
-/// `^(a+)+$` matched against `subject` from `at`, the way a backtracking engine
-/// does it: the inner `a+` takes one or more, the outer `+` repeats, and every
-/// split is retried on failure. Exponential when the subject ends in a byte the
-/// pattern cannot match — the classic ReDoS.
-///
-/// Recursion depth is bounded by the subject length; it is the *breadth* that
-/// explodes, so this cannot overflow the stack before the epoch deadline sees
-/// it.
-fn redos_match(subject: &[u8], at: usize) -> bool {
-    if at == subject.len() {
-        return true; // matched `$`
-    }
-    let mut end = at;
-    while end < subject.len() && subject[end] == b'a' {
-        end += 1;
-        if redos_match(subject, end) {
-            return true;
-        }
-    }
-    false
 }
 
 /// A `text/event-stream` response whose frames are produced `gap_ms` apart,

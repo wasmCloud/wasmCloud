@@ -38,7 +38,7 @@ static DROPPED_BUCKETS: AtomicU64 = AtomicU64::new(0);
 /// as a pinned guest, clearing every sampling-based gate. The total must also
 /// outlast the deadline, grace and escalation combined, or the activation
 /// finishes before it could be trapped and the test proves nothing.
-const CHATTER_HOPS: u32 = 240;
+const CHATTER_HOPS: u32 = 180;
 const CHATTER_HOP_MS: u64 = 50;
 
 /// A guest-owned key-value partition behind the exported `bucket` resource.
