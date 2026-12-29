@@ -1428,28 +1428,12 @@ mod tests {
         );
     }
 
-    /// All three signals build over `http/protobuf`. Without a client they
-    /// would fail with `NoHttpClient` — `opentelemetry-otlp` supplies one only
-    /// behind a `reqwest` feature this build does not take. Only traces are
-    /// carried all the way to a collector, by the test above; this covers the
-    /// two the SDK would otherwise let fail apart from it.
-    #[tokio::test]
-    async fn the_http_exporters_have_a_client() {
-        crate::env_guard::with_vars(
-            [
-                ("OTEL_EXPORTER_OTLP_PROTOCOL", Some("http/protobuf")),
-                ("OTEL_EXPORTER_OTLP_ENDPOINT", Some("http://localhost:4318")),
-            ],
-            || {
-                build_span_exporter().expect("span exporter over http");
-                build_log_exporter().expect("log exporter over http");
-                build_metric_exporter().expect("metric exporter over http");
-            },
-        );
-    }
-
     /// The SDK must use our normalized selection instead of rereading the raw
     /// environment and falling back to the shared gRPC protocol.
+    ///
+    /// Each exporter also needs the client we give it: without one the build
+    /// fails with `NoHttpClient`, because `opentelemetry-otlp` supplies its own
+    /// only behind a `reqwest` feature this build does not take.
     #[tokio::test]
     async fn http_exporters_honor_trimmed_signal_protocols() -> anyhow::Result<()> {
         crate::env_guard::with_vars(
@@ -1583,53 +1567,47 @@ mod tests {
         );
     }
 
-    /// A collector behind a private CA is reachable: the specification's own
-    /// certificate variable is layered onto the default roots.
+    /// Whether a TLS client using `config` accepts the server on `port`.
+    async fn handshake(port: u16, config: Arc<rustls::ClientConfig>) -> std::io::Result<()> {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        let server_name = rustls::pki_types::ServerName::try_from("127.0.0.1").expect("an IP name");
+        tokio_rustls::TlsConnector::from(config)
+            .connect(server_name, stream)
+            .await
+            .map(drop)
+    }
+
+    /// A collector behind a private CA is reachable once the specification's
+    /// own certificate variable names that CA, and not before.
     ///
-    /// Asserted by building against a real generated CA, because the failure
-    /// this guards is silent — an unusable trust store looks exactly like a
-    /// working one until an export is attempted.
-    #[test]
-    fn a_private_ca_is_trusted_for_the_collector() {
-        let ca = rcgen::generate_simple_self_signed(vec!["collector.internal".to_string()])
-            .expect("generate ca");
+    /// Asserted with a handshake, because the failure this guards is silent: a
+    /// configuration that ignored the variable builds just as well.
+    #[tokio::test]
+    async fn a_private_ca_is_trusted_for_the_collector() {
+        let (port, ca) = crate::host::http_client::tests::private_ca_tls_server().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let pem = dir.path().join("collector-ca.pem");
-        std::fs::write(&pem, ca.cert.pem()).expect("write ca");
+        std::fs::write(&pem, ca).expect("write ca");
 
-        crate::env_guard::with_vars(
-            [(OTEL_EXPORTER_OTLP_CERTIFICATE, Some(pem.as_os_str()))],
-            || {
-                let path = otlp_certificate_path().expect("the certificate variable is read");
-                assert_eq!(path, pem);
-                // Layered onto the default roots rather than replacing them, so
-                // naming a private CA does not stop the public ones working.
-                crate::host::http_client::ClientTlsOptions {
-                    extra_ca_paths: vec![path],
-                    ..Default::default()
-                }
-                .build()
-                .expect("the private CA builds a usable trust store");
-            },
-        );
+        let config_with = |certificate: Option<&Path>| {
+            crate::env_guard::with_vars([(OTEL_EXPORTER_OTLP_CERTIFICATE, certificate)], || {
+                otlp_client_config(otlp_certificate_path().as_deref(), None)
+            })
+        };
 
-        // A bundle we cannot read is reported and skipped rather than fatal —
-        // asserted on the builder, since `otlp_trust_roots` caches its answer
-        // for the process and cannot be exercised twice.
-        assert!(
-            crate::host::http_client::ClientTlsOptions {
-                extra_ca_paths: vec![dir.path().join("absent.pem")],
-                ..Default::default()
-            }
-            .build()
-            .is_err(),
-            "an unreadable bundle is an error the caller can fall back from"
-        );
+        let trusting = config_with(Some(&pem)).expect("the private CA builds a config");
+        handshake(port, trusting)
+            .await
+            .expect("the named CA is trusted");
 
-        // Unset leaves the host's own default roots in place.
-        crate::env_guard::with_vars([(OTEL_EXPORTER_OTLP_CERTIFICATE, None::<&str>)], || {
-            assert!(otlp_certificate_path().is_none());
-        });
+        let default = config_with(None).expect("the default roots build a config");
+        handshake(port, default)
+            .await
+            .expect_err("an unnamed private CA is not trusted");
+
+        // `otlp_trust_roots` reports this error and falls back from it.
+        config_with(Some(&dir.path().join("absent.pem")))
+            .expect_err("a bundle that cannot be read is an error");
     }
 
     /// A client certificate needs its key. Half a pair cannot authenticate, and
@@ -1677,7 +1655,8 @@ mod tests {
         );
     }
 
-    /// A real client certificate and key build a usable rustls configuration.
+    /// A client certificate and key end up in the configuration. One built
+    /// without them would connect anonymously and report nothing.
     #[test]
     fn a_client_certificate_builds_a_usable_config() {
         let identity = rcgen::generate_simple_self_signed(vec!["wash".to_string()])
@@ -1688,8 +1667,9 @@ mod tests {
         std::fs::write(&cert, identity.cert.pem()).expect("write cert");
         std::fs::write(&key, identity.signing_key.serialize_pem()).expect("write key");
 
-        otlp_client_config(None, Some(&(cert, key)))
+        let config = otlp_client_config(None, Some(&(cert, key)))
             .expect("a client certificate builds a usable config");
+        assert!(config.client_auth_cert_resolver.has_certs());
     }
 
     /// An operator who asks for transport security and does not get it is told.
@@ -1733,25 +1713,57 @@ mod tests {
         assert!(started.elapsed() < FLUSH_BUDGET);
     }
 
-    /// An embedder composes the layers into a `Registry` of its own, and gets
-    /// working instruments out of the global meter — the whole point of
-    /// separating this from the subscriber install.
+    /// An embedder composes the layers into a `Registry` of its own, so
+    /// installing the providers must leave the global subscriber slot free.
     ///
-    /// No endpoint is configured under `cargo test`, so nothing is enabled and
-    /// both layers are `None`; what this pins is that composing them is
-    /// possible at all without a subscriber being installed underneath.
+    /// No endpoint is configured, so nothing is enabled and both layers are
+    /// `None`; composing them still has to work.
     #[test]
     fn providers_install_without_touching_the_global_subscriber() {
         use tracing_subscriber::layer::SubscriberExt as _;
+        const CHILD: &str = "WASH_TEST_OTEL_INSTALL_PROVIDERS";
 
-        // On a machine that exports OTLP endpoints for its own use, installing
-        // here would leave `flush` a live batch processor with no collector to
-        // drain into, and the flush test above measures how long that takes.
-        if otel_enabled() {
+        // Providers install once per process and the subscriber slot is global,
+        // so this runs in a process of its own, without the OTLP settings of
+        // the machine it runs on.
+        if std::env::var_os(CHILD).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let test =
+                format!("{module}::providers_install_without_touching_the_global_subscriber");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", &test, "--nocapture"])
+                .env(CHILD, "1");
+            let output = crate::env_guard::with_vars::<&str, &str, _>([], || {
+                for (name, _) in std::env::vars_os() {
+                    if name.to_string_lossy().starts_with("OTEL_") {
+                        command.env_remove(name);
+                    }
+                }
+                command.output().unwrap()
+            });
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "installing the providers failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             return;
         }
 
         let providers = install_providers().expect("providers install");
+        assert!(!providers.any(), "no endpoint is configured");
+        assert!(
+            install_providers().is_err(),
+            "a second install has no shutdown hook to register"
+        );
+        assert!(
+            tracing::dispatcher::get_default(|current| {
+                current.is::<tracing::subscriber::NoSubscriber>()
+            }),
+            "installing the providers set a global subscriber"
+        );
+
         let subscriber = tracing_subscriber::Registry::default()
             .with(providers.logs_layer())
             .with(providers.tracing_layer());

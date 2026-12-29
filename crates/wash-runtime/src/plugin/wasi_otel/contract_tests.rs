@@ -779,6 +779,10 @@ async fn root_spans_have_no_parent_and_unsampled_spans_are_dropped() {
     assert_eq!(exported.len(), 1);
     assert_eq!(exported[0].parent_span_id, SpanId::INVALID);
     assert_eq!(
+        exported[0].span_context.trace_id().to_string(),
+        span_context().trace_id
+    );
+    assert_eq!(
         exported[0].span_context.span_id().to_string(),
         span_context().span_id
     );
