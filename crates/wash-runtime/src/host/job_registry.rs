@@ -368,7 +368,11 @@ mod tests {
         let next_ended = registry.lock().jobs[&next].ended.clone();
         assert_ne!(job, next);
         assert!(!next_ended.is_cancelled());
-        drop(JobGuard::new(registry.clone(), next));
+        let guard = JobGuard::new(registry.clone(), next);
+        assert_eq!(registry.live_jobs(), 1, "live while its guard is held");
+        // Drop retires the job. The task-bound path (`set_task`) needs a real
+        // `TaskGroupId` and is exercised by the integration tests.
+        drop(guard);
         assert!(next_ended.is_cancelled());
         assert_eq!(registry.live_jobs(), 0);
     }
@@ -408,19 +412,5 @@ mod tests {
         let reg = JobRegistry::new();
         assert!(!reg.request_cancel(999, &caller("wl-a", "comp-a")));
         assert!(!reg.is_cancelled(999));
-    }
-
-    #[test]
-    fn guard_retires_job_on_drop() {
-        let reg = JobRegistry::new();
-        let job = reg.admit(caller("wl-a", "comp-a"));
-        assert_eq!(reg.live_jobs(), 1);
-        {
-            let _guard = JobGuard::new(Arc::clone(&reg), job);
-            assert_eq!(reg.live_jobs(), 1, "job stays live while its guard is held");
-        }
-        // Drop ran retire. The task-bound path (`set_task`) needs a real
-        // `TaskGroupId` and is exercised by the integration tests.
-        assert_eq!(reg.live_jobs(), 0, "guard drop retires the job");
     }
 }

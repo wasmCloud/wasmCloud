@@ -121,7 +121,13 @@ pub fn default_max_connections() -> usize {
 /// belongs to is unknown until its first request names one — so they draw on
 /// their own share rather than on [`default_max_connections`].
 pub fn default_max_http_ingress_connections() -> usize {
-    descriptor_share(INGRESS_BUDGET_NUMERATOR, INGRESS_BUDGET_DENOMINATOR)
+    ingress_ceiling(descriptor_soft_limit())
+}
+
+/// The ingress ceiling under a `soft` descriptor limit, apart from the process
+/// so it can be checked against limits this one is not running under.
+fn ingress_ceiling(soft: Option<usize>) -> usize {
+    share_of(soft, INGRESS_BUDGET_NUMERATOR, INGRESS_BUDGET_DENOMINATOR)
         .max(MIN_INGRESS_CONNECTIONS)
 }
 
@@ -963,12 +969,7 @@ mod tests {
                 super::FD_BUDGET_NUMERATOR,
                 super::FD_BUDGET_DENOMINATOR,
             );
-            let ingress = super::share_of(
-                Some(soft),
-                super::INGRESS_BUDGET_NUMERATOR,
-                super::INGRESS_BUDGET_DENOMINATOR,
-            )
-            .max(super::MIN_INGRESS_CONNECTIONS);
+            let ingress = super::ingress_ceiling(Some(soft));
             assert!(
                 guests + ingress < soft,
                 "{guests} guest and {ingress} ingress connections must fit in {soft}"
@@ -984,15 +985,15 @@ mod tests {
     #[test]
     fn a_tiny_descriptor_limit_gets_the_floors_not_a_share() {
         let soft = 128;
-        assert_eq!(
-            super::share_of(
-                Some(soft),
-                super::FD_BUDGET_NUMERATOR,
-                super::FD_BUDGET_DENOMINATOR
-            ),
-            super::MIN_DERIVED_MAX_CONNECTIONS
+        let guests = super::share_of(
+            Some(soft),
+            super::FD_BUDGET_NUMERATOR,
+            super::FD_BUDGET_DENOMINATOR,
         );
-        assert!(super::MIN_DERIVED_MAX_CONNECTIONS + super::MIN_INGRESS_CONNECTIONS > soft);
+        let ingress = super::ingress_ceiling(Some(soft));
+        assert_eq!(guests, super::MIN_DERIVED_MAX_CONNECTIONS);
+        assert_eq!(ingress, super::MIN_INGRESS_CONNECTIONS);
+        assert!(guests + ingress > soft);
     }
 
     /// What the raise asks for, without asking the kernel for anything.
