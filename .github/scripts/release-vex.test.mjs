@@ -117,7 +117,7 @@ test('removing an ignore without the update refuses to carry', () => {
   );
 });
 
-test('a fixed statement carries with the versions the release ships', () => {
+test('the only statement left carries as fixed with the versions the release ships', () => {
   const fixed = carryVex(document(), '2.0.0', '2.0.1', ARTIFACTS, lock({ zstd: ['0.13.4'] }), NOW, []).doc;
   const { doc } = carryVex(fixed, '2.0.1', '2.0.2', ARTIFACTS, lock({ zstd: ['0.13.5'] }), NOW, []);
   checkVex(doc, [], '2.0.2', ARTIFACTS);
@@ -129,12 +129,49 @@ test('a fixed statement carries with the versions the release ships', () => {
   assert.doesNotMatch(doc.statements[0].status_notes, /Cargo\.lock now has/);
 });
 
-test('a later release dropping a fixed dependency keeps explicitly historical notes', () => {
+test('a carried fix whose dependency left the lock keeps explicitly historical notes', () => {
   const fixed = carryVex(document(), '2.0.0', '2.0.1', ARTIFACTS, lock({ zstd: ['0.13.4'] }), NOW, []).doc;
   const { doc } = carryVex(fixed, '2.0.1', '2.0.2', ARTIFACTS, lock({}), NOW, []);
   checkVex(doc, [], '2.0.2', ARTIFACTS);
   assert.deepEqual(doc.statements[0].products, releaseProducts('2.0.2', ARTIFACTS).map((id) => ({ '@id': id })));
   assert.match(doc.statements[0].status_notes, /the v2\.0\.1 Cargo\.lock has zstd@0\.13\.4\./);
+});
+
+test('a fixed statement is dropped from the release after the one that published it', () => {
+  const doc = document();
+  const active = structuredClone(doc.statements[0]);
+  active.vulnerability.name = 'RUSTSEC-2026-0002';
+  for (const product of active.products) product.subcomponents = [{ '@id': 'pkg:cargo/other@1.0.0' }];
+  doc.statements.push(active);
+  const locked = lock({ zstd: ['0.13.4'], other: ['1.0.0'] });
+  const ignored = ['RUSTSEC-2026-0002'];
+
+  const first = carryVex(doc, '2.0.0', '2.0.1', ARTIFACTS, locked, NOW, ignored);
+  assert.deepEqual(first.carried.map(({ name, status }) => [name, status]), [[ADVISORY, 'fixed'], ['RUSTSEC-2026-0002', 'not_affected']]);
+  assert.deepEqual(first.dropped, []);
+
+  const second = carryVex(first.doc, '2.0.1', '2.0.2', ARTIFACTS, locked, NOW, ignored);
+  checkVex(second.doc, ignored, '2.0.2', ARTIFACTS);
+  assert.deepEqual(second.doc.statements.map((s) => s.vulnerability.name), ignored);
+  assert.deepEqual(second.dropped, [ADVISORY]);
+  const summary = carriedSummary(second.carried, '2.0.1', '2.0.2', second.dropped);
+  assert.doesNotMatch(summary, /- `RUSTSEC-2026-0001`/);
+  assert.match(summary, /already published as fixed: `RUSTSEC-2026-0001`\./);
+
+  const third = carryVex(second.doc, '2.0.2', '2.0.3', ARTIFACTS, locked, NOW, ignored);
+  assert.doesNotMatch(carriedSummary(third.carried, '2.0.2', '2.0.3', third.dropped), /RUSTSEC-2026-0001/);
+});
+
+test('a fix recorded in a release candidate reaches the final release', () => {
+  const doc = document('2.1.0-rc.1');
+  const active = structuredClone(doc.statements[0]);
+  active.vulnerability.name = 'RUSTSEC-2026-0002';
+  doc.statements[0].status = 'fixed';
+  doc.statements.push(active);
+  const next = carryVex(doc, '2.1.0-rc.1', '2.1.0', ARTIFACTS, lock(), NOW, ['RUSTSEC-2026-0002']);
+  checkVex(next.doc, ['RUSTSEC-2026-0002'], '2.1.0', ARTIFACTS);
+  assert.deepEqual(next.doc.statements.map((s) => s.status), ['fixed', 'not_affected']);
+  assert.deepEqual(next.dropped, []);
 });
 
 // The images a release promotes, as `--publish` reads them from the plan.

@@ -36,7 +36,10 @@ evidence.
 The release train runs `release-vex.mjs` to move each statement to the new version, and fails if
 an assessed dependency of an ignored advisory moved. A `not_affected` statement whose ignore was
 removed becomes `fixed` for the new release, naming the dependency versions it ships; the train
-fails instead if `Cargo.lock` still has an assessed version. The release pull request lists the
+fails instead if `Cargo.lock` still has an assessed version. The release after that drops the
+`fixed` statement, since the earlier release assets keep it. Two cases keep it longer: a fix
+recorded in a release candidate carries to the final release, and `fixed` statements stay while
+the file has no others, because OpenVEX requires at least one. The release pull request lists the
 carried statements, and approving it confirms each still holds. A new binary target needs its
 products added by hand.
 
