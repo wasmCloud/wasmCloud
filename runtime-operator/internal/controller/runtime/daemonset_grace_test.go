@@ -13,6 +13,9 @@ import (
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
 )
 
+// An instance whose Sync went False is replaced once it has stayed down for the
+// grace period, counted from the later of the failure and its host becoming
+// Ready again, so a host blip does not cost the instances on it.
 func TestDaemonSetFailureGraceBoundaryAndDeleteRetry(t *testing.T) {
 	for _, hostRecovered := range []bool{false, true} {
 		name := "failure starts grace"

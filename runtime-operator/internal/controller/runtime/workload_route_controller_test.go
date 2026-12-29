@@ -151,10 +151,8 @@ func getSlice(t *testing.T, r *WorkloadRouteReconciler, svcName string) *discove
 	return slice
 }
 
-// TestWorkloadRouteReconcile_NonIPHostname_ResolvesViaPodIP is the regression
-// pin for the bug captured in this repo's
-// docs/initiatives/2026-05-09-wasmcloud-workload-route-pod-ip-bug.md
-// and reverified at runtime-operator v2.1.0.
+// TestWorkloadRouteReconcile_NonIPHostname_ResolvesViaPodIP pins that a Host
+// whose hostname is not an IP is routed by its Pod's IP.
 //
 // Setup: a Host whose `Hostname` is a non-IP string (e.g. the OS
 // hostname `wasmcloud-host` that this repo's host-hostname-patch

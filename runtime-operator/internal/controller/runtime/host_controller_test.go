@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
-	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,15 +13,12 @@ import (
 	"github.com/go-logr/logr"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/protobuf/encoding/protojson"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
@@ -86,55 +81,10 @@ func TestHostStatusPatch_OnlyLastSeen(t *testing.T) {
 	}
 }
 
-// startHostEnvtest runs a real API server with the runtime CRDs installed.
 func startHostEnvtest(t *testing.T) (client.Client, context.Context) {
 	t.Helper()
-	c, _ := startHostEnvtestClient(t)
+	_, c := sharedEnvtest(t)
 	return c, context.Background()
-}
-
-func startHostEnvtestClient(t *testing.T) (client.Client, *rest.Config) {
-	t.Helper()
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		t.Skip("KUBEBUILDER_ASSETS not set; run via `make test` for envtest")
-	}
-
-	env := &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "..", "config", "crd", "bases")},
-		ErrorIfCRDPathMissing: true,
-	}
-	cfg, err := env.Start()
-	if err != nil {
-		t.Fatalf("start envtest: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
-			t.Errorf("stop envtest: %v", err)
-		}
-	})
-
-	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add corev1: %v", err)
-	}
-	if err := runtimev1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add runtime v1alpha1: %v", err)
-	}
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatalf("new client: %v", err)
-	}
-	return c, cfg
-}
-
-func createTestNamespace(t *testing.T, ctx context.Context, c client.Client, name string) string {
-	t.Helper()
-	if err := c.Create(ctx, &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: name},
-	}); err != nil {
-		t.Fatalf("create namespace %q: %v", name, err)
-	}
-	return name
 }
 
 func TestHostStatusPatch_SatisfiesCRDRequired(t *testing.T) {
@@ -195,75 +145,9 @@ func TestHostStatusPatch_SatisfiesCRDRequired(t *testing.T) {
 	}
 }
 
-// applyHost mirrors the heartbeat handler's Server-Side Apply upsert so the
-// test exercises the exact create-or-update mechanics used in production.
-func applyHost(ctx context.Context, c client.Client, ns, name, hostID, hostname string, httpPort uint32, env string, labels map[string]string) error {
-	host := &runtimev1alpha1.Host{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: runtimev1alpha1.GroupVersion.String(),
-			Kind:       "Host",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: ns,
-			Labels:    labels,
-		},
-		HostID:      hostID,
-		Hostname:    hostname,
-		HTTPPort:    httpPort,
-		Environment: env,
-	}
-	// Mirrors the production SSA path; client.Apply is deprecated but the
-	// replacement needs a generated ApplyConfiguration the Host CRD lacks.
-	return c.Patch(ctx, host, client.Apply, //nolint:staticcheck // matches host_controller.go
-		client.FieldOwner("host-status-updater"), client.ForceOwnership)
-}
-
-// TestHostApply_UpsertIsIdempotent verifies the Server-Side Apply patch for the host information
-// was applied correctly. It runs against a real API server so the apply is validated against
-// the actual Host CRD schema.
-func TestHostApply_UpsertIsIdempotent(t *testing.T) {
-	c, ctx := startHostEnvtest(t)
-	ns := createTestNamespace(t, ctx, c, "host-apply-test")
-
-	const name = "ssa-host"
-
-	// First apply: object does not exist yet -> SSA creates it.
-	if err := applyHost(ctx, c, ns, name, testHeartbeatHostID, "node-a", 8080, testTenant,
-		map[string]string{testHostGroupLabel: testHostGroup}); err != nil {
-		t.Fatalf("first apply (create) failed: %v", err)
-	}
-
-	created := &runtimev1alpha1.Host{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, created); err != nil {
-		t.Fatalf("get after create: %v", err)
-	}
-	if created.HostID != testHeartbeatHostID || created.Hostname != "node-a" || created.HTTPPort != 8080 {
-		t.Errorf("create did not persist spec/metadata: %+v", created)
-	}
-
-	// Second apply with changed fields: object exists -> SSA updates in place,
-	// with no client-side Get and so no possibility of AlreadyExists.
-	if err := applyHost(ctx, c, ns, name, testHeartbeatHostID, "node-a-renamed", 9090, testTenant,
-		map[string]string{testHostGroupLabel: testHostGroup}); err != nil {
-		t.Fatalf("second apply (update) failed: %v", err)
-	}
-
-	updated := &runtimev1alpha1.Host{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, updated); err != nil {
-		t.Fatalf("get after update: %v", err)
-	}
-	if updated.Hostname != "node-a-renamed" || updated.HTTPPort != 9090 {
-		t.Errorf("update did not persist changed fields: %+v", updated)
-	}
-	if updated.UID != created.UID {
-		t.Errorf("update replaced the object (UID changed) instead of patching in place")
-	}
-}
-
 // hostWith builds a Host carrying only the metadata spec fields that
 // hostSpecChanged compares, so the heartbeat handler can skip a redundant
-// Server-Side Apply when nothing changed.
+// spec patch when nothing changed.
 func hostWith(hostID, hostname string, httpPort uint32, env string, labels map[string]string) *runtimev1alpha1.Host {
 	return &runtimev1alpha1.Host{
 		ObjectMeta:  metav1.ObjectMeta{Labels: labels},
@@ -275,7 +159,7 @@ func hostWith(hostID, hostname string, httpPort uint32, env string, labels map[s
 }
 
 // TestHostSpecChanged covers every field the heartbeat handler diffs before
-// deciding whether to re-apply the Host spec, including the nil-vs-empty label
+// deciding whether to patch the Host spec, including the nil-vs-empty label
 // case that must not register as a change.
 func TestHostSpecChanged(t *testing.T) {
 	base := func() *runtimev1alpha1.Host {
@@ -462,9 +346,9 @@ func TestReconcileReporting_Error(t *testing.T) {
 	}
 }
 
-// TestReconcileReady covers the three readiness branches: reporting-true is
-// ready, a recent-but-not-reporting host is Unknown (still within the
-// unreachable window), and a long-silent host is a definite failure.
+// TestReconcileReady covers readiness inside the unreachable window:
+// reporting-true is ready, and a recent-but-not-reporting host is Unknown.
+// TestReconcileReady_FleetUnheard covers a host silent past the window.
 func TestReconcileReady(t *testing.T) {
 	t.Run("reporting true is ready", func(t *testing.T) {
 		r := settledFleetReconciler()
@@ -485,19 +369,6 @@ func TestReconcileReady(t *testing.T) {
 		}
 		if !condition.IsStatusUnknown(err) {
 			t.Errorf("within the unreachable window the error must be ErrStatusUnknown, got %v", err)
-		}
-	})
-
-	t.Run("silent past the unreachable window is failed", func(t *testing.T) {
-		r := settledFleetReconciler()
-		host := &runtimev1alpha1.Host{}
-		host.Status.LastSeen = metav1.NewTime(time.Now().Add(-2 * testUnreachableTimeout))
-		err := r.reconcileReady(context.Background(), host)
-		if err == nil {
-			t.Fatalf("expected an error for a long-silent host")
-		}
-		if condition.IsStatusUnknown(err) {
-			t.Errorf("past the unreachable window the error must be a definite failure, not Unknown: %v", err)
 		}
 	})
 }
@@ -789,17 +660,35 @@ func TestDeleteUnresponsiveHost(t *testing.T) {
 	})
 }
 
-// specPatchCountingClient counts Host spec patches, so a test can assert
-// whether the heartbeat handler patched or skipped the spec. Status subresource
-// patches go through Status() and are not counted.
-type specPatchCountingClient struct {
+// patchCountingClient counts the Host spec patches and the accepted status
+// patches the heartbeat handler sends. LastSeen has one-second resolution, so
+// only the count shows that a heartbeat refreshed it.
+type patchCountingClient struct {
 	client.Client
-	patches atomic.Int64
+	specPatches   atomic.Int64
+	statusPatches atomic.Int64
 }
 
-func (c *specPatchCountingClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-	c.patches.Add(1)
+func (c *patchCountingClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	c.specPatches.Add(1)
 	return c.Client.Patch(ctx, obj, patch, opts...)
+}
+
+func (c *patchCountingClient) Status() client.SubResourceWriter {
+	return &patchCountingStatusWriter{SubResourceWriter: c.Client.Status(), patches: &c.statusPatches}
+}
+
+type patchCountingStatusWriter struct {
+	client.SubResourceWriter
+	patches *atomic.Int64
+}
+
+func (w *patchCountingStatusWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	err := w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
+	if err == nil {
+		w.patches.Add(1)
+	}
+	return err
 }
 
 func heartbeatBytes(t *testing.T, name, hostID, hostname string) []byte {
@@ -816,21 +705,27 @@ func heartbeatBytes(t *testing.T, name, hostID, hostname string) []byte {
 }
 
 // TestHeartbeatHandler_SkipsRedundantPatch exercises the full handler path
-// against a real API server. Valid heartbeats refresh LastSeen; only changed
-// specs need a patch.
+// against a real API server. Every accepted heartbeat refreshes LastSeen, or an
+// idle Host ages out; only changed specs need a spec patch.
 func TestHeartbeatHandler_SkipsRedundantPatch(t *testing.T) {
 	c, ctx := startHostEnvtest(t)
 	ns := createTestNamespace(t, ctx, c, "host-heartbeat-skip")
 
-	counter := &specPatchCountingClient{Client: c}
+	counter := &patchCountingClient{Client: c}
 	updater := &hostStatusUpdater{client: counter, operatorNamespace: ns, fleet: &fleetWitness{}}
 	log := logr.Discard()
 
 	const name = "hb-host"
+	expectStatusPatches := func(after string, want int64) {
+		t.Helper()
+		if got := counter.statusPatches.Load(); got != want {
+			t.Errorf("after %s: LastSeen patches = %d, want %d", after, got, want)
+		}
+	}
 
 	// The first heartbeat creates the Host.
 	updater.handleHeartbeat(ctx, log, "runtime.operator.heartbeat."+testHeartbeatHostID, heartbeatBytes(t, name, testHeartbeatHostID, "node-a"))
-	if got := counter.patches.Load(); got != 0 {
+	if got := counter.specPatches.Load(); got != 0 {
 		t.Fatalf("first heartbeat: patches = %d, want 0", got)
 	}
 	created := &runtimev1alpha1.Host{}
@@ -843,23 +738,18 @@ func TestHeartbeatHandler_SkipsRedundantPatch(t *testing.T) {
 	if created.Status.LastSeen.IsZero() {
 		t.Errorf("LastSeen must be set after the first heartbeat")
 	}
+	expectStatusPatches("the first heartbeat", 1)
 
 	// Identical heartbeat: spec unchanged -> no patch, but LastSeen still refreshes.
 	updater.handleHeartbeat(ctx, log, "runtime.operator.heartbeat."+testHeartbeatHostID, heartbeatBytes(t, name, testHeartbeatHostID, "node-a"))
-	if got := counter.patches.Load(); got != 0 {
+	if got := counter.specPatches.Load(); got != 0 {
 		t.Fatalf("redundant heartbeat must not patch: patches = %d, want 0", got)
 	}
-	afterRedundant := &runtimev1alpha1.Host{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, afterRedundant); err != nil {
-		t.Fatalf("get after redundant heartbeat: %v", err)
-	}
-	if afterRedundant.Status.LastSeen.IsZero() {
-		t.Errorf("LastSeen must remain set after a redundant heartbeat")
-	}
+	expectStatusPatches("an unchanged heartbeat", 2)
 
 	// Changed heartbeat: hostname differs -> patch.
 	updater.handleHeartbeat(ctx, log, "runtime.operator.heartbeat."+testHeartbeatHostID, heartbeatBytes(t, name, testHeartbeatHostID, "node-b"))
-	if got := counter.patches.Load(); got != 1 {
+	if got := counter.specPatches.Load(); got != 1 {
 		t.Fatalf("changed heartbeat must patch: patches = %d, want 1", got)
 	}
 	updated := &runtimev1alpha1.Host{}
@@ -869,10 +759,11 @@ func TestHeartbeatHandler_SkipsRedundantPatch(t *testing.T) {
 	if updated.Hostname != "node-b" {
 		t.Errorf("hostname = %q, want node-b after change", updated.Hostname)
 	}
+	expectStatusPatches("a changed heartbeat", 3)
 
 	// A new ID must not take over an existing Host's name.
 	updater.handleHeartbeat(ctx, log, "runtime.operator.heartbeat.host-id-2", heartbeatBytes(t, name, "host-id-2", "node-b"))
-	if got := counter.patches.Load(); got != 1 {
+	if got := counter.specPatches.Load(); got != 1 {
 		t.Fatalf("name takeover patched: %d", got)
 	}
 	reidentified := &runtimev1alpha1.Host{}
@@ -882,6 +773,7 @@ func TestHeartbeatHandler_SkipsRedundantPatch(t *testing.T) {
 	if reidentified.HostID != testHeartbeatHostID || !reidentified.Status.LastSeen.Equal(&updated.Status.LastSeen) {
 		t.Errorf("name takeover changed Host: %+v", reidentified)
 	}
+	expectStatusPatches("a rejected name takeover", 3)
 }
 
 // TestHeartbeatHandler_ClearsDroppedSpecFields checks that a heartbeat which
@@ -890,7 +782,7 @@ func TestHeartbeatHandler_ClearsDroppedSpecFields(t *testing.T) {
 	c, ctx := startHostEnvtest(t)
 	ns := createTestNamespace(t, ctx, c, "host-heartbeat-dropped")
 
-	counter := &specPatchCountingClient{Client: c}
+	counter := &patchCountingClient{Client: c}
 	updater := &hostStatusUpdater{client: counter, operatorNamespace: ns, fleet: &fleetWitness{}}
 	const name = "hb-dropped-host"
 	subject := "runtime.operator.heartbeat." + testHeartbeatHostID
@@ -924,19 +816,20 @@ func TestHeartbeatHandler_ClearsDroppedSpecFields(t *testing.T) {
 	if !maps.Equal(got.Labels, kept) || got.Environment != "" {
 		t.Errorf("dropped fields kept: labels=%v environment=%q", got.Labels, got.Environment)
 	}
-	if n := counter.patches.Load(); n != 1 {
+	if n := counter.specPatches.Load(); n != 1 {
 		t.Errorf("spec patches = %d, want 1 once the Host converges", n)
 	}
 }
 
 // TestHeartbeatHandler_PreservesReportedStatus is the call-site counterpart to
-// TestHostStatusPatch_ReportedFieldsPreserved: a heartbeat must leave what
-// reconcileReporting measured untouched.
+// TestHostStatusPatch_OnlyLastSeen: a heartbeat must refresh LastSeen and leave
+// what reconcileReporting measured untouched.
 func TestHeartbeatHandler_PreservesReportedStatus(t *testing.T) {
 	c, ctx := startHostEnvtest(t)
 	ns := createTestNamespace(t, ctx, c, "host-heartbeat-status")
 
-	updater := &hostStatusUpdater{client: c, operatorNamespace: ns, fleet: &fleetWitness{}}
+	counter := &patchCountingClient{Client: c}
+	updater := &hostStatusUpdater{client: counter, operatorNamespace: ns, fleet: &fleetWitness{}}
 	log := logr.Discard()
 
 	const name = "hb-status-host"
@@ -957,7 +850,6 @@ func TestHeartbeatHandler_PreservesReportedStatus(t *testing.T) {
 	if err := c.Status().Update(ctx, reported); err != nil {
 		t.Fatalf("seed reported status: %v", err)
 	}
-	seenBefore := reported.Status.LastSeen
 
 	updater.handleHeartbeat(ctx, log, "runtime.operator.heartbeat."+testHeartbeatHostID, heartbeatBytes(t, name, testHeartbeatHostID, "node-a"))
 
@@ -973,8 +865,8 @@ func TestHeartbeatHandler_PreservesReportedStatus(t *testing.T) {
 		after.Status.SystemMemoryTotal != 16000 || after.Status.SystemMemoryFree != 8000 {
 		t.Errorf("heartbeat clobbered reported system metrics: %+v", after.Status)
 	}
-	if !after.Status.LastSeen.After(seenBefore.Time) && !after.Status.LastSeen.Equal(&seenBefore) {
-		t.Errorf("LastSeen went backwards: %v -> %v", seenBefore, after.Status.LastSeen)
+	if got := counter.statusPatches.Load(); got != 2 {
+		t.Errorf("LastSeen patches = %d, want one for each of the 2 heartbeats", got)
 	}
 }
 

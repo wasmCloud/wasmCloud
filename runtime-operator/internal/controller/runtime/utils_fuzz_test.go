@@ -45,8 +45,8 @@ func FuzzMergeMaps(f *testing.F) {
 	})
 }
 
-// FuzzTranslatePullPolicy verifies translatePullPolicy never panics and that
-// the three canonical Kubernetes pull policies never map to UNSPECIFIED.
+// FuzzTranslatePullPolicy verifies the three canonical Kubernetes pull policies
+// map to their own wire value, and that anything else maps to UNSPECIFIED.
 func FuzzTranslatePullPolicy(f *testing.F) {
 	f.Add(string(corev1.PullAlways))
 	f.Add(string(corev1.PullIfNotPresent))
@@ -56,12 +56,17 @@ func FuzzTranslatePullPolicy(f *testing.F) {
 	f.Add("always") // wrong case
 
 	f.Fuzz(func(t *testing.T, policy string) {
-		result := translatePullPolicy(corev1.PullPolicy(policy))
+		want := runtimev2.ImagePullPolicy_IMAGE_PULL_POLICY_UNSPECIFIED
 		switch corev1.PullPolicy(policy) {
-		case corev1.PullAlways, corev1.PullIfNotPresent, corev1.PullNever:
-			if result == runtimev2.ImagePullPolicy_IMAGE_PULL_POLICY_UNSPECIFIED {
-				t.Errorf("translatePullPolicy(%q) returned UNSPECIFIED for a known policy", policy)
-			}
+		case corev1.PullAlways:
+			want = runtimev2.ImagePullPolicy_IMAGE_PULL_POLICY_ALWAYS
+		case corev1.PullIfNotPresent:
+			want = runtimev2.ImagePullPolicy_IMAGE_PULL_POLICY_IF_NOT_PRESENT
+		case corev1.PullNever:
+			want = runtimev2.ImagePullPolicy_IMAGE_PULL_POLICY_NEVER
+		}
+		if got := translatePullPolicy(corev1.PullPolicy(policy)); got != want {
+			t.Errorf("translatePullPolicy(%q)=%v, want %v", policy, got, want)
 		}
 	})
 }

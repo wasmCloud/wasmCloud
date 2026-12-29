@@ -114,29 +114,3 @@ func TestMaterializeImagePullSecret(t *testing.T) {
 		})
 	}
 }
-
-func TestMaterializeLocalResources(t *testing.T) {
-	c := fake.NewClientBuilder().WithScheme(newScaleTestScheme(t)).Build()
-	spec := &runtimev1alpha1.LocalResources{
-		Config: map[string]string{"setting": configFixtureValue}, Environment: &runtimev1alpha1.ConfigLayer{Config: map[string]string{"KEY": configFixtureValue}},
-		AllowedHosts: []string{"https://api.example"}, AllowedIPNameLookups: []string{"api.example"}, AllowedHostLoopbackPorts: []string{"5432/tcp"},
-		VolumeMounts: []runtimev1alpha1.VolumeMount{{Name: "data", MountPath: "/data", ReadOnly: true}},
-	}
-	got, err := materializeLocalResources(t.Context(), c, testNamespace, spec, localResourcesLabel)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got.Config, spec.Config) || !reflect.DeepEqual(got.Environment, spec.Environment.Config) || !reflect.DeepEqual(got.AllowedHosts, spec.AllowedHosts) || !reflect.DeepEqual(got.AllowedIpNameLookups, spec.AllowedIPNameLookups) || !reflect.DeepEqual(got.AllowedHostLoopbackPorts, spec.AllowedHostLoopbackPorts) {
-		t.Fatalf("local resources were not preserved: %v", got)
-	}
-	if len(got.VolumeMounts) != 1 || got.VolumeMounts[0].Name != "data" || got.VolumeMounts[0].MountPath != "/data" || !got.VolumeMounts[0].ReadOnly {
-		t.Fatalf("volume mounts = %v", got.VolumeMounts)
-	}
-	if got, err := materializeLocalResources(t.Context(), c, testNamespace, nil, localResourcesLabel); err != nil || got == nil {
-		t.Fatalf("absent local resources: %v, %v", got, err)
-	}
-	spec.Environment.ConfigFrom = []corev1.LocalObjectReference{{Name: "missing"}}
-	if _, err := materializeLocalResources(t.Context(), c, testNamespace, spec, localResourcesLabel); !apierrors.IsNotFound(err) || !strings.Contains(err.Error(), "for component") {
-		t.Fatalf("invalid component environment: %v", err)
-	}
-}

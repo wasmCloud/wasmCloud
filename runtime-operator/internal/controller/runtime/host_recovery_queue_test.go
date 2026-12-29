@@ -181,11 +181,11 @@ func waitForReplacementHostReady(t *testing.T, ctx context.Context, apiClient cl
 
 func newHostRecoveryManager(t *testing.T) (client.Client, ctrl.Manager) {
 	t.Helper()
-	apiClient, cfg := startHostEnvtestClient(t)
+	cfg, apiClient := sharedEnvtest(t)
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  apiClient.Scheme(),
 		Metrics: server.Options{BindAddress: "0"},
-		// The same controller can be started more than once with go test -count.
+		// Several tests start the same controllers in this process.
 		Controller: config.Controller{SkipNameValidation: new(true)},
 	})
 	if err != nil {

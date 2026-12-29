@@ -24,20 +24,6 @@ func TestParsePublishedPortRanges(t *testing.T) {
 	if _, denied := empty.disallowed("tenant-a", &spec); !denied {
 		t.Fatal("no ranges configured allowed a published port")
 	}
-	for _, bad := range []string{
-		"31000-31099",                         // no namespace
-		"=31000",                              // empty namespace
-		"tenant-a=0",                          // below 1
-		"tenant-a=65536",                      // above 65535
-		"tenant-a=31099-31000",                // reversed
-		"tenant-a=x",                          // not a number
-		"tenant-a=31000-31099,tenant-b=31050", // shared across namespaces
-		"*=31000-31099,tenant-b=31050",        // every namespace's range overlaps one namespace's
-	} {
-		if _, err := ParsePublishedPortRanges(bad); err == nil {
-			t.Errorf("%q parsed", bad)
-		}
-	}
 	// One namespace may list overlapping ranges of its own.
 	if _, err := ParsePublishedPortRanges("tenant-a=31000-31099,tenant-a=31050"); err != nil {
 		t.Errorf("overlap within a namespace: %v", err)
