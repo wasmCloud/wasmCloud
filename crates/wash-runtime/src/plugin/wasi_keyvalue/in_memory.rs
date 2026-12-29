@@ -222,7 +222,7 @@ impl<'a> bindings::wasi::keyvalue::store::HostBucket for ActiveCtx<'a> {
 
                 // Return up to 100 keys per page
                 const PAGE_SIZE: usize = 100;
-                let end_index = std::cmp::min(start_index + PAGE_SIZE, keys.len());
+                let end_index = std::cmp::min(start_index.saturating_add(PAGE_SIZE), keys.len());
                 let page_keys = keys
                     .get(start_index..end_index)
                     .unwrap_or_default()
@@ -563,6 +563,31 @@ mod tests {
         delete(&mut ctx, &bucket, "key").await;
         assert_eq!(get(&mut ctx, &bucket, "key").await, None);
         assert_eq!(get(&mut ctx, &other, "key").await.unwrap(), b"b");
+    }
+
+    #[tokio::test]
+    async fn keys_are_listed_in_pages() {
+        let kv = Arc::new(InMemoryKeyValue::new());
+        let mut shared = context(&kv, "workload").await;
+        let mut ctx = extract_active_ctx(&mut shared);
+        let bucket = open(&mut ctx, "bucket").await;
+        for index in 0..101 {
+            set(&mut ctx, &bucket, &format!("key-{index:03}"), b"").await;
+        }
+
+        let cases = [
+            (None, 100, Some(100)),
+            (Some(100), 1, None),
+            (Some(101), 0, None),
+            (Some(u64::MAX), 0, None),
+        ];
+        for (cursor, count, next) in cases {
+            let page = HostBucket::list_keys(&mut ctx, borrow(&bucket), cursor)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((page.keys.len(), page.cursor), (count, next), "{cursor:?}");
+        }
     }
 
     #[tokio::test]
