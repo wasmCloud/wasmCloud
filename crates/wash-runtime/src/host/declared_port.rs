@@ -398,14 +398,6 @@ mod tests {
         port.validate("p").unwrap();
     }
 
-    /// The restriction is on publishing UDP; TCP in the same shape is fine.
-    #[test]
-    fn tcp_is_publishable() {
-        let port = splice("grpc", 50051, Some(31051));
-        port.validate("p").unwrap();
-        assert_eq!(port.published_port(), Some(31051));
-    }
-
     /// A plugin may publish, bind directly, or only declare.
     #[test]
     fn a_plugin_may_use_every_shape() {

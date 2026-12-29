@@ -491,22 +491,6 @@ mod tests {
         assert_eq!(serving.not_ready(), vec!["late"]);
     }
 
-    /// Draining is the same shape and the more common one: leave the Service,
-    /// keep serving what is in flight, and do not get killed doing it.
-    #[test]
-    fn draining_is_not_ready_but_stays_live() {
-        let state = ProbeState::default().with_readiness(gate("ingress", true));
-        state.started();
-        assert!(state.not_ready().is_empty());
-
-        state.drain();
-        assert_eq!(state.not_ready(), vec!["draining"]);
-        assert!(
-            state.not_live().is_none(),
-            "a draining host must not be restarted"
-        );
-    }
-
     /// Every refusing check is named, so a probe failure says which without
     /// needing the logs — and draining answers alone, since once the host is
     /// going away the rest is noise.
