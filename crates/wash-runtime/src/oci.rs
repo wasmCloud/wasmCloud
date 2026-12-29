@@ -754,6 +754,7 @@ async fn pull_uncoalesced(
                     "component is cached for this user under other credentials, and pull policy 'Never' cannot check these with the registry; pull it once with another policy"
                 );
             }
+            refuse_cached_core_module(&entry.artifact)?;
             return Ok(Arc::new(entry.artifact));
         }
         let fetched_digest = pull_client(reference_parsed, config.insecure, auth, trust)
@@ -761,6 +762,7 @@ async fn pull_uncoalesced(
             .fetch_manifest_digest(reference_parsed, auth)
             .await?;
         if entry.artifact.digest == fetched_digest {
+            refuse_cached_core_module(&entry.artifact)?;
             if !entry.credentials_match
                 && let Err(error) = cache.oci_record_credentials(key).await
             {
@@ -805,6 +807,16 @@ async fn pull_uncoalesced(
         .await
         .context("failed to cache component")?;
     Ok(pulled)
+}
+
+/// Refuse a cache entry holding a core module, which versions that did not
+/// check for one could store.
+fn refuse_cached_core_module(artifact: &Pulled) -> Result<()> {
+    anyhow::ensure!(
+        !wasmparser::Parser::is_core_wasm(&artifact.bytes),
+        "cached artifact is a core WebAssembly module, not a component"
+    );
+    Ok(())
 }
 
 /// Fetch the manifest and only the component layer, with no more than
@@ -935,7 +947,8 @@ impl tokio::io::AsyncWrite for BoundedBuffer {
 /// # Errors
 /// Returns an error if:
 /// - The reference is invalid
-/// - The component data is not valid WebAssembly
+/// - The component data is not a valid WebAssembly component, such as a core
+///   module
 /// - Authentication fails
 /// - The registry is unreachable
 /// - Push operation fails
@@ -1100,9 +1113,13 @@ pub async fn push_component(
 /// }
 /// ```
 pub async fn validate_component(data: &[u8]) -> Result<()> {
-    wit_component::decode_reader(data)
-        .context("failed to decode component bytes")
-        .map(|_| ())
+    wit_component::decode_reader(data).context("failed to decode component bytes")?;
+    // The decoder reads a core module as a component with an empty world.
+    anyhow::ensure!(
+        wasmparser::Parser::is_component(data),
+        "bytes are a core WebAssembly module, not a component"
+    );
+    Ok(())
 }
 
 /// Cleanup cached OCI artifacts
@@ -1853,11 +1870,108 @@ mod tests {
         assert_eq!(cached_digest, test_digest);
     }
 
+    /// A raw core module is valid Wasm but not a component, so it is refused
+    /// like garbage is: on its own, before a push, and after a pull.
     #[tokio::test]
-    async fn test_validate_component_invalid_data() {
-        let invalid_data = b"not wasm data";
-        let result = validate_component(invalid_data).await;
-        assert!(result.is_err());
+    async fn only_components_are_validated_pushed_and_pulled() {
+        validate_component(&component())
+            .await
+            .expect("a component is valid");
+
+        for (name, bytes) in [
+            ("garbage", b"not wasm data".to_vec()),
+            ("core module", wat::parse_str("(module)").unwrap()),
+        ] {
+            assert!(validate_component(&bytes).await.is_err(), "{name}");
+
+            let (registry, mut config) =
+                serving(test_registry::Image::build(bytes.clone(), None, Vec::new())).await;
+            let cache = TempDir::new().unwrap();
+            config.cache_dir = Some(cache.path().to_path_buf());
+            let Err(err) =
+                push_component(&registry.reference(), &bytes, config.clone(), None).await
+            else {
+                panic!("{name} was pushed");
+            };
+            assert!(
+                format!("{err:#}").contains("component data is not a valid WebAssembly component"),
+                "{name}: {err:#}"
+            );
+            assert_eq!(
+                *registry.paths.lock().unwrap(),
+                Vec::<String>::new(),
+                "{name} reached the registry before it was validated"
+            );
+
+            let Err(err) =
+                pull_component(&registry.reference(), config.clone(), OciPullPolicy::Always).await
+            else {
+                panic!("{name} was pulled");
+            };
+            assert!(
+                format!("{err:#}").contains("pulled artifact is not a valid WebAssembly component"),
+                "{name}: {err:#}"
+            );
+
+            let Err(err) =
+                pull_component(&registry.reference(), config, OciPullPolicy::Never).await
+            else {
+                panic!("{name} was cached");
+            };
+            assert!(
+                format!("{err:#}").contains("component not found in cache"),
+                "{name}: {err:#}"
+            );
+        }
+    }
+
+    /// An entry cached before core modules were refused is not served, and does
+    /// not stop a tag that now names a component from being pulled.
+    #[tokio::test]
+    async fn a_cached_core_module_is_refused_until_its_tag_moves() {
+        let module = wat::parse_str("(module)").unwrap();
+        let (registry, mut config) = serving(test_registry::Image::build(
+            module.clone(),
+            None,
+            Vec::new(),
+        ))
+        .await;
+        let cache = TempDir::new().unwrap();
+        config.cache_dir = Some(cache.path().to_path_buf());
+
+        let auth = RegistryAuth::Basic("user".into(), "secret".into());
+        let trust = TrustSnapshot::load().await.unwrap();
+        let reference = format!("{}/private/component:v1", registry.addr);
+        let parsed = parse_reference(&reference).unwrap();
+        let digest = pull_client(&parsed, true, &auth, &trust)
+            .await
+            .unwrap()
+            .fetch_manifest_digest(&parsed, &auth)
+            .await
+            .unwrap();
+        CacheManager::open(cache.path().to_path_buf(), &auth, true, trust.id)
+            .await
+            .unwrap()
+            .write_to_cache(&reference, &module, &digest)
+            .await
+            .unwrap();
+
+        for policy in [OciPullPolicy::Never, OciPullPolicy::IfNotPresent] {
+            let Err(err) = pull_component(&reference, config.clone(), policy.clone()).await else {
+                panic!("{policy:?} served the cached core module");
+            };
+            assert!(
+                format!("{err:#}").contains("cached artifact is a core WebAssembly module"),
+                "{policy:?}: {err:#}"
+            );
+        }
+
+        *registry.image.write().unwrap() =
+            test_registry::Image::build(component(), None, Vec::new());
+        let (bytes, _) = pull_component(&reference, config, OciPullPolicy::IfNotPresent)
+            .await
+            .expect("the tag now names a component");
+        assert_eq!(bytes, component());
     }
 
     // Integration test with real registry - marked `#[ignore]`, run with `cargo test --include-ignored`
