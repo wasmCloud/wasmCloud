@@ -1257,6 +1257,24 @@ fn nats_auth(
 }
 
 impl HostCommand {
+    /// The socket policy the egress, loopback and name-lookup flags describe,
+    /// before the host adds the quotas, meters and port table it shares.
+    fn socket_policy(&self) -> wash_runtime::sockets::policy::SocketPolicy {
+        wash_runtime::sockets::policy::SocketPolicy {
+            host_loopback_enabled: self.allow_host_loopback,
+            egress_mode: self.socket_egress.into(),
+            egress_addrs: wash_runtime::host::egress_policy::EgressAddressPolicy {
+                deny_special: self.deny_special_ranges,
+                allow_private: !self.deny_private_ranges,
+            },
+            resolved_names: wash_runtime::sockets::resolved_names::ResolvedNameLimits {
+                lifetime: self.ip_name_lookup_grant_lifetime,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     /// The publishing settings the `--publish-*` flags describe.
     fn publish_config(&self) -> wash_runtime::host::ports::PublishConfig {
         wash_runtime::host::ports::PublishConfig {
@@ -1733,12 +1751,6 @@ impl CliCommand for HostCommand {
         )?;
 
         let socket_policy = Arc::new(wash_runtime::sockets::policy::SocketPolicy {
-            host_loopback_enabled: self.allow_host_loopback,
-            egress_mode: self.socket_egress.into(),
-            egress_addrs: wash_runtime::host::egress_policy::EgressAddressPolicy {
-                deny_special: self.deny_special_ranges,
-                allow_private: !self.deny_private_ranges,
-            },
             quotas: Some(Arc::clone(&quotas)),
             // Published as metrics, so the socket policy's would-deny counters
             // can be watched before switching to enforce, and refusals seen.
@@ -1747,11 +1759,7 @@ impl CliCommand for HostCommand {
             // guest policy is derived from this one, so they all read the same
             // table and a port reserved here is seen by all of them.
             host_owned_ports: Some(wash_runtime::host::ports::PortTable::new()),
-            resolved_names: wash_runtime::sockets::resolved_names::ResolvedNameLimits {
-                lifetime: self.ip_name_lookup_grant_lifetime,
-                ..Default::default()
-            },
-            ..Default::default()
+            ..self.socket_policy()
         });
         engine_builder = engine_builder.with_socket_policy(Arc::clone(&socket_policy));
         // Published ports reserve from the socket policy's port table, so a
@@ -3030,6 +3038,18 @@ mod policy_mode_tests {
         let host = parse(&[]);
         assert_eq!(host.guest_memory_mode, GuestMemoryMode::Enforce);
         assert_eq!(host.socket_egress, SocketEgressMode::Enforce);
+    }
+
+    /// An embedder that installs no socket policy takes the library's default,
+    /// which should be what an operator who passes no flags gets.
+    #[test]
+    fn socket_flag_defaults_match_the_library_default() {
+        let policy = parse(&[]).socket_policy();
+        let default = wash_runtime::sockets::policy::SocketPolicy::default();
+        assert_eq!(policy.host_loopback_enabled, default.host_loopback_enabled);
+        assert_eq!(policy.egress_mode, default.egress_mode);
+        assert_eq!(policy.egress_addrs, default.egress_addrs);
+        assert_eq!(policy.resolved_names, default.resolved_names);
     }
 
     /// A ConfigMap key or `value: ""` reaches clap as a blank string, which

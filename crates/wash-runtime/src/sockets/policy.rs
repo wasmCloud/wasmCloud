@@ -1045,18 +1045,14 @@ mod tests {
         );
     }
 
-    /// An embedder that installs no policy of its own takes this default, so
-    /// it has to be the policy `wash host start` builds from its own flag
-    /// defaults. Otherwise the library is the weaker of the two and nobody
-    /// chose that.
+    /// An embedder that installs no policy of its own takes this default. The
+    /// `wash` crate checks that its own flag defaults agree with it.
     #[test]
-    fn the_default_matches_the_cli_flag_defaults() {
+    fn the_default_policy_enforces_and_denies_special_ranges() {
         let policy = SocketPolicy::default();
-        // `--deny-special-ranges` defaults on, `--deny-private-ranges` off.
         assert_eq!(policy.egress_addrs, EgressAddressPolicy::default());
         assert!(policy.egress_addrs.deny_special);
         assert!(policy.egress_addrs.allow_private);
-        // `--socket-egress enforce`, `--allow-host-loopback` off.
         assert_eq!(policy.egress_mode, EgressMode::Enforce);
         assert!(!policy.host_loopback_enabled);
     }
