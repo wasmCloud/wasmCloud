@@ -9,8 +9,9 @@ mod value;
 pub use convert::otel_span_context_to_wit;
 use convert::{
     SpanParts, convert_datetime, convert_span_kind, convert_status, convert_wasi_log_record,
-    extract_counter_values, extract_gauge_values, extract_span_parts, summarize_resource_metrics,
-    summarize_span_data, wasi_span_parent_context, wit_span_context_to_otel,
+    extract_counter_values, extract_gauge_values, extract_span_parts, span_origin_attributes,
+    summarize_resource_metrics, summarize_span_data, wasi_span_parent_context,
+    wit_span_context_to_otel,
 };
 use ids::{GuestIdGenerator, with_guest_ids};
 
@@ -642,10 +643,13 @@ impl<'a> bindings::wasi::otel::tracing::Host for ActiveCtx<'a> {
                 let span_kind = convert_span_kind(span_data.span_kind);
                 let status = convert_status(&span_data.status);
                 let SpanParts {
-                    attributes,
+                    mut attributes,
                     events,
                     links,
                 } = extract_span_parts(&span_data);
+                // Last, so that the SDK's attribute limit cuts these before
+                // anything the guest set.
+                attributes.extend(span_origin_attributes(&span_data));
 
                 // Create a span builder with the WASI span data
                 let mut builder = SpanBuilder::from_name(span_data.name.clone())

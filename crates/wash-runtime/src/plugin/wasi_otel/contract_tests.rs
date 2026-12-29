@@ -340,6 +340,34 @@ async fn guest_log_severity_picks_the_host_log_level() {
 }
 
 #[tokio::test]
+async fn a_span_reports_its_scope_version_and_what_the_guest_dropped() {
+    let spans = InMemorySpanExporter::default();
+    let plugin = plugin_tracing_to(spans.clone()).await;
+    let mut shared = context(Some(plugin));
+    let mut ctx = extract_active_ctx(&mut shared);
+    let mut input = span();
+    input.instrumentation_scope.version = Some("1.2.3".into());
+    input.dropped_attributes = 1;
+    input.dropped_events = 2;
+    input.dropped_links = 3;
+    t::Host::on_end(&mut ctx, input).await.unwrap();
+
+    let exported = spans.get_finished_spans().unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(
+        exported[0].attributes,
+        vec![
+            KeyValue::new("route", "/hello"),
+            KeyValue::new("instrumentation_scope.name", "guest"),
+            KeyValue::new("instrumentation_scope.version", "1.2.3"),
+            KeyValue::new("otel.dropped_attributes_count", 1),
+            KeyValue::new("otel.dropped_events_count", 2),
+            KeyValue::new("otel.dropped_links_count", 3),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
     let spans = InMemorySpanExporter::default();
     let logs = InMemoryLogExporter::default();
@@ -377,7 +405,13 @@ async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
     );
     assert_eq!(exported.parent_span_id.to_string(), "fedcba9876543210");
     assert_eq!(exported.span_kind, SpanKind::Server);
-    assert_eq!(exported.attributes, vec![KeyValue::new("route", "/hello")]);
+    assert_eq!(
+        exported.attributes,
+        vec![
+            KeyValue::new("route", "/hello"),
+            KeyValue::new("instrumentation_scope.name", "guest"),
+        ]
+    );
     assert_eq!(exported.status, Status::Ok);
     assert_eq!(exported.start_time, UNIX_EPOCH + Duration::from_secs(9));
     assert_eq!(exported.end_time, UNIX_EPOCH + Duration::from_secs(11));
@@ -474,7 +508,7 @@ async fn exported_records_carry_typed_values() {
 
     let expected = vec![KeyValue::new("status", 200_i64)];
     let exported = spans.get_finished_spans().unwrap();
-    assert_eq!(exported[0].attributes, expected);
+    assert!(exported[0].attributes.starts_with(&expected));
     assert_eq!(exported[0].events.events[0].attributes, expected);
     assert_eq!(exported[0].links.links[0].attributes, expected);
 

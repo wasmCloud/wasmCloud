@@ -499,6 +499,33 @@ pub fn summarize_span_data(span: &wasi_tracing::SpanData) -> SpanSummary {
     }
 }
 
+/// Attributes for the parts of a guest span the SDK's span builder cannot take:
+/// the guest's instrumentation scope, named as on log records, and how much the
+/// guest dropped, under OpenTelemetry's names for exporters without the fields.
+pub fn span_origin_attributes(span: &wasi_tracing::SpanData) -> Vec<KeyValue> {
+    let scope = &span.instrumentation_scope;
+    let mut attributes = vec![KeyValue::new(
+        "instrumentation_scope.name",
+        scope.name.clone(),
+    )];
+    if let Some(version) = &scope.version {
+        attributes.push(KeyValue::new(
+            "instrumentation_scope.version",
+            version.clone(),
+        ));
+    }
+    for (key, count) in [
+        ("otel.dropped_attributes_count", span.dropped_attributes),
+        ("otel.dropped_events_count", span.dropped_events),
+        ("otel.dropped_links_count", span.dropped_links),
+    ] {
+        if count > 0 {
+            attributes.push(KeyValue::new(key, i64::from(count)));
+        }
+    }
+    attributes
+}
+
 /// A span's attributes, events and links, decoded with one shared budget.
 pub struct SpanParts {
     pub attributes: Vec<KeyValue>,
