@@ -558,21 +558,27 @@ mod tests {
         crate::init_crypto();
 
         let mut config = wasmtime::Config::new();
-        config.wasm_component_model(true);
+        config
+            .wasm_component_model(true)
+            .wasm_component_model_async(true);
         let engine = wasmtime::Engine::new(&config).unwrap();
         let ctx = Ctx::builder("test-workload", "test-component").build();
         wasmtime::Store::new(&engine, SharedCtx::new(ctx))
     }
 
+    fn stream(store: &mut wasmtime::Store<SharedCtx>) -> Val {
+        let (_consumer, producer, _done) = stream_pump::channel::<u8>(1);
+        let reader = StreamReader::new(store.as_context_mut(), producer).unwrap();
+        Val::Stream(reader.try_into_stream_any(store.as_context_mut()).unwrap())
+    }
+
     // `contains_handle` decides the relocation fast path (copy wholesale) vs.
-    // structural descent. Its `true` arms (`stream`/`future`/`resource`/
-    // `error-context`) require a live store to construct and are covered by the
-    // integration tests; here we pin the negative path and the recursion so a
-    // handle-free value is never needlessly decomposed and a nested handle is
-    // never missed structurally.
+    // structural descent. A stream stands in for every handle here; the
+    // `future`/`resource`/`error-context` arms are covered by the integration
+    // tests.
 
     #[test]
-    fn primitives_have_no_handle() {
+    fn values_without_a_payload_have_no_handle() {
         for v in [
             Val::Bool(true),
             Val::S8(-1),
@@ -584,54 +590,49 @@ mod tests {
             Val::String("hi".into()),
             Val::Enum("a".into()),
             Val::Flags(vec!["x".into()]),
+            Val::Option(None),
+            Val::Result(Ok(None)),
+            Val::Result(Err(None)),
+            Val::Variant("c".into(), None),
         ] {
             assert!(!contains_handle(&v), "{v:?} should have no handle");
         }
     }
 
+    /// An aggregate has a handle exactly when something inside it does. The
+    /// handle sits last, so a scan that stops at the first element misses it.
     #[test]
-    fn primitive_aggregates_have_no_handle() {
-        let rec = Val::Record(vec![
-            ("a".into(), Val::U32(1)),
-            ("b".into(), Val::String("x".into())),
-        ]);
-        assert!(!contains_handle(&rec));
-        assert!(!contains_handle(&Val::List(vec![Val::U8(1), Val::U8(2)])));
-        assert!(!contains_handle(&Val::FixedLengthList(vec![
-            Val::U8(1),
-            Val::U8(2)
-        ])));
-        assert!(!contains_handle(&Val::Tuple(vec![
-            Val::Bool(true),
-            rec.clone()
-        ])));
-        assert!(!contains_handle(&Val::Option(Some(Box::new(Val::U32(1))))));
-        assert!(!contains_handle(&Val::Option(None)));
-        assert!(!contains_handle(&Val::Result(Ok(Some(Box::new(
-            rec.clone()
-        ))))));
-        assert!(!contains_handle(&Val::Result(Err(None))));
-        assert!(!contains_handle(&Val::Variant(
-            "c".into(),
-            Some(Box::new(Val::U32(1)))
-        )));
-        assert!(!contains_handle(&Val::Variant("c".into(), None)));
-        assert!(!contains_handle(&Val::Map(vec![(
-            Val::String("k".into()),
-            Val::U32(1)
-        )])));
-    }
-
-    #[test]
-    fn deeply_nested_primitives_have_no_handle() {
-        let deep = Val::List(vec![Val::Record(vec![(
-            "x".into(),
-            Val::Option(Some(Box::new(Val::Tuple(vec![
-                Val::U32(1),
-                Val::Map(vec![(Val::String("k".into()), Val::List(vec![Val::U8(0)]))]),
-            ])))),
-        )])]);
-        assert!(!contains_handle(&deep));
+    fn an_aggregate_has_a_handle_when_its_contents_do() {
+        type Wrap = fn(Val) -> Val;
+        let aggregates: [(&str, Wrap); 10] = [
+            ("list", |v| Val::List(vec![Val::U8(1), v])),
+            ("fixed-length list", |v| {
+                Val::FixedLengthList(vec![Val::U8(1), v])
+            }),
+            ("tuple", |v| Val::Tuple(vec![Val::Bool(true), v])),
+            ("record", |v| {
+                Val::Record(vec![("a".into(), Val::U32(1)), ("b".into(), v)])
+            }),
+            ("variant", |v| Val::Variant("c".into(), Some(Box::new(v)))),
+            ("option", |v| Val::Option(Some(Box::new(v)))),
+            ("ok", |v| Val::Result(Ok(Some(Box::new(v))))),
+            ("err", |v| Val::Result(Err(Some(Box::new(v))))),
+            ("map key", |v| {
+                Val::Map(vec![(Val::U8(1), Val::U8(1)), (v, Val::U8(1))])
+            }),
+            ("map value", |v| {
+                Val::Map(vec![(Val::U8(1), Val::U8(1)), (Val::U8(1), v)])
+            }),
+        ];
+        let mut store = make_store();
+        assert!(contains_handle(&stream(&mut store)));
+        for (name, wrap) in aggregates {
+            assert!(!contains_handle(&wrap(Val::U8(2))), "{name} of scalars");
+            assert!(
+                contains_handle(&wrap(stream(&mut store))),
+                "{name} holding a stream"
+            );
+        }
     }
 
     #[test]
@@ -682,10 +683,7 @@ mod tests {
 
         let ctx = Ctx::builder("test-workload", "test-component").build();
         let mut store = wasmtime::Store::new(&engine, SharedCtx::new(ctx));
-        let (_consumer, producer, _done) = stream_pump::channel::<u8>(1);
-        let reader = StreamReader::new(store.as_context_mut(), producer).unwrap();
-        let stream = reader.try_into_stream_any(store.as_context_mut()).unwrap();
-        let value = Val::FixedLengthList(vec![Val::Stream(stream)]);
+        let value = Val::FixedLengthList(vec![stream(&mut store)]);
 
         let relocated = extract(store.as_context_mut(), &value, &ty, &mut Vec::new()).unwrap();
         assert!(matches!(

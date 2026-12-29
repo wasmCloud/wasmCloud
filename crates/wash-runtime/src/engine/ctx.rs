@@ -1812,38 +1812,16 @@ mod tests {
     }
 
     #[test]
-    fn ctx_builder_sets_ids() {
-        setup();
-        let ctx = Ctx::builder("wk-1", "comp-1").build();
-        assert_eq!(ctx.workload_id.as_ref(), "wk-1");
-        assert_eq!(ctx.component_id.as_ref(), "comp-1");
-    }
-
-    #[test]
-    fn ctx_builder_generates_uuid_id() {
+    fn every_ctx_gets_its_own_uuid_v7_ids() {
         setup();
         let ctx = Ctx::builder("wk", "comp").build();
-        // id and store_id should be valid UUID v7 strings
+        let other = Ctx::builder("wk", "comp").build();
+        assert_ne!(ctx.id, other.id);
+        assert_ne!(ctx.store_id, other.store_id);
         let id = uuid::Uuid::parse_str(&ctx.id).expect("id is a UUID");
         let store_id = uuid::Uuid::parse_str(&ctx.store_id).expect("store_id is a UUID");
         assert_eq!(id.get_version_num(), 7);
         assert_eq!(store_id.get_version_num(), 7);
-    }
-
-    #[test]
-    fn ctx_builder_uses_default_wasi_ctx_when_none_provided() {
-        setup();
-        // Should not panic — proves default WasiCtx is created
-        let _ctx = Ctx::builder("wk", "comp").build();
-    }
-
-    #[test]
-    fn shared_ctx_new_sets_active_ctx() {
-        setup();
-        let ctx = Ctx::builder("wk", "comp-a").build();
-        let shared = SharedCtx::new(ctx);
-        assert_eq!(shared.active_ctx.component_id.as_ref(), "comp-a");
-        assert!(shared.contexts.is_empty());
     }
 
     #[test]

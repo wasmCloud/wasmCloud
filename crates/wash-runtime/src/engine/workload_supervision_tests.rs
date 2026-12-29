@@ -79,6 +79,8 @@ struct Run {
     store: String,
     service_count: u32,
     linked_count: u32,
+    /// The component its metered execution is attributed to.
+    metered_as: Option<String>,
 }
 
 struct Probe {
@@ -193,6 +195,10 @@ async fn workload(
                             store: data.active_ctx.store_id.to_string(),
                             service_count,
                             linked_count,
+                            metered_as: data
+                                .executed
+                                .identity()
+                                .map(|identity| identity.component.to_string()),
                         }
                     });
                     active.fetch_add(1, Ordering::SeqCst);
@@ -392,7 +398,9 @@ async fn p3_supervision_uses_the_exact_budget_and_fresh_linked_instances() -> an
                 };
                 let mut stores = HashSet::new();
                 for _ in 0..attempts {
-                    assert!(stores.insert(probe.next().await?.store));
+                    let run = probe.next().await?;
+                    assert_eq!(run.metered_as.as_deref(), Some("service"));
+                    assert!(stores.insert(run.store));
                     probe.resume();
                 }
                 join(&mut resolved, handle).await??;
@@ -685,14 +693,22 @@ async fn claimed_services_keep_serving_after_cli_success_or_nonfatal_error() -> 
             }
             assert!(!handle.is_finished());
             assert_eq!(probe.active.load(Ordering::SeqCst), 0);
-            resolved.begin_teardown();
+            assert!(
+                resolved.dispatch_target(&id, "late-plugin").await.is_err(),
+                "a running service takes no new claims"
+            );
+            // Dropping the last claim does not end the service either.
             drop(target);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!handle.is_finished());
+            resolved.begin_teardown();
             assert!(
                 join(&mut resolved, handle)
                     .await?
                     .unwrap_err()
                     .is_cancelled()
             );
+            assert!(resolved.released());
             assert!(matches!(
                 probe.runs.try_recv(),
                 Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected)

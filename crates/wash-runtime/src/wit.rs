@@ -1225,6 +1225,24 @@ mod tests {
         assert!(!world.includes_bidirectional(&prepared));
     }
 
+    /// An entry may be split across the two halves of a world, as when a plugin
+    /// calls a workload's handler and serves the rest of the package.
+    #[test]
+    fn includes_bidirectional_joins_imports_and_exports() {
+        let world = WitWorld {
+            imports: HashSet::from([WitInterface::from("wasmcloud:messaging/handler")]),
+            exports: HashSet::from([WitInterface::from("wasmcloud:messaging/consumer,types")]),
+        };
+        for covered in ["handler", "consumer,types", "handler,consumer,types"] {
+            let entry = WitInterface::from(format!("wasmcloud:messaging/{covered}").as_str());
+            assert!(world.includes_bidirectional(&entry), "{covered}");
+        }
+        let split = WitInterface::from("wasmcloud:messaging/handler,consumer,types");
+        assert!(!world.includes(&split), "neither half covers it alone");
+        let unserved = WitInterface::from("wasmcloud:messaging/producer");
+        assert!(!world.includes_bidirectional(&unserved));
+    }
+
     /// A host entry names what a whole workload uses, so a component using one
     /// of its interfaces uses the entry — while a plugin has to serve all of
     /// them to claim it.
