@@ -1906,8 +1906,8 @@ pub enum WasmProposal {
     /// Exception handling. Enabled by default in wasmtime >= 47; accepted for
     /// compatibility.
     ExceptionHandling,
-    /// 128-bit wide arithmetic. Enabled by default in wasmtime >= 47; accepted
-    /// for compatibility.
+    /// 128-bit wide arithmetic. Enables `wasm_wide_arithmetic`. Off by default,
+    /// matching wasmtime.
     WideArithmetic,
     /// Shared-memory threads. Enables `wasm_threads`.
     Threads,
@@ -1932,11 +1932,14 @@ impl WasmProposal {
             WasmProposal::ComponentModelThreading => {
                 cfg.wasm_component_model_threading(true);
             }
-            // GC (with its `wasm_function_references` prerequisite), exception
-            // handling, and wide arithmetic are all enabled by default in
-            // wasmtime >= 47, so opting into them needs no config change. The
-            // variants stay accepted for CLI/config compatibility.
-            WasmProposal::Gc | WasmProposal::ExceptionHandling | WasmProposal::WideArithmetic => {}
+            // GC (with its `wasm_function_references` prerequisite) and
+            // exception handling are enabled by default in wasmtime >= 47, so
+            // opting into them needs no config change. The variants stay
+            // accepted for CLI/config compatibility.
+            WasmProposal::Gc | WasmProposal::ExceptionHandling => {}
+            WasmProposal::WideArithmetic => {
+                cfg.wasm_wide_arithmetic(true);
+            }
             // Threads and tail calls are also on by default in wasmtime >= 47,
             // but only conditionally — `wasm_threads` follows the `threads`
             // crate feature and `wasm_tail_call` is off under the Winch compiler
