@@ -356,32 +356,6 @@ mod tests {
         assert!(!table.is_published(Protocol::Tcp, addr("127.0.0.1:0")));
     }
 
-    /// The real listener must be bound before `publish_tcp` returns, so a
-    /// conflict is an owner-start failure rather than a surprise later.
-    #[tokio::test]
-    async fn the_real_port_is_bound_before_the_guest_exists() {
-        let table = PortTable::new();
-        let published = publish_tcp(
-            &test_config(),
-            &table,
-            PublishRequest::new(
-                Protocol::Tcp,
-                PortOwner::Plugin("gateway".into()),
-                "grpc",
-                0,
-                addr("127.0.0.1:50051"),
-                NetworkHandle::new(),
-            ),
-        )
-        .await
-        .unwrap();
-
-        // Nothing is listening in the virtual network, but the real port
-        // accepts: the connection waits out the readiness window.
-        let connected = TcpStream::connect(published.local_addr()).await;
-        assert!(connected.is_ok(), "real port should accept immediately");
-    }
-
     #[tokio::test]
     async fn dropping_a_published_port_closes_the_listener() {
         let table = PortTable::new();
@@ -407,6 +381,9 @@ mod tests {
         let real_addr = published.local_addr();
         assert!(table.is_published(Protocol::Tcp, real_addr));
 
+        // The real port accepts as soon as `publish_tcp` returns, with nothing
+        // listening in the virtual network yet, so a port conflict fails the
+        // owner's start instead of surfacing later.
         let _pending = TcpStream::connect(real_addr).await.unwrap();
         wait_for_available_slots(&quota, 0).await;
         drop(published);

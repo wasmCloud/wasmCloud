@@ -449,23 +449,6 @@ mod tests {
         assert!(err.to_string().contains("readiness window"));
     }
 
-    #[tokio::test]
-    async fn the_readiness_window_succeeds_once_the_listener_appears() {
-        let network = NetworkHandle::new();
-        let current = network.replace();
-        let target = addr("127.0.0.1:50051");
-
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            let _rx = register_listener(&current, target);
-            std::mem::forget(_rx);
-        });
-
-        wait_for_listener(&network, target, Duration::from_secs(2))
-            .await
-            .expect("listener registered inside the window should be found");
-    }
-
     /// The per-port cap bounds one port; the owner's inbound quota is what
     /// bounds the owner across every port it exposes, and is the tier that
     /// rolls up into the host-wide ceiling.

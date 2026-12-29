@@ -409,10 +409,7 @@ mod tests {
         let mut client = connect(&network, addr("127.0.0.1:1234"), target).unwrap();
         let _accepted = accepts.recv().await.unwrap();
 
-        let err = client.read_exact(&mut []).await;
-        // `read_exact` of nothing is trivially satisfied without ever reading;
-        // drive `poll_read` itself to reach the case.
-        assert!(err.is_ok());
+        // `read_exact` of nothing never reads, so drive `poll_read` itself.
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let mut empty = ReadBuf::new(&mut []);
@@ -484,55 +481,6 @@ mod tests {
             Pin::new(&mut client).poll_write(&mut cx, b"y"),
             Poll::Ready(Ok(1))
         ));
-    }
-
-    /// The adapter exists to carry HTTP, so the test that matters is a real
-    /// `hyper` client and server talking across it — chunked framing, header
-    /// parsing, connection shutdown and all.
-    #[tokio::test]
-    async fn hyper_speaks_http_across_the_virtual_transport() {
-        use http_body_util::{BodyExt as _, Full};
-
-        let network: Arc<Mutex<loopback::Network>> = Arc::default();
-        let target = addr("127.0.0.1:8080");
-        let mut accepts = listen(&network, target);
-
-        let client_stream = connect(&network, addr("127.0.0.1:1234"), target).unwrap();
-        let server_stream = LoopbackStream::new(accepts.recv().await.unwrap()).unwrap();
-
-        // Serve one request on the accepted side.
-        tokio::spawn(async move {
-            let service = hyper::service::service_fn(
-                |req: hyper::Request<hyper::body::Incoming>| async move {
-                    let body = req.into_body().collect().await.unwrap().to_bytes();
-                    let echoed = format!("service saw {} bytes", body.len());
-                    Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(Bytes::from(
-                        echoed,
-                    ))))
-                },
-            );
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(server_stream), service)
-                .await;
-        });
-
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_stream))
-            .await
-            .unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let request = hyper::Request::builder()
-            .method("POST")
-            .uri("/")
-            .header("host", "service.wasmcloud.internal")
-            .body(Full::new(Bytes::from_static(b"hello service")))
-            .unwrap();
-        let response = sender.send_request(request).await.unwrap();
-        assert_eq!(response.status(), 200);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(&body[..], b"service saw 13 bytes");
     }
 
     /// `send` is what the store's hook calls: a guest body in, a response

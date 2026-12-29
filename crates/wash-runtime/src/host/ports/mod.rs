@@ -515,29 +515,34 @@ mod tests {
     }
 
     /// Overlap is about addresses that would share traffic, not about ports
-    /// alone.
+    /// alone. The owners differ, because one owner may always overlap itself.
     #[test]
     fn reservations_that_cannot_share_traffic_do_not_conflict() {
-        let owner = || PortOwner::Plugin("gateway".into());
-        let pairs = [
-            ("127.0.0.1:31000", "127.0.0.2:31000"),
-            ("0.0.0.0:31000", "[::1]:31000"),
-            ("0.0.0.0:31000", "0.0.0.0:31001"),
+        let cases = [
+            (Protocol::Tcp, "127.0.0.1:31000", "127.0.0.2:31000"),
+            (Protocol::Tcp, "0.0.0.0:31000", "[::1]:31000"),
+            (Protocol::Tcp, "0.0.0.0:31000", "0.0.0.0:31001"),
+            (Protocol::Udp, "0.0.0.0:31000", "127.0.0.1:31000"),
         ];
-        for (first, second) in pairs {
+        for (second_protocol, first, second) in cases {
             let table = PortTable::new();
-            let _held = table.reserve(Protocol::Tcp, addr(first), owner()).unwrap();
+            let _held = table
+                .reserve(
+                    Protocol::Tcp,
+                    addr(first),
+                    PortOwner::Plugin("gateway".into()),
+                )
+                .unwrap();
             table
-                .reserve(Protocol::Tcp, addr(second), owner())
-                .unwrap_or_else(|e| panic!("{second} should not conflict with {first}: {e}"));
+                .reserve(
+                    second_protocol,
+                    addr(second),
+                    PortOwner::Workload("w-1".into()),
+                )
+                .unwrap_or_else(|e| {
+                    panic!("{second_protocol} {second} should not conflict with TCP {first}: {e}")
+                });
         }
-        let table = PortTable::new();
-        let _tcp = table
-            .reserve(Protocol::Tcp, addr("0.0.0.0:31000"), owner())
-            .unwrap();
-        table
-            .reserve(Protocol::Udp, addr("127.0.0.1:31000"), owner())
-            .unwrap();
     }
 
     /// One owner may hold overlapping reservations, as HTTP ingress does for
