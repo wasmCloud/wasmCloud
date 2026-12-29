@@ -469,7 +469,8 @@ impl<'a> bindings::wasi::blobstore::container::HostContainer for ActiveCtx<'a> {
         let size = object.info().size as u64;
         let start = start.min(size);
         let length = end.saturating_add(1).min(size).saturating_sub(start);
-        if length > 0
+        if start > 0
+            && length > 0
             && let Err(e) =
                 tokio::io::copy(&mut (&mut object).take(start), &mut tokio::io::sink()).await
         {
