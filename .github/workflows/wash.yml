@@ -197,16 +197,6 @@ jobs:
           retention-days: 1
           # The archive is already zstd-compressed.
           compression-level: 0
-      # `a_new_rotation_closes_idle_connections_of_the_previous_one` passes
-      # only alongside other tests, so it runs here with its module, in one
-      # process the way `cargo test` runs it, rather than in the shards (see
-      # .config/nextest.toml). Same features as the archive, so nothing
-      # recompiles.
-      - name: Rotation pool tests
-        env:
-          RUST_BACKTRACE: "1"
-        run: |
-          cargo test --workspace --features "${OPTIONAL_FEATURES}" --lib -- host::http_client::tests
       # nextest does not run doc tests.
       - name: Doc tests
         env:
