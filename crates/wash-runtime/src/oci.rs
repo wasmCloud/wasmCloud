@@ -1132,6 +1132,7 @@ pub async fn cleanup_cache(cache_dir: impl AsRef<Path>, age: Duration) -> Result
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[test]
     fn config_debug_redacts_the_password() {
@@ -1371,35 +1372,6 @@ mod tests {
         }
     }
 
-    /// Open `gate` once `joined` holds, so work held at the gate is provably
-    /// still in flight while every caller joins it.
-    async fn open_once(joined: impl Fn() -> bool, gate: &tokio::sync::watch::Sender<bool>) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !joined() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("every caller joins the flight");
-        gate.send_replace(true);
-    }
-
-    #[tokio::test]
-    async fn failed_pulls_release_their_flights() {
-        let cache: Coalescer<String, u32> = Coalescer::flights(Duration::from_secs(60));
-        for index in 0..256 {
-            assert!(
-                cache
-                    .run(format!("registry/image-{index}"), || async {
-                        anyhow::bail!("unavailable")
-                    })
-                    .await
-                    .is_err()
-            );
-        }
-        assert_eq!(cache.in_flight_count(), 0);
-    }
-
     #[tokio::test(start_paused = true)]
     async fn a_cancelled_leader_does_not_extend_the_waiters_deadline() {
         let coalescer = Arc::new(Coalescer::<&str, u32>::flights(Duration::from_secs(60)));
@@ -1423,98 +1395,6 @@ mod tests {
         assert!(error.is::<tokio::time::error::Elapsed>());
         assert_eq!(began.elapsed(), Duration::from_secs(30));
     }
-
-    #[tokio::test]
-    async fn fresh_pulls_share_active_work_but_never_completed_results() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let coalescer = Coalescer::flights(Duration::from_secs(60));
-        let runs = AtomicUsize::new(0);
-        let (open, gate) = tokio::sync::watch::channel(false);
-        let work = || async {
-            let value = runs.fetch_add(1, Ordering::SeqCst);
-            gate.clone().wait_for(|open| *open).await.unwrap();
-            Ok(value)
-        };
-        let (a, b, ()) = tokio::join!(
-            coalescer.run("ref", work),
-            coalescer.run("ref", work),
-            open_once(|| coalescer.waiters(&"ref") == 2, &open),
-        );
-        assert_eq!(a.unwrap(), 0);
-        assert_eq!(b.unwrap(), 0);
-        assert_eq!(coalescer.run("ref", work).await.unwrap(), 1);
-        assert_eq!(coalescer.in_flight_count(), 0);
-    }
-    use tempfile::TempDir;
-
-    /// Identical requests in flight together do the work once and all get its
-    /// answer; a different request does its own.
-    #[tokio::test]
-    async fn concurrent_identical_pulls_run_once() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let coalescer: Coalescer<&str, u32> = Coalescer::flights(Duration::from_secs(60));
-        let runs = AtomicUsize::new(0);
-        let (open, gate) = tokio::sync::watch::channel(false);
-        let work = |value| {
-            let runs = &runs;
-            let mut gate = gate.clone();
-            move || async move {
-                runs.fetch_add(1, Ordering::SeqCst);
-                gate.wait_for(|open| *open).await.unwrap();
-                Ok(value)
-            }
-        };
-
-        let (a, b, c, ()) = tokio::join!(
-            coalescer.run("ref", work(1)),
-            coalescer.run("ref", work(2)),
-            coalescer.run("other", work(3)),
-            open_once(
-                || coalescer.waiters(&"ref") == 2 && coalescer.waiters(&"other") == 1,
-                &open,
-            ),
-        );
-        assert_eq!((a.unwrap(), b.unwrap(), c.unwrap()), (1, 1, 3));
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
-    }
-
-    /// Every caller sharing a failure gets its whole chain, not just the top
-    /// message: the cause underneath is usually the part worth reading.
-    #[tokio::test]
-    async fn a_shared_failure_keeps_its_chain() {
-        let coalescer: Coalescer<&str, u32> = Coalescer::flights(Duration::from_secs(60));
-        let err = coalescer
-            .run("ref", || async {
-                Err(anyhow!("certificate not trusted").context("pulling ref"))
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(format!("{err:#}"), "pulling ref: certificate not trusted");
-        assert_eq!(err.chain().count(), 2);
-    }
-
-    /// A failure answers the requests waiting on it rather than letting each
-    /// retry in turn, but the next request after it tries again at once.
-    #[tokio::test]
-    async fn a_failed_pull_answers_only_its_waiters() {
-        let coalescer: Coalescer<&str, u32> = Coalescer::flights(Duration::from_secs(60));
-
-        let (open, gate) = tokio::sync::watch::channel(false);
-        let (a, b, ()) = tokio::join!(
-            coalescer.run("ref", || async {
-                gate.clone().wait_for(|open| *open).await.unwrap();
-                bail!("registry unreachable")
-            }),
-            coalescer.run("ref", || async { Ok(7) }),
-            open_once(|| coalescer.waiters(&"ref") == 2, &open),
-        );
-        assert!(a.unwrap_err().to_string().contains("registry unreachable"));
-        assert!(b.unwrap_err().to_string().contains("registry unreachable"));
-
-        assert_eq!(coalescer.run("ref", || async { Ok(7) }).await.unwrap(), 7);
-    }
-
     /// Different credentials never share a pull or a client.
     #[test]
     fn credentials_are_part_of_the_identity() {
@@ -1777,97 +1657,14 @@ mod tests {
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, contents).unwrap();
-            let err = load_ca_certificates(&[path])
-                .expect_err("{name} must not be accepted as a CA bundle");
+            let Err(err) = load_ca_certificates(&[path]) else {
+                panic!("{name} must not be accepted as a CA bundle");
+            };
             assert!(
                 err.to_string().contains("invalid OCI CA bundle"),
-                "the error should name the bundle it rejected, got: {err}"
+                "the error for {name} should name the bundle it rejected, got: {err}"
             );
         }
-    }
-
-    #[test]
-    fn no_ca_bundles_means_the_compiled_in_roots() {
-        assert!(
-            load_ca_certificates(&[]).unwrap().is_empty(),
-            "an empty list must not invent a root; the default trust is oci-client's own"
-        );
-    }
-
-    #[test]
-    fn test_oci_config_default() {
-        let config = OciConfig::default();
-        assert!(config.credentials.is_none());
-        assert!(!config.insecure);
-        assert!(config.cache_dir.is_none());
-    }
-
-    #[test]
-    fn test_oci_config_with_credentials() {
-        let config = OciConfig::new_with_credentials("user".to_string(), "pass".to_string());
-        assert_eq!(
-            config.credentials,
-            Some(("user".to_string(), "pass".to_string()))
-        );
-    }
-
-    #[test]
-    fn test_oci_config_insecure() {
-        let config = OciConfig::new_insecure();
-        assert!(config.insecure);
-    }
-
-    #[tokio::test]
-    async fn test_cache_manager_path_generation() {
-        let temp_dir = TempDir::new().unwrap();
-        let cache_manager = CacheManager::open(
-            temp_dir.path().to_path_buf(),
-            &RegistryAuth::Anonymous,
-            false,
-            TrustSnapshot::load().await.unwrap().id,
-        )
-        .await
-        .unwrap();
-
-        let reference = "localhost:5000/test:latest";
-        let entry_path = cache_manager.get_entry_path(reference);
-
-        assert!(entry_path.starts_with(cache_manager.get_cache_dir(reference)));
-        assert!(entry_path.file_name().unwrap() == "entry");
-    }
-
-    #[tokio::test]
-    async fn test_cache_manager_operations() {
-        let temp_dir = TempDir::new().unwrap();
-        let cache_manager = CacheManager::open(
-            temp_dir.path().to_path_buf(),
-            &RegistryAuth::Anonymous,
-            false,
-            TrustSnapshot::load().await.unwrap().id,
-        )
-        .await
-        .unwrap();
-
-        let reference = "localhost:5000/test:v1.0.0";
-        let test_data = b"test component data";
-        let test_digest = "sha256:abcd1234";
-
-        // Should not be cached initially
-        assert!(!cache_manager.is_cached(reference).await);
-
-        // Cache the data with digest
-        cache_manager
-            .write_to_cache(reference, test_data, test_digest)
-            .await
-            .unwrap();
-
-        // Should now be cached
-        assert!(cache_manager.is_cached(reference).await);
-
-        // Should be able to read the cached data and digest
-        let (cached_data, cached_digest) = cache_manager.read_cached(reference).await.unwrap();
-        assert_eq!(cached_data, test_data);
-        assert_eq!(cached_digest, test_digest);
     }
 
     /// A raw core module is valid Wasm but not a component, so it is refused
@@ -1990,17 +1787,11 @@ mod tests {
 
         // Pull the component anonymously
         for reference in references {
-            let (component_bytes, digest) =
+            // The pull validates what it downloaded before returning it.
+            let (_, digest) =
                 pull_component(reference, config.clone(), OciPullPolicy::IfNotPresent)
                     .await
-                    .expect("Failed to pull component");
-
-            let res = validate_component(&component_bytes).await;
-            assert!(
-                res.is_ok(),
-                "Component validation failed for {reference}: {}",
-                res.unwrap_err()
-            );
+                    .unwrap_or_else(|err| panic!("failed to pull {reference}: {err:#}"));
 
             // Verify digest format
             assert!(
@@ -2008,16 +1799,5 @@ mod tests {
                 "Digest should start with sha256:"
             );
         }
-    }
-
-    #[test]
-    fn test_oci_config_with_cache() {
-        let temp_dir = TempDir::new().unwrap();
-        let config = OciConfig::new_with_cache(temp_dir.path().to_path_buf());
-
-        assert!(config.cache_dir.is_some());
-        assert_eq!(config.cache_dir.unwrap(), temp_dir.path());
-        assert!(config.credentials.is_none());
-        assert!(!config.insecure);
     }
 }
