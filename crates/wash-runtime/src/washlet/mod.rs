@@ -2002,6 +2002,26 @@ fn workload_start_error(workload_id: &str, message: String) -> types::v2::Worklo
     }
 }
 
+/// Give back the id of a start that failed before the native start began, and
+/// report why. A workload stopped in the meantime is reported as stopping.
+async fn abandon_start(
+    host: &Host,
+    workload_id: &str,
+    reservation: crate::host::Reservation,
+    message: String,
+) -> types::v2::WorkloadStartResponse {
+    if !host.workload_release(workload_id, reservation).await {
+        return workload_start_error(workload_id, message);
+    }
+    types::v2::WorkloadStartResponse {
+        workload_status: Some(types::v2::WorkloadStatus {
+            workload_id: workload_id.to_string(),
+            workload_state: types::v2::WorkloadState::Stopping.into(),
+            message: crate::host::stopped_while_starting(workload_id, &message),
+        }),
+    }
+}
+
 /// Status lookups all `workload.status.batch` requests on a host run at once.
 /// It matches the query admission limit, so batching never has less lookup
 /// parallelism than the same lookups sent as individual `workload.status`
@@ -2083,12 +2103,10 @@ async fn workload_start(
     let _permit = match starts.acquire().await {
         Ok(permit) => permit,
         Err(e) => {
-            host.workload_release(&workload_id, reservation).await;
+            let message = format!("host is no longer accepting starts: {e}");
+            let response = abandon_start(host, &workload_id, reservation, message).await;
             start_guard.disarm();
-            return Ok(workload_start_error(
-                &workload_id,
-                format!("host is no longer accepting starts: {e}"),
-            ));
+            return Ok(response);
         }
     };
 
@@ -2220,9 +2238,9 @@ async fn workload_start(
     let request = match prepared {
         Ok(request) => request,
         Err(message) => {
-            host.workload_release(&workload_id, reservation).await;
+            let response = abandon_start(host, &workload_id, reservation, message).await;
             start_guard.disarm();
-            return Ok(workload_start_error(&workload_id, message));
+            return Ok(response);
         }
     };
 
@@ -2236,9 +2254,9 @@ async fn workload_start(
             identity,
         )
     {
-        host.workload_release(&workload_id, reservation).await;
+        let response = abandon_start(host, &workload_id, reservation, message).await;
         start_guard.disarm();
-        return Ok(workload_start_error(&workload_id, message));
+        return Ok(response);
     }
 
     info!(
@@ -3385,6 +3403,85 @@ mod tests {
             );
         }
         host.stop().await
+    }
+
+    /// An image pull that fails is an error only if the workload is still
+    /// wanted by then.
+    #[tokio::test]
+    async fn a_failed_pull_is_reported_as_stopping_only_after_a_stop() -> anyhow::Result<()> {
+        for stop_first in [false, true] {
+            let (logs, _guard) = crate::captured_logs::capture(tracing::Level::INFO);
+            let registry = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let image = format!("{}/test/component:latest", registry.local_addr()?);
+            let host = crate::host::HostBuilder::default()
+                .with_config(HostConfig {
+                    allow_oci_insecure: true,
+                    ..Default::default()
+                })
+                .build()?
+                .start()
+                .await?;
+            let defaults = control_defaults(host.clone());
+            let start = defaults.start(types::v2::WorkloadStartRequest {
+                workload_id: "pulling".into(),
+                workload: Some(types::v2::Workload {
+                    wit_world: Some(types::v2::WitWorld {
+                        components: vec![types::v2::Component {
+                            name: "main".into(),
+                            image,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            });
+            // The connection is the pull in flight; dropping it and the
+            // listener is what fails the pull.
+            let registry = async {
+                let connection = registry.accept().await?;
+                if stop_first {
+                    defaults
+                        .stop(types::v2::WorkloadStopRequest {
+                            workload_id: "pulling".into(),
+                        })
+                        .await?;
+                }
+                drop((connection, registry));
+                anyhow::Ok(())
+            };
+            let (response, stopped) = tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::join!(start, registry)
+            })
+            .await?;
+            stopped?;
+
+            let status = response?.workload_status.context("start status")?;
+            assert!(
+                status
+                    .message
+                    .contains("failed to pull image for component 'main'"),
+                "{}",
+                status.message
+            );
+            let text = logs.text();
+            let (state, logged_error) = if stop_first {
+                (types::v2::WorkloadState::Stopping, false)
+            } else {
+                (types::v2::WorkloadState::Error, true)
+            };
+            assert_eq!(status.workload_state(), state);
+            assert_eq!(text.contains("ERROR"), logged_error, "{text}");
+            assert!(!text.contains("WARN"), "{text}");
+
+            let reservation = host
+                .workload_reserve("pulling")
+                .await
+                .map_err(anyhow::Error::msg)?;
+            host.workload_release("pulling", reservation).await;
+            host.stop().await?;
+        }
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

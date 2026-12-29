@@ -204,12 +204,15 @@ pub(crate) trait WorkloadReservation {
     /// Give back an id claimed by [`WorkloadReservation::workload_reserve`]
     /// whose start never began. Does nothing if the id has moved on to another
     /// owner.
+    ///
+    /// Returns whether the workload had been stopped, in which case whatever
+    /// kept the start from beginning is not reported as a failure.
     #[cfg_attr(not(feature = "washlet"), allow(dead_code))]
     fn workload_release(
         &self,
         workload_id: &str,
         reservation: Reservation,
-    ) -> impl Future<Output = ()>;
+    ) -> impl Future<Output = bool>;
 
     /// Start a workload under an id already claimed by
     /// [`WorkloadReservation::workload_reserve`].
@@ -241,6 +244,17 @@ fn refused_start(workload_id: String, message: String) -> WorkloadStartResponse 
             message,
         },
     }
+}
+
+/// Log a start that failed after its workload was stopped, and return the
+/// message to report. Not an error: the stop may be what made the start fail.
+pub(crate) fn stopped_while_starting(workload_id: &str, cause: &str) -> String {
+    info!(
+        workload_id,
+        reason = cause,
+        "workload was stopped while starting"
+    );
+    format!("Workload was stopped while starting: {cause}")
 }
 
 /// Prefix of the compile-cache keys the host computes from a component's own
@@ -980,8 +994,17 @@ impl Host {
             request.workload.owner.as_ref(),
             grant,
         ) {
-            self.workload_release(&workload_id, reservation).await;
-            return Ok(refused_start(workload_id, format!("{err:#}")));
+            let message = format!("{err:#}");
+            if !self.workload_release(&workload_id, reservation).await {
+                return Ok(refused_start(workload_id, message));
+            }
+            return Ok(WorkloadStartResponse {
+                workload_status: WorkloadStatus {
+                    message: stopped_while_starting(&workload_id, &message),
+                    workload_id,
+                    workload_state: WorkloadState::Stopping,
+                },
+            });
         }
         self.workload_start_reserved(reservation, request).await
     }
@@ -1845,7 +1868,7 @@ impl WorkloadReservation for Host {
     }
 
     #[instrument(skip_all, fields(workload.id = workload_id))]
-    async fn workload_release(&self, workload_id: &str, reservation: Reservation) {
+    async fn workload_release(&self, workload_id: &str, reservation: Reservation) -> bool {
         let mut workloads = self
             .workloads
             .write()
@@ -1855,18 +1878,21 @@ impl WorkloadReservation for Host {
         // back to before it had built anything. Anything else belongs to
         // someone else.
         match workloads.get(workload_id) {
-            Some(HostWorkload::Starting(held) | HostWorkload::Stopping(held))
+            Some(slot @ (HostWorkload::Starting(held) | HostWorkload::Stopping(held)))
                 if *held == reservation =>
             {
+                let stopped = matches!(slot, HostWorkload::Stopping(_));
                 self.release_identity(workload_id);
                 workloads.remove(workload_id);
+                stopped
             }
             Some(HostWorkload::Failing(held, reason)) if *held == reservation => {
                 let reason = reason.clone();
                 self.release_identity(workload_id);
                 workloads.insert(workload_id.to_string(), HostWorkload::Error(reason));
+                false
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -1900,6 +1926,8 @@ impl WorkloadReservation for Host {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let slot = workloads.get(&workload_id);
             let mine = matches!(slot, Some(HostWorkload::Starting(held)) if *held == reservation);
+            let stopped =
+                matches!(slot, Some(HostWorkload::Stopping(held)) if *held == reservation);
             // A plugin failure leaves the start's reservation intact until cleanup.
             let failed_reason = match slot {
                 Some(HostWorkload::Failing(held, reason)) if *held == reservation => {
@@ -1933,6 +1961,11 @@ impl WorkloadReservation for Host {
                         true,
                     ),
                 },
+                Err(err) if stopped => (
+                    WorkloadState::Stopping,
+                    stopped_while_starting(&workload_id, &format!("{err:#}")),
+                    true,
+                ),
                 Err(err) => {
                     // `{:#}` so the whole context chain reaches the caller and
                     // the log below: the outer layer alone ("failed to pull
@@ -3817,6 +3850,7 @@ mod tests {
         let plugin = Arc::new(CancelledBindingPlugin {
             cancel_at: CancelAt::WorkloadBind,
             entered: tokio::sync::Notify::new(),
+            fail_gate: tokio::sync::Semaphore::new(0),
             cleanup_entered: tokio::sync::Notify::new(),
             cleanup_gate: tokio::sync::Semaphore::new(1),
             live: std::sync::atomic::AtomicBool::new(false),
@@ -3869,10 +3903,20 @@ mod tests {
     struct CancelledBindingPlugin {
         cancel_at: CancelAt,
         entered: tokio::sync::Notify,
+        /// Holds the call at `cancel_at` open; a permit makes it fail.
+        fail_gate: tokio::sync::Semaphore,
         cleanup_entered: tokio::sync::Notify,
         cleanup_gate: tokio::sync::Semaphore,
         live: std::sync::atomic::AtomicBool,
         fail_cleanup: std::sync::atomic::AtomicBool,
+    }
+
+    impl CancelledBindingPlugin {
+        async fn hold_then_fail(&self) -> anyhow::Result<()> {
+            self.entered.notify_one();
+            self.fail_gate.acquire().await?.forget();
+            anyhow::bail!("backend refused the bind")
+        }
     }
 
     #[async_trait::async_trait]
@@ -3895,8 +3939,7 @@ mod tests {
         ) -> anyhow::Result<()> {
             self.live.store(true, std::sync::atomic::Ordering::SeqCst);
             if matches!(self.cancel_at, CancelAt::WorkloadBind) {
-                self.entered.notify_one();
-                std::future::pending::<()>().await;
+                self.hold_then_fail().await?;
             }
             Ok(())
         }
@@ -3907,8 +3950,7 @@ mod tests {
             _interfaces: crate::plugin::WitInterfaces<'_>,
         ) -> anyhow::Result<()> {
             if matches!(self.cancel_at, CancelAt::ItemBind) {
-                self.entered.notify_one();
-                std::future::pending::<()>().await;
+                self.hold_then_fail().await?;
             }
             item.linker()?.instance("test:probe/marker@0.1.0")?;
             Ok(())
@@ -3920,8 +3962,7 @@ mod tests {
             _component_id: &str,
         ) -> anyhow::Result<()> {
             if matches!(self.cancel_at, CancelAt::Resolved) {
-                self.entered.notify_one();
-                std::future::pending::<()>().await;
+                self.hold_then_fail().await?;
             }
             Ok(())
         }
@@ -3957,6 +3998,7 @@ mod tests {
             let plugin = Arc::new(CancelledBindingPlugin {
                 cancel_at,
                 entered: tokio::sync::Notify::new(),
+                fail_gate: tokio::sync::Semaphore::new(0),
                 cleanup_entered: tokio::sync::Notify::new(),
                 cleanup_gate: tokio::sync::Semaphore::new(0),
                 live: std::sync::atomic::AtomicBool::new(false),
@@ -4022,6 +4064,7 @@ mod tests {
         let plugin = Arc::new(CancelledBindingPlugin {
             cancel_at: CancelAt::ItemBind,
             entered: tokio::sync::Notify::new(),
+            fail_gate: tokio::sync::Semaphore::new(0),
             cleanup_entered: tokio::sync::Notify::new(),
             // One permit: the attempt that fails spends it, and the retry
             // waits here until the test lets it through.
@@ -4132,6 +4175,7 @@ mod tests {
             let plugin = Arc::new(CancelledBindingPlugin {
                 cancel_at: CancelAt::ItemBind,
                 entered: tokio::sync::Notify::new(),
+                fail_gate: tokio::sync::Semaphore::new(0),
                 cleanup_entered: tokio::sync::Notify::new(),
                 cleanup_gate: tokio::sync::Semaphore::new(0),
                 live: std::sync::atomic::AtomicBool::new(false),
@@ -4184,6 +4228,149 @@ mod tests {
             host.stop().await?;
         }
         Ok(())
+    }
+
+    /// A host whose `failed-bind` start is held inside the plugin call at
+    /// `cancel_at`, ready to be made to fail.
+    async fn start_held_at(
+        cancel_at: CancelAt,
+    ) -> anyhow::Result<(
+        Arc<CancelledBindingPlugin>,
+        Arc<Host>,
+        tokio::task::JoinHandle<anyhow::Result<WorkloadStartResponse>>,
+    )> {
+        let plugin = Arc::new(CancelledBindingPlugin {
+            cancel_at,
+            entered: tokio::sync::Notify::new(),
+            fail_gate: tokio::sync::Semaphore::new(0),
+            cleanup_entered: tokio::sync::Notify::new(),
+            cleanup_gate: tokio::sync::Semaphore::new(1),
+            live: std::sync::atomic::AtomicBool::new(false),
+            fail_cleanup: std::sync::atomic::AtomicBool::new(false),
+        });
+        let host = Host::builder()
+            .with_plugin(plugin.clone())?
+            .build()?
+            .start()
+            .await?;
+        let start = tokio::spawn({
+            let host = host.clone();
+            async move { host.workload_start(marker_request("failed-bind")).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), plugin.entered.notified()).await?;
+        Ok((plugin, host, start))
+    }
+
+    /// The start's failure is expected once its workload was stopped, so the
+    /// host reports the stop and logs nothing an operator has to act on.
+    #[tokio::test]
+    async fn a_start_that_fails_after_a_stop_reports_stopping() -> anyhow::Result<()> {
+        for cancel_at in [
+            CancelAt::WorkloadBind,
+            CancelAt::ItemBind,
+            CancelAt::Resolved,
+        ] {
+            let (logs, _guard) = crate::captured_logs::capture(tracing::Level::INFO);
+            let (plugin, host, start) = start_held_at(cancel_at).await?;
+            host.workload_stop(WorkloadStopRequest {
+                workload_id: "failed-bind".into(),
+            })
+            .await?;
+            plugin.fail_gate.add_permits(1);
+
+            let status = start.await??.workload_status;
+            assert_eq!(status.workload_state, WorkloadState::Stopping);
+            assert!(
+                status.message.contains("backend refused the bind"),
+                "{}",
+                status.message
+            );
+            let text = logs.text();
+            assert!(
+                !text.contains("ERROR") && !text.contains("WARN"),
+                "a stopped start is not a failure: {text}"
+            );
+            assert!(text.contains("workload was stopped while starting"));
+            assert!(text.contains("backend refused the bind"), "{text}");
+
+            assert!(!plugin.live.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(
+                host.workload_start(empty_workload_start_request("failed-bind"))
+                    .await?
+                    .workload_status
+                    .workload_state,
+                WorkloadState::Running
+            );
+            host.stop().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_bind_failure_is_logged_once_with_its_plugin_component_and_cause()
+    -> anyhow::Result<()> {
+        for (cancel_at, expected) in [
+            (
+                CancelAt::WorkloadBind,
+                "failed to bind plugin 'cancelled-binding': backend refused the bind",
+            ),
+            (
+                CancelAt::ItemBind,
+                "failed to bind plugin 'cancelled-binding' to component 'marker': \
+                 backend refused the bind",
+            ),
+            (
+                CancelAt::Resolved,
+                "plugin 'cancelled-binding' failed to resolve component 'marker': \
+                 backend refused the bind",
+            ),
+        ] {
+            let (logs, _guard) = crate::captured_logs::capture(tracing::Level::INFO);
+            let (plugin, host, start) = start_held_at(cancel_at).await?;
+            plugin.fail_gate.add_permits(1);
+
+            let status = start.await??.workload_status;
+            assert_eq!(status.workload_state, WorkloadState::Error);
+            assert!(status.message.contains(expected), "{}", status.message);
+            let text = logs.text();
+            let errors: Vec<&str> = text.lines().filter(|l| l.contains("ERROR")).collect();
+            assert_eq!(errors.len(), 1, "{text}");
+            assert!(errors[0].contains("failed to start workload"), "{text}");
+            assert!(errors[0].contains(expected), "{text}");
+            assert!(!plugin.live.load(std::sync::atomic::Ordering::SeqCst));
+            host.stop().await?;
+        }
+        Ok(())
+    }
+
+    /// A plugin failing the workload is not a stop: the start that then fails
+    /// is still an error, and the plugin's reason outlives it.
+    #[tokio::test]
+    async fn a_start_that_fails_after_a_plugin_failure_stays_an_error() -> anyhow::Result<()> {
+        let (logs, _guard) = crate::captured_logs::capture(tracing::Level::INFO);
+        let (plugin, host, start) = start_held_at(CancelAt::ItemBind).await?;
+        host.fail_workload("failed-bind", "plugin evicted the workload".into())
+            .await;
+        plugin.fail_gate.add_permits(1);
+
+        let started = start.await??.workload_status;
+        assert_eq!(started.workload_state, WorkloadState::Error);
+        let text = logs.text();
+        assert!(
+            text.lines()
+                .any(|l| l.contains("ERROR") && l.contains("failed to start workload")),
+            "{text}"
+        );
+        let status = host
+            .workload_status(WorkloadStatusRequest {
+                workload_id: "failed-bind".into(),
+            })
+            .await?
+            .workload_status;
+        assert_eq!(status.workload_state, WorkloadState::Error);
+        assert_eq!(status.message, "plugin evicted the workload");
+        assert!(!plugin.live.load(std::sync::atomic::Ordering::SeqCst));
+        host.stop().await
     }
 
     #[tokio::test]
