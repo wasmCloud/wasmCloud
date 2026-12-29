@@ -21,7 +21,8 @@
 //! first. Where that does not resolve, a wildcard DNS name that answers with
 //! this machine's own address (`<ip>.sslip.io`, `<ip>.nip.io`) is used, which
 //! needs working DNS. Where none of them resolve the tests say so and pass
-//! without running.
+//! without running, except in CI, where they fail: losing DNS there would
+//! otherwise drop this coverage unnoticed.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -133,6 +134,10 @@ fn own_address() -> Option<Ipv4Addr> {
 
 fn discover_or_explain(test: &str) -> Option<Destination> {
     let destination = Destination::discover();
+    assert!(
+        destination.is_some() || std::env::var("CI").as_deref() != Ok("true"),
+        "{test}: no name resolves to a non-loopback IPv4 address of this CI runner"
+    );
     match &destination {
         Some(destination) => eprintln!(
             "{test}: resolving {} to {}",
