@@ -1612,7 +1612,8 @@ fn find_wit_folder_in_path_internal(
 
 /// Load a lock file from the project directory
 ///
-/// The lock file is expected to be at `wkg.lock` in the project root, or `.wash/wasmcloud.lock` relative to the project directory.
+/// The lock file is `wkg.lock` in the project root. If it is missing or empty, an empty lock file
+/// takes its place.
 #[instrument(skip_all)]
 pub async fn load_lock_file(project_dir: impl AsRef<Path>) -> Result<LockFile> {
     let project_dir = project_dir.as_ref();
