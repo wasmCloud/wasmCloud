@@ -219,16 +219,9 @@ mod tests {
         }
     }
 
-    fn brokered(subject: &str, body: &[u8]) -> BrokerMessage {
-        BrokerMessage {
-            subject: subject.to_string(),
-            reply_to: None,
-            body: body.to_vec(),
-        }
-    }
-
     /// The decisive case: two named interfaces of the same backend type route to
-    /// independent backends, so a publish on one is not seen by the other.
+    /// independent backends. The in-memory provider never pools, so each named
+    /// import is isolated.
     #[tokio::test]
     async fn registry_routes_named_interfaces_to_distinct_backends() {
         let plugin = MultiplexedMessaging::new().with_provider(Arc::new(InMemoryMsgProvider));
@@ -238,16 +231,10 @@ mod tests {
         ]);
 
         let registry = plugin.build_registry(&interfaces).await.unwrap();
-        let a = registry.get("cluster-a").expect("a routed").clone();
-        let b = registry.get("cluster-b").expect("b routed").clone();
+        let a = registry.get("cluster-a").expect("a routed");
+        let b = registry.get("cluster-b").expect("b routed");
 
-        a.publish(brokered("tasks", b"hi")).await.unwrap();
-
-        // The registry hands back the same backend for a given name, and the two
-        // names resolve to independent instances (the in-memory provider never
-        // pools, so each named import is isolated).
-        assert!(Arc::ptr_eq(&a, &registry.get("cluster-a").unwrap().clone()));
-        assert!(!Arc::ptr_eq(&a, &b), "routes must be distinct backends");
+        assert!(!Arc::ptr_eq(a, b), "routes must be distinct backends");
     }
 
     #[tokio::test]

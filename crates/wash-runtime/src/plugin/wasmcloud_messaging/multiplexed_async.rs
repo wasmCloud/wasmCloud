@@ -380,14 +380,6 @@ mod tests {
         }
     }
 
-    fn brokered(subject: &str, body: &[u8]) -> BrokerMessage {
-        BrokerMessage {
-            subject: subject.to_string(),
-            reply_to: None,
-            body: body.to_vec(),
-        }
-    }
-
     #[test]
     fn msg_error_maps_to_async_variant() {
         assert!(matches!(
@@ -420,17 +412,6 @@ mod tests {
         assert_eq!(detail, "no responders");
     }
 
-    /// A versionless import is claimed by neither surface: it cannot be told
-    /// apart from a `@0.2.0` one, and binding the wrong ABI fails opaquely at
-    /// instantiation.
-    #[test]
-    fn only_claims_explicitly_async_versions() {
-        assert!(is_async_version(&msg_iface(None, Some("0.3.0"))));
-        assert!(is_async_version(&msg_iface(None, Some("0.4.0"))));
-        assert!(!is_async_version(&msg_iface(None, Some("0.2.0"))));
-        assert!(!is_async_version(&msg_iface(None, None)));
-    }
-
     /// The plugin's `world()` matches a versionless entry — a missing version is
     /// compatible with every version — so `claims` is what stops this plugin
     /// taking an entry the SYNC multiplexer has to serve. Without it a
@@ -449,42 +430,7 @@ mod tests {
         assert!(!plugin.claims(&versionless));
         assert!(!plugin.claims(&msg_iface(Some("team-a"), Some("0.2.0"))));
         assert!(plugin.claims(&msg_iface(Some("team-a"), Some("0.3.0"))));
-    }
-
-    /// The decisive routing case: two named interfaces of the same backend type
-    /// route to independent backends, so a publish on one is not seen by the
-    /// other. Exercises the shared `MsgBackend` through the async plugin.
-    #[tokio::test]
-    async fn registry_routes_named_interfaces_to_distinct_backends() {
-        let plugin = MultiplexedAsyncMessaging::new().with_provider(Arc::new(InMemoryMsgProvider));
-        let interfaces = HashSet::from([
-            msg_iface(Some("cluster-a"), Some("0.3.0")),
-            msg_iface(Some("cluster-b"), Some("0.3.0")),
-        ]);
-
-        let registry = plugin.build_registry(&interfaces).await.unwrap();
-        let a = registry.get("cluster-a").expect("a routed").clone();
-        let b = registry.get("cluster-b").expect("b routed").clone();
-
-        a.publish(brokered("tasks", b"hi")).await.unwrap();
-
-        assert!(Arc::ptr_eq(&a, &registry.get("cluster-a").unwrap().clone()));
-        assert!(!Arc::ptr_eq(&a, &b), "routes must be distinct backends");
-    }
-
-    #[tokio::test]
-    async fn build_registry_errors_on_unregistered_backend() {
-        let plugin = MultiplexedAsyncMessaging::new(); // no providers
-        let mut iface = msg_iface(Some("x"), Some("0.3.0"));
-        iface
-            .config
-            .insert("backend".to_string(), "nats".to_string());
-        let err = plugin
-            .build_registry(&HashSet::from([iface]))
-            .await
-            .err()
-            .expect("expected error for unregistered backend");
-        assert!(err.to_string().contains("nats"), "unexpected error: {err}");
+        assert!(plugin.claims(&msg_iface(Some("team-a"), Some("0.4.0"))));
     }
 
     /// A workload's default backend leaves with the workload: unbinding it

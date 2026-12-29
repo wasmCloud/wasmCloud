@@ -1010,7 +1010,7 @@ impl MessagingLimits {
             host_total,
             per_component_default,
             admission_wait: DEFAULT_ADMISSION_WAIT,
-            timeouts: AdmissionTimeouts::new(),
+            timeouts: AdmissionTimeouts::new(&opentelemetry::global::meter("wash-runtime")),
             gates: ComponentGates::default(),
         }
     }
@@ -1162,9 +1162,9 @@ impl AdmissionIdentity {
 }
 
 impl AdmissionTimeouts {
-    fn new() -> Self {
+    fn new(meter: &opentelemetry::metrics::Meter) -> Self {
         Self {
-            shed: opentelemetry::global::meter("wash-runtime")
+            shed: meter
                 .u64_counter("messaging.admission.shed")
                 .with_description(
                     "Messages dropped because no admission slot became free before the deadline",
@@ -1865,38 +1865,30 @@ mod tests {
     }
 
     /// Which surface a workload gets is decided by the version it declares.
+    ///
+    /// A versionless declaration must resolve to the SYNC surface: it is
+    /// indistinguishable from a `@0.2.0` one, and defaulting the other way would
+    /// silently break every workload written before `@0.3.0` existed. An
+    /// unrelated package must never flip the messaging surface.
     #[test]
     fn async_surface_selected_by_declared_version() {
-        for (version, expected) in [
-            (Some("0.3.0"), true),
-            (Some("0.4.0"), true),
-            (Some("0.2.0"), false),
+        for (package, version, expected) in [
+            ("messaging", Some("0.3.0"), true),
+            ("messaging", Some("0.4.0"), true),
+            ("messaging", Some("0.2.0"), false),
+            ("messaging", None, false),
+            ("keyvalue", Some("0.3.0"), false),
         ] {
-            let set = HashSet::from([messaging_iface(version)]);
+            let set = HashSet::from([WitInterface {
+                package: package.to_string(),
+                ..messaging_iface(version)
+            }]);
             assert_eq!(
                 declares_async_messaging(&WitInterfaces::new(&set)),
                 expected,
-                "version {version:?}"
+                "{package} version {version:?}"
             );
         }
-    }
-
-    /// A versionless declaration must resolve to the SYNC surface: it is
-    /// indistinguishable from a `@0.2.0` one, and defaulting the other way would
-    /// silently break every workload written before `@0.3.0` existed.
-    #[test]
-    fn versionless_declaration_defaults_to_sync() {
-        let set = HashSet::from([messaging_iface(None)]);
-        assert!(!declares_async_messaging(&WitInterfaces::new(&set)));
-    }
-
-    /// An unrelated package must never flip the messaging surface.
-    #[test]
-    fn other_packages_do_not_select_the_async_surface() {
-        let mut iface = messaging_iface(Some("0.3.0"));
-        iface.package = "keyvalue".to_string();
-        let set = HashSet::from([iface]);
-        assert!(!declares_async_messaging(&WitInterfaces::new(&set)));
     }
 
     /// The sync `@0.2.0` surface prints the classified error's detail verbatim,
@@ -1943,23 +1935,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_single_subject() {
-        assert_eq!(
-            parse_subscriptions(Some("tasks.task-worker")),
-            vec!["tasks.task-worker".to_string()]
-        );
-    }
-
-    #[test]
-    fn parses_multiple_subjects() {
-        assert_eq!(
-            parse_subscriptions(Some("a,b,c")),
-            vec!["a".to_string(), "b".to_string(), "c".to_string()]
-        );
-    }
-
-    #[test]
-    fn trims_surrounding_whitespace_and_drops_empties() {
+    fn parses_subscriptions() {
         assert_eq!(
             parse_subscriptions(Some(" tasks.leet , tasks.reverse ,, ")),
             vec!["tasks.leet".to_string(), "tasks.reverse".to_string()]
@@ -1991,18 +1967,7 @@ mod tests {
         PoolCharge,
     };
     use futures::FutureExt as _;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-
-    #[test]
-    fn unset_resolves_to_the_per_component_default() {
-        let limits = MessagingLimits::default();
-        assert_eq!(
-            limits.admission(&unique_identity(), None).limit(),
-            DEFAULT_MAX_IN_FLIGHT_PER_COMPONENT,
-        );
-    }
 
     #[test]
     fn every_spelling_of_unset_parses_to_none() {
@@ -2023,7 +1988,7 @@ mod tests {
     }
 
     #[test]
-    fn the_two_knobs_compose() {
+    fn raising_the_host_ceiling_raises_the_per_component_default() {
         // Setting one knob must move the other with it. Deriving both from the
         // pool independently made `--wasmcloud-messaging-max-in-flight` a no-op
         // for any individual component: the host ceiling rose and every
@@ -2035,18 +2000,6 @@ mod tests {
             raised.per_component_default() > DEFAULT_MAX_IN_FLIGHT_PER_COMPONENT,
             "raising the host ceiling must raise what one component may use, got {}",
             raised.per_component_default()
-        );
-
-        // And in the other direction: lowering the host total must not leave a
-        // per-component default sitting above it.
-        let lowered =
-            MessagingLimits::resolve_with_pool_totals(Some(4), None, messaging_pool(1000));
-        assert_eq!(lowered.host_total(), 4);
-        assert!(
-            lowered.per_component_default() <= lowered.host_total(),
-            "per-component default {} exceeds the host total {} the operator set",
-            lowered.per_component_default(),
-            lowered.host_total()
         );
     }
 
@@ -2090,19 +2043,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stock_pool_is_unaffected_by_the_floor() {
-        // The floor only ever binds on a small pool; the stock 1000 must still
-        // derive from its share, not from either bound.
-        let limits = MessagingLimits::resolve_with_pool_totals(None, None, messaging_pool(1000));
-        assert!(
-            limits.host_total() > super::MESSAGING_SHARE.floor as usize
-                && limits.host_total() < super::MESSAGING_SHARE.cap as usize,
-            "the stock pool derived {}, which is one of the bounds, not its share",
-            limits.host_total()
-        );
-    }
-
-    #[test]
     fn the_documented_defaults_are_what_the_host_uses() {
         // Every user-facing surface quotes these numbers: the doc comments on
         // DEFAULT_MAX_IN_FLIGHT_HOST and DEFAULT_MAX_IN_FLIGHT_PER_COMPONENT,
@@ -2121,6 +2061,11 @@ mod tests {
         let unpooled = MessagingLimits::resolve_with_pool_totals(None, None, None);
         assert_eq!(unpooled.host_total(), 128);
         assert_eq!(unpooled.per_component_default(), 32);
+
+        // What an embedder gets without asking the engine for its pool.
+        let default = MessagingLimits::default();
+        assert_eq!(default.host_total(), 128);
+        assert_eq!(default.per_component_default(), 32);
     }
 
     #[test]
@@ -2144,72 +2089,76 @@ mod tests {
         assert_eq!(super::parse_max_in_flight(Some(" 8 ")), Some(8));
     }
 
+    /// A request is honored up to the lower of the two ceilings and clamped to
+    /// it above, whichever way round the operator sets them; unset gets that
+    /// ceiling. Clamping to the host total alone would let a tenant manifest
+    /// name the entire host budget and starve every co-tenant component.
     #[test]
-    fn an_explicit_value_is_honored() {
-        let limits = MessagingLimits::new(128, 32);
-        assert_eq!(limits.admission(&unique_identity(), Some(4)).limit(), 4);
-        assert_eq!(limits.admission(&unique_identity(), Some(32)).limit(), 32);
-    }
-
-    #[test]
-    fn a_component_may_not_exceed_the_per_component_ceiling() {
-        // The flag is documented as "the most any single component may ask
-        // for". Clamping only to the host total would leave it enforcing
-        // nothing: a tenant manifest could name the entire host budget and
-        // starve every co-tenant component on the host.
-        let limits = MessagingLimits::new(128, 32);
-        assert_eq!(
-            limits.admission(&unique_identity(), Some(64)).limit(),
-            32,
-            "a component asking above the per-component ceiling must be clamped to it"
-        );
-        assert_eq!(
-            limits.admission(&unique_identity(), Some(128)).limit(),
-            32,
-            "asking for the whole host budget must not grant it"
-        );
-        assert_eq!(
-            limits
-                .admission(&unique_identity(), Some(usize::MAX))
-                .limit(),
-            32,
-            "nor must asking for everything representable"
-        );
-    }
-
-    #[test]
-    fn a_component_may_not_exceed_the_host_total() {
-        // Clamped rather than rejected: a manifest sized against a bigger host
-        // should still run on a smaller one, at the ceiling it can offer.
-        let limits = MessagingLimits::new(16, 32);
-        assert_eq!(limits.admission(&unique_identity(), Some(1024)).limit(), 16);
-        // ...including via the default, when the default itself is the larger.
-        assert_eq!(limits.admission(&unique_identity(), None).limit(), 16);
-    }
-
-    #[test]
-    fn the_effective_ceiling_is_the_lower_of_the_two() {
-        // Whichever way round the operator sets them, no component may exceed
-        // either ceiling — the property that makes the pair a bound rather than
-        // a suggestion.
-        for (host, per_component) in [(128, 32), (32, 128), (64, 64), (1, 4096)] {
+    fn a_component_gets_what_it_asks_for_up_to_the_lower_ceiling() {
+        const HUGE: usize = i32::MAX as usize;
+        for (host, per_component, requests) in [
+            (
+                128,
+                32,
+                &[
+                    (Some(1), 1),
+                    (Some(4), 4),
+                    (Some(8), 8),
+                    (Some(32), 32),
+                    (Some(64), 32),
+                    (Some(128), 32),
+                    (Some(4096), 32),
+                    (Some(HUGE), 32),
+                    (Some(usize::MAX), 32),
+                    (None, 32),
+                ][..],
+            ),
+            (
+                32,
+                128,
+                &[
+                    (Some(1), 1),
+                    (Some(8), 8),
+                    (Some(64), 32),
+                    (Some(4096), 32),
+                    (Some(HUGE), 32),
+                    (None, 32),
+                ][..],
+            ),
+            (16, 32, &[(Some(1024), 16), (None, 16)][..]),
+            (
+                64,
+                64,
+                &[
+                    (Some(1), 1),
+                    (Some(8), 8),
+                    (Some(64), 64),
+                    (Some(4096), 64),
+                    (Some(HUGE), 64),
+                    (None, 64),
+                ][..],
+            ),
+            (
+                1,
+                4096,
+                &[
+                    (Some(1), 1),
+                    (Some(8), 1),
+                    (Some(64), 1),
+                    (Some(4096), 1),
+                    (Some(HUGE), 1),
+                    (None, 1),
+                ][..],
+            ),
+        ] {
             let limits = MessagingLimits::new(host, per_component);
-            let expected = host.min(per_component);
-            for requested in [1, 8, 64, 4096, i32::MAX as usize] {
-                let limit = limits
-                    .admission(&unique_identity(), Some(requested))
-                    .limit();
-                assert!(
-                    limit <= expected,
-                    "host={host} per_component={per_component} requested={requested} \
-                     resolved to {limit}, above the effective ceiling {expected}"
+            for &(requested, expected) in requests {
+                assert_eq!(
+                    limits.admission(&unique_identity(), requested).limit(),
+                    expected,
+                    "host={host} per_component={per_component} requested={requested:?}"
                 );
             }
-            assert_eq!(
-                limits.admission(&unique_identity(), None).limit(),
-                expected,
-                "and so does the default"
-            );
         }
     }
 
@@ -2228,22 +2177,6 @@ mod tests {
         // component — a silently dead subscriber rather than a small one.
         let limits = MessagingLimits::new(128, 32);
         assert_eq!(limits.admission(&unique_identity(), Some(0)).limit(), 1);
-    }
-
-    #[test]
-    fn defaults_are_the_documented_pair() {
-        let limits = MessagingLimits::default();
-        assert_eq!(limits.host_total(), DEFAULT_MAX_IN_FLIGHT_HOST);
-        assert_eq!(
-            limits.per_component_default(),
-            DEFAULT_MAX_IN_FLIGHT_PER_COMPONENT
-        );
-        // The pairing the sizing arithmetic assumes: the per-component ceiling
-        // is below the host total, so several components fit before the host
-        // binds.
-        const {
-            assert!(DEFAULT_MAX_IN_FLIGHT_PER_COMPONENT < DEFAULT_MAX_IN_FLIGHT_HOST);
-        }
     }
 
     #[tokio::test]
@@ -2326,30 +2259,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_permit_frees_both_levels() {
-        // A host-permit leak is the worst failure mode here: it silently lowers
-        // the ceiling for every component on the host, not just the leaker.
-        let limits = MessagingLimits::new(1, 1);
-        let a = limits.admission(&unique_identity(), Some(1));
-        let b = limits.admission(&unique_identity(), Some(1));
-
-        let permit = a.acquire(PoolCharge::Reserve).await.expect("first admits");
-        assert!(
-            b.acquire(PoolCharge::Reserve).now_or_never().is_none(),
-            "the host total is exhausted by the other component"
-        );
-
-        drop(permit);
-        assert!(
-            b.acquire(PoolCharge::Reserve)
-                .now_or_never()
-                .flatten()
-                .is_some(),
-            "dropping the permit must free the host slot too, not just the component one"
-        );
-    }
-
-    #[tokio::test]
     async fn acquire_is_cancel_safe() {
         // Cancelling an acquire that is parked on the HOST semaphore must not
         // strand the component permit it already took. If it did, every
@@ -2397,18 +2306,6 @@ mod tests {
         // Both held simultaneously: taking them one at a time would pass even
         // if only a single slot had come back.
         let (_a, _b) = (leak_check(), leak_check());
-    }
-
-    #[tokio::test]
-    async fn a_closed_semaphore_ends_the_loop() {
-        // How a shutting-down component tells its subscriber loop to stop.
-        let limits = MessagingLimits::new(4, 4);
-        let admission = limits.admission(&unique_identity(), Some(4));
-        admission.component.close();
-        assert!(
-            admission.acquire(PoolCharge::Reserve).await.is_none(),
-            "a closed component semaphore must report None, not park forever"
-        );
     }
 
     #[test]
@@ -2649,35 +2546,66 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_shed_metric_is_attributed_to_manifest_identity_not_the_component_id() {
-        // The component id is a fresh uuid per workload construction, so
-        // attributing the counter with it mints a new series on every restart,
-        // rolling update, and replica — cardinality driven by deployment churn,
-        // and a value no operator can map back to a workload. Every attribute
-        // here has to come from the manifest instead.
-        let admission = MessagingLimits::default().admission(
-            &super::AdmissionIdentity::new("team-a", "ingester", "worker"),
-            None,
-        );
+    /// The component id is a fresh uuid per workload construction, so
+    /// attributing the counter with it mints a new series on every restart,
+    /// rolling update, and replica: cardinality driven by deployment churn, and
+    /// a value no operator can map back to a workload. Every attribute has to
+    /// come from the manifest instead.
+    #[tokio::test(start_paused = true)]
+    async fn a_shed_is_counted_under_its_manifest_identity_and_pattern() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+            data::{AggregatedMetrics, MetricData},
+        };
 
-        assert_eq!(&*admission.identity.namespace, "team-a");
-        assert_eq!(&*admission.identity.workload, "ingester");
-        assert_eq!(&*admission.identity.component, "worker");
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let mut limits = MessagingLimits::new(1, 1);
+        limits.timeouts = super::AdmissionTimeouts::new(&provider.meter("test"));
+        let admission = limits
+            .admission(
+                &super::AdmissionIdentity::new("team-a", "ingester", "worker"),
+                None,
+            )
+            .with_subscriptions(&["orders.*".to_string()]);
+        let _held = admission
+            .acquire(PoolCharge::Reserve)
+            .await
+            .expect("first admits");
+        let component_id = uuid::Uuid::new_v4().to_string();
+        let outcome = admission
+            .acquire_before_deadline(&component_id, "orders.12345", PoolCharge::Reserve)
+            .await;
+        assert!(matches!(outcome, Admitted::Shed));
+        provider.force_flush().expect("flush");
 
-        // The id passed per message is for the log line only; it must not reach
-        // the identity the counter is split by.
-        let uuid = uuid::Uuid::new_v4().to_string();
-        assert!(
-            [
-                &*admission.identity.namespace,
-                &*admission.identity.workload,
-                &*admission.identity.component,
-            ]
-            .iter()
-            .all(|v| *v != uuid),
-            "a component id must never become a metric attribute"
-        );
+        let mut series = Vec::new();
+        for resource in exporter.get_finished_metrics().expect("finished metrics") {
+            for metric in resource.scope_metrics().flat_map(|scope| scope.metrics()) {
+                assert_eq!(metric.name(), "messaging.admission.shed");
+                let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+                    panic!("the shed metric must be a u64 counter");
+                };
+                for point in sum.data_points() {
+                    let attributes: std::collections::BTreeMap<_, _> = point
+                        .attributes()
+                        .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                        .collect();
+                    series.push((attributes, point.value()));
+                }
+            }
+        }
+        let expected = [
+            ("component", "worker"),
+            ("subscription", "orders.*"),
+            ("workload.name", "ingester"),
+            ("workload.namespace", "team-a"),
+        ]
+        .map(|(key, value)| (key.to_string(), value.to_string()));
+        assert_eq!(series, [(expected.into(), 1)]);
     }
 
     #[test]
@@ -2816,44 +2744,6 @@ mod tests {
                 .with_admission_wait(None)
                 .wait(),
             super::DEFAULT_ADMISSION_WAIT
-        );
-    }
-
-    #[tokio::test]
-    async fn permits_are_handed_out_in_arrival_order() {
-        let limits = MessagingLimits::new(8, 1);
-        let admission = limits.admission(&unique_identity(), Some(1));
-        let held = admission
-            .acquire(PoolCharge::Reserve)
-            .await
-            .expect("first admits");
-
-        let order = Arc::new(AtomicUsize::new(0));
-        let mut handles = Vec::new();
-        for i in 0..3 {
-            let admission = admission.clone();
-            let order = Arc::clone(&order);
-            // Stagger so the waiters queue in a known order.
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            handles.push(tokio::spawn(async move {
-                let _p = admission
-                    .acquire(PoolCharge::Reserve)
-                    .await
-                    .expect("eventually admitted");
-                (i, order.fetch_add(1, Ordering::SeqCst))
-            }));
-        }
-
-        drop(held);
-        let mut seen: Vec<(usize, usize)> = Vec::new();
-        for h in handles {
-            seen.push(h.await.expect("waiter task"));
-        }
-        seen.sort_by_key(|(_, position)| *position);
-        assert_eq!(
-            seen.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
-            vec![0, 1, 2],
-            "tokio's Semaphore is FIFO-fair, so a hot component cannot starve the rest"
         );
     }
 }

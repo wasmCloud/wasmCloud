@@ -1,18 +1,16 @@
 //! Fault-injection coverage for the NatsMessaging plugin.
 //!
-//! Targets the timing race that motivated #5074: a `client.flush()` between
-//! `subscribe()` and the spawned subscriber loop is needed for the SUB
-//! protocol message to deterministically reach NATS before
-//! `on_workload_resolved` returns Ok. Without it, on a fast runner with no
-//! NATS-side latency, the race usually goes the right way; introduce upstream
-//! latency and the race opens wide.
+//! Targets the race behind #5074: `on_workload_resolved` has to wait until the
+//! server has processed the workload's SUB, or a request sent as soon as
+//! `workload_start` returns finds no responders. Against a nearby server the
+//! race usually goes the right way whether or not the plugin waits.
 //!
 //! Mechanism: a Rust TCP proxy sits between the wash-runtime data NATS
 //! client and a real NATS testcontainer. The proxy:
-//!   * adds configurable per-direction latency,
-//!   * captures all bytes flowing each direction into in-memory buffers.
+//!   * can hold what the client sends short of the server,
+//!   * captures all bytes the client sends into an in-memory buffer.
 //!
-//! The latency lets us deterministically reproduce the race window. The
+//! Holding the SUB makes the race window as wide as the test likes. The
 //! captured bytes let us assert protocol-level invariants (NATS' wire
 //! protocol is line-based ASCII so substring matches on the buffer are
 //! sufficient: `SUB <subject> <sid>\r\n`, `UNSUB <sid>\r\n`).
@@ -29,13 +27,13 @@ use testcontainers::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Mutex,
+    sync::{Mutex, watch},
 };
 
 use wash_runtime::{
     engine::Engine,
     host::{
-        HostApi, HostBuilder,
+        Host, HostApi, HostBuilder,
         http::{DevRouter, Ingress},
     },
     plugin::wasmcloud_messaging::NatsMessaging,
@@ -48,34 +46,33 @@ const MESSAGING_ECHO_WASM: &[u8] = include_bytes!("wasm/messaging_echo.wasm");
 const SUBSCRIPTION_SUBJECT: &str = "test.echo";
 
 // ---------------------------------------------------------------------------
-// FaultProxy: TCP proxy with controllable latency + traffic capture.
+// FaultProxy: TCP proxy that captures and can hold what the client sends.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct FaultProxy {
     listen_addr: SocketAddr,
-    /// Bytes the wash-runtime client wrote toward NATS.
+    /// Bytes the wash-runtime client wrote toward NATS, held ones included.
     client_to_server: Arc<Mutex<Vec<u8>>>,
-    /// Bytes NATS wrote back toward the wash-runtime client.
-    server_to_client: Arc<Mutex<Vec<u8>>>,
+    /// While true, what the client writes is captured but not forwarded.
+    held: watch::Sender<bool>,
 }
 
 impl FaultProxy {
-    /// Bind to an ephemeral local port and forward to `upstream`, applying
-    /// `latency` to bytes in each direction. Returns once the listener is
-    /// accepting; the underlying accept loop runs as a tokio task that lives
-    /// until the test process exits.
-    async fn start(upstream: SocketAddr, latency: Duration) -> Result<Self> {
+    /// Bind to an ephemeral local port and forward to `upstream`. Returns once
+    /// the listener is accepting; the underlying accept loop runs as a tokio
+    /// task that lives until the test process exits.
+    async fn start(upstream: SocketAddr) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .context("failed to bind fault proxy listener")?;
         let listen_addr = listener.local_addr()?;
 
         let client_to_server = Arc::new(Mutex::new(Vec::new()));
-        let server_to_client = Arc::new(Mutex::new(Vec::new()));
+        let (held, _) = watch::channel(false);
 
-        let c2s = Arc::clone(&client_to_server);
-        let s2c = Arc::clone(&server_to_client);
+        let capture = Arc::clone(&client_to_server);
+        let gate = held.clone();
         tokio::spawn(async move {
             loop {
                 let (client, _) = match listener.accept().await {
@@ -87,14 +84,14 @@ impl FaultProxy {
                     Err(_) => continue,
                 };
 
-                let c2s = Arc::clone(&c2s);
-                let s2c = Arc::clone(&s2c);
+                let capture = Arc::clone(&capture);
+                let gate = gate.subscribe();
                 tokio::spawn(async move {
                     let (mut cr, mut cw) = client.into_split();
                     let (mut ur, mut uw) = upstream.into_split();
-                    tokio::join!(
-                        copy_with_latency(&mut cr, &mut uw, latency, c2s),
-                        copy_with_latency(&mut ur, &mut cw, latency, s2c),
+                    let _ = tokio::join!(
+                        forward_captured(&mut cr, &mut uw, capture, gate),
+                        tokio::io::copy(&mut ur, &mut cw),
                     );
                 });
             }
@@ -103,7 +100,7 @@ impl FaultProxy {
         Ok(Self {
             listen_addr,
             client_to_server,
-            server_to_client,
+            held,
         })
     }
 
@@ -111,41 +108,76 @@ impl FaultProxy {
         format!("nats://{}", self.listen_addr)
     }
 
+    /// Keep what the client writes from here on short of the server.
+    fn hold(&self) {
+        self.held.send_replace(true);
+    }
+
+    /// Forward what was held, and everything after it.
+    fn release(&self) {
+        self.held.send_replace(false);
+    }
+
     async fn client_to_server_bytes(&self) -> Vec<u8> {
         self.client_to_server.lock().await.clone()
     }
 
-    #[allow(dead_code)]
-    async fn server_to_client_bytes(&self) -> Vec<u8> {
-        self.server_to_client.lock().await.clone()
+    /// Wait up to `within` for the client to have written `needle`.
+    async fn client_wrote(&self, needle: &str, within: Duration) -> Result<()> {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            let bytes = self.client_to_server_bytes().await;
+            if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "the client did not write `{needle}` within {within:?}. captured bytes ({n}):\n{preview}",
+                n = bytes.len(),
+                preview = String::from_utf8_lossy(&bytes),
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 }
 
-async fn copy_with_latency<R, W>(
+/// Capture everything `reader` yields as it arrives, and pass it on to `writer`
+/// whenever `held` is false. Reading goes on while held, so that a write such as
+/// the client's keepalive `PING` cannot hide the ones after it from the capture.
+async fn forward_captured<R, W>(
     reader: &mut R,
     writer: &mut W,
-    latency: Duration,
     capture: Arc<Mutex<Vec<u8>>>,
+    mut held: watch::Receiver<bool>,
 ) where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut buf = [0u8; 8192];
+    let mut pending = Vec::new();
     loop {
-        let n = match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        // `n <= buf.len()` always holds for `read`; `get` keeps it panic-free.
-        let Some(chunk) = buf.get(..n) else { break };
-        capture.lock().await.extend_from_slice(chunk);
-        if !latency.is_zero() {
-            tokio::time::sleep(latency).await;
+        tokio::select! {
+            // Forward what is pending before reading more.
+            biased;
+            open = async { held.wait_for(|held| !held).await.is_ok() }, if !pending.is_empty() => {
+                if !open || writer.write_all(&pending).await.is_err() {
+                    break;
+                }
+                let _ = writer.flush().await;
+                pending.clear();
+            }
+            read = reader.read(&mut buf) => {
+                let n = match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                // `n <= buf.len()` always holds for `read`; `get` keeps it
+                // panic-free.
+                let Some(chunk) = buf.get(..n) else { break };
+                capture.lock().await.extend_from_slice(chunk);
+                pending.extend_from_slice(chunk);
+            }
         }
-        if writer.write_all(chunk).await.is_err() {
-            break;
-        }
-        let _ = writer.flush().await;
     }
 }
 
@@ -156,11 +188,13 @@ async fn copy_with_latency<R, W>(
 struct TestHarness {
     proxy: FaultProxy,
     monitoring_url: String,
-    _host: Box<dyn std::any::Any + Send>,
+    host: Arc<Host>,
     _container: Box<dyn std::any::Any + Send>,
 }
 
-async fn setup(latency: Duration) -> Result<TestHarness> {
+/// A host whose messaging plugin reaches NATS through the proxy, running no
+/// workload yet.
+async fn setup() -> Result<TestHarness> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init()
@@ -185,7 +219,7 @@ async fn setup(latency: Duration) -> Result<TestHarness> {
         .map_err(|e| anyhow::anyhow!("Failed to get NATS monitoring host port: {e}"))?;
 
     let nats_addr: SocketAddr = format!("127.0.0.1:{nats_port}").parse()?;
-    let proxy = FaultProxy::start(nats_addr, latency).await?;
+    let proxy = FaultProxy::start(nats_addr).await?;
     let monitoring_url = format!("http://127.0.0.1:{monitoring_port}");
 
     let plugin_client = Arc::new(
@@ -205,13 +239,23 @@ async fn setup(latency: Duration) -> Result<TestHarness> {
         .build()?;
     let host = host.start().await.context("Failed to start host")?;
 
+    Ok(TestHarness {
+        proxy,
+        monitoring_url,
+        host,
+        _container: Box::new(container),
+    })
+}
+
+/// A workload whose one handler component subscribes to [`SUBSCRIPTION_SUBJECT`].
+fn handler_workload() -> WorkloadStartRequest {
     let mut subscription_config = wash_runtime::wit::Config::new();
     subscription_config.insert(
         "subscriptions".to_string(),
         SUBSCRIPTION_SUBJECT.to_string(),
     );
 
-    let req = WorkloadStartRequest {
+    WorkloadStartRequest {
         workload_id: uuid::Uuid::new_v4().to_string(),
         workload: Workload {
             owner: None,
@@ -249,106 +293,64 @@ async fn setup(latency: Duration) -> Result<TestHarness> {
             }],
             volumes: vec![],
         },
-    };
-
-    host.workload_start(req.clone())
-        .await
-        .context("workload_start did not return Ok — host failed to bind/resolve under fault")?;
-    let mut replica = req;
-    replica.workload_id = uuid::Uuid::new_v4().to_string();
-    host.workload_start(replica)
-        .await
-        .context("replica workload_start did not return Ok under fault")?;
-
-    Ok(TestHarness {
-        proxy,
-        monitoring_url,
-        _host: Box::new(host),
-        _container: Box::new(container),
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Fault injection: invariant must hold even with NATS-side latency
+// Fault injection: a start waits for a server that is slow to see the SUB
 // ---------------------------------------------------------------------------
 
-/// 100ms latency per direction widens the race window: a SUB protocol
-/// message takes ~100ms to reach NATS; without `client.flush()` in
-/// `on_workload_resolved`, the function returns immediately after queuing
-/// the SUB into the async-nats command channel, while NATS hasn't yet
-/// received it. With the flush, the function blocks until PING/PONG
-/// (~200ms round trip) so by the time it returns the SUB is registered.
-///
-/// The assertion: query NATS' `/connz` once, no retries, immediately after
-/// `workload_start` returns. The assertion is the contract — when
-/// resolve says "ok", the subscription is *on the server*. The latency
-/// makes the window wide enough to be deterministic on every machine.
+/// Regression test for #5074: when `workload_start` returns, the subscription
+/// is on the server. The proxy holds the SUB, so a start that only flushed it
+/// to the socket, or did not wait at all, would return while it is held.
 #[tokio::test]
 #[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
-async fn subscription_registers_under_upstream_latency() -> Result<()> {
-    let harness = setup(Duration::from_millis(100)).await?;
+async fn a_start_waits_until_the_server_has_the_subscription() -> Result<()> {
+    let harness = setup().await?;
 
-    let connz_url = format!("{}/connz?subs=true", harness.monitoring_url);
-    // Brief retry to absorb /connz update lag — it's the server's view that
-    // matters, and that view sometimes lags a few hundred ms even after
-    // PONG comes back. Cap at 1s; without flush the SUB never lands here.
-    let deadline = std::time::Instant::now() + Duration::from_secs(1);
-    loop {
-        let body = reqwest::get(&connz_url).await?.text().await?;
-        if body.contains(SUBSCRIPTION_SUBJECT) {
-            return Ok(());
-        }
-        if std::time::Instant::now() >= deadline {
-            anyhow::bail!(
-                "subscription `{SUBSCRIPTION_SUBJECT}` did not register on NATS within \
-                 1s of `workload_start` returning, under 100ms upstream latency. This \
-                 means the SUB protocol message has not reached NATS — likely a \
-                 regression of #5074 (someone removed `client.flush()`). last /connz \
-                 body:\n{body}"
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    harness.proxy.hold();
+    let start = tokio::spawn({
+        let host = Arc::clone(&harness.host);
+        async move { host.workload_start(handler_workload()).await }
+    });
+    // Compiling the component comes first, so wait for the SUB itself. Past
+    // it, only the wait for the server is left to keep the start from
+    // returning.
+    harness
+        .proxy
+        .client_wrote(
+            &format!("SUB {SUBSCRIPTION_SUBJECT} "),
+            Duration::from_secs(60),
+        )
+        .await?;
+    // Well short of the 5s after which the plugin gives up on the server.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !start.is_finished(),
+        "workload_start returned before the server had the subscription"
+    );
+
+    harness.proxy.release();
+    start
+        .await?
+        .context("workload_start failed once the server had the subscription")?;
+
+    // One read, no retries: this is what the start promised.
+    let connz = reqwest::get(format!("{}/connz?subs=true", harness.monitoring_url))
+        .await?
+        .text()
+        .await?;
+    assert!(
+        connz.contains(SUBSCRIPTION_SUBJECT),
+        "`{SUBSCRIPTION_SUBJECT}` is not subscribed on the server after \
+         workload_start returned. /connz:\n{connz}"
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Protocol-level assertions
 // ---------------------------------------------------------------------------
-
-/// Asserts the SUB protocol message was actually written by the wash-runtime
-/// client toward NATS before `workload_start` returned. Independent of any
-/// timing or NATS server state — looks at the bytes the proxy captured.
-///
-/// NATS protocol subscribe message format: `SUB <subject> [queue] <sid>\r\n`.
-#[tokio::test]
-#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
-async fn sub_protocol_message_sent_before_resolve_returns() -> Result<()> {
-    let harness = setup(Duration::from_millis(0)).await?;
-
-    // Poll briefly for the SUB to land in the capture buffer. Even with the
-    // plugin's `flush()` ensuring the SUB has reached NATS, the proxy's
-    // capture is one async hop away — bytes are read into the buffer by the
-    // forwarder task, which races with this assertion. The flush is what
-    // makes this poll terminate quickly; without it, the SUB may never
-    // arrive (regression of #5074).
-    let needle = format!("SUB {SUBSCRIPTION_SUBJECT} ");
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        let bytes = harness.proxy.client_to_server_bytes().await;
-        if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
-            return Ok(());
-        }
-        if std::time::Instant::now() >= deadline {
-            let preview = String::from_utf8_lossy(&bytes);
-            anyhow::bail!(
-                "expected client→server bytes to contain `{needle}` within 2s of \
-                 workload_start returning, but did not. captured bytes ({n}):\n{preview}",
-                n = bytes.len()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
 
 /// Component replicas use a stable queue group by default. Assert this at the
 /// NATS protocol boundary so a regression back to plain `SUB <subject> <sid>`
@@ -357,25 +359,17 @@ async fn sub_protocol_message_sent_before_resolve_returns() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
 async fn default_subscription_uses_component_consumer_group() -> Result<()> {
-    let harness = setup(Duration::from_millis(0)).await?;
-    let needle =
-        format!("SUB {SUBSCRIPTION_SUBJECT} wasmcloud.test.messaging-fault.messaging-handler.");
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-
-    loop {
-        let bytes = harness.proxy.client_to_server_bytes().await;
-        if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
-            return Ok(());
-        }
-        if std::time::Instant::now() >= deadline {
-            let preview = String::from_utf8_lossy(&bytes);
-            anyhow::bail!(
-                "expected a queue subscription beginning with `{needle}` within 2s of workload_start returning. captured bytes ({n}):\n{preview}",
-                n = bytes.len()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    let harness = setup().await?;
+    harness.host.workload_start(handler_workload()).await?;
+    harness
+        .proxy
+        .client_wrote(
+            &format!(
+                "SUB {SUBSCRIPTION_SUBJECT} wasmcloud.test.messaging-fault.messaging-handler."
+            ),
+            Duration::from_secs(2),
+        )
+        .await
 }
 
 /// Asserts the steady-state behavior: after `workload_start` returns and the
@@ -392,7 +386,8 @@ async fn default_subscription_uses_component_consumer_group() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
 async fn no_unsubscribe_during_steady_state() -> Result<()> {
-    let harness = setup(Duration::from_millis(0)).await?;
+    let harness = setup().await?;
+    harness.host.workload_start(handler_workload()).await?;
     // Give the subscriber loop a moment to be polled; if it were going to
     // exit immediately and drop its Subscribers, the UNSUB would land here.
     tokio::time::sleep(Duration::from_millis(500)).await;
