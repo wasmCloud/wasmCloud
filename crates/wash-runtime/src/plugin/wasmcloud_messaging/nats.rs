@@ -1061,96 +1061,6 @@ mod tests {
         K8S_APP_NAME_ANNOTATION, WORKLOAD_DAEMONSET_ANNOTATION, WORKLOAD_DEPLOYMENT_ANNOTATION,
         WORKLOAD_REPLICASET_ANNOTATION, WORKLOAD_REPLICASET_LEGACY_ANNOTATION,
     };
-    use crate::plugin::WorkloadTrackerItem;
-    use std::time::Duration;
-
-    /// Tracker round-trip: stored subscriptions and a stored cancellation
-    /// token are retrievable by the same component_id; cleanup cancels the
-    /// stored token. Does not exercise the NATS client at all — the goal is
-    /// to lock in the contract `on_workload_resolved` depends on.
-    #[tokio::test]
-    async fn tracker_round_trip_with_component_data() {
-        use crate::plugin::WorkloadTracker;
-
-        let mut tracker: WorkloadTracker<(), ComponentData> = WorkloadTracker::default();
-        // We can't construct a real WorkloadComponent here without the
-        // engine, so we simulate `add_component`'s effect directly via the
-        // public maps. This documents the invariant the plugin relies on.
-        let workload_id = "wl-1".to_string();
-        let component_id = "c-1".to_string();
-        let cancel_token = tokio_util::sync::CancellationToken::new();
-        let cancel_token_clone = cancel_token.clone();
-
-        tracker
-            .workloads
-            .entry(workload_id.clone())
-            .or_insert_with(|| WorkloadTrackerItem {
-                workload_data: None,
-                components: std::collections::HashMap::new(),
-            })
-            .components
-            .insert(
-                component_id.clone(),
-                ComponentData {
-                    cancel_token,
-                    subscriptions: vec!["tasks.x".to_string()],
-                    consumer_group: ConsumerGroup::Grouped("workers".to_string()),
-                    task_handle: None,
-                    admission: crate::plugin::wasmcloud_messaging::MessagingLimits::default()
-                        .admission(
-                            &crate::plugin::wasmcloud_messaging::AdmissionIdentity::new(
-                                "test-ns",
-                                "test-workload",
-                                "worker",
-                            ),
-                            None,
-                        ),
-                },
-            );
-        tracker
-            .components
-            .insert(component_id.clone(), workload_id.clone());
-
-        let data = tracker
-            .get_component_data(&component_id)
-            .expect("component should be retrievable");
-        assert_eq!(data.subscriptions, vec!["tasks.x".to_string()]);
-        assert_eq!(data.consumer_group.name(), Some("workers"));
-        assert!(!cancel_token_clone.is_cancelled());
-
-        // Simulate on_workload_unbind's cleanup closure.
-        tracker
-            .remove_workload_with_cleanup(
-                &workload_id,
-                |_| async {},
-                |cd: ComponentData| async move {
-                    cd.cancel_token.cancel();
-                },
-            )
-            .await;
-
-        assert!(
-            cancel_token_clone.is_cancelled(),
-            "cleanup must propagate cancellation to the clone the spawn loop holds"
-        );
-        assert!(tracker.get_component_data(&component_id).is_none());
-    }
-
-    /// The cancel-token clone the spawn loop holds and the original in the
-    /// tracker share state, so cancelling either one wakes the other.
-    /// Catches anyone replacing `Clone` with `Copy`-style semantics that
-    /// break the unbind→loop-exit signal.
-    #[tokio::test]
-    async fn cancel_token_clone_shares_state() {
-        let original = tokio_util::sync::CancellationToken::new();
-        let clone = original.clone();
-        original.cancel();
-        // cancelled() on the clone resolves immediately because the inner
-        // state is shared.
-        tokio::time::timeout(Duration::from_millis(50), clone.cancelled())
-            .await
-            .expect("cloned cancel token should observe the cancellation");
-    }
 
     /// A plugin on a client that finished its handshake and needs no server
     /// after it: binding only records the group.
@@ -1166,14 +1076,14 @@ mod tests {
         NatsMessaging::new(Arc::new(client))
     }
 
-    /// The group the plugin records when it binds a handler component `worker`
-    /// of the workload `name`, or `None` for broadcast.
-    async fn bound_group(
+    /// Bind a handler component `worker` of the workload `name`, whose id is
+    /// `id-{name}`, and return the component's id.
+    async fn bind(
         plugin: &NatsMessaging,
         name: &str,
         annotations: &[(&str, &str)],
         consumer_group: Option<&str>,
-    ) -> Option<String> {
+    ) -> String {
         let engine = wasmtime::Engine::default();
         let wasm = wat::parse_str(
             r#"(component
@@ -1214,6 +1124,18 @@ mod tests {
             )
             .await
             .unwrap();
+        id
+    }
+
+    /// The group the plugin records when it [`bind`]s that component, or `None`
+    /// for broadcast.
+    async fn bound_group(
+        plugin: &NatsMessaging,
+        name: &str,
+        annotations: &[(&str, &str)],
+        consumer_group: Option<&str>,
+    ) -> Option<String> {
+        let id = bind(plugin, name, annotations, consumer_group).await;
         plugin
             .tracker
             .read()
@@ -1223,6 +1145,45 @@ mod tests {
             .consumer_group
             .name()
             .map(String::from)
+    }
+
+    /// Unbinding stops the subscriber loop, through the token it selects on and
+    /// the gate it may be parked at, and forgets the component.
+    #[tokio::test]
+    async fn unbind_cancels_the_loop_and_releases_the_gate() {
+        let plugin = plugin().await;
+        let id = bind(&plugin, "orders", &[], None).await;
+        let identity = super::super::AdmissionIdentity::new("default", "orders", "worker");
+        let cancel_token = plugin
+            .tracker
+            .read()
+            .await
+            .get_component_data(&id)
+            .unwrap()
+            .cancel_token
+            .clone();
+        assert!(!cancel_token.is_cancelled());
+        assert_eq!(plugin.limits.gates.bindings(&identity), 1);
+
+        plugin
+            .on_workload_unbind("id-orders", WitInterfaces::new(&HashSet::new()))
+            .await
+            .unwrap();
+
+        assert!(cancel_token.is_cancelled(), "the loop was not cancelled");
+        assert_eq!(
+            plugin.limits.gates.bindings(&identity),
+            0,
+            "the admission gate was not released"
+        );
+        assert!(
+            plugin
+                .tracker
+                .read()
+                .await
+                .get_component_data(&id)
+                .is_none()
+        );
     }
 
     /// Every replica the operator starts is a workload of its own name. They
@@ -1357,11 +1318,8 @@ mod tests {
         );
         assert_eq!(
             group,
-            default_consumer_group(
-                "namespace with spaces.*",
-                &"workload".repeat(40),
-                "handler.>",
-            )
+            "wasmcloud.namespace-with-spaces--.workloadworkloadworkloadworkloadworkload\
+             workloadworkloadworkloadworkloadworkl.50d99fb076960a55"
         );
     }
 
