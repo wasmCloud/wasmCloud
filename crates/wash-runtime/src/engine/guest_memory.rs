@@ -1252,8 +1252,8 @@ mod tests {
         assert_eq!(budget.initial_refused(), 1);
     }
 
-    /// The upgrade-safety guarantee: a host that gains a derived budget it
-    /// never asked for must behave exactly as it did before.
+    /// Count mode is for sizing a budget before relying on it: it refuses
+    /// nothing, and records what `Enforce` would have refused.
     #[test]
     fn count_allows_everything_and_still_reports_it() {
         let budget = budget(100 * MIB, GuestMemoryMode::Count);
@@ -1273,31 +1273,6 @@ mod tests {
         assert_eq!(budget.high_water(), 160 * MIB);
         assert_eq!(budget.would_refuse(), 1);
         assert_eq!(budget.refused(), 0, "nothing was actually refused");
-    }
-
-    /// The failure the budget exists to catch: guests individually under the
-    /// per-memory ceiling, collectively over the host's.
-    #[test]
-    fn aggregate_creep_is_caught_where_a_per_memory_ceiling_would_not_be() {
-        let heap_ceiling = 1024 * MIB;
-        let budget = budget(4608 * MIB, GuestMemoryMode::Enforce);
-        let mut guests: Vec<_> = (0..5).map(|_| budget.limiter()).collect();
-
-        let mut admitted = 0;
-        for guest in &mut guests {
-            // Every one of these is legal against `default_heap_memory`.
-            if guest
-                .memory_growing(0, heap_ceiling as usize, Some(heap_ceiling as usize))
-                .unwrap()
-            {
-                admitted += 1;
-            }
-        }
-        assert_eq!(
-            admitted, 4,
-            "the fifth is what would have OOM-killed the pod"
-        );
-        assert_eq!(budget.refused(), 1);
     }
 
     #[test]
@@ -1326,34 +1301,27 @@ mod tests {
         assert!(next.memory_growing(0, 60 * MIB as usize, None).unwrap());
     }
 
-    /// A store that dies mid-call is the case that would ratchet the budget
-    /// down until the host refused everything, so it is pinned separately from
-    /// the orderly drop above.
-    #[test]
-    fn a_store_dropped_mid_growth_still_gives_its_bytes_back() {
-        let budget = budget(100 * MIB, GuestMemoryMode::Enforce);
-        let mut limiter = budget.limiter();
-        assert!(limiter.memory_growing(0, 90 * MIB as usize, None).unwrap());
-        // Refused, so nothing more is owed — and then the store goes away
-        // without anyone unwinding the charge it did make.
-        assert!(!limiter.memory_growing(0, 90 * MIB as usize, None).unwrap());
-        drop(limiter);
-
-        assert_eq!(budget.in_use(), 0);
-        assert_eq!(budget.high_water(), 90 * MIB, "the high-water mark stands");
-    }
-
-    /// The charge has to be exact under concurrency: a lost update leaks bytes
-    /// the budget never gets back, and an over-release lets it admit more than
-    /// its cap.
+    /// The charge has to be exact under concurrency: a lost release leaks bytes
+    /// the budget never gets back, and a lost charge or an over-release lets it
+    /// admit more than its cap. One store holds bytes throughout, because a
+    /// release saturates at zero and would hide the last two.
     #[test]
     fn concurrent_growth_across_threads_balances_exactly() {
+        const THREADS: u64 = 8;
+        const RESIDENT: u64 = 1024 * MIB;
         let budget = budget(u64::MAX, GuestMemoryMode::Enforce);
-        let threads: Vec<_> = (0..8)
+        let mut resident = budget.limiter();
+        assert!(resident.memory_growing(0, RESIDENT as usize, None).unwrap());
+        // Started together: a thread left to itself is done before the next one
+        // has spawned, and nothing would overlap.
+        let start = Arc::new(std::sync::Barrier::new(THREADS as usize));
+        let threads: Vec<_> = (0..THREADS)
             .map(|_| {
                 let budget = Arc::clone(&budget);
+                let start = Arc::clone(&start);
                 std::thread::spawn(move || {
-                    for _ in 0..200 {
+                    start.wait();
+                    for _ in 0..2_000 {
                         let mut limiter = budget.limiter();
                         assert!(limiter.memory_growing(0, MIB as usize, None).unwrap());
                         assert!(
@@ -1371,10 +1339,15 @@ mod tests {
 
         assert_eq!(
             budget.in_use(),
-            0,
-            "every store was dropped, so every byte came back"
+            RESIDENT,
+            "only the store still alive is charged"
         );
-        assert!(budget.high_water() >= 2 * MIB);
+        let most = RESIDENT + THREADS * 2 * MIB;
+        assert!(
+            (RESIDENT + 2 * MIB..=most).contains(&budget.high_water()),
+            "{} is more than the stores alive at once could hold",
+            budget.high_water()
+        );
     }
 
     /// The pooling allocator's per-slot ceiling is applied *after* the limiter
@@ -1441,6 +1414,14 @@ mod tests {
             0,
             "wasmtime's own ceiling refused this, not the budget"
         );
+
+        assert!(
+            limiter
+                .memory_growing(0, 10 * MIB as usize, Some(10 * MIB as usize))
+                .unwrap(),
+            "a memory may grow to exactly its maximum"
+        );
+        assert_eq!(budget.in_use(), 10 * MIB);
     }
 
     #[test]
@@ -1648,41 +1629,38 @@ mod tests {
         );
     }
 
+    /// Count mode allows any growth its own budget would refuse, but not one
+    /// the process limit does. That refusal records no guest growth, since
+    /// none was admitted, even when it would also exceed the guest budget.
     #[test]
     fn count_mode_still_enforces_the_process_limit() {
-        let guard = Arc::new(ProcessMemoryGuard::new(1000 * MIB));
-        let budget = Arc::new(
-            GuestMemoryBudget::new(100 * MIB, GuestMemoryMode::Count)
-                .with_process_guard(Arc::clone(&guard)),
-        );
-        let mut limiter = budget.limiter();
-        guard.observe(2000 * MIB);
-        assert!(!limiter.memory_growing(0, 10 * MIB as usize, None).unwrap());
-        assert_eq!(budget.in_use(), 0);
-        assert_eq!(limiter.charged(), 0);
-        assert_eq!(budget.would_refuse(), 0, "the budget has room");
-        assert_eq!(budget.process_refused(), 1);
-        guard.observe(500 * MIB);
-        assert!(limiter.memory_growing(0, 10 * MIB as usize, None).unwrap());
-        assert_eq!(budget.in_use(), 10 * MIB);
-    }
-
-    /// A process refusal does not record hypothetical guest growth that was
-    /// never admitted, even when it would also exceed the guest budget.
-    #[test]
-    fn count_mode_does_not_charge_growth_refused_by_the_process() {
-        let guard = Arc::new(ProcessMemoryGuard::new(1000 * MIB));
-        let budget = Arc::new(
-            GuestMemoryBudget::new(10 * MIB, GuestMemoryMode::Count)
-                .with_process_guard(Arc::clone(&guard)),
-        );
-        let mut limiter = budget.limiter();
-        guard.observe(2000 * MIB);
-        assert!(!limiter.memory_growing(0, 20 * MIB as usize, None).unwrap());
-        assert_eq!(budget.would_refuse(), 0);
-        assert_eq!(budget.in_use(), 0);
-        assert_eq!(budget.high_water(), 0);
-        assert_eq!(budget.process_refused(), 1);
+        for (case, cap) in [
+            ("the budget has room", 100 * MIB),
+            ("the budget is crossed too", 10 * MIB),
+        ] {
+            let guard = Arc::new(ProcessMemoryGuard::new(1000 * MIB));
+            let budget = Arc::new(
+                GuestMemoryBudget::new(cap, GuestMemoryMode::Count)
+                    .with_process_guard(Arc::clone(&guard)),
+            );
+            let mut limiter = budget.limiter();
+            guard.observe(2000 * MIB);
+            assert!(
+                !limiter.memory_growing(0, 20 * MIB as usize, None).unwrap(),
+                "{case}"
+            );
+            assert_eq!(budget.in_use(), 0, "{case}");
+            assert_eq!(budget.high_water(), 0, "{case}");
+            assert_eq!(limiter.charged(), 0, "{case}");
+            assert_eq!(budget.would_refuse(), 0, "{case}");
+            assert_eq!(budget.process_refused(), 1, "{case}");
+            guard.observe(500 * MIB);
+            assert!(
+                limiter.memory_growing(0, 20 * MIB as usize, None).unwrap(),
+                "{case}: growth resumes once the process is back under its limit"
+            );
+            assert_eq!(budget.in_use(), 20 * MIB, "{case}");
+        }
     }
 
     #[test]

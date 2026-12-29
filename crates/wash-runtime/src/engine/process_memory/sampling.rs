@@ -151,6 +151,7 @@ pub(super) fn sample_forever() {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use super::super::ProcessMemoryState;
     use super::*;
     use std::sync::mpsc;
 
@@ -222,15 +223,17 @@ mod tests {
         assert!(try_refresh(&sampled, |_| Some(1100)));
         assert!(sample_once(&sampled, |_| None));
         assert!(
-            guard.is_over(),
+            guard.is_over() && guard.is_readable(),
             "a successful read restarts the failure count"
         );
         for _ in 1..MAX_FAILED_READS {
             assert!(sample_once(&sampled, |_| None));
         }
-        assert!(
-            guard.is_over() && !guard.is_readable(),
-            "five new failures refuse admission without forgetting pressure"
+        assert!(!guard.is_readable(), "five new failures refuse admission");
+        assert_eq!(
+            guard.state(),
+            ProcessMemoryState::Over,
+            "losing the reading does not forget the pressure it measured"
         );
     }
 }

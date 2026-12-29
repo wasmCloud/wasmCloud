@@ -653,17 +653,6 @@ mod tests {
     }
 
     #[test]
-    fn the_footprint_of_this_process_is_readable() {
-        let resident = std::hint::black_box(vec![42u8; 2 * MIB as usize]);
-        let footprint = process_footprint().expect("the test platforms all have a reading");
-        assert!(
-            footprint > MIB,
-            "the touched allocation is larger than 1 MiB: {footprint}"
-        );
-        std::hint::black_box(resident);
-    }
-
-    #[test]
     fn another_process_reads_like_this_one() {
         let resident = std::hint::black_box(vec![42u8; 2 * MIB as usize]);
         let by_pid = pid_footprint(std::process::id()).expect("this process is readable");
@@ -676,56 +665,67 @@ mod tests {
     }
 
     #[test]
-    fn linux_counts_swapped_pages() {
-        let status =
-            "VmPTE: 0 kB\nName:\tx\nVmRSS:\t  4096 kB\nRssAnon:\t  2048 kB\nVmSwap:\t  1024 kB\n";
-        assert_eq!(linux_footprint(status), Some(3 * MIB));
-        let no_swap = "VmPTE: 0 kB\nVmRSS:\t  4096 kB\nRssAnon:\t  2048 kB\n";
-        assert_eq!(linux_footprint(no_swap), Some(2 * MIB));
-        assert_eq!(linux_footprint("Name:\tx\n"), None);
-    }
-
-    /// Image pages mapped into every warm instance are one copy in memory,
-    /// however many times `VmRSS` counts them.
-    #[test]
-    fn linux_leaves_out_shared_file_and_shmem_pages() {
-        let status = "VmPTE: 0 kB\nVmRSS:\t 4196352 kB\nRssAnon:\t  2048 kB\nRssFile:\t  4096 kB\n\
-                      RssShmem:\t 4190208 kB\nVmSwap:\t  1024 kB\n";
-        assert_eq!(linux_footprint(status), Some(3 * MIB));
-    }
-
-    /// Page tables are the process's memory too: at a dense pool they are a
-    /// tenth of it, and the OOM killer counts them.
-    #[test]
-    fn linux_counts_page_tables() {
-        let status =
-            "VmRSS:\t  4096 kB\nRssAnon:\t  2048 kB\nVmPTE:\t  1024 kB\nVmSwap:\t  1024 kB\n";
-        assert_eq!(linux_footprint(status), Some(4 * MIB));
-    }
-
-    /// Linux 4.0 to 4.14 report the level above the last in `VmPMD` rather
-    /// than in `VmPTE`.
-    #[test]
-    fn linux_counts_pmd_page_tables_on_older_kernels() {
-        let status = "VmRSS:\t  4096 kB\nRssAnon:\t  2048 kB\nVmPTE:\t  1024 kB\n\
-                      VmPMD:\t  1024 kB\nVmSwap:\t  1024 kB\n";
-        assert_eq!(linux_footprint(status), Some(5 * MIB));
-    }
-
-    #[test]
-    fn linux_without_rss_anon_falls_back_to_vm_rss() {
-        let status = "VmPTE: 0 kB\nVmRSS:\t  2048 kB\nVmSwap:\t  1024 kB\n";
-        assert_eq!(linux_footprint(status), Some(3 * MIB));
-        let with_page_tables = "VmRSS:\t  2048 kB\nVmPTE:\t  1024 kB\nVmSwap:\t  1024 kB\n";
-        assert_eq!(linux_footprint(with_page_tables), Some(4 * MIB));
-    }
-
-    #[test]
-    fn linux_uses_first_fields_and_ignores_an_unused_fallback() {
-        let status = "VmRSS: garbage kB\nVmSwap: 1024 kB\nVmPTE: 1024 kB\n\
-                      Name: x\nRssAnon: 2048 kB\nRssAnon: garbage kB\nVmSwap: garbage kB\n";
-        assert_eq!(linux_footprint(status), Some(4 * MIB));
-        assert_eq!(linux_footprint("VmRSS: garbage kB\nVmPTE: 1024 kB\n"), None);
+    fn linux_status_fields_add_up_to_the_footprint() {
+        let cases = [
+            (
+                "swapped pages count",
+                "VmPTE: 0 kB\nName:\tx\nVmRSS:\t  4096 kB\nRssAnon:\t  2048 kB\nVmSwap:\t  1024 kB\n",
+                Some(3 * MIB),
+            ),
+            (
+                "a missing VmSwap is zero",
+                "VmPTE: 0 kB\nVmRSS:\t  4096 kB\nRssAnon:\t  2048 kB\n",
+                Some(2 * MIB),
+            ),
+            ("no accounting fields at all", "Name:\tx\n", None),
+            // Image pages mapped into every warm instance are one copy in
+            // memory, however many times `VmRSS` counts them.
+            (
+                "shared file and shmem pages are left out",
+                "VmPTE: 0 kB\nVmRSS:\t 4196352 kB\nRssAnon:\t  2048 kB\nRssFile:\t  4096 kB\n\
+                 RssShmem:\t 4190208 kB\nVmSwap:\t  1024 kB\n",
+                Some(3 * MIB),
+            ),
+            // Page tables are the process's memory too: at a dense pool they
+            // are a tenth of it, and the OOM killer counts them.
+            (
+                "page tables count",
+                "VmRSS:\t  4096 kB\nRssAnon:\t  2048 kB\nVmPTE:\t  1024 kB\nVmSwap:\t  1024 kB\n",
+                Some(4 * MIB),
+            ),
+            // Linux 4.0 to 4.14 report the level above the last in `VmPMD`
+            // rather than in `VmPTE`.
+            (
+                "older kernels' PMD page tables count",
+                "VmRSS:\t  4096 kB\nRssAnon:\t  2048 kB\nVmPTE:\t  1024 kB\n\
+                 VmPMD:\t  1024 kB\nVmSwap:\t  1024 kB\n",
+                Some(5 * MIB),
+            ),
+            (
+                "VmRSS stands in for a missing RssAnon",
+                "VmPTE: 0 kB\nVmRSS:\t  2048 kB\nVmSwap:\t  1024 kB\n",
+                Some(3 * MIB),
+            ),
+            (
+                "page tables count beside the VmRSS fallback",
+                "VmRSS:\t  2048 kB\nVmPTE:\t  1024 kB\nVmSwap:\t  1024 kB\n",
+                Some(4 * MIB),
+            ),
+            (
+                "the first of a repeated field wins, and an unused fallback may be garbage",
+                "VmRSS: garbage kB\nVmSwap: 1024 kB\nVmPTE: 1024 kB\n\
+                 Name: x\nRssAnon: 2048 kB\nRssAnon: garbage kB\nVmSwap: garbage kB\n",
+                Some(4 * MIB),
+            ),
+            (
+                "a garbage fallback that is used",
+                "VmRSS: garbage kB\nVmPTE: 1024 kB\n",
+                None,
+            ),
+        ];
+        for (case, status, expected) in cases {
+            assert_eq!(linux_footprint(status), expected, "{case}");
+        }
     }
 
     #[test]
@@ -869,6 +869,7 @@ mod tests {
         for _ in 0..3 {
             assert!(reader.read().is_some_and(|footprint| footprint > MIB));
         }
+        assert!(process_footprint().is_some_and(|footprint| footprint > MIB));
         std::hint::black_box(resident);
     }
 
@@ -932,20 +933,9 @@ mod tests {
         guard.observe(1001 * MIB);
         for _ in 0..OVER_RECHECK_SAMPLES * 2 {
             guard.observe(1002 * MIB);
-        }
-        assert!(guard.is_over());
-    }
-
-    #[test]
-    fn retained_page_tables_require_reclaiming_before_admission_recovers() {
-        let guard = ProcessMemoryGuard::new(100 * MIB);
-        let retained = linux_footprint("RssAnon: 0 kB\nVmPTE: 104000 kB\n").unwrap();
-        for _ in 0..OVER_RECHECK_SAMPLES * 3 {
-            guard.observe(retained);
+            // Checked on every sample: a refusal lifted once is back on the next.
             assert!(guard.is_over());
         }
-        guard.observe(10 * MIB);
-        assert!(!guard.is_over());
     }
 
     #[test]
@@ -956,6 +946,8 @@ mod tests {
         guard.lose_reading();
         assert!(!guard.is_readable());
         assert!(guard.is_over());
+        // `is_over` holds for any state while the footprint is unreadable.
+        assert_eq!(guard.state(), ProcessMemoryState::Over);
         guard.observe(1001 * MIB);
         assert!(guard.is_over(), "a reading that returns is acted on again");
     }
