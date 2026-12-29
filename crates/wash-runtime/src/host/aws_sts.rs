@@ -411,6 +411,10 @@ mod tests {
             Some("ASIAEXAMPLE")
         );
         assert_eq!(
+            text(element(xml, "SecretAccessKey")).as_deref(),
+            Some("s3cr3t/key+")
+        );
+        assert_eq!(
             text(element(xml, "SessionToken")).as_deref(),
             Some("tok&en<&bogus;")
         );
@@ -431,11 +435,23 @@ mod tests {
         let arn = "arn:aws:iam::123456789012:role/reports";
         assert!(StsWebIdentity::new(arn, "wl-7f3c", Arc::clone(&tls)).is_ok());
         assert!(StsWebIdentity::new(arn, "has space", Arc::clone(&tls)).is_err());
-        assert!(StsWebIdentity::new("not-an-arn", "wl", Arc::clone(&tls)).is_err());
+        assert!(StsWebIdentity::new("not-an-arn", "wl", tls).is_err());
+    }
+
+    #[test]
+    fn sts_endpoints_require_a_plain_https_authority() {
+        let tls = crate::host::http_client::default_client_tls_config();
+        let sts = StsWebIdentity::new("arn:aws:iam::123456789012:role/reports", "wl", tls).unwrap();
+        for endpoint in [
+            "https://",
+            "https://user@sts.amazonaws.com/",
+            "http://sts.amazonaws.com/",
+        ] {
+            assert!(sts.clone().with_endpoint(endpoint).is_err(), "{endpoint}");
+        }
         assert!(
-            StsWebIdentity::new(arn, "wl", tls)
-                .and_then(|s| s.with_endpoint("http://sts.example"))
-                .is_err()
+            sts.with_endpoint("https://sts.us-east-1.amazonaws.com/")
+                .is_ok()
         );
     }
 
@@ -490,6 +506,15 @@ mod tests {
         (sts, seen)
     }
 
+    /// The parameters of a form body, sorted by name.
+    fn parameters(body: &str) -> Vec<(String, String)> {
+        let mut parameters: Vec<_> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        parameters.sort();
+        parameters
+    }
+
     fn credentials_xml(expires: time::OffsetDateTime) -> String {
         format!(
             "<R><Credentials><AccessKeyId>ASIAX</AccessKeyId>\
@@ -510,14 +535,44 @@ mod tests {
         .await;
         let credentials = sts.assume(b"header.payload.sig").await.unwrap();
         assert_eq!(credentials.access_key_id, "ASIAX");
+        assert_eq!(&*credentials.secret_access_key, "sk");
         assert_eq!(credentials.session_token.as_deref(), Some("st"));
         let sent = seen.lock().unwrap()[0].clone();
-        assert!(
-            sent.contains("WebIdentityToken=header.payload.sig"),
-            "{sent}"
+        assert_eq!(
+            parameters(&sent),
+            [
+                ("Action", "AssumeRoleWithWebIdentity"),
+                ("DurationSeconds", "3600"),
+                ("RoleArn", "arn:aws:iam::123456789012:role/reports"),
+                ("RoleSessionName", "wl-7f3c"),
+                ("Version", "2011-06-15"),
+                ("WebIdentityToken", "header.payload.sig"),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
         );
-        assert!(sent.contains("RoleSessionName=wl-7f3c"), "{sent}");
-        assert!(!sent.contains("Policy="), "{sent}");
+    }
+
+    /// STS refuses a duration outside 15 minutes to 12 hours, so the request
+    /// never carries one.
+    #[tokio::test]
+    async fn the_requested_duration_is_clamped_to_what_sts_accepts() {
+        let (sts, seen) = sts(
+            200,
+            credentials_xml(time::OffsetDateTime::now_utc() + time::Duration::hours(1)),
+        )
+        .await;
+        for (asked, sent) in [(1, "900"), (7200, "7200"), (86_400, "43200")] {
+            sts.clone()
+                .with_duration(Duration::from_secs(asked))
+                .assume(b"header.payload.sig")
+                .await
+                .unwrap();
+            let body = seen.lock().unwrap().pop().unwrap();
+            assert!(
+                parameters(&body).contains(&("DurationSeconds".into(), sent.into())),
+                "{asked}s: {body}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -758,21 +813,5 @@ mod retry_tests {
             assert_eq!(backoff, (ceiling * 2).min(MAX_BACKOFF));
         }
         assert_eq!(backoff, MAX_BACKOFF);
-    }
-    #[test]
-    fn sts_endpoints_require_a_plain_https_authority() {
-        let tls = crate::host::http_client::default_client_tls_config();
-        let sts = StsWebIdentity::new("arn:aws:iam::123456789012:role/reports", "wl", tls).unwrap();
-        for endpoint in [
-            "https://",
-            "https://user@sts.amazonaws.com/",
-            "http://sts.amazonaws.com/",
-        ] {
-            assert!(sts.clone().with_endpoint(endpoint).is_err());
-        }
-        assert!(
-            sts.with_endpoint("https://sts.us-east-1.amazonaws.com/")
-                .is_ok()
-        );
     }
 }

@@ -255,7 +255,10 @@ fn s3_paths_are_signed_as_sent() {
     let request = hyper::Request::get("https://bucket.s3.amazonaws.com/a%20b//c/../d")
         .body(())
         .unwrap();
-    let canonical = canonical_request(&request, &["host".into()], EMPTY_SHA256).unwrap();
+    // The annotation is a check too: the canonical request holds the session
+    // token, so it has to stay in a buffer that zeroizes itself.
+    let canonical: Zeroizing<String> =
+        canonical_request(&request, &["host".into()], EMPTY_SHA256).unwrap();
     assert!(
         canonical.contains("\n/a%20b//c/../d\n"),
         "{}",
@@ -691,25 +694,10 @@ fn routes_narrow_what_is_signed() {
     assert!(secret(credentials(None)).for_routes([]).is_err());
 }
 
+/// The annotations are checks too: a query value may hold a secret, so each
+/// copy of it has to stay in a buffer that zeroizes itself.
 #[test]
-fn canonical_request_and_session_token_are_zeroized() {
-    let request = hyper::Request::get("https://bucket.s3.amazonaws.com/")
-        .header("x-amz-security-token", "secret-session-token")
-        .body(())
-        .unwrap();
-    let mut canonical: Zeroizing<String> = canonical_request(
-        &request,
-        &["host".into(), "x-amz-security-token".into()],
-        EMPTY_SHA256,
-    )
-    .unwrap();
-    assert!(canonical.contains("secret-session-token"));
-    zeroize::Zeroize::zeroize(&mut canonical);
-    assert!(canonical.is_empty());
-}
-
-#[test]
-fn canonical_query_buffers_are_zeroized_without_changing_encoding() {
+fn a_plus_in_the_query_is_a_space_and_ties_sort_by_value() {
     let decoded: Zeroizing<Vec<u8>> = query_decode(b"private%2Ftoken+value");
     assert_eq!(decoded.as_slice(), b"private/token value");
     let encoded: Zeroizing<String> = encode(&decoded);
