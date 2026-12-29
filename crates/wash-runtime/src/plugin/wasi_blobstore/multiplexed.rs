@@ -33,6 +33,7 @@ use wasmtime_wasi::p2::{
     pipe::{MemoryInputPipe, MemoryOutputPipe},
 };
 
+use super::clamp_range;
 use crate::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
 use crate::engine::workload::WorkloadItem;
 use crate::plugin::multiplex::{BackendProvider, Multiplexer};
@@ -232,15 +233,6 @@ fn now_secs() -> u64 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-/// Clamp a `[start, end]` (inclusive) request to the half-open slice bounds of a
-/// buffer of length `len`.
-fn clamp_range(start: u64, end: u64, len: usize) -> std::ops::Range<usize> {
-    let len = len as u64;
-    let start = start.min(len);
-    let end_excl = end.saturating_add(1).min(len);
-    (start as usize)..(end_excl.max(start) as usize)
 }
 
 impl<'a> bindings::named_imports::wasi::blobstore::blobstore::Host for ActiveCtx<'a> {
