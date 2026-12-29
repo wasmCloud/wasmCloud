@@ -650,11 +650,22 @@ mod tests {
         for key in ["count", "batch"] {
             assert_eq!(get(&mut first, &first_bucket, key).await, None, "{key}");
         }
+        assert_eq!(
+            get(&mut second, &second_bucket, "count").await.unwrap(),
+            1u64.to_le_bytes()
+        );
+        assert_eq!(
+            get(&mut second, &second_bucket, "batch").await.unwrap(),
+            b"second"
+        );
         delete(&mut second, &second_bucket, "key").await;
+        assert_eq!(get(&mut second, &second_bucket, "key").await, None);
+        set(&mut second, &second_bucket, "key", b"second").await;
         Batch::delete_many(&mut second, borrow(&second_bucket), vec!["key".into()])
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(get(&mut second, &second_bucket, "key").await, None);
         assert_eq!(
             get(&mut first, &first_bucket, "key").await.unwrap(),
             b"first"
