@@ -205,8 +205,8 @@ mod tests {
             ),
             config: HashMap::from([("WORKLOAD_CFG".into(), "cfg_value".into())]),
             allowed_hosts: vec!["https://api.example.com".parse().unwrap()],
-            allowed_ip_name_lookups: vec![],
-            allowed_host_loopback_ports: vec![],
+            allowed_ip_name_lookups: vec!["*.example.com".parse().unwrap()],
+            allowed_host_loopback_ports: vec!["5432".parse().unwrap()],
         };
 
         let configs = BTreeMap::from([(
@@ -249,11 +249,19 @@ mod tests {
         assert_eq!(resolved.environment.get("DB_USER").unwrap(), "alice");
         assert_eq!(resolved.environment.get(&var).unwrap(), "shell_value");
 
-        // config and allowed_hosts pass through untouched.
+        // config and the allow lists pass through untouched.
         assert_eq!(resolved.config.get("WORKLOAD_CFG").unwrap(), "cfg_value");
         assert_eq!(
             resolved.allowed_hosts,
             vec!["https://api.example.com".parse().unwrap()]
+        );
+        assert_eq!(
+            resolved.allowed_ip_name_lookups,
+            vec!["*.example.com".parse().unwrap()]
+        );
+        assert_eq!(
+            resolved.allowed_host_loopback_ports,
+            vec!["5432".parse().unwrap()]
         );
     }
 
@@ -392,6 +400,37 @@ mod tests {
     }
 
     #[test]
+    fn component_allowed_host_loopback_ports_replaces_workload_list() {
+        let workload: Vec<AllowedLoopbackPort> = vec!["5432".parse().unwrap()];
+        let component: Vec<AllowedLoopbackPort> = vec!["6379".parse().unwrap()];
+        let base = ResolvedWorkload {
+            allowed_host_loopback_ports: workload.clone(),
+            ..Default::default()
+        };
+        let project = TempDir::new().unwrap();
+
+        for (name, declared, expected) in [
+            ("inherits", None, workload),
+            ("replaces", Some(component.clone()), component),
+            ("sealed", Some(vec![]), vec![]),
+        ] {
+            let component = DevComponent {
+                allowed_host_loopback_ports: declared,
+                ..DevComponent::new(name, "sidecar.wasm")
+            };
+            let resolved = resolve_component_workload(
+                &base,
+                &component,
+                &Config::default(),
+                project.path(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(resolved.allowed_host_loopback_ports, expected, "{name}");
+        }
+    }
+
+    #[test]
     fn component_env_refs_resolve_and_missing_ref_names_component() {
         // A component's environment.configFrom resolves against the same
         // top-level `configs:` catalog as the workload's...
@@ -446,27 +485,6 @@ mod tests {
     }
 
     #[test]
-    fn workload_config_default_has_deny_all_allowed_hosts() {
-        let cfg = WorkloadConfig::default();
-        assert!(cfg.allowed_hosts.is_empty());
-    }
-
-    #[test]
-    fn resolved_workload_default_denies_egress() {
-        use wash_runtime::host::http::check_allowed_hosts;
-
-        let resolved = ResolvedWorkload::default();
-        assert!(resolved.allowed_hosts.is_empty());
-        assert!(resolved.allowed_ip_name_lookups.is_empty());
-        assert!(resolved.allowed_host_loopback_ports.is_empty());
-        let req = hyper::Request::builder()
-            .uri("http://127.0.0.1:8080/")
-            .body(())
-            .unwrap();
-        assert!(check_allowed_hosts(&req, &resolved.allowed_hosts).is_err());
-    }
-
-    #[test]
     fn omitted_workload_section_resolves_like_empty_workload() {
         use wash_runtime::host::http::check_allowed_hosts;
         let project = TempDir::new().unwrap();
@@ -479,39 +497,20 @@ mod tests {
 
         let empty = resolve(&parse("workload: {}\n"));
         assert!(empty.allowed_hosts.is_empty());
+        assert!(empty.allowed_ip_name_lookups.is_empty());
+        assert!(empty.allowed_host_loopback_ports.is_empty());
         assert!(check_allowed_hosts(&req, &empty.allowed_hosts).is_err());
 
         let absent = parse("build:\n  command: cargo build\ndev:\n  address: 127.0.0.1:8000\n");
         assert_eq!(resolve(&absent), empty);
         assert_eq!(resolve(&parse("workload:\n")), empty);
         assert_eq!(resolve(&Config::default()), empty);
+        let default_section = Config {
+            workload: Some(WorkloadConfig::default()),
+            ..Default::default()
+        };
+        assert_eq!(resolve(&default_section), empty);
         assert_eq!(ResolvedWorkload::default(), empty);
-    }
-
-    #[test]
-    fn allowed_hosts_defaults_to_deny_all_when_yaml_omits_field() {
-        let yaml = r#"
-workload:
-  environment:
-    config:
-      LOG: debug
-"#;
-        let config: Config = serde_saphyr::from_str(yaml).unwrap();
-        let project = TempDir::new().unwrap();
-        let resolved = resolve_workload(&config, project.path(), Some(project.path())).unwrap();
-        assert!(resolved.allowed_hosts.is_empty());
-    }
-
-    #[test]
-    fn allowed_hosts_explicit_empty_in_yaml_stays_empty_for_deny_all() {
-        let yaml = r#"
-workload:
-  allowedHosts: []
-"#;
-        let config: Config = serde_saphyr::from_str(yaml).unwrap();
-        let project = TempDir::new().unwrap();
-        let resolved = resolve_workload(&config, project.path(), Some(project.path())).unwrap();
-        assert!(resolved.allowed_hosts.is_empty());
     }
 
     #[test]
@@ -521,20 +520,7 @@ workload:
         let config: Config = serde_saphyr::from_str(yaml).unwrap();
         let project = TempDir::new().unwrap();
         let resolved = resolve_workload(&config, project.path(), Some(project.path())).unwrap();
-        let req = hyper::Request::builder()
-            .uri("http://example.com")
-            .body(())
-            .unwrap();
-        assert!(check_allowed_hosts(&req, &resolved.allowed_hosts).is_err());
-    }
-
-    #[test]
-    fn resolve_workload_default_allowed_hosts_denied_by_runtime_check() {
-        use wash_runtime::host::http::check_allowed_hosts;
-        let yaml = "workload:\n  environment:\n    config:\n      X: \"1\"\n";
-        let config: Config = serde_saphyr::from_str(yaml).unwrap();
-        let project = TempDir::new().unwrap();
-        let resolved = resolve_workload(&config, project.path(), Some(project.path())).unwrap();
+        assert!(resolved.allowed_hosts.is_empty());
         let req = hyper::Request::builder()
             .uri("http://example.com")
             .body(())

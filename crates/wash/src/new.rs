@@ -341,7 +341,7 @@ mod tests {
         .to_string()
     }
 
-    async fn init_test_repo() -> (tempfile::TempDir, PathBuf, String, String) {
+    async fn init_test_repo() -> (tempfile::TempDir, PathBuf, String) {
         let tempdir = tempfile::tempdir().expect("tempdir should be created");
         let repo = tempdir.path().join("template");
         tokio::fs::create_dir(&repo)
@@ -376,92 +376,32 @@ mod tests {
             .expect("second revision should be written");
         run_git_in_repo(&repo, &["commit", "-am", "second"]).await;
 
-        let second_commit = current_commit(&repo).await;
         run_git_in_repo(&repo, &["branch", "feature/test-ref"]).await;
 
-        (tempdir, repo, first_commit, second_commit)
+        (tempdir, repo, first_commit)
     }
 
     #[tokio::test]
-    async fn clone_template_supports_commit_refs() {
-        let (_tempdir, repo, first_commit, second_commit) = init_test_repo().await;
-        let clone_dir = repo
-            .parent()
-            .expect("repo should have parent")
-            .join("clone-by-commit");
+    async fn clone_template_checks_out_the_requested_ref() {
+        let (tempdir, repo, first_commit) = init_test_repo().await;
 
-        clone_template(&repo.to_string_lossy(), &clone_dir, Some(&first_commit))
-            .await
-            .expect("cloning by commit SHA should succeed");
+        for (name, git_ref, expected) in [
+            ("commit", Some(first_commit.as_str()), "first\n"),
+            ("branch", Some("feature/test-ref"), "second\n"),
+            ("tag", Some("v1.0.0"), "first\n"),
+            ("default", None, "second\n"),
+        ] {
+            let clone_dir = tempdir.path().join(format!("clone-by-{name}"));
+            clone_template(&repo.to_string_lossy(), &clone_dir, git_ref)
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error:#}"));
 
-        let readme = tokio::fs::read_to_string(clone_dir.join("README.md"))
-            .await
-            .expect("cloned README should exist");
-        assert_eq!(readme, "first\n");
-        assert_ne!(first_commit, second_commit);
-        assert!(!clone_dir.join(".git").exists());
-    }
-
-    #[tokio::test]
-    async fn clone_template_supports_branch_refs() {
-        let (_tempdir, repo, _first_commit, _second_commit) = init_test_repo().await;
-        let clone_dir = repo
-            .parent()
-            .expect("repo should have parent")
-            .join("clone-by-branch");
-
-        clone_template(
-            &repo.to_string_lossy(),
-            &clone_dir,
-            Some("feature/test-ref"),
-        )
-        .await
-        .expect("cloning by branch should succeed");
-
-        let readme = tokio::fs::read_to_string(clone_dir.join("README.md"))
-            .await
-            .expect("cloned README should exist");
-        assert_eq!(readme, "second\n");
-        assert!(!clone_dir.join(".git").exists());
-    }
-
-    #[tokio::test]
-    async fn clone_template_supports_tag_refs() {
-        let (_tempdir, repo, first_commit, _second_commit) = init_test_repo().await;
-        let clone_dir = repo
-            .parent()
-            .expect("repo should have parent")
-            .join("clone-by-tag");
-
-        clone_template(&repo.to_string_lossy(), &clone_dir, Some("v1.0.0"))
-            .await
-            .expect("cloning by tag should succeed");
-
-        let readme = tokio::fs::read_to_string(clone_dir.join("README.md"))
-            .await
-            .expect("cloned README should exist");
-        assert_eq!(readme, "first\n");
-        assert_eq!(first_commit.len(), 40);
-        assert!(!clone_dir.join(".git").exists());
-    }
-
-    #[tokio::test]
-    async fn clone_template_without_ref_clones_default_branch_tip() {
-        let (_tempdir, repo, _first_commit, _second_commit) = init_test_repo().await;
-        let clone_dir = repo
-            .parent()
-            .expect("repo should have parent")
-            .join("clone-no-ref");
-
-        clone_template(&repo.to_string_lossy(), &clone_dir, None)
-            .await
-            .expect("cloning without a ref should succeed");
-
-        let readme = tokio::fs::read_to_string(clone_dir.join("README.md"))
-            .await
-            .expect("cloned README should exist");
-        assert_eq!(readme, "second\n");
-        assert!(!clone_dir.join(".git").exists());
+            let readme = tokio::fs::read_to_string(clone_dir.join("README.md"))
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(readme, expected, "{name}");
+            assert!(!clone_dir.join(".git").exists(), "{name}");
+        }
     }
 
     #[tokio::test]
@@ -533,7 +473,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn copy_dir_recursive_refuses_symlinks() {
+    async fn copy_dir_recursive_refuses_symlinks_that_leave_the_template() {
         let tempdir = tempfile::tempdir().unwrap();
         let victim = tempdir.path().join("victim");
         std::fs::create_dir_all(&victim).unwrap();
@@ -548,9 +488,9 @@ mod tests {
 
             let err = copy_dir_recursive(&source, &output)
                 .await
-                .expect_err("a template carrying a symlink is refused");
+                .expect_err("a symlink that leaves the template is refused");
 
-            assert!(err.to_string().contains("symlink"), "{name}: {err}");
+            assert!(err.to_string().contains("points outside"), "{name}: {err}");
             assert!(
                 !output.join("nested").join(name).exists(),
                 "{name}: the link target is not copied"

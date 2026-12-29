@@ -408,10 +408,14 @@ mod tests {
                     if format == "yml" { "yaml" } else { format }
                 ));
                 let contents = tokio::fs::read(&path).await?;
-                assert!(!contents.is_empty());
-                assert!(load_config_from_file(&path).is_ok());
+                let has_build_command = || {
+                    load_config_from_file(&path)
+                        .map(|config| config.build.is_some_and(|build| build.command.is_some()))
+                };
+                assert_eq!(has_build_command()?, example, "{arguments:?}");
                 assert!(args.handle(&ctx).await.is_err());
                 assert_eq!(tokio::fs::read(&path).await?, contents);
+                tokio::fs::write(&path, "sentinel").await?;
                 arguments.extend(["--force", "--global"]);
                 assert!(
                     ConfigArgs::try_parse_from(arguments)?
@@ -419,6 +423,7 @@ mod tests {
                         .await?
                         .is_success()
                 );
+                assert_eq!(has_build_command()?, example, "forced {format}");
             }
         }
         Ok(())
