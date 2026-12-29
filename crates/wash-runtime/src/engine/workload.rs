@@ -1,6 +1,7 @@
 //! This module is primarily concerned with converting an [`UnresolvedWorkload`] into a [`ResolvedWorkload`] by
 //! resolving all components and their dependencies.
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::{Deref, DerefMut},
     path::PathBuf,
@@ -275,13 +276,24 @@ fn annotation<'a>(annotations: &'a HashMap<String, String>, key: &str) -> Option
         .filter(|s| !s.is_empty())
 }
 
-/// The name the orchestrator gave the workload's replicas: its deployment's,
-/// else its daemonset's, else its replicaset's, if the annotations name one.
+/// The kind and name of the controller the orchestrator says the workload is a
+/// replica of: its deployment, else its daemonset, else its replicaset, if the
+/// annotations name one.
+fn replica_controller(annotations: &HashMap<String, String>) -> Option<(&'static str, &str)> {
+    [
+        ("deployment", WORKLOAD_DEPLOYMENT_ANNOTATION),
+        ("daemonset", WORKLOAD_DAEMONSET_ANNOTATION),
+        ("replicaset", WORKLOAD_REPLICASET_ANNOTATION),
+        ("replicaset", WORKLOAD_REPLICASET_LEGACY_ANNOTATION),
+    ]
+    .into_iter()
+    .find_map(|(kind, key)| Some((kind, annotation(annotations, key)?)))
+}
+
+/// The name the orchestrator gave the workload's replicas: that of its
+/// [`replica_controller`].
 fn replica_group(annotations: &HashMap<String, String>) -> Option<&str> {
-    annotation(annotations, WORKLOAD_DEPLOYMENT_ANNOTATION)
-        .or_else(|| annotation(annotations, WORKLOAD_DAEMONSET_ANNOTATION))
-        .or_else(|| annotation(annotations, WORKLOAD_REPLICASET_ANNOTATION))
-        .or_else(|| annotation(annotations, WORKLOAD_REPLICASET_LEGACY_ANNOTATION))
+    replica_controller(annotations).map(|(_, name)| name)
 }
 
 /// The workload's name across replicas: [`replica_group`], else its
@@ -321,11 +333,28 @@ impl WorkloadMetadata {
     /// daemonset or replicaset annotation was supplied by the orchestrator.
     /// Falls back to `workload_name`.
     ///
-    /// It groups replicas, as into a queue group, and is no authority: any
-    /// workload can carry the annotations it reads. Match grants on
-    /// [`Self::workload_owner`].
+    /// It groups replicas, as under one admission gate, and is no authority:
+    /// any workload can carry the annotations it reads. Match grants on
+    /// [`Self::workload_owner`]. Nor is it unique to one controller, so split
+    /// work between replicas by [`Self::replica_set_name`].
     pub fn stable_workload_name(&self) -> &str {
         stable_name(&self.annotations, &self.workload_name)
+    }
+
+    /// The name shared by exactly the replicas of this workload, for splitting
+    /// work between them: its controller's kind and name, such as
+    /// `deployment/orders`, or `workload_name` when it has no controller.
+    ///
+    /// Unlike [`Self::stable_workload_name`] it never falls back to the
+    /// application name annotation, and it keeps controllers of different kinds
+    /// apart. Unrelated workloads may carry the same application name, or have
+    /// controllers of different kinds with the same name; grouped together, each
+    /// would miss the work handed to the other.
+    pub(crate) fn replica_set_name(&self) -> Cow<'_, str> {
+        match replica_controller(&self.annotations) {
+            Some((kind, name)) => Cow::Owned(format!("{kind}/{name}")),
+            None => Cow::Borrowed(&self.workload_name),
+        }
     }
 
     /// The controller the workload belongs to, as its control plane verified

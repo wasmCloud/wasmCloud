@@ -149,8 +149,10 @@ Two kinds of per-component config are at work:
   what makes `tasks.leet` route to task-leet and `tasks.reverse` to
   task-reverse rather than both workers competing for every message.
 - **`consumer_group`** controls NATS delivery across replicas. When omitted,
-  the runtime derives a stable group from the workload namespace, workload
-  name, and component name, so one replica handles each message. Set a custom
+  the runtime derives a stable group from the namespace, the
+  name of the `WorkloadDeployment`, `WorkloadDaemonSet` or `WorkloadReplicaSet`
+  that manages the workload (or the workload name when nothing does), and the
+  component name, so one replica handles each message. Set a custom
   non-empty value to share a group explicitly, or set it to `broadcast` when
   every replica must receive every message. Component-local configuration
   overrides the value on the workload's messaging host interface.
