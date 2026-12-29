@@ -117,6 +117,40 @@ impl InMemoryBlobstore {
     }
 }
 
+/// Copy an object between two containers of the same workload.
+fn copy_within(
+    containers: &mut HashMap<String, ContainerData>,
+    src: &ObjectId,
+    dest: ObjectId,
+) -> Result<(), BlobstoreError> {
+    let Some(src_container) = containers.get(&src.container) else {
+        return Err(format!(
+            "source container '{}' does not exist",
+            src.container
+        ));
+    };
+    let Some(src_object) = src_container.objects.get(&src.object) else {
+        return Err(format!("source object '{}' does not exist", src.object));
+    };
+
+    let copied_object = ObjectData {
+        name: dest.object.clone(),
+        container: dest.container.clone(),
+        data: src_object.data.clone(),
+        created_at: InMemoryBlobstore::get_timestamp(),
+    };
+
+    let Some(dest_container) = containers.get_mut(&dest.container) else {
+        return Err(format!(
+            "destination container '{}' does not exist",
+            dest.container
+        ));
+    };
+    dest_container.objects.insert(dest.object, copied_object);
+
+    Ok(())
+}
+
 // Implementation for the main blobstore interface
 impl<'a> bindings::wasi::blobstore::blobstore::Host for ActiveCtx<'a> {
     #[instrument(name = "wasi.blobstore.create_container", skip(self))]
@@ -215,47 +249,7 @@ impl<'a> bindings::wasi::blobstore::blobstore::Host for ActiveCtx<'a> {
             .get_mut(self.workload_id.as_ref())
             .unwrap_or(&mut scratch);
 
-        // Get source object data (clone to avoid borrow conflicts)
-        let src_object_data = {
-            let src_container = match workload_storage.get(&src.container) {
-                Some(container) => container,
-                None => {
-                    return Ok(Err(format!(
-                        "source container '{}' does not exist",
-                        src.container
-                    )));
-                }
-            };
-
-            match src_container.objects.get(&src.object) {
-                Some(object) => object.clone(),
-                None => {
-                    return Ok(Err(format!(
-                        "source object '{}' does not exist",
-                        src.object
-                    )));
-                }
-            }
-        };
-
-        // Ensure destination container exists and copy object
-        let dest_container = match workload_storage.get_mut(&dest.container) {
-            Some(container) => container,
-            None => {
-                return Ok(Err(format!(
-                    "destination container '{}' does not exist",
-                    dest.container
-                )));
-            }
-        };
-
-        let mut copied_object = src_object_data;
-        copied_object.name = dest.object.clone();
-        copied_object.container = dest.container.clone();
-        copied_object.created_at = InMemoryBlobstore::get_timestamp();
-
-        dest_container.objects.insert(dest.object, copied_object);
-        Ok(Ok(()))
+        Ok(copy_within(workload_storage, &src, dest))
     }
 
     #[instrument(name = "wasi.blobstore.move_object", skip(self))]
@@ -264,28 +258,25 @@ impl<'a> bindings::wasi::blobstore::blobstore::Host for ActiveCtx<'a> {
         src: ObjectId,
         dest: ObjectId,
     ) -> wasmtime::Result<Result<(), BlobstoreError>> {
-        let onto_itself = src.container == dest.container && src.object == dest.object;
-
-        // First copy the object, which also reports a missing source or destination
-        if let Err(error) = self.copy_object(src.clone(), dest).await? {
-            return Ok(Err(error));
-        }
-
-        // The source is the destination, so deleting it would lose the object
-        if onto_itself {
-            return Ok(Ok(()));
-        }
-
         let plugin = self.try_get_plugin::<InMemoryBlobstore>(WASI_BLOBSTORE_ID)?;
 
-        // Then delete the source
+        // Copy and delete under one lock, so that no other call can write to the
+        // source in between and lose its data
         let mut storage = plugin.storage.write().await;
         let mut scratch = HashMap::new();
         let workload_storage = storage
             .get_mut(self.workload_id.as_ref())
             .unwrap_or(&mut scratch);
 
-        if let Some(src_container) = workload_storage.get_mut(&src.container) {
+        let onto_itself = src.container == dest.container && src.object == dest.object;
+
+        // The copy also reports a missing source or destination
+        if let Err(error) = copy_within(workload_storage, &src, dest) {
+            return Ok(Err(error));
+        }
+
+        // When the source is the destination, deleting it would lose the object
+        if !onto_itself && let Some(src_container) = workload_storage.get_mut(&src.container) {
             src_container.objects.remove(&src.object);
         }
 
@@ -895,7 +886,7 @@ impl<'a> bindings::wasi::blobstore::types::HostIncomingValue for ActiveCtx<'a> {
     ) -> wasmtime::Result<
         Result<Resource<bindings::wasi::blobstore::types::IncomingValueAsyncBody>, BlobstoreError>,
     > {
-        let data = self.table.get(&incoming_value)?;
+        let data = self.table.delete(incoming_value)?;
 
         tracing::debug!(
             workload_id = &*self.workload_id,
@@ -903,7 +894,7 @@ impl<'a> bindings::wasi::blobstore::types::HostIncomingValue for ActiveCtx<'a> {
             "incoming_value_consume_async creating MemoryInputPipe with data"
         );
 
-        let stream: Box<dyn InputStream> = Box::new(MemoryInputPipe::new(data.clone()));
+        let stream: Box<dyn InputStream> = Box::new(MemoryInputPipe::new(data));
         let stream = self.table.push(stream)?;
 
         tracing::debug!(
@@ -1184,6 +1175,31 @@ mod tests {
                 "{name} ({start}, {end})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn consuming_a_value_as_a_stream_releases_it() {
+        let store = Arc::new(InMemoryBlobstore::default());
+        let mut shared = context(&store, "workload").await;
+        let mut ctx = extract_active_ctx(&mut shared);
+        let container = create(&mut ctx, "src").await;
+        write(&mut ctx, &container, "data", b"abcdef").await;
+
+        let incoming = Container::get_data(&mut ctx, container, "data".into(), 1, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        let consumed = borrow(&incoming);
+        let stream = Incoming::incoming_value_consume_async(&mut ctx, incoming)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(ctx.table.get(&consumed).is_err());
+        assert_eq!(
+            &ctx.table.get_mut(&stream).unwrap().read(10).unwrap()[..],
+            b"bcd"
+        );
     }
 
     #[tokio::test]
