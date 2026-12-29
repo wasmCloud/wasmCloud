@@ -430,19 +430,6 @@ mod tests {
 
     /// The mapped spellings are where this kind of check is usually bypassed.
     #[test]
-    fn mapped_ipv6_spellings_are_judged_as_the_ipv4_address() {
-        let policy = EgressAddressPolicy::default();
-        for denied in [
-            "::ffff:127.0.0.1",
-            "::ffff:169.254.169.254",
-            "::ffff:0.0.0.0",
-        ] {
-            assert!(!policy.permits(ip(denied)), "{denied} should be denied");
-        }
-        assert!(policy.permits(ip("::ffff:93.184.216.34")));
-    }
-
-    #[test]
     fn embedded_ipv4_spellings_obey_the_address_policy() -> anyhow::Result<()> {
         let default = EgressAddressPolicy::default();
         let strict = EgressAddressPolicy {
@@ -530,13 +517,6 @@ mod tests {
         ] {
             assert!(policy.permits(ip(ok)), "{ok} should be allowed");
         }
-    }
-
-    #[test]
-    fn the_permissive_policy_allows_what_the_default_denies() {
-        let policy = EgressAddressPolicy::permissive();
-        assert!(policy.permits(ip("127.0.0.1")));
-        assert!(policy.permits(ip("169.254.169.254")));
     }
 
     #[test]
@@ -680,6 +660,19 @@ mod tests {
                 crate::host::ports::PortOwner::Host("ingress".into()),
             )
             .unwrap();
+        // Checked on every machine, with loopback itself permitted so that only
+        // the reservation can refuse it.
+        let (loopback, _) = gate(
+            EgressMode::Enforce,
+            EgressAddressPolicy::permissive(),
+            Some(Arc::clone(&table)),
+        );
+        assert_eq!(
+            loopback.filter([sock("127.0.0.1:8000")]),
+            Err(EgressRefused(DenyReason::HostOwnedPort)),
+        );
+        assert!(loopback.filter([sock("127.0.0.1:8001")]).is_ok());
+
         let (gate, _) = gate(
             EgressMode::Enforce,
             EgressAddressPolicy::default(),

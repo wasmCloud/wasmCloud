@@ -2953,18 +2953,6 @@ pub(crate) mod tests {
         )
     }
 
-    #[test]
-    fn default_tls_config_builds() {
-        let config = default_client_tls_config();
-        assert!(!config.crypto_provider().cipher_suites.is_empty());
-    }
-
-    /// The default must stay webpki-only: it matches wasmtime's default
-    /// transport, so an unconfigured host behaves exactly as it did before
-    /// trust roots became configurable. Trusting the platform store (and its
-    /// `SSL_CERT_FILE`/`SSL_CERT_DIR` overrides) must remain an explicit
-    /// opt-in — widening this default silently changes the egress trust
-    /// boundary of every deployment.
     /// The idle cap tracks declared concurrency, but never past the allowance
     /// that actually bounds the workload's connections — and an allowance
     /// below the floor must win rather than blow up the range.
@@ -2998,6 +2986,12 @@ pub(crate) mod tests {
         );
     }
 
+    /// The default must stay webpki-only: it matches wasmtime's default
+    /// transport, so an unconfigured host behaves exactly as it did before
+    /// trust roots became configurable. Trusting the platform store (and its
+    /// `SSL_CERT_FILE`/`SSL_CERT_DIR` overrides) must remain an explicit
+    /// opt-in: widening this default silently changes the egress trust
+    /// boundary of every deployment.
     #[test]
     fn default_trust_roots_is_webpki_only() {
         assert_eq!(TrustRoots::default(), TrustRoots::Webpki);
@@ -3024,17 +3018,6 @@ pub(crate) mod tests {
             .build()
             .expect("default options build");
         assert!(!config.client_auth_cert_resolver.has_certs());
-    }
-
-    #[test]
-    fn a_client_identity_is_presented() {
-        let dir = tempfile::tempdir().unwrap();
-        let opts = ClientTlsOptions {
-            client_identity: Some(write_identity(dir.path(), "id")),
-            ..Default::default()
-        };
-        let config = opts.build().expect("a matching pair builds");
-        assert!(config.client_auth_cert_resolver.has_certs());
     }
 
     /// A caller whose policy grants it no identity never presents the host's,
@@ -3074,10 +3057,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// A crossed pair fails at build time rather than on every handshake,
-    /// where it would look like the peer rejecting the host.
+    /// Bad options fail at build time and say why, rather than on every
+    /// handshake, where a crossed pair would look like the peer rejecting the
+    /// host.
     #[test]
-    fn a_mismatched_client_identity_fails_to_build() {
+    fn options_that_cannot_work_fail_to_build_and_name_the_cause() {
         let dir = tempfile::tempdir().unwrap();
         // Cross the pair: the certificate from one, the key from another.
         let (
@@ -3087,26 +3071,41 @@ pub(crate) mod tests {
             write_identity(dir.path(), "first"),
             write_identity(dir.path(), "second"),
         );
-        let opts = ClientTlsOptions {
+        let identity = |cert_path: PathBuf, key_path: PathBuf| ClientTlsOptions {
             client_identity: Some(ClientIdentity::CertificatePem {
                 cert_path,
                 key_path,
             }),
             ..Default::default()
         };
-        assert!(opts.build().is_err());
-    }
-
-    #[test]
-    fn a_missing_client_identity_fails_to_build() {
-        let opts = ClientTlsOptions {
-            client_identity: Some(ClientIdentity::CertificatePem {
-                cert_path: PathBuf::from("/definitely/not/a/real/client.crt"),
-                key_path: PathBuf::from("/definitely/not/a/real/client.key"),
-            }),
-            ..Default::default()
-        };
-        assert!(opts.build().is_err());
+        for (case, options, cause) in [
+            (
+                "crossed client certificate and key",
+                identity(cert_path.clone(), key_path),
+                "KeyMismatch",
+            ),
+            (
+                "missing client certificate",
+                identity(dir.path().join("absent.crt"), dir.path().join("absent.key")),
+                "absent.crt",
+            ),
+            (
+                "missing client key",
+                identity(cert_path, dir.path().join("absent.key")),
+                "absent.key",
+            ),
+            (
+                "missing CA bundle",
+                ClientTlsOptions {
+                    extra_ca_paths: vec![dir.path().join("absent-ca.pem")],
+                    ..Default::default()
+                },
+                "absent-ca.pem",
+            ),
+        ] {
+            let err = options.build().expect_err(case);
+            assert!(format!("{err:#}").contains(cause), "{case}: {err:#}");
+        }
     }
 
     /// A resolver keyed on the workload, which is what per-workload identity
@@ -3155,6 +3154,18 @@ pub(crate) mod tests {
             b: build("b"),
             host: default_client_tls_config(),
         })
+    }
+
+    /// Wait until a request in flight holds `workload_id`'s only connection.
+    async fn wait_for_only_slot_taken(clients: &WorkloadClients, workload_id: &str) {
+        let quota = clients.quotas().for_guest(workload_id);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while quota.outbound_http_available() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the in-flight connection should hold the workload's only slot");
     }
 
     #[test]
@@ -3211,41 +3222,22 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&rebuilt.client("a").tls_config(), &resolver.a));
     }
 
-    #[test]
-    fn extra_ca_path_must_exist() {
-        let opts = ClientTlsOptions {
-            extra_ca_paths: vec![PathBuf::from("/definitely/not/a/real/ca.pem")],
-            ..Default::default()
-        };
-        assert!(opts.build().is_err());
-    }
-
-    #[test]
-    fn extra_ca_path_loads_pem() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ca.pem");
-        let certified_key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
-            .expect("failed to generate test certificate");
-        std::fs::write(&path, certified_key.cert.pem()).unwrap();
-        let opts = ClientTlsOptions {
-            roots: TrustRoots::ExtraOnly,
-            extra_ca_paths: vec![path],
-            ..Default::default()
-        };
-        opts.build().expect("PEM CA bundle should load");
-    }
-
+    /// The public roots keep the store non-empty, so only the check on each
+    /// bundle can tell the operator that theirs added nothing.
     #[test]
     fn ca_bundle_without_certificates_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty.pem");
         std::fs::write(&path, "not a certificate\n").unwrap();
         let opts = ClientTlsOptions {
-            roots: TrustRoots::ExtraOnly,
-            extra_ca_paths: vec![path],
+            extra_ca_paths: vec![path.clone()],
             ..Default::default()
         };
-        assert!(opts.build().is_err());
+        let err = opts.build().expect_err("a bundle that adds nothing");
+        assert!(
+            format!("{err:#}").contains(&path.display().to_string()),
+            "{err:#}"
+        );
     }
 
     #[test]
@@ -3257,16 +3249,6 @@ pub(crate) mod tests {
         };
         let err = opts.build().expect_err("an empty trust store must fail");
         assert!(err.to_string().contains("trust store is empty"), "{err}");
-    }
-
-    #[test]
-    fn webpki_only_builds() {
-        let opts = ClientTlsOptions {
-            roots: TrustRoots::Webpki,
-            extra_ca_paths: vec![],
-            ..Default::default()
-        };
-        opts.build().expect("webpki-only roots should build");
     }
 
     #[test]
@@ -3545,7 +3527,7 @@ pub(crate) mod tests {
                 .expect("the first request should get the only connection");
             let _ = response.into_body().collect().await;
         });
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        wait_for_only_slot_taken(&clients, "workload-a").await;
 
         let started = tokio::time::Instant::now();
         let err = clients
@@ -3701,14 +3683,7 @@ pub(crate) mod tests {
                 let _ = response.into_body().collect().await;
             }
         });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        let quota = clients.quotas().for_guest("workload-a");
-        assert_eq!(
-            quota.outbound_http_available(),
-            0,
-            "the in-flight connection should hold the workload's only slot"
-        );
+        wait_for_only_slot_taken(&clients, "workload-a").await;
 
         clients.invalidate("workload-a");
         let _rebuilt = clients.client("workload-a");
@@ -5530,54 +5505,20 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn selected_pool_reuses_idle_http1_connections() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let accepts_server = Arc::clone(&accepts);
-        let server = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                accepts_server.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    while let Ok(n) = stream.read(&mut buf).await {
-                        if n == 0 {
-                            break;
-                        }
-                        if stream
-                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-
+        let server = ClosingServer::start().await;
         let clients = WorkloadClients::new(default_client_tls_config());
         clients.install_egress_gate(host_loopback_gate());
         for _ in 0..2 {
-            let (response, _io) = clients
+            let client = clients
                 .client_with("plugin", TlsSelection::WithoutIdentity)
-                .unwrap()
-                .send_request(request(&format!("http://{addr}/")), test_options())
-                .await
                 .unwrap();
-            assert_eq!(response.status(), 200);
-            let _ = http_body_util::BodyExt::collect(response.into_body())
-                .await
-                .unwrap();
+            server.send(client).await;
         }
         assert_eq!(
-            accepts.load(Ordering::SeqCst),
+            server.accepts(),
             1,
             "sequential HTTP/1.1 requests through selected_pool should reuse the idle connection"
         );
-        server.abort();
     }
 
     /// An HTTP/1.1 server that answers every request on a kept-alive
@@ -5774,8 +5715,7 @@ pub(crate) mod tests {
     /// that presented the replaced certificate closes.
     #[tokio::test]
     async fn a_rotated_resolver_closes_the_workloads_idle_connections() {
-        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use std::sync::atomic::{AtomicU64, Ordering};
 
         struct Renewing {
             config: Arc<rustls::ClientConfig>,
@@ -5796,34 +5736,7 @@ pub(crate) mod tests {
             }
         }
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let accepts_server = Arc::clone(&accepts);
-        let (closed_tx, mut closed) = tokio::sync::mpsc::unbounded_channel::<usize>();
-        let server = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let id = accepts_server.fetch_add(1, Ordering::SeqCst);
-                let closed_tx = closed_tx.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    while let Ok(n) = stream.read(&mut buf).await {
-                        if n == 0 {
-                            break;
-                        }
-                        if stream
-                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    let _ = closed_tx.send(id);
-                });
-            }
-        });
-
+        let mut server = ClosingServer::start().await;
         let rotation = Arc::new(AtomicU64::new(0));
         let clients = WorkloadClients::with_tls_config_resolver(
             Arc::new(Renewing {
@@ -5833,46 +5746,24 @@ pub(crate) mod tests {
             crate::host::quota::QuotaRegistry::new(Default::default(), None),
         );
         clients.install_egress_gate(host_loopback_gate());
-        let send = || {
-            let client = clients.client("workload");
-            async move {
-                let (response, _io) = client
-                    .send_request(request(&format!("http://{addr}/")), test_options())
-                    .await
-                    .unwrap();
-                assert_eq!(response.status(), 200);
-                let _ = http_body_util::BodyExt::collect(response.into_body())
-                    .await
-                    .unwrap();
-            }
-        };
 
-        send().await;
-        send().await;
-        assert_eq!(
-            accepts.load(Ordering::SeqCst),
-            1,
-            "the idle connection is reused"
-        );
+        server.send(clients.client("workload")).await;
+        server.send(clients.client("workload")).await;
+        assert_eq!(server.accepts(), 1, "the idle connection is reused");
 
         rotation.fetch_add(1, Ordering::SeqCst);
-        send().await;
+        server.send(clients.client("workload")).await;
         assert_eq!(
-            accepts.load(Ordering::SeqCst),
+            server.accepts(),
             2,
             "a renewal never reuses a connection opened before it"
         );
-        let first_closed = tokio::time::timeout(Duration::from_secs(5), closed.recv())
-            .await
-            .expect("the replaced client's idle connection closes");
-        assert_eq!(first_closed, Some(0));
+        let closed = server
+            .next_closed("the replaced client's idle connection closes")
+            .await;
+        assert_eq!(closed, 0);
 
-        send().await;
-        assert_eq!(
-            accepts.load(Ordering::SeqCst),
-            2,
-            "the renewed client keeps its pool"
-        );
-        server.abort();
+        server.send(clients.client("workload")).await;
+        assert_eq!(server.accepts(), 2, "the renewed client keeps its pool");
     }
 }

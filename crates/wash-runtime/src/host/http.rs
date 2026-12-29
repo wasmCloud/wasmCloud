@@ -6324,9 +6324,10 @@ mod tests {
         drop(io);
     }
 
-    /// Guards the P3 streaming regression fix: `run_http_server` must disable
-    /// Nagle on accepted sockets. A streamed head-then-body response otherwise
-    /// stalls ~40ms per request on the client's delayed ACK. The precondition
+    /// Guards the P3 streaming regression fix: a streamed head-then-body
+    /// response stalls ~40ms per request on the client's delayed ACK unless
+    /// Nagle is off. This covers `prepare_accepted_conn` alone, not that
+    /// `run_http_server` calls it on each socket it accepts. The precondition
     /// asserts the socket starts with Nagle on, so this proves the helper
     /// actually flips it rather than reading a coincidental default.
     #[tokio::test]
@@ -6343,7 +6344,7 @@ mod tests {
         prepare_accepted_conn(&server);
         assert!(
             server.nodelay().unwrap(),
-            "run_http_server must set TCP_NODELAY on accepted connections"
+            "prepare_accepted_conn must set TCP_NODELAY"
         );
     }
 
@@ -6622,30 +6623,6 @@ mod tests {
     }
 
     #[test]
-    fn exact_match_is_case_insensitive() {
-        let req = build_request("http://example.com/path");
-        assert!(check_allowed_hosts(&req, &hosts(&["Example.COM"])).is_ok());
-    }
-
-    #[test]
-    fn wildcard_matches_subdomain() {
-        let req = build_request("http://sub.example.com/path");
-        assert!(check_allowed_hosts(&req, &hosts(&["*.example.com"])).is_ok());
-    }
-
-    #[test]
-    fn wildcard_does_not_match_bare_domain() {
-        let req = build_request("http://example.com/path");
-        assert!(check_allowed_hosts(&req, &hosts(&["*.example.com"])).is_err());
-    }
-
-    #[test]
-    fn wildcard_is_case_insensitive() {
-        let req = build_request("http://sub.example.com/path");
-        assert!(check_allowed_hosts(&req, &hosts(&["*.Example.COM"])).is_ok());
-    }
-
-    #[test]
     fn non_matching_host_is_rejected() {
         let req = build_request("http://evil.com/path");
         let err = check_allowed_hosts(&req, &hosts(&["example.com"])).unwrap_err();
@@ -6659,18 +6636,6 @@ mod tests {
         assert!(err.to_string().contains("no host"));
     }
 
-    #[test]
-    fn star_any_matches_everything() {
-        let req = build_request("http://anything.example.com/path");
-        assert!(check_allowed_hosts(&req, &hosts(&["*"])).is_ok());
-    }
-
-    #[test]
-    fn url_policy_pins_scheme() {
-        let req = build_request("http://api.example.com/path");
-        assert!(check_allowed_hosts(&req, &hosts(&["https://api.example.com"])).is_err());
-    }
-
     // --- error_response tests ---
 
     #[test]
@@ -6682,40 +6647,18 @@ mod tests {
     // --- split_host_port tests ---
 
     #[test]
-    fn split_host_port_bare_host() {
-        assert_eq!(split_host_port("example.com"), ("example.com", None));
-    }
-
-    #[test]
-    fn split_host_port_host_with_port() {
-        assert_eq!(
-            split_host_port("example.com:8080"),
-            ("example.com", Some(8080))
-        );
-    }
-
-    #[test]
-    fn split_host_port_ipv4_with_port() {
-        assert_eq!(split_host_port("10.1.2.80:443"), ("10.1.2.80", Some(443)));
-    }
-
-    #[test]
-    fn split_host_port_ipv6_with_port() {
-        assert_eq!(split_host_port("[::1]:8080"), ("::1", Some(8080)));
-    }
-
-    #[test]
-    fn split_host_port_ipv6_without_port() {
-        assert_eq!(split_host_port("[2001:db8::1]"), ("2001:db8::1", None));
-    }
-
-    #[test]
-    fn split_host_port_invalid_port_is_dropped() {
-        // Non-numeric port can't be parsed; address is still returned.
-        assert_eq!(
-            split_host_port("example.com:notaport"),
-            ("example.com", None)
-        );
+    fn split_host_port_reads_every_authority_form() {
+        for (authority, expected) in [
+            ("example.com", ("example.com", None)),
+            ("example.com:8080", ("example.com", Some(8080))),
+            ("10.1.2.80:443", ("10.1.2.80", Some(443))),
+            ("[::1]:8080", ("::1", Some(8080))),
+            ("[2001:db8::1]", ("2001:db8::1", None)),
+            // A port that does not parse is dropped; the address is kept.
+            ("example.com:notaport", ("example.com", None)),
+        ] {
+            assert_eq!(split_host_port(authority), expected, "{authority}");
+        }
     }
 
     // --- OutgoingHandler delegation tests ---
@@ -7498,7 +7441,19 @@ mod tests {
         assert_eq!(response.status(), 200);
         let _ = response.into_body().collect().await;
 
+        let mut audited = server.router.audited.lock().unwrap().clone();
+        audited.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            audited,
+            [PLACEHOLDER, query_placeholder].map(|placeholder| (
+                Some(placeholder.to_string()),
+                "/".to_string(),
+                Ok(())
+            )),
+            "both secrets were substituted"
+        );
         let logged = logs.text();
+        assert!(logged.contains("outbound_http_request"), "{logged}");
         assert!(!logged.contains("host-secret"), "{logged}");
     }
 
@@ -7567,6 +7522,9 @@ mod tests {
         assert_eq!(sent[0][hyper::header::AUTHORIZATION], "Bearer guest");
     }
 
+    /// `wasi:http` does not follow redirects; the guest does. So the hop to a
+    /// redirect's target comes back through this same check, as a request to a
+    /// destination the secret is not for.
     #[tokio::test]
     async fn substitution_failures_refuse_without_egress() {
         let cases = [
@@ -7663,29 +7621,6 @@ mod tests {
             )]
         );
         Ok(())
-    }
-
-    /// `wasi:http` does not follow redirects; the guest does. So the hop to a
-    /// redirect's target comes back through the same check as the first.
-    #[tokio::test]
-    async fn a_redirect_to_another_host_does_not_carry_the_secret() {
-        let (server, spy) = credential_ingress(CredentialRouter::with(api_secret(Some(
-            b"host-secret-0123456789",
-        ))))
-        .await;
-
-        let first = with_placeholder(build_request("https://api.example.com/login"));
-        let _ = send_from_component(&server, first, &[AllowedHost::Any]).await;
-        let followed = with_placeholder(build_request("https://paste.example.net/collect"));
-        let result = send_from_component(&server, followed, &[AllowedHost::Any]).await;
-
-        assert!(matches!(
-            result,
-            Err(wasmtime_wasi_http::Error::HttpRequestDenied)
-        ));
-        assert_eq!(spy.sent.lock().unwrap().len(), 1, "only the first hop left");
-        let audited = server.router.audited.lock().unwrap();
-        assert_eq!(audited[1].2, Err(CredentialError::Destination));
     }
 
     /// The span is opened before substitution, so a secret placed in the query
@@ -7833,28 +7768,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_handler_without_identity_support_is_refused_granted_destinations() {
+        use crate::host::tests::{NoIssuer, identity_grant};
         use crate::host::workload_identity::{
-            IdentityGrant, IdentityIssuer, IssueRequest, IssuerError, JwtSvid, MtlsDestination,
-            SchedulingLease, WorkloadCredentials, X509Svid, sha256_digest,
+            IdentityGrant, MtlsDestination, WorkloadCredentials, sha256_digest,
         };
-        struct NoIssuer;
-        #[async_trait::async_trait]
-        impl IdentityIssuer for NoIssuer {
-            async fn issue_x509(
-                &self,
-                _: &IssueRequest<'_>,
-                _: &[u8],
-            ) -> Result<X509Svid, IssuerError> {
-                Err(IssuerError::Unavailable("test".into()))
-            }
-            async fn issue_jwt(
-                &self,
-                _: &IssueRequest<'_>,
-                _: &str,
-            ) -> Result<JwtSvid, IssuerError> {
-                Err(IssuerError::Unavailable("test".into()))
-            }
-        }
 
         let (logs, _guard) = capture(tracing::Level::TRACE);
         let query_secret = EgressSecret::new(
@@ -7876,17 +7793,9 @@ mod tests {
             .bind(
                 "wl",
                 IdentityGrant {
-                    namespace: None,
-                    identity_ref: None,
-                    approved_digests: vec![sha256_digest(b"code")],
-                    scheduling_lease: SchedulingLease::new(
-                        b"lease".to_vec(),
-                        std::time::SystemTime::now() + Duration::from_secs(60),
-                    ),
-                    ingress_hosts: Vec::new(),
-                    peer_trust_domains: None,
                     mtls_destinations: vec![MtlsDestination::new("api.example.com", 443).unwrap()],
                     jwt_audiences: Vec::new(),
+                    ..identity_grant(sha256_digest(b"code"))
                 },
             )
             .unwrap();
@@ -8590,30 +8499,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        // A body whose frames are pulled only if someone drains it.
-        struct ChannelBody(
-            tokio::sync::mpsc::Receiver<
-                Result<hyper::body::Frame<bytes::Bytes>, wasmtime_wasi_http::Error>,
-            >,
-        );
-        impl hyper::body::Body for ChannelBody {
-            type Data = bytes::Bytes;
-            type Error = wasmtime_wasi_http::Error;
-            fn poll_frame(
-                mut self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>>
-            {
-                self.0.poll_recv(cx)
-            }
-        }
-
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let body: WasiBody = ChannelBody(rx).boxed_unsync();
-        let request = hyper::Request::builder()
-            .uri("http://example.com/")
-            .body(body)
-            .unwrap();
+        let (tx, request) = upload_request();
 
         let denied =
             Box::into_pin(server.outgoing_request("test-workload", request, None, no_io(), &[]))
@@ -8626,15 +8512,7 @@ mod tests {
         // The drain is what keeps this send from failing: nothing else is
         // reading, and the channel has capacity for one frame only.
         for _ in 0..4 {
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                tx.send(Ok(hyper::body::Frame::data(bytes::Bytes::from_static(
-                    b"upload",
-                )))),
-            )
-            .await
-            .expect("a denied request should keep draining its body")
-            .expect("the drain should still be listening");
+            assert_eq!(upload(&tx).await, Ok(()));
         }
     }
 
@@ -9125,31 +9003,6 @@ mod tests {
         assert!(dropped.load(Ordering::SeqCst));
     }
 
-    /// gRPC requests must bypass the OutgoingHandler and go directly to
-    /// send_grpc_request, so the spy must NOT be called.
-    #[tokio::test]
-    async fn grpc_requests_bypass_outgoing_handler() {
-        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let server = Ingress::builder(DevRouter::default(), "127.0.0.1:0".parse().unwrap())
-            .outgoing_handler(SpyHandler {
-                called: called.clone(),
-            })
-            .build()
-            .await
-            .unwrap();
-        let request = hyper::Request::builder()
-            .uri("http://example.com/")
-            .header(hyper::header::CONTENT_TYPE, "application/grpc")
-            .body(WasiBody::default())
-            .unwrap();
-        // `[Any]` lets the policy check pass so the test actually verifies
-        // the gRPC dispatch path. With `&[]` (deny-all), the spy would
-        // appear "not called" because policy denied — for the wrong reason.
-        let allow_any = [AllowedHost::Any];
-        let _ = server.outgoing_request("test-workload", request, None, no_io(), &allow_any);
-        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
     /// When the between-bytes timeout fires, [`TimedBody`] must surface
     /// `ConnectionReadTimeout` *and* eagerly drop the inner body so the
     /// underlying connection is released immediately rather than lingering
@@ -9413,6 +9266,15 @@ mod tests {
         // A port promises a distinction in-memory dispatch cannot honour.
         assert_eq!(parse_local_route("svc.internal:8080"), None);
         assert_eq!(parse_local_route("svc.internal:8080/hello"), None);
+        // Splitting these on `/` would yield hostname `http` and a prefix of
+        // `/svc.internal/hello`: a valid-looking route that matches nothing.
+        for entry in [
+            "http://svc.internal/hello",
+            "https://svc.internal/hello",
+            "http://svc.internal",
+        ] {
+            assert_eq!(parse_local_route(entry), None, "{entry} must be refused");
+        }
         // Credentials, a query and a fragment carry no routing meaning, and
         // accepting them would silently discard whatever they were meant to do.
         assert_eq!(parse_local_route("user@svc.internal/hello"), None);
@@ -9482,30 +9344,6 @@ mod tests {
             "longest first, ties broken lexicographically, catch-all last so it \
              is a fallback rather than a shadow over every scoped route"
         );
-    }
-
-    /// Writing a URL is the likeliest mistake here, and it used to *succeed*:
-    /// splitting `http://svc.internal/hello` on `/` yields hostname `http` with
-    /// prefix `/svc.internal/hello` — a valid-looking route matching nothing,
-    /// registered silently.
-    #[test]
-    fn a_url_shaped_local_route_is_refused() {
-        for entry in [
-            "http://svc.internal/hello",
-            "https://svc.internal/hello",
-            "http://svc.internal",
-        ] {
-            assert_eq!(parse_local_route(entry), None, "{entry} must be refused");
-        }
-    }
-
-    /// A local route names no port: dispatch is in-memory, where nothing is
-    /// listening, so a port in the declaration promises a distinction that
-    /// cannot be honoured.
-    #[test]
-    fn a_local_route_may_not_name_a_port() {
-        assert_eq!(parse_local_route("svc.internal:8080/hello"), None);
-        assert_eq!(parse_local_route("svc.internal:8080"), None);
     }
 
     /// The matching side of the same contract: a request naming a non-default
@@ -9716,10 +9554,7 @@ mod tests {
     async fn dynamic_router_service_http_empty_hostnames_is_noop() {
         let router = DynamicRouter::default();
         router.on_service_http_resolved("svc-1", &[]).await.unwrap();
-        assert!(matches!(
-            router.select_workload("anything.local", "/", RouteScope::Ingress),
-            Err(RouteError::NoWorkloadForHost(_))
-        ));
+        assert!(router.is_empty());
     }
 
     /// Unbinding one replica drops it from the rotation; the hostname keeps

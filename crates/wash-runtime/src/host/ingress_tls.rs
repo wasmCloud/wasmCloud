@@ -982,7 +982,12 @@ mod tests {
             )
             .await?;
             let (_, revoked) = tls.connection();
+            pki.issue_server_cert();
+            assert!(tls.state.reload().await?);
+            assert!(!revoked.is_cancelled(), "a rotation alone revokes nothing");
             if unreadable {
+                // A directory in its place fails to read with something other
+                // than NotFound, and must not be taken for a removal.
                 std::fs::remove_file(&pki.ca_path)?;
                 std::fs::create_dir(&pki.ca_path)?;
             } else {
@@ -1054,44 +1059,6 @@ mod tests {
                     .is_err()
             );
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn serving_rotation_preserves_existing_connection_trust() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let pki = TestPki::new(dir.path());
-        let tls =
-            IngressTls::load(TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path))
-                .await?;
-        let (_, revoked) = tls.connection();
-        pki.issue_server_cert();
-        assert!(tls.state.reload().await?);
-        assert!(!revoked.is_cancelled());
-        std::fs::write(
-            &pki.ca_path,
-            "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----",
-        )?;
-        assert!(tls.state.reload().await.is_err());
-        assert!(!revoked.is_cancelled());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_unreadable_ca_file_is_reported_as_a_ca_failure() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let pki = TestPki::new(dir.path());
-        let tls =
-            IngressTls::load(TlsConfig::new(&pki.cert_path, &pki.key_path).with_ca(&pki.ca_path))
-                .await?;
-
-        // A directory in its place fails to read with something other than
-        // NotFound, and must not be taken for a removal.
-        std::fs::remove_file(&pki.ca_path)?;
-        std::fs::create_dir(&pki.ca_path)?;
-        let err = tls.state.reload().await.unwrap_err();
-        assert!(err.chain().any(|cause| cause.is::<CaError>()), "{err:#}");
-        handshake(&tls, pki.client_config(Some(&pki))).await?;
         Ok(())
     }
 
