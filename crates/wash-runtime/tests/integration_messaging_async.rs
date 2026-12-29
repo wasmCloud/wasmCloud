@@ -224,34 +224,18 @@ async fn async_handler_receives_and_replies() -> Result<()> {
         1,
         "the async handler should have been invoked exactly once"
     );
-    Ok(())
-}
 
-/// Several messages in flight: the async handler is re-entered per message and
-/// every one is accounted for. Under `@0.2.0` each `publish` reply blocked the
-/// instance; here they are awaited.
-#[tokio::test]
-async fn async_handler_handles_messages_concurrently() -> Result<()> {
-    let h = start_harness().await?;
-    let workload_id = uuid::Uuid::new_v4().to_string();
-    let host_header = "async-echo-many";
-
-    h.host
-        .workload_start(async_echo_request(&workload_id, host_header, "test.many"))
-        .await
-        .context("failed to start the async echo workload")?;
-
-    const N: u64 = 5;
-    for i in 0..N {
+    // The one long-lived instance keeps handling what follows.
+    const MORE: u64 = 4;
+    for i in 0..MORE {
         h.messaging
-            .publish(&workload_id, "test.many", format!("msg-{i}").into_bytes())
+            .publish(&workload_id, "test.async", format!("msg-{i}").into_bytes())
             .await
             .map_err(|e| anyhow::anyhow!("publish {i} failed: {e}"))?;
     }
-
     assert_eq!(
-        h.await_count(host_header, N).await?,
-        N,
+        h.await_count(host_header, 1 + MORE).await?,
+        1 + MORE,
         "every published message should reach the async handler"
     );
     Ok(())
@@ -353,8 +337,5 @@ async fn sync_and_async_guests_coexist_on_one_host() -> Result<()> {
         1,
         "the async handler should still receive messages"
     );
-
-    // Messaging is per-workload isolated, so the sync workload saw nothing from
-    // the async workload's publish.
     Ok(())
 }

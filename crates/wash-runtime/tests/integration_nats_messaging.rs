@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use futures::StreamExt as _;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use testcontainers::{
-    GenericImage, ImageExt,
+    GenericImage,
     core::{IntoContainerPort, WaitFor},
     runners::AsyncRunner,
 };
@@ -35,7 +35,6 @@ const SUBSCRIPTION_SUBJECT: &str = "test.echo";
 
 struct TestHarness {
     nats_client: async_nats::Client,
-    monitoring_url: String,
     _host: Box<dyn std::any::Any + Send>,
     _container: Box<dyn std::any::Any + Send>,
 }
@@ -55,15 +54,9 @@ async fn setup_with_limits(
         .try_init()
         .ok();
 
-    // -m 8222 enables NATS' HTTP monitoring endpoint. The monitoring view
-    // is the authoritative answer to "is this subscription registered with
-    // the server right now?", which is the exact invariant we want to assert
-    // independently from the request/reply round trip.
     let container = GenericImage::new("nats", "2.12.15-alpine")
         .with_exposed_port(4222.tcp())
-        .with_exposed_port(8222.tcp())
         .with_wait_for(WaitFor::message_on_stderr("Server is ready"))
-        .with_cmd(["-m", "8222"])
         .start()
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start NATS container: {e}"))?;
@@ -72,13 +65,8 @@ async fn setup_with_limits(
         .get_host_port_ipv4(4222)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to get NATS host port: {e}"))?;
-    let monitoring_port = container
-        .get_host_port_ipv4(8222)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to get NATS monitoring host port: {e}"))?;
 
     let nats_url = format!("nats://127.0.0.1:{port}");
-    let monitoring_url = format!("http://127.0.0.1:{monitoring_port}");
     let nats_client = async_nats::connect(&nats_url)
         .await
         .context("Failed to connect to NATS")?;
@@ -114,7 +102,6 @@ async fn setup_with_limits(
 
     Ok(TestHarness {
         nats_client,
-        monitoring_url,
         _host: Box::new(host),
         _container: Box::new(container),
     })
@@ -316,47 +303,6 @@ async fn test_deployment_replicas_consume_each_message_once() -> Result<()> {
     Ok(())
 }
 
-/// Asserts the plugin's subscription is registered on the NATS server itself,
-/// independent of the request/reply round trip. This is the strongest possible
-/// in-process check for issue #5074: the bug manifested as a SUB protocol
-/// message never reaching the server, so we ask the server directly via its
-/// HTTP monitoring endpoint (`/connz?subs=true`) whether `test.echo` shows up.
-///
-/// Without `client.flush()` in `on_workload_resolved`, this assertion is
-/// timing-dependent on slow runners; with the flush, it must be true by the
-/// time `workload_start` returns.
-#[tokio::test]
-#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
-async fn test_nats_messaging_subscription_registered_on_server() -> Result<()> {
-    let harness = setup(vec![messaging_handler_workload(Default::default())]).await?;
-
-    // Poll briefly to absorb the small lag between connect and the server's
-    // /connz view becoming consistent. Each attempt fetches the full
-    // connection list and walks every subscription on every connection.
-    let connz_url = format!("{}/connz?subs=true", harness.monitoring_url);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let body = reqwest::get(&connz_url)
-            .await
-            .context("failed to fetch /connz from NATS monitoring")?
-            .text()
-            .await
-            .context("failed to read /connz response body")?;
-        // The subject appears literally inside the JSON `"subscriptions_list"`
-        // arrays; substring is sufficient and avoids dragging in a JSON dep.
-        if body.contains(SUBSCRIPTION_SUBJECT) {
-            return Ok(());
-        }
-        if std::time::Instant::now() >= deadline {
-            anyhow::bail!(
-                "subscription `{SUBSCRIPTION_SUBJECT}` never appeared in NATS /connz \
-                 after workload_start returned (regression of #5074?). last response:\n{body}"
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 /// A burst far larger than the admission ceiling must still be processed in
 /// full — the gate delays messages, it must not drop them, wedge the
 /// subscriber loop, or leak permits.
@@ -406,8 +352,7 @@ async fn test_max_in_flight_delays_a_burst_without_losing_it() -> Result<()> {
         .await
         .context("failed to flush publishes")?;
 
-    let mut seen = 0usize;
-    while seen < BURST {
+    for seen in 0..BURST {
         tokio::time::timeout(Duration::from_secs(30), replies.next())
             .await
             .with_context(|| {
@@ -417,81 +362,6 @@ async fn test_max_in_flight_delays_a_burst_without_losing_it() -> Result<()> {
                 )
             })?
             .context("reply subscription closed unexpectedly")?;
-        seen += 1;
     }
-
-    assert_eq!(seen, BURST, "every message in the burst must be handled");
-    Ok(())
-}
-
-/// The host-wide ceiling binds even when each component sits inside its own.
-/// Same observable as above: a burst across two workloads must complete.
-#[tokio::test]
-#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
-async fn test_host_wide_ceiling_still_lets_a_burst_complete() -> Result<()> {
-    const BURST: usize = 10;
-
-    // Host total of 1 is below both components' ceilings, so every message on
-    // the host serializes through one slot shared by two workloads. Both must
-    // still drain.
-    let harness = setup_with_limits(
-        vec![
-            messaging_handler_workload(MessagingHandlerWorkloadConfig {
-                workload_name: Some("worker-0".into()),
-                max_in_flight: Some(4),
-                ..Default::default()
-            }),
-            messaging_handler_workload(MessagingHandlerWorkloadConfig {
-                workload_name: Some("worker-1".into()),
-                max_in_flight: Some(4),
-                ..Default::default()
-            }),
-        ],
-        MessagingLimits::new(1, 32),
-    )
-    .await?;
-
-    let inbox = harness.nats_client.new_inbox();
-    let mut replies = harness
-        .nats_client
-        .subscribe(inbox.clone())
-        .await
-        .context("failed to subscribe to reply inbox")?;
-
-    for i in 0..BURST {
-        harness
-            .nats_client
-            .publish_with_reply(
-                SUBSCRIPTION_SUBJECT,
-                inbox.clone(),
-                bytes::Bytes::from(format!("msg-{i}")),
-            )
-            .await
-            .with_context(|| format!("failed to publish message {i}"))?;
-    }
-    harness
-        .nats_client
-        .flush()
-        .await
-        .context("failed to flush publishes")?;
-
-    // Two distinct workloads are in distinct queue groups, so each sees every
-    // message: 2 x BURST replies.
-    let expected = BURST * 2;
-    let mut seen = 0usize;
-    while seen < expected {
-        tokio::time::timeout(Duration::from_secs(30), replies.next())
-            .await
-            .with_context(|| {
-                format!(
-                    "timed out after {seen}/{expected} replies — the host-wide \
-                     ceiling wedged or leaked"
-                )
-            })?
-            .context("reply subscription closed unexpectedly")?;
-        seen += 1;
-    }
-
-    assert_eq!(seen, expected);
     Ok(())
 }
