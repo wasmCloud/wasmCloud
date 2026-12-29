@@ -46,6 +46,8 @@ use wash_runtime::types::{
 };
 use wash_runtime::wit::WitInterface;
 
+#[path = "../src/captured_logs.rs"]
+mod captured_logs;
 mod common;
 use common::{
     guests::messaging_dual_handler, http_only_host_interfaces, start_host_with_p3_handler,
@@ -162,15 +164,16 @@ async fn test_trigger_service_co_drives_messaging_handler() -> Result<()> {
 /// A component may legally export BOTH `wasmcloud:messaging/handler` revisions
 /// at once — the versioned interface names are distinct exports. The trigger
 /// service is p3-only, so the `@0.3.0` handler must be the one invoked and the
-/// `@0.2.0` export must stay dead (the host warns that it is ignored). The
+/// `@0.2.0` export must stay dead, and the host warns that it is ignored. The
 /// guest's two handlers fail with distinguishable markers, so the delivery
-/// outcome itself proves which revision ran: `other: v3` is the `@0.3.0`
-/// disposition; a bare `v2` would mean the sync export was chosen and this
-/// selection regressed.
+/// outcome itself proves which revision ran: `other: v3:{subject}` is the
+/// `@0.3.0` disposition; a bare `v2` would mean the sync export was chosen and
+/// this selection regressed.
 #[tokio::test]
 async fn test_trigger_service_serves_only_v03_when_both_handlers_exported() -> Result<()> {
     let workload_id = uuid::Uuid::new_v4().to_string();
     let (_addr, host, ingress) = start_host_with_p3_handler("127.0.0.1:0").await?;
+    let (logs, _guard) = captured_logs::capture(tracing::Level::WARN);
 
     host.workload_start(service_request(
         &workload_id,
@@ -184,9 +187,20 @@ async fn test_trigger_service_serves_only_v03_when_both_handlers_exported() -> R
     let outcome = deliver(&ingress, &workload_id, "which").await?;
     assert_eq!(
         outcome,
-        Err("other: v3".to_string()),
+        Err("other: v3:which".to_string()),
         "the @0.3.0 handler must be the one invoked on a dual-export service; \
          `v2` here means the sync @0.2.0 export was chosen"
+    );
+
+    let logged = logs.text();
+    let warning = logged
+        .lines()
+        .find(|line| line.contains("service exports both messaging handler revisions"))
+        .with_context(|| format!("expected a warning about the dual export, got: {logged:?}"))?;
+    assert!(
+        warning.contains(r#"served="wasmcloud:messaging/handler@0.3.0""#)
+            && warning.contains(r#"ignored="wasmcloud:messaging/handler@0.2.0""#),
+        "the warning should name the served and the ignored revision: {warning}"
     );
 
     Ok(())
