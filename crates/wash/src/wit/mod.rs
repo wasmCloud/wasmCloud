@@ -568,7 +568,12 @@ pub struct CommonPackageArgs {
 
 impl CommonPackageArgs {
     fn cache_dir(&self) -> Result<PathBuf> {
-        match (self.cache.as_ref(), std::env::var_os("WKG_CACHE_DIR")) {
+        self.cache_dir_or(std::env::var_os("WKG_CACHE_DIR"))
+    }
+
+    /// The cache directory, given the value of `WKG_CACHE_DIR`.
+    fn cache_dir_or(&self, env: Option<std::ffi::OsString>) -> Result<PathBuf> {
+        match (self.cache.as_ref(), env) {
             (Some(path), _) => Ok(path.to_owned()),
             (None, Some(path)) => Ok(PathBuf::from(path)),
             (None, None) => {
@@ -2071,120 +2076,75 @@ mod tests {
         );
     }
 
-    fn empty_wit() -> WitConfig {
-        WitConfig {
-            registries: vec![],
+    #[test]
+    fn wit_config_is_validated() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("my-wit")).unwrap();
+        let registry = |url: &str| WitConfig {
+            registries: vec![WitRegistry {
+                url: url.to_string(),
+                username: None,
+                token: None,
+            }],
             ..Default::default()
+        };
+        let source = |target: &str, source: &str| WitConfig {
+            sources: HashMap::from([(target.to_string(), source.to_string())]),
+            ..Default::default()
+        };
+
+        // Remote sources are not checked for existence.
+        for (name, config, expected) in [
+            ("no sources", WitConfig::default(), None),
+            (
+                "invalid registry url",
+                registry("not a url"),
+                Some("wit.registries"),
+            ),
+            ("valid registry url", registry("https://wasm.pkg"), None),
+            (
+                "empty source key",
+                source("  ", "./local/wit"),
+                Some("empty target key"),
+            ),
+            (
+                "empty source value",
+                source("wasi:http", "  "),
+                Some("empty source value"),
+            ),
+            (
+                "missing local path",
+                source("example:local", "./does-not-exist"),
+                Some("does not exist"),
+            ),
+            (
+                "existing local path",
+                source("example:local", "my-wit"),
+                None,
+            ),
+            (
+                "http source",
+                source("example:http", "https://example.com/nonexistent.tar.gz"),
+                None,
+            ),
+            (
+                "git source",
+                source("example:git", "git+https://github.com/nonexistent/repo.git"),
+                None,
+            ),
+            (
+                "oci source",
+                source("example:oci", "ghcr.io/nonexistent/pkg"),
+                None,
+            ),
+        ] {
+            let error = config.validate(tmp.path()).err().map(|e| e.to_string());
+            match (error, expected) {
+                (None, None) => {}
+                (Some(error), Some(expected)) if error.contains(expected) => {}
+                (error, _) => panic!("{name}: expected {expected:?}, got {error:?}"),
+            }
         }
-    }
-
-    #[test]
-    fn wit_default_with_no_sources_is_ok() {
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(empty_wit().validate(tmp.path()).is_ok());
-    }
-
-    #[test]
-    fn wit_invalid_registry_url_is_err() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = WitConfig {
-            registries: vec![WitRegistry {
-                url: "not a url".to_string(),
-                username: None,
-                token: None,
-            }],
-            ..Default::default()
-        };
-        let err = cfg.validate(tmp.path()).unwrap_err().to_string();
-        assert!(err.contains("wit.registries"));
-    }
-
-    #[test]
-    fn wit_valid_registry_url_is_ok() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = WitConfig {
-            registries: vec![WitRegistry {
-                url: "https://wasm.pkg".to_string(),
-                username: None,
-                token: None,
-            }],
-            ..Default::default()
-        };
-        assert!(cfg.validate(tmp.path()).is_ok());
-    }
-
-    #[test]
-    fn wit_empty_source_key_is_err() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = empty_wit();
-        cfg.sources
-            .insert("  ".to_string(), "./local/wit".to_string());
-        let err = cfg.validate(tmp.path()).unwrap_err().to_string();
-        assert!(err.contains("empty target key"));
-    }
-
-    #[test]
-    fn wit_empty_source_value_is_err() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = empty_wit();
-        cfg.sources
-            .insert("wasi:http".to_string(), "  ".to_string());
-        let err = cfg.validate(tmp.path()).unwrap_err().to_string();
-        assert!(err.contains("empty source value"));
-    }
-
-    #[test]
-    fn wit_local_path_missing_is_err() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = empty_wit();
-        cfg.sources
-            .insert("example:local".to_string(), "./does-not-exist".to_string());
-        let err = cfg.validate(tmp.path()).unwrap_err().to_string();
-        assert!(err.contains("does not exist"));
-    }
-
-    #[test]
-    fn wit_local_path_exists_is_ok() {
-        let tmp = tempfile::tempdir().unwrap();
-        let wit_dir = tmp.path().join("my-wit");
-        std::fs::create_dir_all(&wit_dir).unwrap();
-        let mut cfg = empty_wit();
-        cfg.sources
-            .insert("example:local".to_string(), "my-wit".to_string());
-        assert!(cfg.validate(tmp.path()).is_ok());
-    }
-
-    #[test]
-    fn wit_http_source_not_validated() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = empty_wit();
-        cfg.sources.insert(
-            "example:http".to_string(),
-            "https://example.com/nonexistent.tar.gz".to_string(),
-        );
-        assert!(cfg.validate(tmp.path()).is_ok());
-    }
-
-    #[test]
-    fn wit_git_source_not_validated() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = empty_wit();
-        cfg.sources.insert(
-            "example:git".to_string(),
-            "git+https://github.com/nonexistent/repo.git".to_string(),
-        );
-        assert!(cfg.validate(tmp.path()).is_ok());
-    }
-
-    #[test]
-    fn wit_oci_source_not_validated() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = empty_wit();
-        cfg.sources.insert(
-            "example:oci".to_string(),
-            "ghcr.io/nonexistent/pkg".to_string(),
-        );
-        assert!(cfg.validate(tmp.path()).is_ok());
     }
 
     #[test]
@@ -2271,11 +2231,13 @@ mod tests {
             .wkg_client_config
             .registry_config(&registry)
             .expect("registry config should be set for ghcr.io");
-        assert!(
-            registry_config
-                .configured_backend_types()
-                .any(|backend| backend == "oci"),
-            "oci backend auth should be configured"
+        let oci: serde_json::Value = registry_config
+            .backend_config("oci")
+            .unwrap()
+            .expect("oci backend auth should be configured");
+        assert_eq!(
+            oci["auth"],
+            serde_json::json!({ "username": "me", "password": "ghp_xxx" })
         );
     }
 
@@ -2311,27 +2273,26 @@ mod tests {
             .await
             .unwrap();
 
+        let registry_of = |mapping: Option<&RegistryMapping>| match mapping {
+            Some(RegistryMapping::Registry(registry)) => registry.to_string(),
+            other => panic!("expected a plain registry mapping, got {other:?}"),
+        };
+
         // Package-level source becomes a package registry override.
         let pkg = PackageRef::new(
             "seamlezz".to_string().try_into().unwrap(),
             "surrealdb".to_string().try_into().unwrap(),
         );
-        assert!(
-            fetcher
-                .wkg_client_config
-                .package_registry_override(&pkg)
-                .is_some(),
-            "package-level OCI source should set a package registry override"
+        assert_eq!(
+            registry_of(fetcher.wkg_client_config.package_registry_override(&pkg)),
+            "ghcr.io"
         );
 
         // Namespace-level source becomes a namespace registry mapping.
         let ns_label = "acme".parse().unwrap();
-        assert!(
-            fetcher
-                .wkg_client_config
-                .namespace_registry(&ns_label)
-                .is_some(),
-            "namespace-level OCI source should set a namespace registry"
+        assert_eq!(
+            registry_of(fetcher.wkg_client_config.namespace_registry(&ns_label)),
+            "ghcr.io"
         );
     }
 

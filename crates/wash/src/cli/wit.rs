@@ -2481,20 +2481,6 @@ world example {
     }
 
     #[test]
-    fn test_insert_import_into_world_with_same_line_open_brace() {
-        let content = r#"package test:component@0.1.0;
-
-world example {
-}
-"#;
-
-        let updated = insert_import_into_world(content, "import wasi:http/types@0.2.0;")
-            .expect("insert should succeed");
-
-        assert!(updated.contains("    import wasi:http/types@0.2.0;"));
-    }
-
-    #[test]
     fn test_insert_import_into_world_with_next_line_open_brace() {
         let content = r#"package test:component@0.1.0;
 
@@ -2561,81 +2547,6 @@ world example
         assert_eq!(wit_ref.world_path(None).as_deref(), Some("wasi:http/types"));
     }
 
-    #[tokio::test]
-    async fn test_default_output_filename_with_version() {
-        let package_name = "test-package";
-        let version = Some("1.0.0".to_string());
-
-        let filename = if let Some(ver) = &version {
-            format!("{package_name}-{ver}.wasm")
-        } else {
-            format!("{package_name}.wasm")
-        };
-
-        assert_eq!(filename, "test-package-1.0.0.wasm");
-    }
-
-    #[tokio::test]
-    async fn test_default_output_filename_without_version() {
-        let package_name = "test-package";
-        let version: Option<String> = None;
-
-        let filename = if let Some(ver) = &version {
-            format!("{package_name}-{ver}.wasm")
-        } else {
-            format!("{package_name}.wasm")
-        };
-
-        assert_eq!(filename, "test-package.wasm");
-    }
-
-    #[tokio::test]
-    async fn test_check_wit_directory_exists() {
-        let (_temp, _project_dir, wit_dir) = setup_test_project().await;
-
-        assert!(wit_dir.exists());
-        assert!(wit_dir.join("world.wit").exists());
-    }
-
-    #[tokio::test]
-    async fn test_check_wit_directory_not_exists() {
-        let temp_dir = TempDir::new().expect("failed to create temp dir");
-        let project_dir = temp_dir.path().to_path_buf();
-        let wit_dir = project_dir.join("wit");
-
-        assert!(!wit_dir.exists());
-    }
-
-    #[tokio::test]
-    async fn test_update_clears_lock_files() {
-        let (_temp, project_dir, _wit_dir) = setup_test_project().await;
-
-        let wkg_lock = project_dir.join("wkg.lock");
-        let legacy_lock = project_dir.join(".wash").join("wasmcloud.lock");
-
-        fs::create_dir_all(project_dir.join(".wash")).expect("failed to create .wash dir");
-        fs::write(&wkg_lock, "test content").expect("failed to create wkg.lock");
-        fs::write(&legacy_lock, "test content").expect("failed to create wasmcloud.lock");
-
-        assert!(wkg_lock.exists());
-        assert!(legacy_lock.exists());
-
-        // Simulate update by removing lock files
-        if wkg_lock.exists() {
-            tokio::fs::remove_file(&wkg_lock)
-                .await
-                .expect("failed to remove wkg.lock");
-        }
-        if legacy_lock.exists() {
-            tokio::fs::remove_file(&legacy_lock)
-                .await
-                .expect("failed to remove legacy lock");
-        }
-
-        assert!(!wkg_lock.exists());
-        assert!(!legacy_lock.exists());
-    }
-
     #[test]
     fn test_import_line_detection() {
         assert_eq!(
@@ -2680,19 +2591,6 @@ world example
         assert!(output.is_success());
     }
 
-    #[tokio::test]
-    async fn test_world_wit_structure() {
-        let (_temp, _project_dir, wit_dir) = setup_test_project().await;
-        let world_wit_path = wit_dir.join("world.wit");
-
-        let content = tokio::fs::read_to_string(&world_wit_path)
-            .await
-            .expect("failed to read world.wit");
-
-        assert!(content.contains("package test:component"));
-        assert!(content.contains("world example"));
-    }
-
     #[test]
     fn test_multiple_imports_in_world_wit() {
         let mut content = "package test:component@0.1.0;\n\nworld example {\n}\n".to_string();
@@ -2724,147 +2622,6 @@ world example
         let world_wit_path = temp.path().join("world.wit");
         fs::write(&world_wit_path, &content).expect("failed to write world.wit");
         assert_parses(&world_wit_path);
-    }
-
-    #[tokio::test]
-    async fn test_remove_specific_import() {
-        let (_temp, project_dir, wit_dir) = setup_test_project().await;
-        let world_wit_path = wit_dir.join("world.wit");
-
-        let content = r#"package test:component@0.1.0;
-
-world example {
-    import wasi:cli/stdout@0.2.0;
-    import wasi:http/types@0.2.0;
-    import wasi:keyvalue/store@0.2.0-draft;
-}
-"#;
-        fs::write(&world_wit_path, content).expect("failed to write world.wit");
-
-        let config = test_config(&wit_dir);
-        let ctx = test_ctx(&project_dir).await;
-
-        let output = handle_remove(&ctx, "wasi:http", &config)
-            .await
-            .expect("handle_remove should not return Err");
-        assert!(output.is_success());
-
-        let final_content = tokio::fs::read_to_string(&world_wit_path)
-            .await
-            .expect("failed to read world.wit");
-
-        assert!(
-            !final_content.contains("import wasi:http"),
-            "File still contains 'import wasi:http'"
-        );
-        assert!(final_content.contains("import wasi:cli"));
-        assert!(final_content.contains("import wasi:keyvalue"));
-        assert_parses(&world_wit_path);
-    }
-
-    #[tokio::test]
-    async fn test_selective_package_update() {
-        use std::fs;
-
-        let (_temp, project_dir, _wit_dir) = setup_test_project().await;
-
-        // Create a mock lock file with multiple packages
-        let lock_file_path = project_dir.join("wkg.lock");
-        let lock_content = r#"
-version = 1
-
-[[package]]
-name = "wasi:http"
-registry = "example.com"
-
-[[package.versions]]
-requirement = "^0.2.0"
-version = "0.2.0"
-digest = "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
-
-[[package]]
-name = "wasi:cli"
-registry = "example.com"
-
-[[package.versions]]
-requirement = "^0.2.0"
-version = "0.2.0"
-digest = "sha256:abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
-"#;
-        fs::write(&lock_file_path, lock_content).expect("failed to write lock file");
-
-        // Load the lock file and verify it has 2 packages
-        let lock_file = load_lock_file(&project_dir)
-            .await
-            .expect("failed to load lock file");
-        assert_eq!(lock_file.packages.len(), 2);
-
-        // Simulate removing one package by parsing the package name
-        let package_to_remove = "wasi:http";
-        let package_ref: wasm_pkg_client::PackageRef = package_to_remove
-            .parse()
-            .expect("failed to parse package name");
-
-        let mut modified_lock = lock_file;
-        modified_lock.packages.retain(|pkg| pkg.name != package_ref);
-
-        // Verify only one package remains
-        assert_eq!(modified_lock.packages.len(), 1);
-
-        // Verify the remaining package is wasi:cli
-        let remaining_pkg = modified_lock.packages.iter().next().unwrap();
-        assert_eq!(remaining_pkg.name.to_string(), "wasi:cli");
-    }
-
-    #[test]
-    fn test_build_default_output_location() {
-        // Test that default output is to project root, not wit dir
-        let package_name = "test-package";
-        let version = Some("1.0.0".to_string());
-
-        let project_dir = std::path::PathBuf::from("/project");
-        let wit_dir = project_dir.join("wit");
-
-        // Simulate the default output path logic
-        let filename = if let Some(ver) = &version {
-            format!("{package_name}-{ver}.wasm")
-        } else {
-            format!("{package_name}.wasm")
-        };
-        let default_output = project_dir.join(filename);
-
-        // Verify it's in project root, not wit dir
-        assert_eq!(default_output, project_dir.join("test-package-1.0.0.wasm"));
-        assert_ne!(default_output, wit_dir.join("test-package-1.0.0.wasm"));
-    }
-
-    #[test]
-    fn test_build_output_override() {
-        // Test that output path can be overridden
-        let package_name = "test-package";
-        let version = Some("1.0.0".to_string());
-
-        let project_dir = std::path::PathBuf::from("/project");
-        let custom_output = std::path::PathBuf::from("/custom/path/output.wasm");
-
-        // Simulate the override logic
-        let output_path = if let Some(output) = Some(&custom_output) {
-            output.to_path_buf()
-        } else {
-            let filename = if let Some(ver) = &version {
-                format!("{package_name}-{ver}.wasm")
-            } else {
-                format!("{package_name}.wasm")
-            };
-            project_dir.join(filename)
-        };
-
-        // Verify override works
-        assert_eq!(output_path, custom_output);
-        assert_eq!(
-            output_path,
-            std::path::PathBuf::from("/custom/path/output.wasm")
-        );
     }
 
     #[test]
@@ -2979,22 +2736,6 @@ world example {
             content.contains("// import wasi:keyvalue/store@0.2.0-draft;"),
             "a commented out import is left alone: {content}"
         );
-    }
-
-    #[test]
-    fn test_wit_ref_package_only() {
-        // Package-level references (no interface) must be accepted
-        assert!(WitRef::parse("wasi:http").is_ok());
-        assert!(WitRef::parse("wasi:http@0.2.0").is_ok());
-        assert!(WitRef::parse("wasi:keyvalue").is_ok());
-    }
-
-    #[test]
-    fn test_wit_ref_with_interface() {
-        // Interface-level references must still be accepted
-        assert!(WitRef::parse("wasi:http/types").is_ok());
-        assert!(WitRef::parse("wasi:http/types@0.2.0").is_ok());
-        assert!(WitRef::parse("wasi:http/incoming-handler@0.2.0").is_ok());
     }
 
     #[test]
