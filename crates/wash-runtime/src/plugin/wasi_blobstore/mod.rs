@@ -17,3 +17,12 @@ pub use multiplexed::{
 #[cfg(feature = "wasm_component_model_implements")]
 pub use multiplexed_async::MultiplexedAsyncBlobstore;
 pub use nats::{NatsBlobstore, PLUGIN_BLOBSTORE_ID};
+
+/// Clamp a `[start, end]` (inclusive) request to the half-open slice bounds of a
+/// buffer of length `len`.
+fn clamp_range(start: u64, end: u64, len: usize) -> std::ops::Range<usize> {
+    let len = len as u64;
+    let start = start.min(len);
+    let end_excl = end.saturating_add(1).min(len);
+    (start as usize)..(end_excl.max(start) as usize)
+}

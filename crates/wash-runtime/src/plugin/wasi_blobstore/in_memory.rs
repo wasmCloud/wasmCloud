@@ -18,6 +18,7 @@ use wasmtime_wasi::p2::{
     pipe::{MemoryInputPipe, MemoryOutputPipe},
 };
 
+use super::clamp_range;
 use crate::{
     engine::{
         ctx::{ActiveCtx, SharedCtx, extract_active_ctx},
@@ -263,8 +264,17 @@ impl<'a> bindings::wasi::blobstore::blobstore::Host for ActiveCtx<'a> {
         src: ObjectId,
         dest: ObjectId,
     ) -> wasmtime::Result<Result<(), BlobstoreError>> {
-        // First copy the object
-        let _ = self.copy_object(src.clone(), dest).await?;
+        let onto_itself = src.container == dest.container && src.object == dest.object;
+
+        // First copy the object, which also reports a missing source or destination
+        if let Err(error) = self.copy_object(src.clone(), dest).await? {
+            return Ok(Err(error));
+        }
+
+        // The source is the destination, so deleting it would lose the object
+        if onto_itself {
+            return Ok(Ok(()));
+        }
 
         let plugin = self.try_get_plugin::<InMemoryBlobstore>(WASI_BLOBSTORE_ID)?;
 
@@ -346,11 +356,10 @@ impl<'a> bindings::wasi::blobstore::container::HostContainer for ActiveCtx<'a> {
         match workload_storage.get(container_name) {
             Some(container_data) => match container_data.objects.get(&name) {
                 Some(object_data) => {
-                    let start_idx = start.min(object_data.data.len() as u64) as usize;
-                    let end_idx = end.min(object_data.data.len() as u64) as usize;
+                    let range = clamp_range(start, end, object_data.data.len());
                     let data_slice = object_data
                         .data
-                        .get(start_idx..end_idx)
+                        .get(range.clone())
                         .unwrap_or_default()
                         .to_vec();
 
@@ -359,8 +368,8 @@ impl<'a> bindings::wasi::blobstore::container::HostContainer for ActiveCtx<'a> {
                         object = name,
                         original_size = object_data.data.len(),
                         slice_size = data_slice.len(),
-                        start_idx = start_idx,
-                        end_idx = end_idx,
+                        start_idx = range.start,
+                        end_idx = range.end,
                         "Retrieved object data slice"
                     );
 
@@ -1014,6 +1023,161 @@ impl HostPlugin for InMemoryBlobstore {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use bindings::wasi::blobstore::{
+        blobstore::Host as Blobstore,
+        container::HostContainer as Container,
+        types::{HostIncomingValue as Incoming, HostOutgoingValue as Outgoing},
+    };
+
+    /// A context for `workload` with the empty storage that bind gives it.
+    async fn context(store: &Arc<InMemoryBlobstore>, workload: &str) -> SharedCtx {
+        store
+            .storage
+            .write()
+            .await
+            .insert(workload.to_string(), HashMap::new());
+        let plugin: Arc<dyn HostPlugin + Send + Sync> = store.clone();
+
+        SharedCtx::new(
+            crate::engine::ctx::Ctx::builder(workload, "component")
+                .with_plugins(HashMap::from([(WASI_BLOBSTORE_ID, plugin)]))
+                .build(),
+        )
+    }
+
+    fn borrow<T: 'static>(resource: &Resource<T>) -> Resource<T> {
+        Resource::new_borrow(resource.rep())
+    }
+
+    fn object(container: &str, name: &str) -> ObjectId {
+        ObjectId {
+            container: container.into(),
+            object: name.into(),
+        }
+    }
+
+    async fn create(ctx: &mut ActiveCtx<'_>, container: &str) -> Resource<String> {
+        Blobstore::create_container(ctx, container.into())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn write(
+        ctx: &mut ActiveCtx<'_>,
+        container: &Resource<String>,
+        name: &str,
+        data: &'static [u8],
+    ) {
+        let outgoing = Outgoing::new_outgoing_value(ctx).await.unwrap();
+        let stream = Outgoing::outgoing_value_write_body(ctx, borrow(&outgoing))
+            .await
+            .unwrap()
+            .unwrap();
+        ctx.table
+            .get_mut(&stream)
+            .unwrap()
+            .write(bytes::Bytes::from_static(data))
+            .unwrap();
+        ctx.table.delete(stream).unwrap();
+        Container::write_data(ctx, borrow(container), name.into(), borrow(&outgoing))
+            .await
+            .unwrap()
+            .unwrap();
+        Outgoing::finish(ctx, outgoing).await.unwrap().unwrap();
+    }
+
+    async fn read_range(
+        ctx: &mut ActiveCtx<'_>,
+        container: &Resource<String>,
+        name: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, ContainerError> {
+        let incoming = Container::get_data(ctx, borrow(container), name.into(), start, end)
+            .await
+            .unwrap()?;
+        Incoming::incoming_value_consume_sync(ctx, incoming)
+            .await
+            .unwrap()
+    }
+
+    async fn read(
+        ctx: &mut ActiveCtx<'_>,
+        container: &Resource<String>,
+        name: &str,
+    ) -> Result<Vec<u8>, ContainerError> {
+        read_range(ctx, container, name, 0, u64::MAX).await
+    }
+
+    #[tokio::test]
+    async fn a_failed_move_keeps_the_source() {
+        let store = Arc::new(InMemoryBlobstore::default());
+        let mut shared = context(&store, "workload").await;
+        let mut ctx = extract_active_ctx(&mut shared);
+        let container = create(&mut ctx, "src").await;
+        write(&mut ctx, &container, "data", b"abcdef").await;
+
+        let moved =
+            Blobstore::move_object(&mut ctx, object("src", "data"), object("missing", "data"))
+                .await
+                .unwrap();
+
+        assert!(moved.is_err(), "the destination container does not exist");
+        assert_eq!(read(&mut ctx, &container, "data").await.unwrap(), b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn moving_an_object_onto_itself_keeps_it() {
+        let store = Arc::new(InMemoryBlobstore::default());
+        let mut shared = context(&store, "workload").await;
+        let mut ctx = extract_active_ctx(&mut shared);
+        let container = create(&mut ctx, "src").await;
+        write(&mut ctx, &container, "data", b"abcdef").await;
+
+        Blobstore::move_object(&mut ctx, object("src", "data"), object("src", "data"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read(&mut ctx, &container, "data").await.unwrap(), b"abcdef");
+
+        for missing in [object("src", "missing"), object("missing", "data")] {
+            let moved = Blobstore::move_object(&mut ctx, missing.clone(), missing.clone())
+                .await
+                .unwrap();
+            assert!(moved.is_err(), "{missing:?} does not exist");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_data_offsets_are_inclusive() {
+        let store = Arc::new(InMemoryBlobstore::default());
+        let mut shared = context(&store, "workload").await;
+        let mut ctx = extract_active_ctx(&mut shared);
+        let container = create(&mut ctx, "src").await;
+        write(&mut ctx, &container, "data", b"abcdef").await;
+        write(&mut ctx, &container, "empty", b"").await;
+
+        let cases: [(&str, u64, u64, &[u8]); 8] = [
+            ("data", 1, 3, b"bcd"),
+            ("data", 0, 0, b"a"),
+            ("data", 0, 5, b"abcdef"),
+            ("data", 0, 6, b"abcdef"),
+            ("data", 0, u64::MAX, b"abcdef"),
+            ("data", 3, 1, b""),
+            ("data", 99, 100, b""),
+            ("empty", 0, 0, b""),
+        ];
+        for (name, start, end, expected) in cases {
+            assert_eq!(
+                read_range(&mut ctx, &container, name, start, end)
+                    .await
+                    .unwrap(),
+                expected,
+                "{name} ({start}, {end})"
+            );
+        }
+    }
 
     #[test]
     fn test_default_max_object_size() {
