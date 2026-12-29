@@ -4,7 +4,7 @@
   "author": "https://github.com/wasmCloud/wasmCloud/blob/main/SECURITY.md#security-team-membership",
   "role": "Document Creator",
   "timestamp": "2026-11-05T17:15:37Z",
-  "version": 9,
+  "version": 10,
   "statements": [
     {
       "vulnerability": {
@@ -13,92 +13,37 @@
       },
       "products": [
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-unknown-linux-gnu",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd@0.13.4"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-unknown-linux-gnu"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-aarch64-unknown-linux-gnu",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd@0.13.4"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-aarch64-unknown-linux-gnu"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-s390x-unknown-linux-gnu",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd@0.13.4"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-s390x-unknown-linux-gnu"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-unknown-linux-musl",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd@0.13.4"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-unknown-linux-musl"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-aarch64-unknown-linux-musl",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd@0.13.4"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-aarch64-unknown-linux-musl"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-apple-darwin",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd@0.13.4"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-apple-darwin"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-aarch64-apple-darwin",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd@0.13.4"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-aarch64-apple-darwin"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-pc-windows-msvc",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd@0.13.4"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-pc-windows-msvc"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-pc-windows-msvc.zip",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd@0.13.4"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-pc-windows-msvc.zip"
         },
         {
-          "@id": "pkg:oci/wash@2.14.0?repository_url=ghcr.io%2Fwasmcloud%2Fwash",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd@0.13.4"
-            }
-          ]
+          "@id": "pkg:oci/wash@2.15.0?repository_url=ghcr.io%2Fwasmcloud%2Fwash"
         },
         {
-          "@id": "pkg:oci/wash@2.14.0-all-features?repository_url=ghcr.io%2Fwasmcloud%2Fwash",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd@0.13.4"
-            }
-          ]
+          "@id": "pkg:oci/wash@2.15.0-all-features?repository_url=ghcr.io%2Fwasmcloud%2Fwash"
         }
       ],
       "status": "fixed",
@@ -111,92 +56,37 @@
       },
       "products": [
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-unknown-linux-gnu",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-unknown-linux-gnu"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-aarch64-unknown-linux-gnu",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-aarch64-unknown-linux-gnu"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-s390x-unknown-linux-gnu",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-s390x-unknown-linux-gnu"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-unknown-linux-musl",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-unknown-linux-musl"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-aarch64-unknown-linux-musl",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-aarch64-unknown-linux-musl"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-apple-darwin",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-apple-darwin"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-aarch64-apple-darwin",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-aarch64-apple-darwin"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-pc-windows-msvc",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-pc-windows-msvc"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-pc-windows-msvc.zip",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-pc-windows-msvc.zip"
         },
         {
-          "@id": "pkg:oci/wash@2.14.0?repository_url=ghcr.io%2Fwasmcloud%2Fwash",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:oci/wash@2.15.0?repository_url=ghcr.io%2Fwasmcloud%2Fwash"
         },
         {
-          "@id": "pkg:oci/wash@2.14.0-all-features?repository_url=ghcr.io%2Fwasmcloud%2Fwash",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:oci/wash@2.15.0-all-features?repository_url=ghcr.io%2Fwasmcloud%2Fwash"
         }
       ],
       "status": "fixed",
@@ -209,92 +99,37 @@
       },
       "products": [
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-unknown-linux-gnu",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-unknown-linux-gnu"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-aarch64-unknown-linux-gnu",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-aarch64-unknown-linux-gnu"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-s390x-unknown-linux-gnu",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-s390x-unknown-linux-gnu"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-unknown-linux-musl",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-unknown-linux-musl"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-aarch64-unknown-linux-musl",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-aarch64-unknown-linux-musl"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-apple-darwin",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-apple-darwin"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-aarch64-apple-darwin",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-aarch64-apple-darwin"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-pc-windows-msvc",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-pc-windows-msvc"
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-pc-windows-msvc.zip",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-pc-windows-msvc.zip"
         },
         {
-          "@id": "pkg:oci/wash@2.14.0?repository_url=ghcr.io%2Fwasmcloud%2Fwash",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:oci/wash@2.15.0?repository_url=ghcr.io%2Fwasmcloud%2Fwash"
         },
         {
-          "@id": "pkg:oci/wash@2.14.0-all-features?repository_url=ghcr.io%2Fwasmcloud%2Fwash",
-          "subcomponents": [
-            {
-              "@id": "pkg:cargo/zstd-safe@7.4.0"
-            }
-          ]
+          "@id": "pkg:oci/wash@2.15.0-all-features?repository_url=ghcr.io%2Fwasmcloud%2Fwash"
         }
       ],
       "status": "fixed",
@@ -307,7 +142,7 @@
       },
       "products": [
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-unknown-linux-gnu",
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-unknown-linux-gnu",
           "subcomponents": [
             {
               "@id": "pkg:cargo/curve25519-dalek@4.1.3"
@@ -315,7 +150,7 @@
           ]
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-aarch64-unknown-linux-gnu",
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-aarch64-unknown-linux-gnu",
           "subcomponents": [
             {
               "@id": "pkg:cargo/curve25519-dalek@4.1.3"
@@ -323,7 +158,7 @@
           ]
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-s390x-unknown-linux-gnu",
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-s390x-unknown-linux-gnu",
           "subcomponents": [
             {
               "@id": "pkg:cargo/curve25519-dalek@4.1.3"
@@ -331,7 +166,7 @@
           ]
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-unknown-linux-musl",
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-unknown-linux-musl",
           "subcomponents": [
             {
               "@id": "pkg:cargo/curve25519-dalek@4.1.3"
@@ -339,7 +174,7 @@
           ]
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-aarch64-unknown-linux-musl",
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-aarch64-unknown-linux-musl",
           "subcomponents": [
             {
               "@id": "pkg:cargo/curve25519-dalek@4.1.3"
@@ -347,7 +182,7 @@
           ]
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-apple-darwin",
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-apple-darwin",
           "subcomponents": [
             {
               "@id": "pkg:cargo/curve25519-dalek@4.1.3"
@@ -355,7 +190,7 @@
           ]
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-aarch64-apple-darwin",
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-aarch64-apple-darwin",
           "subcomponents": [
             {
               "@id": "pkg:cargo/curve25519-dalek@4.1.3"
@@ -363,7 +198,7 @@
           ]
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-pc-windows-msvc",
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-pc-windows-msvc",
           "subcomponents": [
             {
               "@id": "pkg:cargo/curve25519-dalek@4.1.3"
@@ -371,7 +206,7 @@
           ]
         },
         {
-          "@id": "pkg:github/wasmcloud/wasmcloud@v2.14.0?file_name=wash-x86_64-pc-windows-msvc.zip",
+          "@id": "pkg:github/wasmcloud/wasmcloud@v2.15.0?file_name=wash-x86_64-pc-windows-msvc.zip",
           "subcomponents": [
             {
               "@id": "pkg:cargo/curve25519-dalek@4.1.3"
@@ -379,7 +214,7 @@
           ]
         },
         {
-          "@id": "pkg:oci/wash@2.14.0?repository_url=ghcr.io%2Fwasmcloud%2Fwash",
+          "@id": "pkg:oci/wash@2.15.0?repository_url=ghcr.io%2Fwasmcloud%2Fwash",
           "subcomponents": [
             {
               "@id": "pkg:cargo/curve25519-dalek@4.1.3"
@@ -387,7 +222,7 @@
           ]
         },
         {
-          "@id": "pkg:oci/wash@2.14.0-all-features?repository_url=ghcr.io%2Fwasmcloud%2Fwash",
+          "@id": "pkg:oci/wash@2.15.0-all-features?repository_url=ghcr.io%2Fwasmcloud%2Fwash",
           "subcomponents": [
             {
               "@id": "pkg:cargo/curve25519-dalek@4.1.3"
@@ -401,5 +236,5 @@
       "status_notes": "Patched in curve25519-dalek 5.1.0, which needs ed25519-dalek 3.x; nkeys 0.4.5, the latest release, requires ed25519-dalek 2.x. Remove this assessment and the scanner ignores once an nkeys release on ed25519-dalek 3.x is adopted."
     }
   ],
-  "last_updated": "2026-12-15T23:12:26Z"
+  "last_updated": "2026-12-29T16:26:11Z"
 }
