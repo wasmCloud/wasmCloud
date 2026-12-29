@@ -11,7 +11,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { helmTemplate, yamlToDocs } from './lib/helm.mjs';
+import { helmTemplate, UNKNOWN, yamlToDocs } from './lib/helm.mjs';
 
 const CHART_DIR = 'charts/runtime-operator';
 
@@ -51,7 +51,6 @@ function assertRefused(group, path, why) {
 
 // Helm 4 (santhosh-tekuri/jsonschema) and Helm 3 (gojsonschema) word the same
 // failure differently; each pattern takes both.
-const UNKNOWN = (key) => new RegExp(`additional propert(y|ies) '?${key}'? (is )?not allowed`, 'i');
 const MISSING = (key) => new RegExp(`missing propert(y|ies) '?${key}'?|${key}:? is required`, 'i');
 const EMPTY = /minLength|length must be greater than or equal to 1/i;
 

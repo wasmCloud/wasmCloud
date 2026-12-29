@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 
-import { helmTemplate } from './lib/helm.mjs';
+import { helmTemplate, UNKNOWN } from './lib/helm.mjs';
 
 const CHART_DIR = 'charts/runtime-operator';
 
@@ -21,9 +21,6 @@ const REPO_VALUES = [
   'examples/local-ingress/deploy/values.local-ingress.yaml',
   'scripts/k6bench/values.yaml',
 ];
-
-// Helm 3.17 and older word this `Additional property X is not allowed`.
-const UNKNOWN = (key) => new RegExp(`additional propert(y|ies) '?${key}'? (is )?not allowed`, 'i');
 
 function render(group) {
   const values = { runtime: { hostGroups: [{ name: 'default', ...group }] } };
