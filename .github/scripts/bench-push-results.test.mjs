@@ -118,6 +118,11 @@ if (args[0] === 's3' && args[1] === 'cp') {
       rmSync(path);
       renameSync(target, path);
     }
+    symlinkSync(join(root, 'missing'), join(bundle, 'k6.tar.zst'));
+    const dangling = spawnSync(process.execPath, [script, 'validate', bundle], { env, encoding: 'utf8' });
+    assert.notEqual(dangling.status, 0);
+    assert.match(dangling.stderr, /invalid artifact file: k6\.tar\.zst/);
+    rmSync(join(bundle, 'k6.tar.zst'));
     const restored = spawnSync(process.execPath, [script, 'validate', bundle], { env, encoding: 'utf8' });
     assert.equal(restored.status, 0, restored.stderr);
 
