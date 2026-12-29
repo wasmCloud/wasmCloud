@@ -1,20 +1,12 @@
-//! Pins what a signal does to `wash host`, on both sides of the point where
-//! there is something to shut down.
+//! Pins what a signal does to a `wash host` that is still starting.
 //!
-//! Once the host is running the signal has to reach the graceful path — drain
-//! in-flight commands, stop the host, unbind its plugins — rather than killing
-//! the process where it stands. Kubernetes sends `SIGTERM`; a terminal sends
-//! `SIGINT`. Both are covered, because they took different routes to the same
-//! failure: `SIGTERM` had no handler at all, and `SIGINT` had one that exited
-//! before the shutdown it had just started could finish.
+//! There is nothing to shut down yet, so the signal has to end the process.
+//! Holding it until startup finishes would make a host part-way through an
+//! image pull ignore every Ctrl-C it was sent. Kubernetes sends `SIGTERM`; a
+//! terminal sends `SIGINT`.
 //!
-//! While the host is still starting there is nothing to shut down, and the
-//! signal has to end the process instead. Holding it until startup finishes is
-//! the other way to get this wrong: a host part-way through an image pull would
-//! ignore every Ctrl-C it was sent.
-//!
-//! The running case needs Docker (NATS) and is `#[ignore]`d; the startup case
-//! needs nothing but the binary.
+//! `integration_host_dev.rs` covers the graceful shutdown of a running host,
+//! for both signals.
 
 #![cfg(unix)]
 
@@ -27,14 +19,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tempfile::TempDir;
-use testcontainers::runners::AsyncRunner;
-use testcontainers::{
-    GenericImage, ImageExt,
-    core::{IntoContainerPort, WaitFor},
-};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 /// Long enough for a debug-build host to come up on a loaded CI runner.
@@ -55,7 +41,6 @@ const TERMINATED: i32 = 143;
 struct HostProcess {
     child: Child,
     log: tokio::task::JoinHandle<std::io::Result<String>>,
-    started: oneshot::Receiver<()>,
 }
 
 impl HostProcess {
@@ -86,28 +71,17 @@ impl HostProcess {
             .context("failed to spawn wash host")?;
 
         let stderr = child.stderr.take().context("stderr was piped")?;
-        let (started_tx, started) = oneshot::channel();
         let log = tokio::spawn(async move {
-            let mut started_tx = Some(started_tx);
             let mut lines = BufReader::new(stderr).lines();
             let mut log = String::new();
             while let Some(line) = lines.next_line().await? {
-                if line.contains("Host started")
-                    && let Some(tx) = started_tx.take()
-                {
-                    let _ = tx.send(());
-                }
                 log.push_str(&line);
                 log.push('\n');
             }
             Ok::<_, std::io::Error>(log)
         });
 
-        Ok(Self {
-            child,
-            log,
-            started,
-        })
+        Ok(Self { child, log })
     }
 
     /// Signals the host the way anything outside this process would — `kill(1)`
@@ -131,26 +105,6 @@ impl HostProcess {
 
         Ok((status.code(), self.log.await??))
     }
-}
-
-/// Runs a host on a throwaway NATS, waits until it is up, and signals it.
-async fn running_host_signalled_with(signal: &str) -> Result<(Option<i32>, String)> {
-    let nats = GenericImage::new("nats", "2.12.15-alpine")
-        .with_exposed_port(4222.tcp())
-        .with_wait_for(WaitFor::message_on_stderr("Server is ready"))
-        .with_cmd(["-js"])
-        .start()
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to start nats: {e}"))?;
-    let nats_url = format!("nats://127.0.0.1:{}", nats.get_host_port_ipv4(4222).await?);
-
-    let home = TempDir::new().context("failed to create temp home")?;
-    let mut host = HostProcess::spawn(&nats_url, home.path())?;
-
-    if timeout(STARTUP_TIMEOUT, &mut host.started).await.is_err() {
-        bail!("host never started: {}", host.log.await??);
-    }
-    host.signalled_with(signal).await
 }
 
 /// Parks a host in its startup and signals it there.
@@ -224,29 +178,6 @@ impl Drop for StalledNats {
     fn drop(&mut self) {
         self.accept.abort();
     }
-}
-
-/// The signal Kubernetes sends a terminating pod. Without a handler for it the
-/// process takes the default disposition and dies where it stands, which is
-/// every plugin left bound behind it.
-#[tokio::test]
-#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
-async fn sigterm_runs_the_graceful_shutdown() -> Result<()> {
-    let (code, log) = running_host_signalled_with("TERM").await?;
-    assert_eq!(code, Some(0), "host did not exit cleanly on SIGTERM: {log}");
-    assert!(log.contains(STOPPING), "host skipped its shutdown: {log}");
-    Ok(())
-}
-
-/// The same path from a terminal. This one exits cleanly only as long as no
-/// process-wide handler exits ahead of the shutdown it starts.
-#[tokio::test]
-#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
-async fn sigint_runs_the_graceful_shutdown() -> Result<()> {
-    let (code, log) = running_host_signalled_with("INT").await?;
-    assert_eq!(code, Some(0), "host did not exit cleanly on SIGINT: {log}");
-    assert!(log.contains(STOPPING), "host skipped its shutdown: {log}");
-    Ok(())
 }
 
 /// A pod terminated while its host is still starting — stuck on an unreachable

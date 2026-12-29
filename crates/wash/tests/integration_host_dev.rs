@@ -32,6 +32,15 @@ struct WashProcess {
 
 impl WashProcess {
     fn spawn(home: &Path, args: &[&str], ready_message: &'static str) -> Result<Self> {
+        Self::spawn_logging(home, args, ready_message, "info")
+    }
+
+    fn spawn_logging(
+        home: &Path,
+        args: &[&str],
+        ready_message: &'static str,
+        rust_log: &str,
+    ) -> Result<Self> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_wash"));
         command
             .args(args)
@@ -41,7 +50,7 @@ impl WashProcess {
             .env("XDG_CACHE_HOME", home.join("cache"))
             .env("XDG_DATA_HOME", home.join("data"))
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("RUST_LOG", "info")
+            .env("RUST_LOG", rust_log)
             .current_dir(home)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -190,14 +199,25 @@ async fn dev_serves_https_with_filesystem_plugins_and_sidecars() -> Result<()> {
         "wasi_blobstore_path": home.path().join("blobstore"),
         "wasi_keyvalue_path": home.path().join("keyvalue"),
         "volumes": [{ "host_path": home.path().join("volume"), "guest_path": "/data" }],
-        "components": [{ "name": "sidecar", "file": "component.wasm" }]
+        "components": [{ "name": "sidecar", "file": "sidecar.wasm" }]
     }});
+    // Only the sidecar imports keyvalue, so the workload binds it only if the
+    // sidecar is part of it.
+    std::fs::write(
+        home.path().join("sidecar.wasm"),
+        wat::parse_str(r#"(component (import "wasi:keyvalue/store@0.2.0-draft" (instance)))"#)?,
+    )?;
     std::fs::create_dir(home.path().join("volume"))?;
     std::fs::write(
         home.path().join(".wash/config.json"),
         serde_json::to_vec(&config)?,
     )?;
-    let mut wash = WashProcess::spawn(home.path(), &["dev"], "listening for HTTP requests")?;
+    let mut wash = WashProcess::spawn_logging(
+        home.path(),
+        &["dev"],
+        "listening for HTTP requests",
+        "info,wash=debug",
+    )?;
     wash.wait_ready().await?;
     let ca = reqwest::Certificate::from_pem(&std::fs::read(&cert)?)?;
     let response = reqwest::Client::builder()
@@ -211,6 +231,15 @@ async fn dev_serves_https_with_filesystem_plugins_and_sidecars() -> Result<()> {
     assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
     let log = wash.shutdown("INT").await?;
     assert!(log.contains("Stopping development session"), "{log}");
+    for plugin in ["WASI Blobstore", "WASI KeyValue"] {
+        let registered = format!("{plugin} plugin registered with filesystem backend");
+        assert!(log.contains(&registered), "expected {registered:?}: {log}");
+    }
+    let interfaces = log
+        .lines()
+        .find(|line| line.contains("workload host interfaces"))
+        .context("the workload's interfaces were not logged")?;
+    assert!(interfaces.contains("keyvalue"), "{interfaces}");
     Ok(())
 }
 
@@ -284,9 +313,18 @@ async fn nats() -> Result<(String, Option<ContainerAsync<GenericImage>>)> {
 async fn dev_starts_with_nats_backends() -> Result<()> {
     let (nats_url, _server) = nats().await?;
     let home = dev_project(json!({ "data_nats_url": nats_url }))?;
-    let mut wash = WashProcess::spawn(home.path(), &["dev"], "listening for HTTP requests")?;
+    let mut wash = WashProcess::spawn_logging(
+        home.path(),
+        &["dev"],
+        "listening for HTTP requests",
+        "info,wash=debug",
+    )?;
     wash.wait_ready().await?;
     let log = wash.shutdown("TERM").await?;
+    for plugin in ["wasmcloud:messaging", "WASI Blobstore", "WASI KeyValue"] {
+        let registered = format!("{plugin} plugin registered with NATS backend (data_nats_url)");
+        assert!(log.contains(&registered), "expected {registered:?}: {log}");
+    }
     assert!(log.contains("Stopping development session"), "{log}");
     Ok(())
 }
