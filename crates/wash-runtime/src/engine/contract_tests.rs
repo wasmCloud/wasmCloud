@@ -508,25 +508,73 @@ fn a_custom_config_leaves_the_pooling_allocator_off() {
     assert!(engine.pool_totals().is_none());
 }
 
+/// Each proposal turns its feature on over a base config that has it off,
+/// except those wasmtime has on by default, which only have to stay on.
 #[test]
-fn every_proposal_parses_and_builds() {
-    for name in [
-        "component-model-async",
-        "component-model-map",
-        "component-model-threading",
-        "gc",
-        "exception-handling",
-        "wide-arithmetic",
-        "threads",
-        "tail-call",
+fn every_proposal_parses_and_enables_its_feature() {
+    use wasmtime::WasmFeatures;
+
+    for (name, proposal, feature, on_by_default) in [
+        (
+            "component-model-async",
+            WasmProposal::ComponentModelAsync,
+            WasmFeatures::CM_ASYNC,
+            false,
+        ),
+        (
+            "component-model-map",
+            WasmProposal::ComponentModelMap,
+            WasmFeatures::CM_MAP,
+            false,
+        ),
+        (
+            "component-model-threading",
+            WasmProposal::ComponentModelThreading,
+            WasmFeatures::CM_THREADING,
+            false,
+        ),
+        ("gc", WasmProposal::Gc, WasmFeatures::GC, true),
+        (
+            "exception-handling",
+            WasmProposal::ExceptionHandling,
+            WasmFeatures::EXCEPTIONS,
+            true,
+        ),
+        (
+            "wide-arithmetic",
+            WasmProposal::WideArithmetic,
+            WasmFeatures::WIDE_ARITHMETIC,
+            false,
+        ),
+        (
+            "threads",
+            WasmProposal::Threads,
+            WasmFeatures::THREADS,
+            false,
+        ),
+        (
+            "tail-call",
+            WasmProposal::TailCall,
+            WasmFeatures::TAIL_CALL,
+            false,
+        ),
     ] {
-        let proposal: WasmProposal = name.parse().unwrap_or_else(|e| panic!("{name}: {e}"));
-        Engine::builder()
+        assert_eq!(name.parse(), Ok(proposal), "{name}");
+        let mut base = wasmtime::Config::default();
+        if !on_by_default {
+            base.wasm_features(feature, false);
+        }
+        let engine = Engine::builder()
+            .with_config(base)
             .with_wasm_proposal(proposal)
             .with_pooling_allocator(false)
             .without_max_process_memory()
             .build()
             .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        assert!(
+            engine.inner().get_wasm_features().contains(feature),
+            "{name} is not enabled"
+        );
     }
 }
 
