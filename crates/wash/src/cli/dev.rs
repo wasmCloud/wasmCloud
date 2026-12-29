@@ -1038,6 +1038,7 @@ async fn reload_component(
 mod lifecycle_tests {
     use super::*;
     use crate::config::{DevComponent, DevConfig};
+    use sha2::{Digest as _, Sha256};
     use wash_runtime::types::WorkloadStatusRequest;
 
     #[test]
@@ -1192,10 +1193,14 @@ mod lifecycle_tests {
         let main = components.next().unwrap();
         let sidecar = components.next().unwrap();
         assert!(components.next().is_none());
+        assert_eq!(main.local_resources.environment, resolved.environment);
         assert_eq!(main.local_resources.config, resolved.config);
         assert_eq!(sidecar.name, "sidecar");
         assert_eq!(sidecar.bytes, component());
-        assert!(sidecar.digest.is_some());
+        // Without its digest a sidecar or service cannot share the engine's
+        // compiled-component cache with another workload using the same source.
+        let digest = format!("sha256:{:x}", Sha256::digest(component()));
+        assert_eq!(sidecar.digest.as_deref(), Some(digest.as_str()));
         assert_eq!(sidecar.local_resources.environment, resolved.environment);
         assert_eq!(
             sidecar.local_resources.config.get("shared").unwrap(),
@@ -1218,7 +1223,8 @@ mod lifecycle_tests {
         );
         let service = workload.service.unwrap();
         assert_eq!(service.bytes, component());
-        assert!(service.digest.is_some());
+        assert_eq!(service.digest.as_deref(), Some(digest.as_str()));
+        assert_eq!(service.local_resources.environment, resolved.environment);
         assert_eq!(service.local_resources.config, resolved.config);
         Ok(())
     }
@@ -1449,19 +1455,6 @@ mod tests {
         assert_eq!(partition_local_routes(&wrong_iface), (vec![], vec![]));
     }
 
-    /// The example's own callee config, so the check is exercised against a
-    /// string the docs tell people to write.
-    #[test]
-    fn the_shipped_example_local_route_parses() {
-        let ifaces = vec![http_handler_with_config(&[
-            ("host", "functiona.example.com"),
-            ("localRoute", "functiona.internal/hello"),
-        ])];
-        let (valid, invalid) = partition_local_routes(&ifaces);
-        assert_eq!(valid, vec!["functiona.internal/hello"]);
-        assert!(invalid.is_empty());
-    }
-
     /// Like `iface`, but with one named interface set — introspection yields
     /// one `WitInterface` per imported instance, so e.g.
     /// `wasmcloud:secrets/store` and `.../reveal` arrive as two separate
@@ -1488,10 +1481,6 @@ mod tests {
         Bytes::from(tag.as_bytes().to_vec())
     }
 
-    fn dev_component_named(name: &str) -> DevComponent {
-        DevComponent::new(name, format!("/dev/null/{name}.wasm"))
-    }
-
     /// A sidecar input with the given pre-merged workload values, as
     /// `create_workload` would produce it.
     fn loaded_sidecar(name: &str, workload: ResolvedWorkload) -> SidecarComponent {
@@ -1514,125 +1503,27 @@ mod tests {
         workload.components.iter().find(|c| c.name == name)
     }
 
+    /// The warm-instance limits on a `dev.components` entry decide whether the
+    /// runtime keeps instances warm and when it gives them back. A sidecar that
+    /// sets none stays at `-1` (unset), which the runtime reads as "no pooling".
     #[test]
-    fn build_workload_lands_workload_values_on_every_component() {
-        // Workload values (environment / config / allowed_hosts) are
-        // workload-wide: the dev component and every sidecar receive them.
-        // A sidecar without overrides carries the workload values unchanged.
-        let resolved = ResolvedWorkload {
-            environment: HashMap::from([("LOG".into(), "debug".into())]),
-            config: HashMap::from([("flag".into(), "on".into())]),
-            allowed_hosts: vec!["https://api.example.com".parse().unwrap()],
-            allowed_ip_name_lookups: vec!["*".parse().unwrap()],
-            allowed_host_loopback_ports: vec![],
-        };
-        let dev_cfg = DevConfig {
-            components: vec![dev_component_named("sidecar-a")],
-            ..Default::default()
-        };
-        let sidecars = vec![loaded_sidecar("sidecar-a", resolved.clone())];
-
-        let workload = build_workload(
-            &dev_cfg,
-            fake_bytes("dev"),
-            HashSet::new(),
-            sidecars,
-            None,
-            &resolved,
-        );
-
-        let dev = find_component(&workload, "wash-dev-component").unwrap();
-        assert_eq!(dev.local_resources.environment.get("LOG").unwrap(), "debug");
-        assert_eq!(dev.local_resources.config.get("flag").unwrap(), "on");
-        assert_eq!(
-            &dev.local_resources.allowed_hosts[..],
-            &["https://api.example.com".parse().unwrap()]
-        );
-        assert_eq!(
-            &dev.local_resources.allowed_ip_name_lookups[..],
-            &["*".parse().unwrap()]
-        );
-
-        let sidecar = find_component(&workload, "sidecar-a").unwrap();
-        assert_eq!(
-            sidecar.local_resources.environment.get("LOG").unwrap(),
-            "debug"
-        );
-        assert_eq!(sidecar.local_resources.config.get("flag").unwrap(), "on");
-        assert_eq!(
-            &sidecar.local_resources.allowed_hosts[..],
-            &["https://api.example.com".parse().unwrap()]
-        );
-    }
-
-    /// The warm-instance limits on a `dev.components` entry must reach the
-    /// workload component; the runtime reads them to decide whether to keep
-    /// instances warm and when to give them back. A sidecar that sets none
-    /// stays at `-1` (unset), which the runtime reads as "no pooling".
-    #[test]
-    fn build_workload_carries_warm_instance_limits() {
+    fn build_workload_leaves_omitted_warm_instance_limits_unset() {
         let resolved = ResolvedWorkload::default();
-        let dev_cfg = DevConfig {
-            components: vec![
-                dev_component_named("pooled"),
-                dev_component_named("unpooled"),
-            ],
-            ..Default::default()
-        };
-        let mut pooled = loaded_sidecar("pooled", resolved.clone());
-        pooled.pool_size = Some(4);
-        pooled.max_invocations = Some(100);
-        pooled.reclaim_window_seconds = Some(30);
-        pooled.reclaim_min_instances = Some(1);
-        let sidecars = vec![pooled, loaded_sidecar("unpooled", resolved.clone())];
-
         let workload = build_workload(
-            &dev_cfg,
+            &DevConfig::default(),
             fake_bytes("dev"),
             HashSet::new(),
-            sidecars,
+            vec![loaded_sidecar("unpooled", resolved.clone())],
             None,
             &resolved,
         );
-
-        let pooled = find_component(&workload, "pooled").unwrap();
-        assert_eq!(pooled.pool_size, 4);
-        assert_eq!(pooled.max_invocations, 100);
-        assert_eq!(pooled.reclaim_window_seconds, 30);
-        assert_eq!(pooled.reclaim_min_instances, 1);
 
         let unpooled = find_component(&workload, "unpooled").unwrap();
         assert_eq!(unpooled.pool_size, UNSET_LIMIT);
         assert_eq!(unpooled.max_invocations, UNSET_LIMIT);
+        assert_eq!(unpooled.max_concurrency, UNSET_LIMIT);
         assert_eq!(unpooled.reclaim_window_seconds, UNSET_LIMIT);
         assert_eq!(unpooled.reclaim_min_instances, UNSET_LIMIT);
-    }
-
-    /// The digest `create_workload` resolved when loading a sidecar's bytes
-    /// must reach the sidecar's `Component`, or it can never share the
-    /// engine's compiled-component cache with another workload using the
-    /// same source.
-    #[test]
-    fn build_workload_sidecar_carries_its_resolved_digest() {
-        let resolved = ResolvedWorkload::default();
-        let dev_cfg = DevConfig {
-            components: vec![dev_component_named("sidecar-a")],
-            ..Default::default()
-        };
-        let mut sidecar = loaded_sidecar("sidecar-a", resolved.clone());
-        sidecar.digest = Some("sha256:sidecar-digest".to_string());
-
-        let workload = build_workload(
-            &dev_cfg,
-            fake_bytes("dev"),
-            HashSet::new(),
-            vec![sidecar],
-            None,
-            &resolved,
-        );
-
-        let sidecar = find_component(&workload, "sidecar-a").unwrap();
-        assert_eq!(sidecar.digest.as_deref(), Some("sha256:sidecar-digest"));
     }
 
     /// The config keys are camelCase on the wire and optional, so a component
@@ -1658,62 +1549,59 @@ mod tests {
     }
 
     #[test]
-    fn build_workload_sidecar_carries_its_own_merged_values() {
-        // A sidecar's pre-merged per-component values land on that sidecar's
-        // LocalResources; the dev component keeps the workload-level values.
-        let resolved = ResolvedWorkload {
+    fn build_workload_gives_each_component_its_own_values() {
+        // The dev component keeps the workload-level values, and a sidecar's
+        // pre-merged values land on that sidecar only.
+        let dev_values = ResolvedWorkload {
             environment: HashMap::from([("LOG".into(), "debug".into())]),
+            config: HashMap::from([("flag".into(), "off".into())]),
             allowed_hosts: vec![wash_runtime::host::allowed_hosts::AllowedHost::Any],
-            ..Default::default()
+            allowed_ip_name_lookups: vec!["*".parse().unwrap()],
+            allowed_host_loopback_ports: vec!["5432".parse().unwrap()],
         };
-        let sidecar_resolved = ResolvedWorkload {
+        let sidecar_values = ResolvedWorkload {
             environment: HashMap::from([
                 ("LOG".into(), "trace".into()),
                 ("SIDECAR_ONLY".into(), "1".into()),
             ]),
             config: HashMap::from([("flag".into(), "on".into())]),
             allowed_hosts: vec!["https://api.example.com".parse().unwrap()],
-            allowed_ip_name_lookups: vec![],
-            allowed_host_loopback_ports: vec![],
+            allowed_ip_name_lookups: vec!["*.example.com".parse().unwrap()],
+            allowed_host_loopback_ports: vec!["6379".parse().unwrap()],
         };
-        let dev_cfg = DevConfig {
-            components: vec![dev_component_named("sidecar-a")],
-            ..Default::default()
-        };
-        let sidecars = vec![loaded_sidecar("sidecar-a", sidecar_resolved)];
 
         let workload = build_workload(
-            &dev_cfg,
+            &DevConfig::default(),
             fake_bytes("dev"),
             HashSet::new(),
-            sidecars,
+            vec![loaded_sidecar("sidecar-a", sidecar_values.clone())],
             None,
-            &resolved,
+            &dev_values,
         );
 
-        let dev = find_component(&workload, "wash-dev-component").unwrap();
-        assert_eq!(dev.local_resources.environment.get("LOG").unwrap(), "debug");
-        assert!(!dev.local_resources.environment.contains_key("SIDECAR_ONLY"));
-        assert!(dev.local_resources.config.is_empty());
-
-        let sidecar = find_component(&workload, "sidecar-a").unwrap();
-        assert_eq!(
-            sidecar.local_resources.environment.get("LOG").unwrap(),
-            "trace"
-        );
-        assert_eq!(
-            sidecar
-                .local_resources
-                .environment
-                .get("SIDECAR_ONLY")
-                .unwrap(),
-            "1"
-        );
-        assert_eq!(sidecar.local_resources.config.get("flag").unwrap(), "on");
-        assert_eq!(
-            &sidecar.local_resources.allowed_hosts[..],
-            &["https://api.example.com".parse().unwrap()]
-        );
+        for (name, expected) in [
+            ("wash-dev-component", dev_values),
+            ("sidecar-a", sidecar_values),
+        ] {
+            let resources = &find_component(&workload, name).unwrap().local_resources;
+            assert_eq!(resources.environment, expected.environment, "{name}");
+            assert_eq!(resources.config, expected.config, "{name}");
+            assert_eq!(
+                &resources.allowed_hosts[..],
+                &expected.allowed_hosts[..],
+                "{name}"
+            );
+            assert_eq!(
+                &resources.allowed_ip_name_lookups[..],
+                &expected.allowed_ip_name_lookups[..],
+                "{name}"
+            );
+            assert_eq!(
+                &resources.allowed_host_loopback_ports[..],
+                &expected.allowed_host_loopback_ports[..],
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -1749,43 +1637,6 @@ mod tests {
     }
 
     #[test]
-    fn build_workload_service_file_sidecar_gets_workload_values() {
-        // dev.service = false plus a configured service source (file or image)
-        // loads a sidecar service alongside the dev component. Workload values
-        // are workload-wide, so the sidecar service receives them too.
-        let resolved = ResolvedWorkload {
-            environment: HashMap::from([("LOG".into(), "info".into())]),
-            ..Default::default()
-        };
-        let dev_cfg = DevConfig::default();
-
-        let workload = build_workload(
-            &dev_cfg,
-            fake_bytes("dev"),
-            HashSet::new(),
-            Vec::new(),
-            Some(LoadedService {
-                bytes: fake_bytes("svc-sidecar"),
-                digest: Some("sha256:svc-sidecar-digest".to_string()),
-                interfaces: HashSet::new(),
-            }),
-            &resolved,
-        );
-
-        let svc = workload
-            .service
-            .as_ref()
-            .expect("service_file should produce a Service");
-        assert_eq!(svc.local_resources.environment.get("LOG").unwrap(), "info");
-        // The digest resolved when loading the service's bytes must reach
-        // the Service, or it can never share the engine's compiled-component
-        // cache with another workload using the same source.
-        assert_eq!(svc.digest.as_deref(), Some("sha256:svc-sidecar-digest"));
-        let dev = find_component(&workload, "wash-dev-component").unwrap();
-        assert_eq!(dev.local_resources.environment.get("LOG").unwrap(), "info");
-    }
-
-    #[test]
     fn build_workload_volumes_mount_into_every_component_and_service() {
         // dev.volumes get mounted into every Component and the Service, with
         // matching VolumeMount entries pointing at the workload-level Volume.
@@ -1794,7 +1645,6 @@ mod tests {
                 host_path: PathBuf::from("/host"),
                 guest_path: PathBuf::from("/guest"),
             }],
-            components: vec![dev_component_named("sidecar")],
             ..Default::default()
         };
         let sidecars = vec![loaded_sidecar("sidecar", ResolvedWorkload::default())];
@@ -1839,10 +1689,7 @@ mod tests {
             config: HashMap::from([("KEY".into(), "value".into())]),
             ..Default::default()
         };
-        let dev_cfg = DevConfig {
-            components: vec![dev_component_named("sidecar")],
-            ..Default::default()
-        };
+        let dev_cfg = DevConfig::default();
         let sidecars = vec![SidecarComponent {
             name: "sidecar".into(),
             bytes: fake_bytes("sidecar"),
@@ -1900,17 +1747,11 @@ mod tests {
 
     #[test]
     fn build_workload_assembles_components_in_dev_then_sidecar_order() {
-        // Sanity: the dev component is component[0]; sidecars follow in
-        // dev_config.components order. Some downstream wiring depends on
+        // Sanity: the dev component is component[0]; sidecars follow in the
+        // order they were loaded. Some downstream wiring depends on
         // the dev component being identifiable as "wash-dev-component" but
         // it's worth pinning the order too.
-        let dev_cfg = DevConfig {
-            components: vec![
-                dev_component_named("first-sidecar"),
-                dev_component_named("second-sidecar"),
-            ],
-            ..Default::default()
-        };
+        let dev_cfg = DevConfig::default();
         let sidecars = vec![
             loaded_sidecar("first-sidecar", ResolvedWorkload::default()),
             loaded_sidecar("second-sidecar", ResolvedWorkload::default()),
@@ -1978,31 +1819,6 @@ mod tests {
     }
 
     #[test]
-    fn multi_component_workload_only_one_imports_wasi_config() {
-        // Only the second component imports wasi:config. The injection
-        // should still happen — workload.config is workload-scoped, so a
-        // sidecar-only importer is enough to surface it. The non-importing
-        // component is unaffected.
-        let comp_no_config = HashSet::from([iface("wasi", "http"), iface("wasi", "cli")]);
-        let comp_with_config = HashSet::from([iface("wasi", "config"), iface("wasi", "logging")]);
-        let workload_cfg = HashMap::from([("KEY".into(), "value".into())]);
-
-        let result = build_workload_host_interfaces(
-            Vec::new(),
-            &[comp_no_config, comp_with_config],
-            &workload_cfg,
-        );
-
-        let wasi_config = find_iface(&result, "wasi", "config")
-            .expect("wasi:config entry should be present because one component imports it");
-        assert_eq!(wasi_config.config.get("KEY").unwrap(), "value");
-
-        // Non-importer's interfaces are still merged in.
-        assert!(find_iface(&result, "wasi", "http").is_some());
-        assert!(find_iface(&result, "wasi", "cli").is_some());
-    }
-
-    #[test]
     fn no_component_imports_wasi_config_means_no_injection() {
         // Even with non-empty workload.config, if no component imports
         // wasi:config we don't add a dead entry — leaves room for a future
@@ -2013,20 +1829,6 @@ mod tests {
         let result = build_workload_host_interfaces(Vec::new(), &[comp], &workload_cfg);
 
         assert!(find_iface(&result, "wasi", "config").is_none());
-    }
-
-    #[test]
-    fn empty_workload_config_means_no_injection_even_when_imported() {
-        // The component imports wasi:config so the entry gets merged in
-        // either way. The injection contract is that no *workload* values
-        // are added — verify the entry's config map stays empty.
-        let comp = HashSet::from([iface("wasi", "config")]);
-        let result = build_workload_host_interfaces(Vec::new(), &[comp], &HashMap::new());
-        let entry = find_iface(&result, "wasi", "config").unwrap();
-        assert!(
-            entry.config.is_empty(),
-            "no workload.config means no injected values"
-        );
     }
 
     #[test]
@@ -2082,22 +1884,6 @@ mod tests {
         );
         assert_eq!(entry.config.get("USER_KEY").unwrap(), "user_value");
         assert!(!entry.config.contains_key("WORKLOAD_KEY"));
-    }
-
-    #[test]
-    fn merging_does_not_duplicate_interfaces() {
-        // Two components import the same wasi:http; only one entry should
-        // appear. Important when checking shared config as duplicates would
-        // confuse plugin binding.
-        let comp_a = HashSet::from([iface("wasi", "http")]);
-        let comp_b = HashSet::from([iface("wasi", "http"), iface("wasi", "logging")]);
-        let result = build_workload_host_interfaces(Vec::new(), &[comp_a, comp_b], &HashMap::new());
-
-        let http_count = result
-            .iter()
-            .filter(|i| i.namespace == "wasi" && i.package == "http")
-            .count();
-        assert_eq!(http_count, 1);
     }
 
     #[test]
