@@ -114,7 +114,7 @@ impl KvBackend for InMemoryBackend {
         let mut keys: Vec<String> = b.entries.keys().cloned().collect();
         keys.sort();
         let start = cursor.unwrap_or(0) as usize;
-        let end = std::cmp::min(start + PAGE_SIZE, keys.len());
+        let end = std::cmp::min(start.saturating_add(PAGE_SIZE), keys.len());
         let page = keys.get(start..end).unwrap_or_default().to_vec();
         let next = (end < keys.len()).then_some(end as u64);
         Ok(KeyResponse {
