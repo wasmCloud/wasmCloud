@@ -1135,10 +1135,16 @@ fn inbound_placeholders_are_recognised() {
             "{uri} {headers:?}"
         );
     }
-    assert!(!carries_placeholder(&request(
-        "https://h/?k=wash_ph_short",
-        &[("x-k", "plain".into())]
-    )));
+    // The marker alone is not a placeholder, wherever it is.
+    let mut bare = request(
+        "https://api.example.com/?k=wash_ph_short",
+        &[("x-k", "a wash_ph_ note".into())],
+    );
+    assert!(!carries_placeholder(&bare));
+    assert_eq!(
+        run(&mut bare, &[api_secret(Some(b"s-0123456789abcdef"))]),
+        Ok(0)
+    );
 }
 
 #[test]
@@ -1212,36 +1218,6 @@ fn a_placeholder_spelled_another_way_is_still_found() {
 }
 
 #[test]
-fn a_secret_echoed_in_another_encoding_is_dropped() {
-    let mut req = request("https://api.example.com/", &[bearer()]);
-    let done = substitute(&mut req, &[api_secret(Some(b"s-0123456789abcdef"))]).unwrap();
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::LOCATION,
-        HeaderValue::from_static("https://x/?t=s%2D0123456789abcdef"),
-    );
-    headers.insert("x-plus", HeaderValue::from_static("s-0123456789+abcdef"));
-    headers.insert("x-other", HeaderValue::from_static("untouched"));
-    done.revert(&mut headers);
-    assert!(headers.get(header::LOCATION).is_none());
-    assert_eq!(headers["x-plus"], "s-0123456789+abcdef", "not the secret");
-    assert_eq!(headers["x-other"], "untouched");
-}
-
-#[test]
-fn a_bare_marker_is_not_a_placeholder() {
-    let mut req = request(
-        "https://api.example.com/?k=wash_ph_short",
-        &[("x-k", "a wash_ph_ note".into())],
-    );
-    assert!(!carries_placeholder(&req));
-    assert_eq!(
-        run(&mut req, &[api_secret(Some(b"s-0123456789abcdef"))]),
-        Ok(0)
-    );
-}
-
-#[test]
 fn a_secret_echoed_in_any_reading_is_dropped() {
     const VALUE: &str = "ab+cd/ef=gh-0123456789";
     let escape = |s: &str| -> String { s.bytes().map(|b| format!("%{b:02X}")).collect() };
@@ -1260,6 +1236,7 @@ fn a_secret_echoed_in_any_reading_is_dropped() {
         escape(VALUE),
         escape(&escape(VALUE)),
         escape(&escape(&escape(VALUE))),
+        "https://x/?t=ab+cd/ef=gh%2D0123456789".to_string(),
     ];
     let mut headers = HeaderMap::new();
     for (i, echo) in echoes.iter().enumerate() {
@@ -1269,19 +1246,21 @@ fn a_secret_echoed_in_any_reading_is_dropped() {
         );
     }
     headers.insert("x-raw", HeaderValue::from_static(VALUE));
-    headers.insert(
-        "x-space",
-        HeaderValue::from_static("ab cd/ef=gh-0123456789"),
-    );
+    let near_misses = ["ab cd/ef=gh-0123456789", "ab+cd/ef=gh-01234+56789"];
+    for (i, near) in near_misses.iter().enumerate() {
+        headers.insert(
+            HeaderName::try_from(format!("x-near-{i}")).unwrap(),
+            HeaderValue::from_static(near),
+        );
+    }
     done.revert(&mut headers);
     for (i, echo) in echoes.iter().enumerate() {
         assert!(headers.get(format!("x-echo-{i}")).is_none(), "{echo}");
     }
     assert_eq!(headers["x-raw"], PLACEHOLDER);
-    assert_eq!(
-        headers["x-space"], "ab cd/ef=gh-0123456789",
-        "not the secret"
-    );
+    for (i, near) in near_misses.iter().enumerate() {
+        assert_eq!(headers[format!("x-near-{i}")], *near, "not the secret");
+    }
 
     let mut req = request(&format!("https://api.example.com/?key={PLACEHOLDER}"), &[]);
     let secret = secret_in(SecretForm::Query("key".into()), Some(VALUE.as_bytes()));

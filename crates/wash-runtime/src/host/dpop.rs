@@ -412,13 +412,22 @@ mod tests {
         assert!(origin(&userinfo).is_none());
     }
 
+    /// RFC 7638 fixes the members, their order and the lack of spaces, so the
+    /// expected input is spelled out here from the key the proof publishes.
     #[test]
     fn the_thumbprint_is_over_the_canonical_jwk() {
         let key = DpopKey::generate().unwrap();
-        assert_eq!(
-            key.thumbprint,
-            B64.encode(digest(&SHA256, key.jwk.as_bytes()))
+        let uri: http::Uri = "https://api.example.com/".parse().unwrap();
+        let proof = key.proof(&http::Method::GET, &uri, None).unwrap();
+        let header = decode(proof.to_str().unwrap().split('.').next().unwrap());
+        let (x, y) = (
+            header["jwk"]["x"].as_str().unwrap(),
+            header["jwk"]["y"].as_str().unwrap(),
         );
-        assert_eq!(key.thumbprint().len(), 43);
+        let canonical = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
+        assert_eq!(
+            key.thumbprint(),
+            B64.encode(digest(&SHA256, canonical.as_bytes()))
+        );
     }
 }

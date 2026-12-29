@@ -263,6 +263,8 @@ fn an_x509_svid_must_name_exactly_one_spiffe_id_on_a_non_ca_leaf() {
         vec![ca.leaf(&[PEER, "spiffe://peer.test/wi/b"], &[])],
         vec![ca.leaf(&["https://peer.test/a"], &[])],
         vec![ca.leaf(&["spiffe://peer.test"], &[])],
+        vec![ca.leaf(&["spiffe://peer.test/a%2Fb"], &[])],
+        vec![ca.leaf(&[], &[])],
         vec![ca.der.clone()],
         vec![],
     ] {
@@ -397,9 +399,17 @@ fn a_jwt_svid_verifies_against_its_trust_domains_keys() {
     assert_eq!(verified.audience, ["svc", "x"]);
     assert!(bundles.verify_jwt_svid(&token, "other").is_err());
 
-    let mut tampered = token.clone();
-    tampered.insert(tampered.find('.').unwrap() + 2, 'A');
-    assert!(bundles.verify_jwt_svid(&tampered, "svc").is_err());
+    // Claims that pass every other rule, under the signature of the originals.
+    let mut raised = claims.clone();
+    raised["sub"] = "spiffe://peer.test/wi/admin".into();
+    let resigned = sign(&key, header, raised);
+    bundles.verify_jwt_svid(&resigned, "svc").unwrap();
+    let (signed, _) = resigned.rsplit_once('.').unwrap();
+    let (_, signature) = token.rsplit_once('.').unwrap();
+    let err = bundles
+        .verify_jwt_svid(&format!("{signed}.{signature}"), "svc")
+        .unwrap_err();
+    assert!(err.to_string().contains("signature"), "{err:#}");
 }
 
 #[test]

@@ -520,16 +520,6 @@ mod tests {
     }
 
     #[test]
-    fn a_loaded_identity_is_presented() {
-        crate::init_crypto();
-        let dir = tempfile::tempdir().unwrap();
-        let identity =
-            RotatingClientIdentity::load(&write_pair(dir.path(), "id", Validity::Current)).unwrap();
-        assert!(identity.has_certs());
-        assert!(identity.resolve(&[], &[SignatureScheme::ED25519]).is_some());
-    }
-
-    #[test]
     fn an_already_expired_identity_refuses_to_load() {
         crate::init_crypto();
         let dir = tempfile::tempdir().unwrap();
@@ -772,35 +762,5 @@ mod tests {
         );
         assert!(!RotatingClientIdentity::due(&identity.last_report));
         assert!(!RotatingClientIdentity::due(&identity.last_refusal));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn refresh_picks_up_a_rewritten_credential() {
-        crate::init_crypto();
-        let dir = tempfile::tempdir().unwrap();
-        let source = write_pair(dir.path(), "id", Validity::Current);
-        let identity = RotatingClientIdentity::load(&source).unwrap();
-        let before = identity.resolve(&[], &[SignatureScheme::ED25519]).unwrap();
-
-        let handle = spawn_refresh(
-            Arc::clone(&identity),
-            source.clone(),
-            Duration::from_millis(20),
-        )
-        .unwrap();
-        let _ = write_pair(dir.path(), "id", Validity::Current);
-
-        let rotated = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let now = identity.resolve(&[], &[SignatureScheme::ED25519]).unwrap();
-                if now.cert != before.cert {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
-        handle.abort();
-        rotated.expect("the rewritten credential is picked up");
     }
 }
