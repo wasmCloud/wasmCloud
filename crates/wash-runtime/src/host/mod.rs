@@ -2896,10 +2896,8 @@ mod tests {
             "the host is gone, and the handler clone this embedder kept must \
              not make its store look like it is still hosted"
         );
-        assert!(
-            Arc::strong_count(&handler) > 0,
-            "precondition: the embedder's handler clone outlives the host"
-        );
+        // The embedder's clone is held until here.
+        drop(handler);
     }
 
     #[cfg(feature = "host-component-plugins")]
@@ -2922,7 +2920,7 @@ mod tests {
         drop(host);
         assert!(link.host_is_gone());
         assert!(host_ref.handler().is_none());
-        assert!(Arc::strong_count(&handler) > 0);
+        drop(handler);
     }
 
     #[cfg(feature = "host-component-plugins")]
@@ -3192,40 +3190,46 @@ mod tests {
         ));
     }
 
+    /// The id is taken when a start begins, not when it finishes: a second
+    /// start under it is refused while the first is still binding.
     #[tokio::test]
     async fn test_concurrent_workload_starts_reserve_id_atomically() {
-        let host = Host::builder().build().expect("failed to build host");
-        let request = empty_workload_start_request("concurrent-duplicate");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let plugin = Arc::new(BindRecordingPlugin {
+            bind_gate: Some(Arc::clone(&gate)),
+            ..Default::default()
+        });
+        let host = Arc::new(host_with(Arc::clone(&plugin)));
+        let starting = {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move { host.workload_start(marker_request("duplicate")).await })
+        };
+        reached(&plugin.bind_entered).await;
 
-        let (first, second) = tokio::join!(
-            host.workload_start(request.clone()),
-            host.workload_start(request)
-        );
-        let states = [
-            first
-                .expect("first start should return a response")
-                .workload_status
-                .workload_state,
+        let second = tokio::time::timeout(
+            Duration::from_secs(30),
+            host.workload_start(marker_request("duplicate")),
+        )
+        .await
+        .expect("the second start must be refused, not reach the plugin")
+        .expect("second start should return a response");
+        assert_eq!(second.workload_status.workload_state, WorkloadState::Error);
+        assert!(
             second
-                .expect("second start should return a response")
                 .workload_status
-                .workload_state,
-        ];
+                .message
+                .contains("Workload ID [duplicate] already exists"),
+            "unexpected rejection message: {}",
+            second.workload_status.message
+        );
 
-        assert_eq!(
-            states
-                .iter()
-                .filter(|state| **state == WorkloadState::Running)
-                .count(),
-            1
-        );
-        assert_eq!(
-            states
-                .iter()
-                .filter(|state| **state == WorkloadState::Error)
-                .count(),
-            1
-        );
+        gate.add_permits(1);
+        let first = starting
+            .await
+            .expect("the start task should not panic")
+            .expect("first start should return a response");
+        assert_eq!(first.workload_status.workload_state, WorkloadState::Running);
+        assert_eq!(plugin.bound(), vec!["duplicate".to_string()]);
         assert_eq!(
             host.workloads
                 .read()
@@ -3235,95 +3239,42 @@ mod tests {
         );
     }
 
+    /// Bytes that are not a component fail the start for that reason, in a
+    /// component and in a service alike.
     #[tokio::test]
-    async fn test_workload_start_failed() {
-        let host = Host::builder().build().expect("failed to build host");
+    async fn test_workload_start_failed_with_invalid_wasm() {
+        let invalid = || bytes::Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut component = marker_request("bad-component");
+        component.workload.components[0].bytes = invalid();
+        let mut service = service_fails_after_bind_request("bad-service");
+        service.workload.service.as_mut().unwrap().bytes = invalid();
 
-        let workload_status = host
-            .workload_start(WorkloadStartRequest {
-                workload_id: "test".to_string(),
-                workload: Workload {
-                    owner: None,
-                    plugin_secrets: Vec::new(),
-                    namespace: "wasmcloud".to_string(),
-                    name: "test".to_string(),
-                    annotations: Default::default(),
-                    service: None,
-                    components: vec![Component {
-                        name: "test".to_string(),
-                        digest: None,
-                        bytes: vec![0xD, 0xE, 0xA, 0xD, 0xB, 0xE, 0xE, 0xF].into(),
-                        local_resources: Default::default(),
-                        pool_size: 1,
-                        max_invocations: 100,
-                        max_concurrency: 1,
-                        ..Default::default()
-                    }],
-                    host_interfaces: vec![],
-                    volumes: vec![],
-                },
-            })
-            .await;
-
-        assert!(matches!(
-            workload_status,
-            Ok(WorkloadStartResponse {
-                workload_status: WorkloadStatus {
-                    workload_state: WorkloadState::Error,
-                    ..
-                }
-            })
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_service_start_failed_with_invalid_wasm() {
-        let host = Host::builder().build().expect("failed to build host");
-
-        let workload_status = host
-            .workload_start(WorkloadStartRequest {
-                workload_id: "test-bad-service".to_string(),
-                workload: Workload {
-                    owner: None,
-                    plugin_secrets: Vec::new(),
-                    namespace: "wasmcloud".to_string(),
-                    name: "bad-service-test".to_string(),
-                    annotations: Default::default(),
-                    service: Some(crate::types::Service {
-                        bytes: vec![0xDE, 0xAD, 0xBE, 0xEF].into(),
-                        digest: None,
-                        local_resources: Default::default(),
-                        max_restarts: 0,
-                        ports: Vec::new(),
-                    }),
-                    components: vec![],
-                    host_interfaces: vec![],
-                    volumes: vec![],
-                },
-            })
-            .await;
-
-        assert!(matches!(
-            workload_status,
-            Ok(WorkloadStartResponse {
-                workload_status: WorkloadStatus {
-                    workload_state: WorkloadState::Error,
-                    ..
-                }
-            })
-        ));
+        let host = host_with(Arc::new(BindRecordingPlugin::default()));
+        for request in [component, service] {
+            let id = request.workload_id.clone();
+            let status = host
+                .workload_start(request)
+                .await
+                .expect("a failed start is a response")
+                .workload_status;
+            assert_eq!(status.workload_state, WorkloadState::Error, "{id}");
+            for cause in ["failed to compile component", "bad magic number"] {
+                assert!(status.message.contains(cause), "{id}: {}", status.message);
+            }
+        }
     }
 
     /// Records which workloads it was bound to and unbound from, so a test can
     /// assert that a workload which never finished starting still gave its
-    /// binding back. `bind_delay` holds a start open long enough for a stop to
-    /// race it, and `unbind_delay` does the same for a teardown.
+    /// binding back. A gate holds every bind or unbind until it has a permit,
+    /// and `bind_entered` and `unbind_entered` tell when one is waiting there,
+    /// so a test can act while a start or a teardown is known to be under way.
     #[derive(Default)]
     struct BindRecordingPlugin {
         bound: std::sync::Mutex<Vec<String>>,
         unbound: std::sync::Mutex<Vec<String>>,
-        bind_delay: Duration,
-        unbind_delay: Duration,
+        bind_entered: tokio::sync::Notify,
+        bind_gate: Option<Arc<tokio::sync::Semaphore>>,
         unbind_entered: tokio::sync::Notify,
         unbind_gate: Option<Arc<tokio::sync::Semaphore>>,
     }
@@ -3362,8 +3313,9 @@ mod tests {
             workload: &crate::engine::workload::UnresolvedWorkload,
             _interfaces: crate::plugin::WitInterfaces<'_>,
         ) -> anyhow::Result<()> {
-            if !self.bind_delay.is_zero() {
-                tokio::time::sleep(self.bind_delay).await;
+            self.bind_entered.notify_one();
+            if let Some(gate) = &self.bind_gate {
+                gate.acquire().await?.forget();
             }
             self.bound
                 .lock()
@@ -3380,9 +3332,6 @@ mod tests {
             self.unbind_entered.notify_one();
             if let Some(gate) = &self.unbind_gate {
                 gate.acquire().await?.forget();
-            }
-            if !self.unbind_delay.is_zero() {
-                tokio::time::sleep(self.unbind_delay).await;
             }
             self.unbound
                 .lock()
@@ -3472,6 +3421,13 @@ mod tests {
         }
     }
 
+    /// Wait for `event`, which a [`BindRecordingPlugin`] reports.
+    async fn reached(event: &tokio::sync::Notify) {
+        tokio::time::timeout(Duration::from_secs(30), event.notified())
+            .await
+            .expect("the plugin callback was never reached");
+    }
+
     fn host_with(plugin: Arc<BindRecordingPlugin>) -> Host {
         Host::builder()
             .with_plugin(plugin)
@@ -3480,7 +3436,8 @@ mod tests {
             .expect("failed to build host")
     }
 
-    struct NoIssuer;
+    /// An issuer that is never available.
+    pub(super) struct NoIssuer;
 
     #[async_trait::async_trait]
     impl crate::host::workload_identity::IdentityIssuer for NoIssuer {
@@ -3540,9 +3497,7 @@ mod tests {
     /// the identity when the workload is gone.
     #[tokio::test]
     async fn a_workload_starts_with_identity_only_with_approved_code() -> anyhow::Result<()> {
-        use crate::host::workload_identity::{
-            IdentityGrant, SchedulingLease, WorkloadCredentials, sha256_digest,
-        };
+        use crate::host::workload_identity::{WorkloadCredentials, sha256_digest};
         let credentials = WorkloadCredentials::new(
             Arc::new(NoIssuer),
             crate::host::http_client::default_client_tls_config(),
@@ -3553,21 +3508,8 @@ mod tests {
             .build()?
             .start()
             .await?;
-        let grant = |digest: String| IdentityGrant {
-            namespace: None,
-            identity_ref: None,
-            approved_digests: vec![digest],
-            scheduling_lease: SchedulingLease::new(
-                b"lease".to_vec(),
-                std::time::SystemTime::now() + Duration::from_secs(60),
-            ),
-            mtls_destinations: Vec::new(),
-            jwt_audiences: vec!["aud".into()],
-            ingress_hosts: Vec::new(),
-            peer_trust_domains: None,
-        };
 
-        credentials.bind("unapproved", grant(sha256_digest(b"other code")))?;
+        credentials.bind("unapproved", identity_grant(sha256_digest(b"other code")))?;
         let refused = host.workload_start(marker_request("unapproved")).await?;
         assert_eq!(refused.workload_status.workload_state, WorkloadState::Error);
         assert!(
@@ -3577,7 +3519,10 @@ mod tests {
         );
         assert!(!credentials.is_bound("unapproved"));
 
-        credentials.bind("approved", grant(sha256_digest(&marker_component_wasm())))?;
+        credentials.bind(
+            "approved",
+            identity_grant(sha256_digest(&marker_component_wasm())),
+        )?;
         let started = host.workload_start(marker_request("approved")).await?;
         assert_eq!(
             started.workload_status.workload_state,
@@ -3594,7 +3539,8 @@ mod tests {
         Ok(())
     }
 
-    fn identity_grant(digest: String) -> crate::host::workload_identity::IdentityGrant {
+    /// A grant that approves `digest` for one JWT audience.
+    pub(super) fn identity_grant(digest: String) -> crate::host::workload_identity::IdentityGrant {
         crate::host::workload_identity::IdentityGrant {
             namespace: None,
             identity_ref: None,
@@ -3711,7 +3657,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopping_the_host_releases_every_identity() -> anyhow::Result<()> {
-        use crate::host::workload_identity::{IdentityGrant, SchedulingLease, WorkloadCredentials};
+        use crate::host::workload_identity::{WorkloadCredentials, sha256_digest};
         let credentials = WorkloadCredentials::new(
             Arc::new(NoIssuer),
             crate::host::http_client::default_client_tls_config(),
@@ -3721,22 +3667,7 @@ mod tests {
             .build()?
             .start()
             .await?;
-        credentials.bind(
-            "bound",
-            IdentityGrant {
-                namespace: None,
-                identity_ref: None,
-                approved_digests: vec![crate::host::workload_identity::sha256_digest(b"code")],
-                scheduling_lease: SchedulingLease::new(
-                    b"lease".to_vec(),
-                    std::time::SystemTime::now() + Duration::from_secs(60),
-                ),
-                mtls_destinations: Vec::new(),
-                jwt_audiences: vec!["aud".into()],
-                ingress_hosts: Vec::new(),
-                peer_trust_domains: None,
-            },
-        )?;
+        credentials.bind("bound", identity_grant(sha256_digest(b"code")))?;
         host.stop().await?;
         assert!(!credentials.is_bound("bound"));
         Ok(())
@@ -3807,9 +3738,7 @@ mod tests {
     /// up with the rest of its teardown, so the id can be bound again.
     #[tokio::test]
     async fn a_cancelled_start_releases_its_identity() -> anyhow::Result<()> {
-        use crate::host::workload_identity::{
-            IdentityGrant, SchedulingLease, WorkloadCredentials, sha256_digest,
-        };
+        use crate::host::workload_identity::{WorkloadCredentials, sha256_digest};
         let credentials = WorkloadCredentials::new(
             Arc::new(NoIssuer),
             crate::host::http_client::default_client_tls_config(),
@@ -3828,19 +3757,7 @@ mod tests {
             .build()?
             .start()
             .await?;
-        let grant = || IdentityGrant {
-            namespace: None,
-            identity_ref: None,
-            approved_digests: vec![sha256_digest(&marker_component_wasm())],
-            scheduling_lease: SchedulingLease::new(
-                b"lease".to_vec(),
-                std::time::SystemTime::now() + Duration::from_secs(60),
-            ),
-            mtls_destinations: Vec::new(),
-            jwt_audiences: vec!["aud".into()],
-            ingress_hosts: Vec::new(),
-            peer_trust_domains: None,
-        };
+        let grant = || identity_grant(sha256_digest(&marker_component_wasm()));
         credentials.bind("cancelled", grant())?;
         let task = tokio::spawn({
             let host = host.clone();
@@ -5113,8 +5030,9 @@ mod tests {
     /// bound and its service keeps running with no record of either.
     #[tokio::test]
     async fn test_stop_racing_a_start_releases_the_workload() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let plugin = Arc::new(BindRecordingPlugin {
-            bind_delay: Duration::from_millis(300),
+            bind_gate: Some(Arc::clone(&gate)),
             ..Default::default()
         });
         let host = Arc::new(host_with(Arc::clone(&plugin)));
@@ -5124,8 +5042,8 @@ mod tests {
             tokio::spawn(async move { host.workload_start(marker_request("raced")).await })
         };
 
-        // Stop while the plugin's bind is still sleeping.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Stop while the plugin's bind is still waiting.
+        reached(&plugin.bind_entered).await;
         let stopped = host
             .workload_stop(WorkloadStopRequest {
                 workload_id: "raced".to_string(),
@@ -5137,6 +5055,7 @@ mod tests {
             WorkloadState::Stopping
         );
 
+        gate.add_permits(1);
         let started = starting
             .await
             .expect("the start task should not panic")
@@ -5169,8 +5088,9 @@ mod tests {
     /// entirely, left running with nothing tracking it.
     #[tokio::test]
     async fn test_a_second_stop_does_not_free_an_in_flight_teardown() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let plugin = Arc::new(BindRecordingPlugin {
-            unbind_delay: Duration::from_millis(300),
+            unbind_gate: Some(Arc::clone(&gate)),
             ..Default::default()
         });
         let host = Arc::new(host_with(Arc::clone(&plugin)));
@@ -5188,8 +5108,8 @@ mod tests {
             })
         };
 
-        // A retried stop, while the first one's unbind is still sleeping.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // A retried stop, while the first one's unbind is still waiting.
+        reached(&plugin.unbind_entered).await;
         host.workload_stop(WorkloadStopRequest {
             workload_id: "held".to_string(),
         })
@@ -5214,6 +5134,7 @@ mod tests {
             "the id is still taken, so a start under it is refused rather than racing the teardown"
         );
 
+        gate.add_permits(1);
         stopping
             .await
             .expect("the stop task should not panic")
@@ -5237,8 +5158,9 @@ mod tests {
     /// released what it bound.
     #[tokio::test]
     async fn test_a_failure_mid_start_is_published_once_released() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let plugin = Arc::new(BindRecordingPlugin {
-            bind_delay: Duration::from_millis(300),
+            bind_gate: Some(Arc::clone(&gate)),
             ..Default::default()
         });
         let host = Arc::new(host_with(Arc::clone(&plugin)));
@@ -5248,11 +5170,12 @@ mod tests {
             tokio::spawn(async move { host.workload_start(marker_request("evicted")).await })
         };
 
-        // Fail it while the plugin's bind is still sleeping.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Fail it while the plugin's bind is still waiting.
+        reached(&plugin.bind_entered).await;
         host.fail_workload("evicted", "crash-looping".to_string())
             .await;
 
+        gate.add_permits(1);
         let started = starting
             .await
             .expect("the start task should not panic")
@@ -5280,9 +5203,11 @@ mod tests {
     /// second stop to collect.
     #[tokio::test]
     async fn test_a_stop_after_a_mid_start_failure_frees_the_id_once_released() {
+        let bind_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let unbind_gate = Arc::new(tokio::sync::Semaphore::new(0));
         let plugin = Arc::new(BindRecordingPlugin {
-            bind_delay: Duration::from_millis(300),
-            unbind_delay: Duration::from_millis(300),
+            bind_gate: Some(Arc::clone(&bind_gate)),
+            unbind_gate: Some(Arc::clone(&unbind_gate)),
             ..Default::default()
         });
         let host = Arc::new(host_with(Arc::clone(&plugin)));
@@ -5292,7 +5217,7 @@ mod tests {
             tokio::spawn(async move { host.workload_start(marker_request("evicted")).await })
         };
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        reached(&plugin.bind_entered).await;
         host.fail_workload("evicted", "crash-looping".to_string())
             .await;
         host.workload_stop(WorkloadStopRequest {
@@ -5300,6 +5225,10 @@ mod tests {
         })
         .await
         .expect("a stop should report rather than error");
+        // The second permit is for the redeploy below, so that one wrongly let
+        // through fails the test rather than hanging it.
+        bind_gate.add_permits(2);
+        reached(&plugin.unbind_entered).await;
         let redeployed = host
             .workload_start(marker_request("evicted"))
             .await
@@ -5309,6 +5238,7 @@ mod tests {
             WorkloadState::Error,
             "the id is still held, so a start under it is refused"
         );
+        unbind_gate.add_permits(1);
 
         starting
             .await
@@ -5399,35 +5329,52 @@ mod tests {
         assert_eq!(*handler.unbound.lock().unwrap(), ["sender"]);
     }
 
+    /// HTTP is reported for a component that imports or exports it, though no
+    /// plugin serves it. Of the rest, only what a registered plugin serves is.
     #[test]
-    fn test_extract_component_interfaces_with_http_export() {
-        // Create a component that exports wasi:http/incoming-handler
-        // Using import syntax since WAT exports require actual implementations
-        let wat = r#"
-            (component
-                (import "wasi:http/incoming-handler@0.2.0" (instance))
-            )
-        "#;
-        let component_bytes = wat::parse_str(wat).expect("failed to parse WAT");
-
-        let host = Host::builder().build().expect("failed to build host");
-
-        let interfaces = host
-            .intersect_interfaces(&component_bytes)
-            .expect("failed to extract interfaces");
-
-        // Should have extracted 1 interface
-        assert_eq!(interfaces.len(), 1, "expected 1 interface");
-
-        // Check for wasi:http interface
-        let http_interface = interfaces
-            .iter()
-            .find(|i| i.namespace == "wasi" && i.package == "http")
-            .expect("wasi:http interface not found");
-        assert!(
-            http_interface.interfaces.contains("incoming-handler"),
-            "should contain incoming-handler interface"
-        );
+    fn test_extract_component_interfaces_keeps_http_and_what_plugins_serve() {
+        let host = host_with(Arc::new(BindRecordingPlugin::default()));
+        let http = "wasi:http/incoming-handler,outgoing-handler";
+        let marker = "test:probe/marker@0.1.0";
+        for (case, wat, expected) in [
+            (
+                "exports wasi:http",
+                r#"(component
+                    (instance $empty)
+                    (export "wasi:http/incoming-handler@0.2.0" (instance $empty)))"#,
+                http,
+            ),
+            (
+                "imports wasi:http",
+                r#"(component (import "wasi:http/outgoing-handler@0.2.0" (instance)))"#,
+                http,
+            ),
+            (
+                "imports a served and an unserved interface",
+                r#"(component
+                    (import "test:probe/marker@0.1.0" (instance))
+                    (import "test:other/unserved@0.1.0" (instance)))"#,
+                marker,
+            ),
+            (
+                "exports a served and an unserved interface",
+                r#"(component
+                    (instance $empty)
+                    (export "test:probe/marker@0.1.0" (instance $empty))
+                    (export "test:other/unserved@0.1.0" (instance $empty)))"#,
+                marker,
+            ),
+        ] {
+            let component = wat::parse_str(wat).expect("failed to parse WAT");
+            let interfaces = host
+                .intersect_interfaces(&component)
+                .expect("failed to extract interfaces");
+            assert_eq!(
+                interfaces,
+                HashSet::from([WitInterface::from(expected)]),
+                "{case}"
+            );
+        }
     }
 
     #[test]
