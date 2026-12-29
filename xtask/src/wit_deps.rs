@@ -8,7 +8,8 @@
 //! `crates/wash-runtime/wit/`, `check` verifies that no symlinks exist, that
 //! version bumps do not leave behind only stale copies, and that the vendored
 //! files match `wit/<pkg>/wit/` byte-for-byte. `sync` refreshes those vendored
-//! copies.
+//! copies. After a version bump it adds the new version beside the older ones,
+//! which it never changes, in each `deps/` directory that vendors the package.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -22,6 +23,17 @@ struct CanonicalPackage {
     wit_dir: PathBuf,
     prefix: String,
     deps_dir_name: String,
+}
+
+impl CanonicalPackage {
+    /// Whether `dir_name` holds a different version of this package. The rest
+    /// of the name must be a version: `acme-foo-bar-0.1.0` is not `acme:foo`.
+    fn is_other_version(&self, dir_name: &str) -> bool {
+        dir_name != self.deps_dir_name
+            && dir_name
+                .strip_prefix(&self.prefix)
+                .is_some_and(|version| version.starts_with(|first: char| first.is_ascii_digit()))
+    }
 }
 
 pub(crate) fn check(workspace: &Path) -> Result<()> {
@@ -45,7 +57,7 @@ pub(crate) fn check(workspace: &Path) -> Result<()> {
                 .any(|name| name == &package.deps_dir_name);
             let has_other_version = existing_dirs
                 .iter()
-                .any(|name| name.starts_with(&package.prefix) && name != &package.deps_dir_name);
+                .any(|name| package.is_other_version(name));
 
             if !has_exact {
                 if has_other_version {
@@ -104,11 +116,29 @@ pub(crate) fn sync(workspace: &Path) -> Result<()> {
     let mut synced = 0usize;
 
     for deps_root in &deps_roots {
+        let existing_dirs = list_child_names(deps_root)?;
+
         for package in &packages {
             let deps_dir = deps_root.join(&package.deps_dir_name);
-            let meta = match fs::symlink_metadata(&deps_dir) {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            let existing = match fs::symlink_metadata(&deps_dir) {
+                Ok(meta) => Some(meta),
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    let others: Vec<&str> = existing_dirs
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|name| package.is_other_version(name))
+                        .collect();
+                    // This root does not vendor the package at all.
+                    if others.is_empty() {
+                        continue;
+                    }
+                    println!(
+                        "Adding {}; kept {} (remove any that nothing uses)",
+                        display_rel(workspace, &deps_dir),
+                        others.join(", ")
+                    );
+                    None
+                }
                 Err(error) => {
                     return Err(error)
                         .with_context(|| format!("read metadata for {}", deps_dir.display()));
@@ -119,7 +149,9 @@ pub(crate) fn sync(workspace: &Path) -> Result<()> {
 
             // Remove existing entry before recreating so symlinked dirs and
             // stale files (such as a flattened `package.wit`) are replaced.
-            remove_path(&deps_dir, &meta)?;
+            if let Some(meta) = existing {
+                remove_path(&deps_dir, &meta)?;
+            }
             fs::create_dir_all(&deps_dir)
                 .with_context(|| format!("create {}", deps_dir.display()))?;
 
@@ -450,15 +482,50 @@ mod tests {
     }
 
     #[test]
-    fn version_bump_without_new_vendored_dir_fails_check() {
+    fn version_bump_fails_check_and_sync_adds_the_new_version() {
         let dir = setup_workspace();
         let bumped = "package wasmcloud:sample@0.2.0;\n\ninterface ping {\n    run: func();\n}\n";
         write_wit(&dir.path().join("wit/sample/wit/world.wit"), bumped);
+        let runtime_wit = dir.path().join("crates/wash-runtime/wit");
+        let older = ["wasmcloud-sample-0.0.9", "wasmcloud-sample-0.1.0"];
+        let read_older = || {
+            older.map(|name| {
+                read_all_regular_files(&runtime_wit.join("deps").join(name))
+                    .expect("read older version")
+            })
+        };
+        let before = read_older();
 
         let err = check(dir.path()).expect_err("unbumped vendored version must fail");
         assert!(
             err.to_string().contains("sync-wit-deps"),
             "unexpected error: {err}"
+        );
+
+        sync(dir.path()).expect("sync should add the new version");
+        check(dir.path()).expect("check should pass after sync");
+        assert_eq!(read_older(), before, "older versions must stay untouched");
+        assert_eq!(
+            list_child_names(&runtime_wit.join("broker/deps")).expect("list broker deps"),
+            ["wasmcloud-nested-0.2.0"],
+            "a root that does not vendor the package must not gain it"
+        );
+    }
+
+    #[test]
+    fn package_sharing_a_name_prefix_is_not_an_older_version() {
+        let dir = setup_workspace();
+        let deps = dir.path().join("crates/wash-runtime/wit/broker/deps");
+        write_wit(
+            &deps.join("wasmcloud-sample-extra-0.1.0/package.wit"),
+            "package wasmcloud:sample-extra@0.1.0;\n",
+        );
+
+        check(dir.path()).expect("a different package should not need wasmcloud:sample");
+        sync(dir.path()).expect("sync");
+        assert_eq!(
+            list_child_names(&deps).expect("list broker deps"),
+            ["wasmcloud-nested-0.2.0", "wasmcloud-sample-extra-0.1.0"]
         );
     }
 
