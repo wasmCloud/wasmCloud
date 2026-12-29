@@ -65,7 +65,7 @@ enum Task {
     CheckWitDeps,
     /// Copy canonical `wit/<pkg>/wit/*.wit` files into matching
     /// `crates/wash-runtime/wit/deps/` directories as regular files. After a
-    /// version bump, add the new version beside the older ones.
+    /// version bump, add the new version beside the other ones.
     SyncWitDeps,
     /// Regenerate the committed protobuf bindings in
     /// `crates/wash-runtime/src/washlet/generated/` from

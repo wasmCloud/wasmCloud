@@ -8,7 +8,7 @@
 //! `crates/wash-runtime/wit/`, `check` verifies that no symlinks exist, that
 //! version bumps do not leave behind only stale copies, and that the vendored
 //! files match `wit/<pkg>/wit/` byte-for-byte. `sync` refreshes those vendored
-//! copies. After a version bump it adds the new version beside the older ones,
+//! copies. After a version bump it adds the new version beside the other ones,
 //! which it never changes, in each `deps/` directory that vendors the package.
 
 use std::collections::BTreeMap;
@@ -17,6 +17,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use wasm_pkg_common::package::Version;
 use wit_parser::UnresolvedPackageGroup;
 
 struct CanonicalPackage {
@@ -26,13 +27,15 @@ struct CanonicalPackage {
 }
 
 impl CanonicalPackage {
-    /// Whether `dir_name` holds a different version of this package. The rest
-    /// of the name must be a version: `acme-foo-bar-0.1.0` is not `acme:foo`.
+    /// Whether `dir_name` holds a different version of this package, or an
+    /// unversioned copy. The rest of the name must be a whole version:
+    /// neither `acme-foo-bar-0.1.0` nor `acme-foo-3d-0.1.0` is `acme:foo`.
     fn is_other_version(&self, dir_name: &str) -> bool {
         dir_name != self.deps_dir_name
-            && dir_name
-                .strip_prefix(&self.prefix)
-                .is_some_and(|version| version.starts_with(|first: char| first.is_ascii_digit()))
+            && (self.prefix.strip_suffix('-') == Some(dir_name)
+                || dir_name
+                    .strip_prefix(&self.prefix)
+                    .is_some_and(|version| Version::parse(version).is_ok()))
     }
 }
 
@@ -63,7 +66,7 @@ pub(crate) fn check(workspace: &Path) -> Result<()> {
                 if has_other_version {
                     let rel = display_rel(workspace, &deps_root.join(&package.deps_dir_name));
                     mismatches.push(format!(
-                        "{rel}: missing current canonical version (only older version(s) present)"
+                        "{rel}: missing current canonical version (only other version(s) present)"
                     ));
                 }
                 continue;
@@ -513,20 +516,42 @@ mod tests {
     }
 
     #[test]
-    fn package_sharing_a_name_prefix_is_not_an_older_version() {
+    fn package_sharing_a_name_prefix_is_not_another_version() {
         let dir = setup_workspace();
         let deps = dir.path().join("crates/wash-runtime/wit/broker/deps");
-        write_wit(
-            &deps.join("wasmcloud-sample-extra-0.1.0/package.wit"),
-            "package wasmcloud:sample-extra@0.1.0;\n",
-        );
+        // WIT allows a digit to start any part of a name but the first.
+        for name in ["sample-3d", "sample-extra"] {
+            write_wit(
+                &deps.join(format!("wasmcloud-{name}-0.1.0/package.wit")),
+                &format!("package wasmcloud:{name}@0.1.0;\n"),
+            );
+        }
 
         check(dir.path()).expect("a different package should not need wasmcloud:sample");
         sync(dir.path()).expect("sync");
         assert_eq!(
             list_child_names(&deps).expect("list broker deps"),
-            ["wasmcloud-nested-0.2.0", "wasmcloud-sample-extra-0.1.0"]
+            [
+                "wasmcloud-nested-0.2.0",
+                "wasmcloud-sample-3d-0.1.0",
+                "wasmcloud-sample-extra-0.1.0"
+            ]
         );
+    }
+
+    #[test]
+    fn unversioned_copy_of_a_versioned_package_fails_check_until_synced() {
+        let dir = setup_workspace();
+        let deps = dir.path().join("crates/wash-runtime/wit/broker/deps");
+        write_wit(
+            &deps.join("wasmcloud-sample/package.wit"),
+            "package wasmcloud:sample;\n",
+        );
+
+        check(dir.path()).expect_err("an unversioned copy alone must fail");
+        sync(dir.path()).expect("sync should add the versioned copy");
+        check(dir.path()).expect("check should pass after sync");
+        assert!(deps.join("wasmcloud-sample-0.1.0/world.wit").is_file());
     }
 
     #[cfg(unix)]
