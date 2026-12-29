@@ -161,12 +161,7 @@ impl CliCommand for WashCliCommand {
         match self {
             WashCliCommand::Build(cmd) => cmd.handle(ctx).await,
             WashCliCommand::Completion(cmd) => {
-                // Handle completion generation directly here since we need access to the full CLI
-                let mut wash_cmd = Cli::command();
-
-                let cli_name = wash_cmd.get_name().to_owned();
-                generate(cmd.shell(), &mut wash_cmd, cli_name, &mut std::io::stdout());
-
+                write_completions(cmd, &mut std::io::stdout());
                 Ok(CommandOutput::ok("", None))
             }
             WashCliCommand::Config(cmd) => cmd.handle(ctx).await,
@@ -179,6 +174,15 @@ impl CliCommand for WashCliCommand {
             WashCliCommand::Wit(cmd) => cmd.handle(ctx).await,
         }
     }
+}
+
+/// Write the completion script for the requested shell. This lives here rather than with the
+/// command because it needs the full CLI.
+fn write_completions(cmd: &wash::cli::completion::CompletionCommand, out: &mut dyn std::io::Write) {
+    let mut wash_cmd = Cli::command();
+
+    let cli_name = wash_cmd.get_name().to_owned();
+    generate(cmd.shell(), &mut wash_cmd, cli_name, out);
 }
 
 /// The stack wash's top-level future runs on. Linux (by default, through
@@ -451,7 +455,9 @@ fn find_project_root() -> PathBuf {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use clap::error::ErrorKind;
+    use clap::{ValueEnum as _, error::ErrorKind};
+    use clap_complete::Shell;
+    use std::collections::HashSet;
     use wash_runtime::observability::MeterKind;
 
     #[test]
@@ -487,5 +493,36 @@ mod tests {
         ])
         .expect_err("the deprecated flag and its replacement should conflict");
         assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{error}");
+    }
+
+    #[test]
+    fn every_shell_gets_its_own_completion_script() {
+        let shells = [
+            ("bash", "complete -F _wash"),
+            ("elvish", "set edit:completion:arg-completer[wash]"),
+            ("fish", "complete -c wash"),
+            ("powershell", "Register-ArgumentCompleter"),
+            ("zsh", "#compdef wash"),
+        ];
+        assert_eq!(Shell::value_variants().len(), shells.len());
+
+        for (name, marker) in shells {
+            let cli = Cli::try_parse_from(["wash", "completion", name])
+                .unwrap_or_else(|error| panic!("{name} should parse: {error}"));
+            let Some(WashCliCommand::Completion(command)) = cli.command else {
+                panic!("{name} did not parse as the completion command");
+            };
+            let mut script = Vec::new();
+            write_completions(&command, &mut script);
+
+            let script = String::from_utf8_lossy(&script);
+            assert!(script.contains(marker), "{name}: no `{marker}`");
+            // Whole words, since `with` contains `wit`. Not `host`, which the
+            // help for `--non-interactive` also says.
+            let words: HashSet<_> = script.split(|c: char| !c.is_alphanumeric()).collect();
+            for subcommand in ["wit", "inspect"] {
+                assert!(words.contains(subcommand), "{name}: no `{subcommand}`");
+            }
+        }
     }
 }
