@@ -1,12 +1,12 @@
 //! Setting environment variables in a test, without racing the other tests.
 //!
-//! A test that reads a variable by its *real* name cannot use the trick the
-//! rest of this crate's environment tests use — a UUID-suffixed key nobody else
-//! touches. It has to set `OTEL_EXPORTER_OTLP_ENDPOINT` itself, and `setenv`
-//! and `getenv` are not thread-safe against each other, while cargo runs a
-//! crate's tests on threads of one process.
+//! `setenv` and `getenv` are not thread-safe against each other, while cargo
+//! runs a crate's tests on threads of one process. A test that reads a variable
+//! by its *real* name, such as `OTEL_EXPORTER_OTLP_ENDPOINT`, cannot avoid the
+//! others by picking a key nobody else touches either.
 //!
-//! [`with_vars`] is the whole answer: one process-wide lock, so two such tests
+//! Every unit test in this crate that changes the environment goes through
+//! [`with_vars`]: one process-wide lock, so two such tests
 //! never overlap, and a guard that puts back what was there — including when
 //! the body panics, so one failing test does not leave the variable set for
 //! whatever runs next.
@@ -83,8 +83,8 @@ impl EnvGuard {
         // SAFETY: `SERIALIZED` is held for as long as this guard lives — by
         // this guard, or by the outer one on a nested call — so no other
         // thread's `with_vars` body is reading or writing the environment
-        // concurrently. Tests that mutate the environment without going through
-        // here use keys nobody else names.
+        // concurrently. Every test that changes the environment goes through
+        // here.
         unsafe {
             match value {
                 Some(value) => std::env::set_var(key, value),

@@ -975,6 +975,7 @@ fn parse_env_file(file: File, path: &Path) -> Result<HashMap<String, String>> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::env_guard::with_vars;
     use tempfile::TempDir;
 
     fn plugin_secret(plugin: &str, keys: &[(&str, &str)]) -> SecretEntry {
@@ -1293,50 +1294,69 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn secret_perms_too_loose_is_rejected() {
+    fn only_owner_readable_secret_modes_are_accepted() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = TempDir::new().unwrap();
-        let f = dir.path().join("s.env");
-        std::fs::write(&f, "X=1\n").unwrap();
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let handle = open_file_secure(&f).unwrap();
-        let err = check_secret_file_perms(&handle, &f).unwrap_err();
-        assert!(format!("{err:#}").contains("require 0600 or 0400"));
+        for (mode, accepted) in [
+            (0o600, true),
+            (0o400, true),
+            (0o640, false),
+            (0o604, false),
+            (0o644, false),
+        ] {
+            let path = dir.path().join(format!("{mode:o}.env"));
+            std::fs::write(&path, "X=1\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let handle = File::open(&path).unwrap();
+
+            let checked = check_secret_file_perms(&handle, &path).map_err(|err| format!("{err:#}"));
+            assert_eq!(checked.is_ok(), accepted, "mode {mode:o}: {checked:?}");
+            if let Err(message) = checked {
+                assert!(
+                    message.contains(&format!("has mode {mode:o}; require 0600 or 0400")),
+                    "mode {mode:o}: {message}"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn secret_perms_0600_ok() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn config_and_secret_opens_refuse_a_final_symlink() {
+        // Refusing the last hop closes the race between canonicalize and open:
+        // a path swapped for a symlink in between fails instead of reading the
+        // new target. `configs:` files open through `open_file_secure`, secret
+        // files through `open_nofollow`.
         let dir = TempDir::new().unwrap();
-        let f = dir.path().join("s.env");
-        std::fs::write(&f, "X=1\n").unwrap();
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let handle = open_file_secure(&f).unwrap();
-        check_secret_file_perms(&handle, &f).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn open_file_secure_rejects_symlink_to_secret() {
-        // `O_NOFOLLOW` is the last-hop guarantee for the canonicalize↔open
-        // race: if the final path component is a symlink, the open fails.
-        // We don't follow symlinks even if the target would have passed
-        // every prior check (mode, in-repo).
-        let dir = TempDir::new().unwrap();
-        let real = dir.path().join("real.env");
+        // `open_nofollow` takes a path whose ancestors are already resolved.
+        let root = dir.path().canonicalize().unwrap();
+        let real = root.join("real.env");
         std::fs::write(&real, "X=1\n").unwrap();
-        let link = dir.path().join("link.env");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let link = root.join("link.env");
+        // Relative, so `open_nofollow` refuses it for being a link rather than
+        // for leading out of the directory it opens within.
+        std::os::unix::fs::symlink("real.env", &link).unwrap();
 
-        let err = open_file_secure(&link).expect_err("symlink open should be rejected");
-        assert_eq!(
-            err.raw_os_error(),
-            Some(rustix::io::Errno::LOOP.raw_os_error()),
-            "expected ELOOP from O_NOFOLLOW, got {err:?}"
-        );
+        type Open = fn(&Path) -> std::io::Result<File>;
+        let opens: [(&str, Open); 3] = [
+            ("open_file_secure", open_file_secure),
+            ("open_nofollow, file", |path| open_nofollow(path, true)),
+            ("open_nofollow, file or pipe", |path| {
+                open_nofollow(path, false)
+            }),
+        ];
+        for (name, open) in opens {
+            open(&real).unwrap_or_else(|err| panic!("{name} refused a regular file: {err}"));
+            let Err(err) = open(&link) else {
+                panic!("{name} followed a symlink");
+            };
+            assert_eq!(
+                err.raw_os_error(),
+                Some(rustix::io::Errno::LOOP.raw_os_error()),
+                "{name}: expected ELOOP, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -1376,62 +1396,58 @@ mod tests {
         assert!(format!("{err:#}").contains("empty key"));
     }
 
-    // SAFETY rationale for `std::env::{set,remove}_var` in tests below:
-    // each test uses a UUID-suffixed variable name, so no other test reads or
-    // writes the same key. `setenv`/`unsetenv` are not thread-safe at the libc
-    // level, but with disjoint keys the only realistic concurrent risk is
-    // pointer corruption inside the env block — accepted for test code, and
-    // the wider codebase has no other env-mutating tests to compound it.
     #[test]
-    #[allow(unsafe_code)]
     fn from_env_resolves_set_var_and_errors_on_missing() {
-        let var = format!("WASH_TEST_FROM_ENV_{}", uuid::Uuid::new_v4().simple());
-        unsafe { std::env::set_var(&var, "hello") };
-
+        let var = "WASH_TEST_FROM_ENV";
         let project = TempDir::new().unwrap();
         let source = ConfigSource {
-            from_env: vec![var.clone()],
+            from_env: vec![var.to_string()],
             ..Default::default()
         };
-        let out = source.resolve("c", project.path()).unwrap();
-        assert_eq!(out.get(&var).unwrap(), "hello");
 
-        unsafe { std::env::remove_var(&var) };
-        let err = source.resolve("c", project.path()).unwrap_err();
-        assert!(format!("{err:#}").contains(&var));
+        let out = with_vars([(var, Some("hello"))], || {
+            source.resolve("c", project.path())
+        })
+        .unwrap();
+        assert_eq!(out.get(var).unwrap(), "hello");
+
+        let err = with_vars([(var, None::<&str>)], || {
+            source.resolve("c", project.path())
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains(var));
     }
 
     #[test]
-    #[allow(unsafe_code)]
     fn source_precedence_inline_then_file_then_from_env() {
         // Within one source: inline → file → fromEnv (later wins). Use the
         // same key in all three so we can observe overrides.
         let project = TempDir::new().unwrap();
-        let var = format!("WASH_TEST_PREC_{}", uuid::Uuid::new_v4().simple());
+        let var = "WASH_TEST_PRECEDENCE";
 
         let f = project.path().join("a.env");
         std::fs::write(&f, format!("{var}=from_file\n")).unwrap();
 
-        unsafe { std::env::set_var(&var, "from_env") };
-
         let source = ConfigSource {
-            inline: HashMap::from([(var.clone(), "from_inline".into())]),
+            inline: HashMap::from([(var.to_string(), "from_inline".into())]),
             file: Some(f.clone()),
             dir: None,
-            from_env: vec![var.clone()],
+            from_env: vec![var.to_string()],
         };
-        let out = source.resolve("c", project.path()).unwrap();
-        assert_eq!(out.get(&var).unwrap(), "from_env", "fromEnv must win");
+        let out = with_vars([(var, Some("from_env"))], || {
+            source.resolve("c", project.path())
+        })
+        .unwrap();
+        assert_eq!(out.get(var).unwrap(), "from_env", "fromEnv must win");
 
         // Drop fromEnv → file should win over inline.
-        unsafe { std::env::remove_var(&var) };
         let source_no_env = ConfigSource {
             from_env: vec![],
             ..source.clone()
         };
         let out = source_no_env.resolve("c", project.path()).unwrap();
         assert_eq!(
-            out.get(&var).unwrap(),
+            out.get(var).unwrap(),
             "from_file",
             "file must win over inline"
         );
@@ -1493,12 +1509,74 @@ mod tests {
 
     #[test]
     fn dir_source_rejects_unsafe_path() {
-        let project = TempDir::new().unwrap();
-        let source = ConfigSource {
-            dir: Some(PathBuf::from("../../etc")),
+        // The sibling is readable and well formed, so only the containment
+        // check can refuse it.
+        let outer = TempDir::new().unwrap();
+        let project = outer.path().join("project");
+        let sibling = outer.path().join("sibling");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(sibling.join("api-key"), "s3cr3t-value").unwrap();
+
+        let dir = Some(PathBuf::from("../sibling"));
+        let config = ConfigSource {
+            dir: dir.clone(),
             ..Default::default()
         };
-        assert!(source.resolve("escape", project.path()).is_err());
+        let secret = SecretSource {
+            dir,
+            ..Default::default()
+        };
+        for (kind, resolved) in [
+            ("config", config.resolve("escape", &project)),
+            ("secret", secret.resolve("escape", &project, None)),
+        ] {
+            let Err(err) = resolved else {
+                panic!("the {kind} source read a directory outside the project");
+            };
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("outside the project directory"),
+                "{kind}: {message}"
+            );
+        }
+    }
+
+    /// The CVE-2025-62725 case: the mount is inside the project, and one of
+    /// its entries links to a file outside the mount.
+    #[cfg(unix)]
+    #[test]
+    fn dir_source_rejects_an_entry_symlinked_out_of_the_mount() {
+        let project = TempDir::new().unwrap();
+        let mount = project.path().join("mounted");
+        std::fs::create_dir(&mount).unwrap();
+        let outside = project.path().join("id_rsa");
+        std::fs::write(&outside, "s3cr3t-value").unwrap();
+        std::os::unix::fs::symlink(&outside, mount.join("api-key")).unwrap();
+
+        let config = ConfigSource {
+            dir: Some(mount.clone()),
+            ..Default::default()
+        };
+        let secret = SecretSource {
+            dir: Some(mount),
+            ..Default::default()
+        };
+        for (kind, resolved) in [
+            ("config", config.resolve("linked", project.path())),
+            ("secret", secret.resolve("linked", project.path(), None)),
+        ] {
+            let Err(err) = resolved else {
+                panic!("the {kind} source followed an entry out of its mount");
+            };
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("api-key")
+                    && message.contains("resolves outside the mounted directory"),
+                "{kind}: {message}"
+            );
+            assert!(!message.contains("s3cr3t-value"), "{kind}: {message}");
+        }
     }
 
     #[test]
