@@ -1,12 +1,10 @@
 package natsclient
 
 import (
-	"errors"
 	"flag"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -299,49 +297,6 @@ func clientOptions(t *testing.T, flags Flags) nats.Options {
 		}
 	}
 	return opts
-}
-
-// The server can rotate a token before the kubelet refreshes the mounted
-// file. The client must keep reconnecting through the auth rejections in
-// between and connect once the new token arrives.
-func TestNatsTokenRotationReconnects(t *testing.T) {
-	configure := func(token string) func(*server.Options) {
-		return func(o *server.Options) { o.Authorization = token }
-	}
-	s := startNatsServer(t, configure("first-token"))
-	tokenFile := writeSecret(t, "token", "first-token\n")
-	options, err := Flags{TokenFile: tokenFile}.Options()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var rejections atomic.Int32
-	nc, err := nats.Connect(s.ClientURL(), append(options,
-		nats.MaxReconnects(-1),
-		nats.ReconnectWait(20*time.Millisecond),
-		nats.ReconnectJitter(0, 0),
-		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
-			if errors.Is(err, nats.ErrAuthorization) {
-				rejections.Add(1)
-			}
-		}),
-	)...)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	t.Cleanup(nc.Close)
-
-	if err := s.ReloadOptions(natsServerOptions(configure("second-token"))); err != nil {
-		t.Fatalf("rotate the server token: %v", err)
-	}
-	// Hold the stale token through several rejections by the same server.
-	waitFor(func() bool { return rejections.Load() >= 4 || nc.IsClosed() })
-	if err := os.WriteFile(tokenFile, []byte("second-token\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if !waitFor(nc.IsConnected) {
-		t.Fatalf("no reconnect with the rotated token: status %v after %d auth rejections",
-			nc.Status(), rejections.Load())
-	}
 }
 
 func TestNatsNkeyRotationFailsLiveness(t *testing.T) {

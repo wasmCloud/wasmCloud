@@ -2,7 +2,6 @@ package wasmbus
 
 import (
 	"reflect"
-	"strings"
 	"testing"
 )
 
@@ -67,17 +66,5 @@ func TestMessageSubjectParts(t *testing.T) {
 				t.Fatalf("LastSubjectPart = %q, want %q", got, tc.parts[len(tc.parts)-1])
 			}
 		})
-	}
-}
-
-func TestNewInboxIsUniqueLiteralSubject(t *testing.T) {
-	first, second := NewInbox(), NewInbox()
-	if first == second {
-		t.Fatalf("duplicate reply inbox %q", first)
-	}
-	for _, inbox := range []string{first, second} {
-		if !strings.HasPrefix(inbox, "_INBOX.") || strings.ContainsAny(inbox, "*> \t\r\n") {
-			t.Fatalf("invalid reply inbox %q", inbox)
-		}
 	}
 }

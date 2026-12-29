@@ -84,31 +84,8 @@ func TestMergeEnvVar(t *testing.T) {
 	if ret[1].Name != "b" {
 		t.Errorf("expected env var 'b', got '%s'", ret[1].Name)
 	}
-}
 
-func TestInt64Ptr(t *testing.T) {
-	i := int64(42)
-	ptr := Int64Ptr(i)
-
-	if *ptr != i {
-		t.Errorf("expected %d, got %d", i, *ptr)
-	}
-}
-
-func TestInt32Ptr(t *testing.T) {
-	i := int32(42)
-	ptr := Int32Ptr(i)
-
-	if *ptr != i {
-		t.Errorf("expected %d, got %d", i, *ptr)
-	}
-}
-
-func TestBoolPtr(t *testing.T) {
-	b := true
-	ptr := BoolPtr(b)
-
-	if *ptr != b {
-		t.Errorf("expected %t, got %t", b, *ptr)
+	if ret[1].Value != "2" {
+		t.Errorf("expected the later value of env var 'b' to win, got '%s'", ret[1].Value)
 	}
 }

@@ -3,6 +3,7 @@ package wasmbus
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,6 +90,9 @@ func TestDecode(t *testing.T) {
 		if err := Decode(respMsg, resp); err != nil {
 			t.Errorf("Decode failed: %s", err)
 		}
+		if want, got := testName, resp.Name; want != got {
+			t.Errorf("Decode failed: name: want %s, got %s", want, got)
+		}
 
 		resp = &testMessage{}
 		respMsg.Data = []byte(`:"test"`)
@@ -171,9 +175,8 @@ func TestLatticeRequest(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		req := NewLatticeRequest(bus, testSubject, &testMessageErr{Name: requestName}, testMessage{})
-		_, err := req.Execute(ctx)
-		if err == nil {
-			t.Errorf("expected error for invalid payload")
+		if _, err := req.Execute(ctx); !errors.Is(err, ErrEncode) {
+			t.Errorf("Execute = %v, want ErrEncode", err)
 		}
 	})
 
@@ -200,16 +203,6 @@ func TestLatticeRequest(t *testing.T) {
 		_, err = req.Execute(ctx)
 		if err == nil {
 			t.Errorf("expected error for invalid payload")
-		}
-	})
-
-	t.Run("timeout error", func(t *testing.T) {
-		req := NewLatticeRequest(bus, testSubject, &testMessage{Name: requestName}, testMessage{})
-		ctx, cancel := context.WithTimeout(context.Background(), 1)
-		defer cancel()
-		_, err = req.Execute(ctx)
-		if err == nil {
-			t.Errorf("expected error for timeout")
 		}
 	})
 
@@ -321,4 +314,44 @@ func TestLatticeRequest(t *testing.T) {
 			t.Errorf("expected error for post-request")
 		}
 	})
+}
+
+func TestLatticeRequestHonorsTheCallersDeadline(t *testing.T) {
+	defer wasmbustest.MustStartNats(t)()
+	nc, err := NatsConnect(NatsDefaultURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	bus := NewNatsBus(nc)
+
+	// A subscriber that never replies. Without one the request fails at
+	// once with "no responders" and the deadline is never reached.
+	sub, err := bus.Subscribe(testSubject, NoBackLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Drain() }()
+	sub.Handle(func(*Message) {})
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	req := NewLatticeRequest(bus, testSubject, &testMessage{Name: requestName}, testMessage{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := req.Execute(ctx)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrTransport) || !strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
+			t.Errorf("Execute = %v, want ErrTransport reporting the deadline", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Execute outlived the caller's deadline")
+	}
 }

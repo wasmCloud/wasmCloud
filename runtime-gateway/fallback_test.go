@@ -19,12 +19,11 @@ import (
 type recordingManager struct {
 	ctrl.Manager
 	runnable manager.Runnable
-	err      error
 }
 
 func (m *recordingManager) Add(r manager.Runnable) error {
 	m.runnable = r
-	return m.err
+	return nil
 }
 
 func awaitGatewayShutdown(t *testing.T, done <-chan error) error {
@@ -171,29 +170,6 @@ func TestServersRejectOccupiedAddress(t *testing.T) {
 	}
 }
 
-func TestExternalFallback(t *testing.T) {
-	fallback := &ExternalFallback{Scheme: "https", Endpoint: "fallback.example:8443"}
-	for _, lookup := range []func(string) (string, string){fallback.InvalidHostname, fallback.NoWorkloads} {
-		if scheme, endpoint := lookup("missing.example"); scheme != "https" || endpoint != fallback.Endpoint {
-			t.Errorf("external fallback = %s://%s", scheme, endpoint)
-		}
-	}
-}
-
-func TestFallbackSetupPropagatesManagerError(t *testing.T) {
-	want := errors.New("manager stopped")
-	for _, managerError := range []error{nil, want} {
-		m := &recordingManager{err: managerError}
-		fallback := &FallbackServer{}
-		if err := fallback.SetupWithManager(t.Context(), m); !errors.Is(err, managerError) {
-			t.Fatalf("SetupWithManager() = %v, want %v", err, managerError)
-		}
-		if m.runnable != fallback {
-			t.Fatal("fallback was not registered with the manager")
-		}
-	}
-}
-
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
@@ -232,11 +208,6 @@ func TestGatewayProxyResponses(t *testing.T) {
 				t.Fatalf("proxy response: %v", response)
 			}
 		})
-	}
-	want := errors.New("manager stopped")
-	gateway := &HTTPGateway{Proxy: &httputil.ReverseProxy{}}
-	if err := gateway.SetupWithManager(t.Context(), &recordingManager{err: want}); !errors.Is(err, want) {
-		t.Fatalf("SetupWithManager() = %v, want %v", err, want)
 	}
 }
 

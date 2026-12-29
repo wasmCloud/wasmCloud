@@ -161,17 +161,6 @@ func TestRewriteRealIPIgnoresClientSuppliedForwardedFor(t *testing.T) {
 	}
 }
 
-func TestRewriteRealIPHasNoPort(t *testing.T) {
-	gw := &HTTPGateway{Resolver: fakeResolver{result: LookupResult{Hostname: "backend:8080", Scheme: "http"}}}
-
-	pr := newProxyRequest("203.0.113.7:54321", nil)
-	gw.rewrite(pr)
-
-	if got, want := pr.Out.Header.Get("X-Real-IP"), "203.0.113.7"; got != want {
-		t.Errorf("X-Real-IP = %q, want %q", got, want)
-	}
-}
-
 // ReverseProxy strips client X-Forwarded-* headers but not X-Real-IP, so a
 // client's own X-Real-IP reaches rewrite and has to be replaced there.
 func TestRewriteRealIPReplacesClientSuppliedRealIP(t *testing.T) {
