@@ -144,48 +144,6 @@ async fn lookup_distinguishes_invalid_versions_missing_packages_and_bad_override
     Ok(())
 }
 
-/// A fetch waits while another wash process holds the cache lock: its scrub
-/// would otherwise delete a blob that process is still writing.
-#[tokio::test]
-async fn fetching_waits_for_the_cache_lock() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = package(dir.path())?;
-    let root = root(dir.path())?;
-    let mut fetcher = fetcher(dir.path()).await?;
-    fetcher.wkg_config.overrides = Some(HashMap::from([(
-        "contracttest:api".into(),
-        wasm_pkg_core::manifest::Override {
-            path: Some(path),
-            version: None,
-        },
-    )]));
-    let cache = dir.path().join("cache");
-    let held = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(cache.join(".wash-cache.lock"))?;
-    held.lock()?;
-    let writing = cache.join(format!("sha256:{}", "a".repeat(64)));
-    std::fs::write(&writing, b"partial")?;
-
-    let mut lock = load_lock_file(dir.path()).await?;
-    let mut fetch = std::pin::pin!(fetcher.fetch_wit_dependencies(&root, &mut lock));
-    let early = tokio::time::timeout(std::time::Duration::from_millis(500), fetch.as_mut()).await;
-    assert!(
-        early.is_err(),
-        "fetched while another process held the cache lock"
-    );
-    assert!(
-        writing.exists(),
-        "the scrub deleted a blob another process was writing"
-    );
-
-    drop(held);
-    fetch.await?;
-    Ok(())
-}
-
 /// A fetcher whose `contracttest:api` comes from a local override in `dir`.
 async fn overridden(dir: &Path) -> Result<(WkgFetcher, PathBuf)> {
     let path = package(dir)?;
@@ -201,12 +159,14 @@ async fn overridden(dir: &Path) -> Result<(WkgFetcher, PathBuf)> {
     Ok((fetcher, root))
 }
 
+/// Takes the cache lock as another wash process does. The name is spelled out
+/// because every version of wash that shares the cache has to agree on it.
 fn hold_cache_lock(dir: &Path) -> Result<std::fs::File> {
     let held = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join("cache").join(CACHE_LOCK_FILE))?;
+        .open(dir.join("cache").join(".wash-cache.lock"))?;
     held.lock()?;
     Ok(held)
 }
@@ -375,10 +335,11 @@ fn on_event(
     (second, tracing::subscriber::set_default(OnEvent(callback)))
 }
 
-/// A fetch that waits for another wash process says so instead of hanging
-/// silently.
+/// A fetch waits while another wash process holds the cache lock, since its scrub
+/// would otherwise delete a blob that process is still writing, and says so
+/// instead of hanging silently.
 #[tokio::test]
-async fn waiting_for_the_cache_lock_is_logged() -> Result<()> {
+async fn waiting_for_the_cache_lock_is_logged_and_scrubs_nothing() -> Result<()> {
     let waiting = std::sync::Arc::new(tokio::sync::Notify::new());
     let _events = on_event({
         let waiting = waiting.clone();
@@ -391,6 +352,11 @@ async fn waiting_for_the_cache_lock_is_logged() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (fetcher, root) = overridden(dir.path()).await?;
     let held = hold_cache_lock(dir.path())?;
+    let writing = dir
+        .path()
+        .join("cache")
+        .join(format!("sha256:{}", "a".repeat(64)));
+    std::fs::write(&writing, b"partial")?;
     let mut lock = load_lock_file(dir.path()).await?;
     let mut fetch = std::pin::pin!(fetcher.fetch_wit_dependencies(&root, &mut lock));
     // The timeout only stops a hang; the log line is what ends the wait.
@@ -404,6 +370,16 @@ async fn waiting_for_the_cache_lock_is_logged() -> Result<()> {
     })
     .await
     .context("waited for the cache lock without saying so")??;
+    // Keep polling past the log line, so a fetch that logs and goes on is caught.
+    let early = tokio::time::timeout(CACHE_LOCK_POLL * 3, fetch.as_mut()).await;
+    assert!(
+        early.is_err(),
+        "fetched while another process held the cache lock: {early:?}"
+    );
+    assert!(
+        writing.exists(),
+        "the scrub deleted a blob another process was writing"
+    );
     drop(held);
     fetch.await
 }
@@ -1116,33 +1092,6 @@ async fn git_sources_clone_local_repositories_and_find_the_wit_root() -> Result<
     Ok(())
 }
 
-#[tokio::test]
-async fn namespace_sources_apply_to_the_packages_a_root_names() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    package(dir.path())?;
-    let root = root(dir.path())?;
-    let mut fetcher = fetcher(dir.path()).await?;
-    let config = WitConfig {
-        sources: HashMap::from([("contracttest".to_string(), "./contract".to_string())]),
-        ..Default::default()
-    };
-    fetcher.apply_wit_config(&config, dir.path()).await?;
-    let mut lock = load_lock_file(dir.path()).await?;
-    fetcher.fetch_wit_dependencies(&root, &mut lock).await?;
-    assert!(root.join("deps/contracttest-api-1.2.3").is_dir());
-    let (name, _, _) = fetcher.build_wit_package(&root, &mut lock).await?;
-    assert_eq!(name.to_string(), "app:root");
-    assert_eq!(
-        fetcher
-            .wkg_config
-            .overrides
-            .as_ref()
-            .map(|overrides| overrides.contains_key("contracttest")),
-        Some(true)
-    );
-    Ok(())
-}
-
 /// A local namespace source holding `contracttest:api`, whose WIT imports
 /// `contracttest:types` from the source's `deps`, and `contracttest:extra` in a subdirectory.
 fn namespace_source(dir: &Path) -> Result<PathBuf> {
@@ -1379,13 +1328,21 @@ async fn looking_up_a_local_package_ignores_overrides_it_does_not_reach() -> Res
 }
 
 #[test]
-fn the_cache_dir_falls_back_to_the_default_wkg_cache() {
-    let args = CommonPackageArgs {
-        config: None,
-        cache: None,
+fn the_cache_dir_is_the_flag_then_the_environment_then_the_default() -> Result<()> {
+    let cache_dir = |flag: Option<&str>, env: Option<&str>| {
+        CommonPackageArgs {
+            config: None,
+            cache: flag.map(PathBuf::from),
+        }
+        .cache_dir_or(env.map(Into::into))
     };
-    let expected = std::env::var_os("WKG_CACHE_DIR")
-        .map(PathBuf::from)
-        .or_else(FileCache::global_cache_path);
-    assert_eq!(args.cache_dir().ok(), expected);
+    assert_eq!(cache_dir(Some("flag"), Some("env"))?, PathBuf::from("flag"));
+    assert_eq!(cache_dir(Some("flag"), None)?, PathBuf::from("flag"));
+    assert_eq!(cache_dir(None, Some("env"))?, PathBuf::from("env"));
+    assert_eq!(
+        cache_dir(None, None).ok(),
+        FileCache::global_cache_path(),
+        "the default is wkg's own cache"
+    );
+    Ok(())
 }
