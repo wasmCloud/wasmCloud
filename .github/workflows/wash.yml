@@ -406,6 +406,10 @@ jobs:
       - name: Lint
         run: |
           cargo clippy --workspace --features "${OPTIONAL_FEATURES}"
+      # The crates published to docs.rs.
+      - name: Lint docs
+        run: |
+          cargo doc --locked --no-deps --lib -p wash-runtime -p wash --features "${OPTIONAL_FEATURES}"
       - name: Lint anyhow context message casing
         run: |
           # anyhow `.context()` / `.with_context()` strings are error messages,

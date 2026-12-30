@@ -555,7 +555,7 @@ impl bindings::wasmcloud::blobstore::container::Host for ActiveCtx<'_> {}
 
 /// A blobstore [`HostPlugin`] that multiplexes async `wasmcloud:blobstore`
 /// across backends selected per `(implements ..)` import. Shares the
-/// [`BlobBackend`] providers with [`super::multiplexed::MultiplexedBlobstore`].
+/// [`BlobBackend`](super::multiplexed::BlobBackend) providers with [`super::multiplexed::MultiplexedBlobstore`].
 pub struct MultiplexedAsyncBlobstore {
     mux: Multiplexer<BlobId>,
     write_budgets: WorkloadWriteBudgets,

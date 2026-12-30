@@ -34,6 +34,11 @@ unused_import_braces = 'warn'
 unused_lifetimes = 'warn'
 unused_macro_rules = 'warn'
 
+[workspace.lints.rustdoc]
+# Links to private items help when reading the source, and render as plain code
+# in the public docs.
+private_intra_doc_links = 'allow'
+
 [workspace.lints.clippy]
 unwrap_used = 'deny'
 expect_used = 'deny'

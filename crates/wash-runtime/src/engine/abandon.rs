@@ -327,8 +327,7 @@ impl ExecutionCredit {
 /// Guest execution on one store since it was built, in milliseconds, sampled
 /// by the store's epoch callback.
 ///
-/// Read as a delta across a call, this is what
-/// [`crate::observability::ExecutionTimeMeter`] reports — it replaced fuel,
+/// Read as a delta across a call, this estimates execution without fuel,
 /// whose per-block counters are compiled into the guest and cost throughput
 /// even when nothing is metered. This is free: the callback the samples come
 /// from is armed on every store anyway, for the teardown this module exists
