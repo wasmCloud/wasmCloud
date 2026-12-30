@@ -119,6 +119,10 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs"] }
 
+# docs.rs builds on nightly, where a new lint must not fail the published docs.
+[package.metadata.docs.rs]
+rustdoc-args = ["--cap-lints", "warn"]
+
 # `cargo binstall wash` downloads the release binary. Releases are tagged
 # vX.Y.Z and attach bare `wash-<target>` binaries, including on Windows.
 [package.metadata.binstall]

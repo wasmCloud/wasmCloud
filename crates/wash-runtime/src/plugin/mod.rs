@@ -394,7 +394,7 @@ pub trait HostPlugin: std::any::Any + Send + Sync + 'static {
     /// Returns the WIT interfaces that this plugin provides.
     ///
     /// The returned `WitWorld` contains the imports and exports that this plugin
-    /// implements. The plugin's `bind_component` method will only be called if
+    /// implements. The plugin's `on_workload_item_bind` method will only be called if
     /// a workload requires one of these interfaces.
     ///
     /// # Returns
