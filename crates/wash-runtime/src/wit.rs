@@ -137,47 +137,6 @@ impl WitWorld {
                 .any(|im| interface.same_package(im) && im.interfaces.contains(i))
         })
     }
-
-    /// Checks if a guest world (imports) can be satisfied by a host world (exports).
-    ///
-    /// A host world satisfies a guest world if all interfaces required by the guest
-    /// are provided by the host, considering interface containment (subset/superset)
-    /// and ignoring any additional interfaces or versions in the host.
-    ///
-    /// # Arguments
-    /// * `guest` - The guest world to check
-    ///
-    /// # Returns
-    /// `true` if the host world (self) provides all interfaces required by the guest world
-    /// through direct exports or through superset relationships.
-    pub fn satisfies(&self, guest: &WitWorld) -> bool {
-        // For each interface that the guest imports, find a matching export in the host
-        for required in &guest.imports {
-            // Check if there's a direct match or a superset match
-            let matched: Vec<_> = self
-                .exports
-                .iter()
-                .filter(|provided| provided.contains(required))
-                .collect();
-
-            // If no matches found, guest cannot be satisfied
-            if matched.is_empty() {
-                return false;
-            }
-
-            // If there's more than one match, we need to ensure it's not a version conflict
-            if matched.len() > 1 {
-                // All matched exports must have the same version (if versioned)
-                let versions: HashSet<_> =
-                    matched.iter().filter_map(|m| m.version.as_ref()).collect();
-                if versions.len() > 1 {
-                    return false; // Conflicting versions
-                }
-            }
-        }
-
-        true
-    }
 }
 
 /// Represents a WIT interface specification with namespace, package, and optional version.
@@ -777,70 +736,6 @@ mod tests {
             exports: HashSet::new(),
         };
         assert!(!world4.includes(&required_interface));
-    }
-
-    #[test]
-    fn test_world_satisfies() {
-        // Guest requires 'logging' and 'keyvalue-read'
-        let guest_world = WitWorld {
-            imports: [
-                create_interface("wasi", "logging", &["log"]),
-                create_interface("wasi", "keyvalue", &["get", "exists"]),
-            ]
-            .iter()
-            .cloned()
-            .collect(),
-            exports: HashSet::new(),
-        };
-
-        // Host that provides exactly what's needed
-        let host_world_exact = WitWorld {
-            imports: HashSet::new(),
-            exports: [
-                create_interface("wasi", "logging", &["log"]),
-                create_interface("wasi", "keyvalue", &["get", "exists"]),
-            ]
-            .iter()
-            .cloned()
-            .collect(),
-        };
-        assert!(host_world_exact.satisfies(&guest_world));
-
-        // Host that provides superset interfaces
-        let host_world_superset = WitWorld {
-            imports: HashSet::new(),
-            exports: [
-                create_interface("wasi", "logging", &["log", "error"]),
-                create_interface("wasi", "keyvalue", &["get", "exists", "set", "delete"]),
-            ]
-            .iter()
-            .cloned()
-            .collect(),
-        };
-        assert!(host_world_superset.satisfies(&guest_world));
-
-        // Host that is missing one of the required interfaces
-        let host_world_missing = WitWorld {
-            imports: HashSet::new(),
-            exports: [create_interface("wasi", "logging", &["log"])]
-                .iter()
-                .cloned()
-                .collect(),
-        };
-        assert!(!host_world_missing.satisfies(&guest_world));
-
-        // Host that provides a subset of a required interface (not enough)
-        let host_world_subset = WitWorld {
-            imports: HashSet::new(),
-            exports: [
-                create_interface("wasi", "logging", &["log"]),
-                create_interface("wasi", "keyvalue", &["get"]), // Missing "exists"
-            ]
-            .iter()
-            .cloned()
-            .collect(),
-        };
-        assert!(!host_world_subset.satisfies(&guest_world));
     }
 
     #[test]
