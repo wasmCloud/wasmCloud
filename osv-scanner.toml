@@ -1,6 +1,6 @@
 # OSV-Scanner configuration.
 #
-# There are two kinds of ignore here:
+# There are three kinds of ignore here:
 #
 # - Released-code ignores, when needed. Each mirrors an ignore in
 #   .cargo/audit.toml, has a not_affected statement in
@@ -10,6 +10,8 @@
 # - Examples, templates and test fixtures only. These are not in any
 #   shipped wasmCloud artifact and need no VEX statement. Each is blocked on
 #   an upstream change we cannot make from this repository; see the reasons.
+# - Advisory data errors, where OSV matches a version that the advisory itself
+#   says is not affected. Remove each once OSV is corrected.
 #
 # RustSec informational advisories (unmaintained, unsound) only warn in
 # gate-audit, so the first two ignores below silence warnings, not failures.
@@ -53,3 +55,12 @@ id = "RUSTSEC-2026-0620"
 # stable. The fix, 5.1.0, needs ed25519-dalek 3.x, which no nkeys release uses
 # yet. Mirrors .cargo/audit.toml.
 reason = "VEX not_affected: AVX-512 backend is nightly-only in curve25519-dalek 4.x and wasmCloud builds on stable. See vex/wasmcloud.openvex.json."
+
+[[IgnoredVulns]]
+id = "GHSA-fjhj-hvgg-j937"
+# The OTLP retry overflow is in otlptrace only through v1.2.0; the retry code
+# then moved to the exporter modules, which are fixed in v1.48.0. OSV has no
+# upper bound for otlptrace, so it matches every later version. The GitHub
+# advisory gives the affected range as < 1.3.0. runtime-operator uses v1.48.0 of
+# both otlptrace and otlptracegrpc.
+reason = "False positive: OSV lacks the advisory's < 1.3.0 bound for otlptrace; the affected otlptracegrpc is at the fixed v1.48.0."
