@@ -43,7 +43,6 @@ pub(crate) const P3_FIXTURES: &[&str] = &[
     "http-memory-grow",
     "http-ip-name-lookup-p3",
     "http-blobstore-p3",
-    "cli-service-p3",
     "socket-test-p3",
     "tls-echo-client-p3",
     "tls-echo-plugin-p3",
