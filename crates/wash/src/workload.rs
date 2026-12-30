@@ -2,8 +2,8 @@
 //! [`crate::config::Config`] into a flat key-value map suitable for handing
 //! to a wasmCloud runtime workload.
 //!
-//! Configs and secrets carry distinct types ([`ConfigSource`],
-//! [`SecretSource`]) so the stricter secret-handling posture can only be
+//! Configs and secrets carry distinct types ([`ConfigSource`](crate::config::ConfigSource),
+//! [`SecretSource`](crate::config::SecretSource)) so the stricter secret-handling posture can only be
 //! applied to secrets:
 //!
 //! * **Path containment.** Every `file:` path is canonicalized and rejected
