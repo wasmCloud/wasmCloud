@@ -26,9 +26,7 @@
 //!   plugin-side `call_concurrent` type check (a trap, not memory corruption).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::oneshot;
 
 use tokio::sync::mpsc;
 use wasmtime::component::{ResourceAny, ResourceType};
@@ -89,7 +87,6 @@ pub fn proxy_resource_type() -> ResourceType {
 /// even when there are no incoming calls.
 #[derive(Default)]
 pub struct ResourceRegistry {
-    loans: BTreeMap<u64, Arc<oneshot::Sender<()>>>,
     reals: BTreeMap<u64, ResourceAny>,
     released: Option<mpsc::UnboundedSender<u64>>,
     pending_drops: Vec<ResourceAny>,
@@ -153,24 +150,6 @@ impl ResourceRegistry {
         })
     }
 
-    /// Admitting a method and revoking its loan both require the owning store.
-    /// Once revoked, only methods already using the real borrow can delay release.
-    pub(crate) fn lend(&mut self, real: ResourceAny) -> (ProxyResource, oneshot::Receiver<()>) {
-        let (done, drained) = oneshot::channel();
-        let id = self.register(real);
-        self.loans.insert(id, Arc::new(done));
-        (ProxyResource::borrowed(id), drained)
-    }
-
-    pub(crate) fn active_loan(&self, id: u64) -> Option<Arc<oneshot::Sender<()>>> {
-        self.loans.get(&id).cloned()
-    }
-
-    pub(crate) fn revoke(&mut self, id: u64) -> Option<ResourceAny> {
-        self.loans.remove(&id)?;
-        self.reals.remove(&id)
-    }
-
     /// The real resource for `proxy_id`, if still registered (for a borrowing
     /// method call — leaves ownership in the registry).
     pub fn get(&self, proxy_id: u64) -> Option<ResourceAny> {
@@ -180,9 +159,6 @@ impl ResourceRegistry {
     /// Remove and return the real resource for `proxy_id` (for an ownership
     /// transfer back to the plugin guest).
     pub fn take(&mut self, proxy_id: u64) -> Option<ResourceAny> {
-        if self.loans.contains_key(&proxy_id) {
-            return None;
-        }
         self.reals.remove(&proxy_id)
     }
 
@@ -212,7 +188,6 @@ impl ResourceRegistry {
     /// Every real resource still owned by the plugin (registered or staged),
     /// draining the registry — used on store teardown to drop them all.
     pub fn drain_all(&mut self) -> Vec<ResourceAny> {
-        self.loans.clear();
         let mut all: Vec<ResourceAny> = std::mem::take(&mut self.reals).into_values().collect();
         all.append(&mut self.pending_drops);
         all

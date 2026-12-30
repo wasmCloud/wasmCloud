@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use bytes::Bytes;
-use wasmtime::component::Resource;
+use wasmtime::component::{Resource, ResourceTableError};
 use wasmtime::error::Context as _;
 use wasmtime_wasi_io::poll::Pollable;
 use wasmtime_wasi_io::streams::{
@@ -167,10 +167,13 @@ impl<T: NativeStreamBox> OwnedStream<T> {
     /// Take a stream out of its table, leasing the companion it leaves unless
     /// it already depends on another one.
     pub(super) fn take(ctx: &mut SharedCtx, stream: Resource<T>) -> wasmtime::Result<Self> {
-        let mut stream = ctx
-            .table
-            .delete(stream)
-            .context("owned native stream not found in table")?;
+        let mut stream = ctx.table.delete(stream).map_err(|error| match error {
+            ResourceTableError::HasChildren => wasmtime::format_err!(
+                "cannot pass an owned stream to another component while a resource \
+                 obtained from it, such as a pollable, is still held"
+            ),
+            error => wasmtime::Error::from(error).context("owned native stream not found in table"),
+        })?;
         let mut lease = ctx.leased_streams.find(stream.address());
         if let Some(endpoint) = own_endpoint(ctx) {
             match &lease {
@@ -202,4 +205,28 @@ impl<T: NativeStreamBox> OwnedStream<T> {
 /// The endpoint of the store `ctx` belongs to, if it is a companion.
 fn own_endpoint(ctx: &SharedCtx) -> Option<Arc<CompanionEndpoint>> {
     ctx.payload_owner.as_ref()?.endpoint.upgrade()
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::engine::ctx::Ctx;
+    use wasmtime_wasi::p2::pipe::MemoryInputPipe;
+
+    #[test]
+    fn a_stream_with_a_live_pollable_says_why_it_cannot_move() -> wasmtime::Result<()> {
+        #[cfg(feature = "wasi-tls")]
+        crate::init_crypto();
+        let mut ctx = SharedCtx::new(Ctx::builder("test", "caller").build());
+        let stream: DynInputStream = Box::new(MemoryInputPipe::new(&b"x"[..]));
+        let stream = ctx.table.push(stream)?;
+        let borrow = Resource::<DynInputStream>::new_borrow(stream.rep());
+        let _pollable = wasmtime_wasi_io::poll::subscribe(&mut ctx.table, borrow)?;
+        let Err(error) = OwnedStream::take(&mut ctx, stream) else {
+            panic!("a stream left its table while a pollable depended on it");
+        };
+        assert!(format!("{error:#}").contains("pollable"), "{error:#}");
+        Ok(())
+    }
 }

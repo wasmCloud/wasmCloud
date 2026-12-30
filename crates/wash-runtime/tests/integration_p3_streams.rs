@@ -4,8 +4,7 @@
 //! (`stream-consumer-p3`) imports a `produce` function from a second P3
 //! component (`stream-producer-p3`) and forwards the returned `stream<u8>`
 //! to its response body. This exercises:
-//!   - the stream handle crossing the dynamic linker boundary intact
-//!     (`engine::value::lower_with_type` resource-identity passthrough),
+//!   - the stream handle crossing the dynamic linker boundary intact,
 //!   - auto-linking every component in a workload
 //!     (`ResolvedWorkload::component_ids_except`),
 //!   - streaming a P3 response body straight through to hyper

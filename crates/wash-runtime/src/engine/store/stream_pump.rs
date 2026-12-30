@@ -84,23 +84,24 @@ where
         mut dst: Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        if dst.remaining(store)? == Some(0) {
-            return Poll::Ready(Ok(StreamResult::Completed));
-        }
         let producer = self.get_mut();
-        if let Some(buffer) = producer.remainder.take() {
+        let buffer = match producer.remainder.take() {
+            Some(buffer) => buffer,
+            None => match producer.rx.poll_next_unpin(cx) {
+                Poll::Ready(Some(chunk)) => Box::new(VecBuffer::from(chunk)),
+                Poll::Ready(None) => return Poll::Ready(Ok(StreamResult::Dropped)),
+                Poll::Pending if finish => return Poll::Ready(Ok(StreamResult::Cancelled)),
+                Poll::Pending => return Poll::Pending,
+            },
+        };
+        if dst.remaining(store)? == Some(0) {
+            // A zero-length read asks whether an item is ready. Keep the chunk
+            // for the read that follows.
+            producer.remainder = Some(buffer);
+        } else {
             dst.set_buffer(*buffer);
-            return Poll::Ready(Ok(StreamResult::Completed));
         }
-        match producer.rx.poll_next_unpin(cx) {
-            Poll::Ready(Some(chunk)) => {
-                dst.set_buffer(VecBuffer::from(chunk));
-                Poll::Ready(Ok(StreamResult::Completed))
-            }
-            Poll::Ready(None) => Poll::Ready(Ok(StreamResult::Dropped)),
-            Poll::Pending if finish => Poll::Ready(Ok(StreamResult::Cancelled)),
-            Poll::Pending => Poll::Pending,
-        }
+        Poll::Ready(Ok(StreamResult::Completed))
     }
 
     fn try_into(
@@ -168,10 +169,6 @@ where
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
         let this = self.get_mut();
-        let available = source.remaining(&mut store)?;
-        if available == 0 {
-            return Poll::Ready(Ok(StreamResult::Completed));
-        }
         match this.tx.poll_ready(cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(_)) => {
@@ -180,6 +177,11 @@ where
             }
             Poll::Pending if finish => return Poll::Ready(Ok(StreamResult::Cancelled)),
             Poll::Pending => return Poll::Pending,
+        }
+        // A zero-length write asks whether there is room, which there now is.
+        let available = source.remaining(&mut store)?;
+        if available == 0 {
+            return Poll::Ready(Ok(StreamResult::Completed));
         }
         let mut buf = ReadChunk::new(available);
         source.read(&mut store, &mut buf)?;
@@ -455,6 +457,71 @@ mod tests {
         called?;
         assert_eq!(results, [Val::U32(42)]);
         tokio::time::timeout(Duration::from_secs(5), drained).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_zero_length_read_reports_whether_an_item_is_ready() -> anyhow::Result<()> {
+        use wasmtime::component::{Component, Linker, Val};
+
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model_async(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        // Returns the status of a zero-length read if it blocked, and otherwise
+        // that of a one-item read above the item itself.
+        let component = Component::new(
+            &engine,
+            wat::parse_str(
+                r#"(component
+            (type $s (stream u8))
+            (core module $memory (memory (export "memory") 1))
+            (core instance $memory (instantiate $memory))
+            (core func $read (canon stream.read $s async
+                (memory (core memory $memory "memory"))))
+            (core module $m
+                (import "" "memory" (memory 1))
+                (import "" "read" (func $read (param i32 i32 i32) (result i32)))
+                (func (export "probe") (param $s i32) (result i32)
+                    (local $status i32)
+                    (local.set $status
+                        (call $read (local.get $s) (i32.const 0) (i32.const 0)))
+                    (if (i32.eq (local.get $status) (i32.const -1))
+                        (then (return (local.get $status))))
+                    (local.set $status
+                        (call $read (local.get $s) (i32.const 0) (i32.const 1)))
+                    (i32.or
+                        (i32.shl (local.get $status) (i32.const 8))
+                        (i32.load8_u (i32.const 0)))))
+            (core instance $m (instantiate $m (with "" (instance
+                (export "memory" (memory $memory "memory"))
+                (export "read" (func $read))))))
+            (func (export "probe") (param "s" $s) (result u32)
+                (canon lift (core func $m "probe"))))"#,
+            )?,
+        )?;
+        const BLOCKED: u32 = u32::MAX;
+        const ONE_ITEM_COMPLETED: u32 = 1 << 4;
+        for (chunk, expected) in [
+            (None, BLOCKED),
+            (Some(42u8), (ONE_ITEM_COMPLETED << 8) | 42),
+        ] {
+            let mut store = wasmtime::Store::new(&engine, ());
+            let instance = Linker::<()>::new(&engine)
+                .instantiate_async(&mut store, &component)
+                .await?;
+            let probe = instance.get_func(&mut store, "probe").unwrap();
+            let (mut upstream, producer, _drained) = channel::<u8>(1);
+            if let Some(item) = chunk {
+                upstream.tx.try_send(vec![item])?;
+            }
+            let reader =
+                StreamReader::new(&mut store, producer)?.try_into_stream_any(&mut store)?;
+            let mut results = [Val::Bool(false)];
+            probe
+                .call_async(&mut store, &[Val::Stream(reader)], &mut results)
+                .await?;
+            assert_eq!(results, [Val::U32(expected)], "chunk: {chunk:?}");
+        }
         Ok(())
     }
 

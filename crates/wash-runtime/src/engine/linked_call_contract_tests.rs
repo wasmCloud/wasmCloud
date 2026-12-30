@@ -527,7 +527,6 @@ async fn shared_store_calls_need_a_pre_instantiated_exporter() -> anyhow::Result
         export_name: "f".into(),
         plugin_component_id: "callee".into(),
         func_idx: component.get_export_index(None, "f").unwrap(),
-        param_tys: Arc::default(),
         target: LinkedTarget::SharedStore,
         is_cli_run: false,
     };
@@ -554,7 +553,6 @@ async fn shared_store_calls_need_a_pre_instantiated_exporter() -> anyhow::Result
         "{error:#}"
     );
     assert_eq!(store.data().active_ctx.component_id.as_ref(), "caller");
-    assert!(inv.param_tys.get().is_none());
     let mut store = new_store_from_templates(
         engine.inner(),
         engine.stream_payloads(),
@@ -571,7 +569,6 @@ async fn shared_store_calls_need_a_pre_instantiated_exporter() -> anyhow::Result
         })
         .await??;
     assert_eq!(store.data().active_ctx.component_id.as_ref(), "caller");
-    assert!(inv.param_tys.get().is_some_and(|tys| tys.is_empty()));
     Ok(())
 }
 
@@ -800,7 +797,6 @@ impl Callee {
             export_name: export.into(),
             plugin_component_id: "callee".into(),
             func_idx: self.component.get_export_index(None, export).unwrap(),
-            param_tys: Arc::default(),
             target,
             is_cli_run: false,
         }
@@ -826,7 +822,6 @@ impl Callee {
         let (param_tys, result_tys) = self.signature(export);
         let target = crate::engine::companion::CompanionTarget {
             call,
-            callback_group: None,
             param_tys,
             result_tys,
             retain: false,
@@ -1628,12 +1623,6 @@ async fn shared_store_async_calls_reach_the_callee_in_the_callers_store() -> any
         invoke(&mut store, &add_one, &[Val::U32(41)], 1).await?,
         [Val::U32(42)]
     );
-    assert!(
-        add_one
-            .param_tys
-            .get()
-            .is_some_and(|tys| matches!(**tys, [Type::U32]))
-    );
     let bump = callee.invocation("bump", LinkedTarget::SharedStore);
     for expected in 1..=2 {
         assert_eq!(
@@ -1718,7 +1707,6 @@ mod service {
         plain: bool,
     ) -> LinkedTarget {
         LinkedTarget::Service(Arc::new(ServiceExportCall {
-            components: Weak::new(),
             calls: Arc::clone(calls),
             param_tys,
             result_tys,
