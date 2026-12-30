@@ -1059,6 +1059,8 @@ pub struct HostCommand {
     /// one of `image`/`file`:
     ///   id=<name>,image=<oci-ref>[,pull=always|ifNotPresent|never][,max-restarts=N][,digest=sha256:..]
     ///   id=<name>,file=<path>[,max-restarts=N]
+    // The syntax above is `--help` text, not HTML or links.
+    #[allow(rustdoc::invalid_html_tags, rustdoc::broken_intra_doc_links)]
     #[arg(
         long = "host-plugin",
         env = "WASH_HOST_PLUGINS",
