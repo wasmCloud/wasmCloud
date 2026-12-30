@@ -5,9 +5,9 @@
 //! [`FromStr`]) or converted from a `wash dev` config entry, then resolved to a
 //! running plugin by [`super::component_host::load_component_plugin`]. That
 //! loader is gated on the `host-component-plugins` feature; this spec type is
-//! always compiled so the CLI can accept a plugin declaration and fail with a
-//! clear error on a build that lacks the feature, rather than silently dropping
-//! it.
+//! compiled whenever `oci` is enabled, so the CLI can accept a plugin
+//! declaration and fail with a clear error on a build that lacks the feature,
+//! rather than silently dropping it.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
