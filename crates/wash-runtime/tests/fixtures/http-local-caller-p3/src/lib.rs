@@ -15,9 +15,13 @@ mod bindings {
     wit_bindgen::generate!({ world: "http-local-caller-p3", generate_all });
 }
 
+#[path = "../../shared/http_response.rs"]
+mod http_response;
+
 use bindings::exports::wasi::http::handler::Guest as Handler;
 use bindings::wasi::http::client::send;
 use bindings::wasi::http::types::{ErrorCode, Fields, Request, Response, Scheme};
+use http_response::make_response;
 
 struct Component;
 
@@ -31,7 +35,7 @@ impl Handler for Component {
             // A non-root path, so a path-scoped `localRoute` is exercised. The
             // authority is deliberately not one of the two above.
             "/path" => ("gateway.test", "/functiona/items"),
-            _ => return Ok(respond(404, b"not found".to_vec())),
+            _ => return Ok(make_response(404, b"not found".to_vec())),
         };
 
         let (status, body) = match fetch(authority, path).await {
@@ -41,7 +45,7 @@ impl Handler for Component {
             }
             Err(e) => (502, format!("{authority}{path} failed: {e:?}")),
         };
-        Ok(respond(status, body.into_bytes()))
+        Ok(make_response(status, body.into_bytes()))
     }
 }
 
@@ -62,20 +66,6 @@ async fn fetch(authority: &str, path: &str) -> Result<u16, ErrorCode> {
 
     let response = send(request).await?;
     Ok(response.get_status_code())
-}
-
-fn respond(status: u16, body: Vec<u8>) -> Response {
-    let (mut tx, rx) = bindings::wit_stream::new();
-    let (trailers_tx, trailers_rx) = bindings::wit_future::new(|| Ok(None));
-    wit_bindgen::spawn_local(async move {
-        tx.write_all(body).await;
-        drop(tx);
-        let _ = trailers_tx.write(Ok(None)).await;
-    });
-    let (response, _result) = Response::new(Fields::new(), Some(rx), trailers_rx);
-    // The status codes above are all valid, so this cannot fail.
-    let _ = response.set_status_code(status);
-    response
 }
 
 bindings::export!(Component with_types_in bindings);

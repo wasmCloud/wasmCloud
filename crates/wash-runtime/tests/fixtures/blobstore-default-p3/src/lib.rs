@@ -12,9 +12,13 @@ mod bindings {
     });
 }
 
+#[path = "../../shared/http_response.rs"]
+mod http_response;
+
 use bindings::exports::wasi::http::handler::Guest as Handler;
-use bindings::wasi::http::types::{ErrorCode, Fields, Request, Response};
+use bindings::wasi::http::types::{ErrorCode, Request, Response};
 use bindings::wasmcloud::blobstore::blobstore;
+use http_response::make_response;
 
 struct Component;
 
@@ -24,24 +28,6 @@ const BODY: &[u8] = b"woof from a plain p3 guest";
 
 fn internal(msg: String) -> ErrorCode {
     ErrorCode::InternalError(Some(msg))
-}
-
-fn respond(status: u16, body_bytes: Vec<u8>) -> Result<Response, ErrorCode> {
-    let headers = Fields::new();
-    let (mut tx, rx) = bindings::wit_stream::new();
-    let (trailers_tx, trailers_rx) = bindings::wit_future::new(|| todo!());
-
-    wit_bindgen::spawn_local(async move {
-        tx.write_all(body_bytes).await;
-        drop(tx);
-        let _ = trailers_tx.write(Ok(None)).await;
-    });
-
-    let (response, _result) = Response::new(headers, Some(rx), trailers_rx);
-    response
-        .set_status_code(status)
-        .map_err(|()| internal("failed to set status".into()))?;
-    Ok(response)
 }
 
 impl Handler for Component {
@@ -73,7 +59,7 @@ impl Handler for Component {
             .map_err(|e| internal(format!("get_data: {e:?}")))?;
         let data = stream.collect().await;
 
-        respond(200, data)
+        Ok(make_response(200, data))
     }
 }
 

@@ -24,10 +24,14 @@ mod bindings {
     });
 }
 
+#[path = "../../shared/http_response.rs"]
+mod http_response;
+
 use bindings::exports::wasi::http::handler::Guest as Handler;
 use bindings::wasi::http::types::{ErrorCode, Fields, Request, Response};
 use bindings::wasmcloud::postgres::query;
 use bindings::wasmcloud::postgres::types::PgValue;
+use http_response::make_response;
 
 struct Component;
 
@@ -79,19 +83,6 @@ fn first_text(row: Vec<PgValue>) -> Option<String> {
     }
 }
 
-/// A response whose body is `body`, written once and closed.
-fn respond(body: Vec<u8>) -> Response {
-    let (mut tx, rx) = bindings::wit_stream::new::<u8>();
-    let (trailers_tx, trailers_rx) = bindings::wit_future::new(|| todo!());
-    wit_bindgen::spawn_local(async move {
-        tx.write_all(body).await;
-        drop(tx);
-        let _ = trailers_tx.write(Ok(None)).await;
-    });
-    let (response, _result) = Response::new(Fields::new(), Some(rx), trailers_rx);
-    response
-}
-
 impl Handler for Component {
     async fn handle(request: Request) -> Result<Response, ErrorCode> {
         let path = request.get_path_with_query().unwrap_or_default();
@@ -100,7 +91,7 @@ impl Handler for Component {
         let (columns, mut rows, completion) =
             match query::query(sql.to_string(), Vec::new()).await {
                 Ok(triple) => triple,
-                Err(e) => return Ok(respond(format!("query-error: {e:?}").into_bytes())),
+                Err(e) => return Ok(make_response(200, format!("query-error: {e:?}").into_bytes())),
             };
 
         if forward {
@@ -138,7 +129,7 @@ impl Handler for Component {
                 Ok(()) => format!("count={count} sum={sum} cols={}", columns.join(",")),
                 Err(e) => format!("stream-error: {e:?}"),
             };
-            Ok(respond(body.into_bytes()))
+            Ok(make_response(200, body.into_bytes()))
         }
     }
 }

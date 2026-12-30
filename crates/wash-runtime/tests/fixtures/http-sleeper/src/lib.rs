@@ -31,9 +31,13 @@ mod bindings;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[path = "../../shared/http_response.rs"]
+mod http_response;
+
 use bindings::exports::wasi::http::handler::Guest as HttpGuest;
 use bindings::wasi::clocks::monotonic_clock;
 use bindings::wasi::http::types::{ErrorCode, Fields, Request, Response};
+use http_response::make_response;
 
 /// Paid once per instance, on its first call: what a guest sets up and keeps.
 const SETUP_NANOS: u64 = 100_000_000; // 100ms
@@ -218,21 +222,6 @@ fn make_sse_response(frames: u64, gap_ms: u64) -> Response {
     });
     let (response, _result) = Response::new(headers, Some(rx), trailers_rx);
     let _ = response.set_status_code(200);
-    response
-}
-
-fn make_response(status: u16, body: Vec<u8>) -> Response {
-    let headers = Fields::new();
-    let _ = headers.set(&"content-type".to_string(), &[b"application/json".to_vec()]);
-    let (mut tx, rx) = bindings::wit_stream::new();
-    let (trailers_tx, trailers_rx) = bindings::wit_future::new(|| Ok(None));
-    wit_bindgen::spawn_local(async move {
-        tx.write_all(body).await;
-        drop(tx);
-        let _ = trailers_tx.write(Ok(None)).await;
-    });
-    let (response, _result) = Response::new(headers, Some(rx), trailers_rx);
-    let _ = response.set_status_code(status);
     response
 }
 

@@ -5,6 +5,9 @@ benchmarks. Each subdirectory is a small Rust crate compiled to a wasm
 component; the tests load the compiled output from `../wasm/` via
 `include_bytes!` (and a few runtime reads).
 
+`shared/` is the exception: it holds source that several fixtures include with
+`#[path]`, such as `make_response` for the ones that serve HTTP.
+
 This directory is its **own** Cargo workspace (see `Cargo.toml` here),
 separate from the top-level workspace, so the fixtures can target
 `wasm32-wasip2` / `wasm32-wasip1` without dragging those targets into the

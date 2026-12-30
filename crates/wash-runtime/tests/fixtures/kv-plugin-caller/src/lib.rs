@@ -16,9 +16,13 @@ mod bindings {
     wit_bindgen::generate!({ world: "caller", generate_all });
 }
 
+#[path = "../../shared/http_response.rs"]
+mod http_response;
+
 use bindings::acme::kv::store;
 use bindings::exports::wasi::http::handler::Guest as HttpGuest;
-use bindings::wasi::http::types::{ErrorCode, Fields, Request, Response};
+use bindings::wasi::http::types::{ErrorCode, Request, Response};
+use http_response::make_response;
 
 struct Component;
 
@@ -225,21 +229,6 @@ fn query_get(query: &str, name: &str) -> Option<String> {
         let (k, v) = pair.split_once('=')?;
         (k == name).then(|| v.to_string())
     })
-}
-
-fn make_response(status: u16, body: Vec<u8>) -> Response {
-    let headers = Fields::new();
-    let _ = headers.set(&"content-type".to_string(), &[b"application/octet-stream".to_vec()]);
-    let (mut tx, rx) = bindings::wit_stream::new();
-    let (trailers_tx, trailers_rx) = bindings::wit_future::new(|| Ok(None));
-    wit_bindgen::spawn_local(async move {
-        tx.write_all(body).await;
-        drop(tx);
-        let _ = trailers_tx.write(Ok(None)).await;
-    });
-    let (response, _result) = Response::new(headers, Some(rx), trailers_rx);
-    let _ = response.set_status_code(status);
-    response
 }
 
 mod export {

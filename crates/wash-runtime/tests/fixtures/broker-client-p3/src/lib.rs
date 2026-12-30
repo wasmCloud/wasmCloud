@@ -16,9 +16,13 @@ mod bindings {
     wit_bindgen::generate!({ world: "broker-client-p3", generate_all });
 }
 
+#[path = "../../shared/http_response.rs"]
+mod http_response;
+
 use bindings::exports::wasi::http::handler::Guest as Handler;
 use bindings::wasi::http::types::{ErrorCode, Fields, Request, Response, Scheme};
 use bindings::{github, release, webhook};
+use http_response::make_response;
 
 struct Component;
 
@@ -49,8 +53,8 @@ impl Handler for Component {
                 )
                 .await
                 {
-                    Ok(text) => respond(200, text),
-                    Err(e) => respond(502, e),
+                    Ok(text) => make_response(200, text.into_bytes()),
+                    Err(e) => make_response(502, e.into_bytes()),
                 }
             }
             "/linked" => {
@@ -61,14 +65,14 @@ impl Handler for Component {
                     send(true, to, None, body, trailers)
                 );
                 match sent {
-                    Ok(text) => respond(200, text),
-                    Err(e) => respond(502, e),
+                    Ok(text) => make_response(200, text.into_bytes()),
+                    Err(e) => make_response(502, e.into_bytes()),
                 }
             }
-            "/tcp" => respond(200, connect(&to.unwrap_or_default()).await),
+            "/tcp" => make_response(200, connect(&to.unwrap_or_default()).await.into_bytes()),
             "/sign" => match release::sign(body).await {
-                Ok(signature) => respond(200, hex(&signature)),
-                Err(e) => respond(502, format!("{e:?}")),
+                Ok(signature) => make_response(200, hex(&signature).into_bytes()),
+                Err(e) => make_response(502, format!("{e:?}").into_bytes()),
             },
             "/key-info" => {
                 let info = release::get_key_info().await;
@@ -76,13 +80,13 @@ impl Handler for Component {
                     Some(release::PublicKeyFormat::SpkiDer(der)) => hex(&der),
                     None => String::new(),
                 };
-                respond(200, format!("{:?} {key}", info.algorithm))
+                make_response(200, format!("{:?} {key}", info.algorithm).into_bytes())
             }
             "/verify" => match webhook::verify(body, unhex(&tag.unwrap_or_default())).await {
-                Ok(valid) => respond(200, valid.to_string()),
-                Err(e) => respond(502, format!("{e:?}")),
+                Ok(valid) => make_response(200, valid.to_string().into_bytes()),
+                Err(e) => make_response(502, format!("{e:?}").into_bytes()),
             },
-            _ => respond(404, "not found".into()),
+            _ => make_response(404, "not found".into()),
         })
     }
 }
@@ -192,19 +196,6 @@ fn unhex(text: &str) -> Vec<u8> {
     (0..text.len() / 2)
         .filter_map(|i| u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok())
         .collect()
-}
-
-fn respond(status: u16, body: String) -> Response {
-    let (mut tx, rx) = bindings::wit_stream::new();
-    let (trailers_tx, trailers_rx) = bindings::wit_future::new(|| Ok(None));
-    wit_bindgen::spawn_local(async move {
-        tx.write_all(body.into_bytes()).await;
-        drop(tx);
-        let _ = trailers_tx.write(Ok(None)).await;
-    });
-    let (response, _result) = Response::new(Fields::new(), Some(rx), trailers_rx);
-    let _ = response.set_status_code(status);
-    response
 }
 
 bindings::export!(Component with_types_in bindings);

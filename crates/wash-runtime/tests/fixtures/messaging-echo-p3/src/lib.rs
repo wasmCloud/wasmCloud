@@ -22,14 +22,18 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "../../shared/http_response.rs"]
+mod http_response;
+
 use crate::bindings::exports::wasi::cli::run::Guest as RunGuest;
 use crate::bindings::exports::wasi::http::handler::Guest as HttpGuest;
 use crate::bindings::exports::wasmcloud::messaging::handler::Guest as MsgGuest;
-use crate::bindings::wasi::http::types::{ErrorCode, Fields, Request, Response};
+use crate::bindings::wasi::http::types::{ErrorCode, Request, Response};
 use crate::bindings::wasmcloud::messaging::{
     consumer,
     types::{BrokerMessage, HandleMessageError},
 };
+use http_response::make_response;
 
 mod bindings {
     use crate::Component;
@@ -124,19 +128,4 @@ impl HttpGuest for Component {
         let count = MSG_COUNT.load(Ordering::SeqCst);
         Ok(make_response(200, format!("{{\"count\":{count}}}").into_bytes()))
     }
-}
-
-fn make_response(status: u16, body: Vec<u8>) -> Response {
-    let headers = Fields::new();
-    let _ = headers.set(&"content-type".to_string(), &[b"application/json".to_vec()]);
-    let (mut tx, rx) = bindings::wit_stream::new();
-    let (trailers_tx, trailers_rx) = bindings::wit_future::new(|| Ok(None));
-    wit_bindgen::spawn_local(async move {
-        tx.write_all(body).await;
-        drop(tx);
-        let _ = trailers_tx.write(Ok(None)).await;
-    });
-    let (response, _result) = Response::new(headers, Some(rx), trailers_rx);
-    let _ = response.set_status_code(status);
-    response
 }

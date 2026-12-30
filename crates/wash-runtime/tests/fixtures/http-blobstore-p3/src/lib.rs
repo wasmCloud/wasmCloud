@@ -4,32 +4,18 @@ mod bindings {
     });
 }
 
+#[path = "../../shared/http_response.rs"]
+mod http_response;
+
 use bindings::exports::wasi::http::handler::Guest as Handler;
 use bindings::wasi::blobstore::{blobstore, types::OutgoingValue};
-use bindings::wasi::http::types::{ErrorCode, Fields, Request, Response};
+use bindings::wasi::http::types::{ErrorCode, Request, Response};
+use http_response::make_response;
 
 struct Component;
 
 const CONTAINER_NAME: &str = "test-container";
 const OBJECT_KEY: &str = "test-object";
-
-fn respond(status: u16, body_bytes: Vec<u8>) -> Result<Response, ErrorCode> {
-    let headers = Fields::new();
-    let (mut tx, rx) = bindings::wit_stream::new();
-    let (trailers_tx, trailers_rx) = bindings::wit_future::new(|| todo!());
-
-    wit_bindgen::spawn_local(async move {
-        tx.write_all(body_bytes).await;
-        drop(tx);
-        let _ = trailers_tx.write(Ok(None)).await;
-    });
-
-    let (response, _result) = Response::new(headers, Some(rx), trailers_rx);
-    response
-        .set_status_code(status)
-        .map_err(|()| ErrorCode::InternalError(Some("failed to set status".into())))?;
-    Ok(response)
-}
 
 impl Handler for Component {
     async fn handle(_request: Request) -> Result<Response, ErrorCode> {
@@ -39,7 +25,7 @@ impl Handler for Component {
             Err(_) => match blobstore::create_container(CONTAINER_NAME) {
                 Ok(c) => c,
                 Err(e) => {
-                    return respond(500, format!("failed to create container: {e}").into_bytes());
+                    return Ok(make_response(500, format!("failed to create container: {e}").into_bytes()));
                 }
             },
         };
@@ -68,7 +54,7 @@ impl Handler for Component {
         let read_data = bindings::wasi::blobstore::types::IncomingValue::incoming_value_consume_sync(incoming)
             .map_err(|_| ErrorCode::InternalError(Some("consume failed".into())))?;
 
-        respond(200, read_data)
+        Ok(make_response(200, read_data))
     }
 }
 
