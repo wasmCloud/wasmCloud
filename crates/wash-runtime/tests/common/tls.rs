@@ -205,6 +205,15 @@ fn test_tls_provider(cert_der: &[u8]) -> Result<SharedTlsProvider> {
     Ok(SharedTlsProvider::new(TestTlsProvider { client_config }))
 }
 
+/// An engine whose `wasi:tls` trusts only `cert_der`, with the default socket
+/// policy.
+pub fn engine_trusting(cert_der: &[u8]) -> Result<Engine> {
+    Engine::builder()
+        .with_tls_provider(test_tls_provider(cert_der)?)
+        .build()
+        .context("failed to build TLS engine")
+}
+
 /// Build an engine with P3 and a custom TLS provider that trusts `cert_der`.
 pub fn engine_with_p3_and_tls(cert_der: &[u8]) -> Result<Engine> {
     let socket_policy = wash_runtime::sockets::policy::SocketPolicy {
