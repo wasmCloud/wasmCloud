@@ -84,6 +84,12 @@ impl AbandonFlag {
         })
     }
 
+    /// A flag no dispatcher will arm.
+    #[cfg(test)]
+    pub(crate) fn unarmed() -> Arc<Self> {
+        Self::new()
+    }
+
     /// Cancels delegated authority without cancelling the shared guest store.
     #[cfg(all(feature = "host-component-plugins", feature = "oci"))]
     pub(crate) fn delegation_token(&self) -> tokio_util::sync::CancellationToken {

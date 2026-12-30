@@ -2,6 +2,7 @@
 
 use super::stream_lease::OwnedStream;
 use super::*;
+use crate::engine::store::relocate::visit_handles;
 use wasmtime_wasi_io::streams::{DynInputStream, DynOutputStream};
 
 fn try_take_owned_native_stream(
@@ -24,143 +25,17 @@ fn try_take_owned_native_stream(
     Ok(None)
 }
 
-fn visit_handles(value: &Val, visit: &mut dyn FnMut(&Val)) {
-    match value {
-        Val::Resource(_) | Val::Stream(_) | Val::Future(_) => visit(value),
-        Val::Tuple(items) | Val::List(items) | Val::FixedLengthList(items) => {
-            for item in items {
-                visit_handles(item, visit);
-            }
-        }
-        Val::Record(fields) => {
-            for (_, item) in fields {
-                visit_handles(item, visit);
-            }
-        }
-        Val::Map(entries) => {
-            for (key, item) in entries {
-                visit_handles(key, visit);
-                visit_handles(item, visit);
-            }
-        }
-        Val::Option(Some(item))
-        | Val::Variant(_, Some(item))
-        | Val::Result(Ok(Some(item)) | Err(Some(item))) => visit_handles(item, visit),
-        _ => {}
-    }
-}
-
-/// Release handles lifted from a plugin when no workload accepts the call.
-#[cfg(feature = "host-component-plugins")]
-pub(crate) async fn drop_unrouted_handles(
-    accessor: &Accessor<SharedCtx>,
-    params: &[Val],
-) -> wasmtime::Result<()> {
-    let mut resources = Vec::new();
-    let mut first_error = None;
-    accessor.with(|mut access| {
-        for value in params {
-            visit_handles(value, &mut |value| {
-                let result = match value {
-                    Val::Resource(any) => {
-                        resources.push(*any);
-                        return;
-                    }
-                    Val::Stream(stream) => stream.clone().close(&mut access),
-                    Val::Future(future) => future.clone().close(&mut access),
-                    _ => return,
-                };
-                if let Err(error) = result {
-                    first_error.get_or_insert(error);
-                }
-            });
-        }
-    });
-    for result in futures::future::join_all(
-        resources
-            .into_iter()
-            .map(|resource| resource.resource_drop_concurrent(accessor)),
-    )
-    .await
-    {
-        if let Err(error) = result {
-            first_error.get_or_insert(error);
-        }
-    }
-    first_error.map_or(Ok(()), Err)
-}
-
 #[derive(Default)]
-pub(crate) struct CapturedResources {
+pub(super) struct CapturedResources {
     proxies: std::collections::VecDeque<(ResourceAny, CompanionVal)>,
-    pub(crate) extracted_handles: usize,
-    plugin_loans: Vec<(u64, tokio::sync::oneshot::Receiver<()>)>,
     /// Ends the callee's use of borrowed WASI streams when the call is over.
     native_lease: native_stream::CallLease,
 }
 
 impl CapturedResources {
-    pub(crate) async fn finish_loans(
-        &mut self,
-        accessor: &Accessor<SharedCtx>,
-    ) -> wasmtime::Result<()> {
-        if self.plugin_loans.is_empty() {
-            return Ok(());
-        }
-        let revoked = accessor.with(|mut access| {
-            let registry = access.data_mut().resource_registry.as_mut();
-            let Some(registry) = registry else {
-                return Err(wasmtime::format_err!("callback borrow registry missing"));
-            };
-            Ok(self
-                .plugin_loans
-                .drain(..)
-                .map(|(id, drained)| (registry.revoke(id), drained))
-                .collect::<Vec<_>>())
-        })?;
-        let mut first_error = None;
-        for (real, drained) in revoked {
-            let _ = drained.await;
-            let result = match real {
-                Some(real) => real.resource_drop_concurrent(accessor).await,
-                None => Err(wasmtime::format_err!(
-                    "callback borrow missing from its source store"
-                )),
-            };
-            if let Err(error) = result {
-                first_error.get_or_insert(error);
-            }
-        }
-        first_error.map_or(Ok(()), Err)
-    }
-
-    /// On a failed callback, only the unconsumed suffix still belongs to the plugin.
-    #[cfg(feature = "host-component-plugins")]
-    pub(crate) async fn release_remaining(
-        &mut self,
-        accessor: &Accessor<SharedCtx>,
-        params: &[Val],
-    ) -> wasmtime::Result<()> {
-        let mut skip = self.extracted_handles;
-        let mut pending = Vec::new();
-        for val in params {
-            visit_handles(val, &mut |leaf| {
-                if !crate::engine::store::relocate::counts_extracted_handle(leaf) {
-                    return;
-                }
-                if skip == 0 {
-                    pending.push(leaf.clone());
-                } else {
-                    skip -= 1;
-                }
-            });
-        }
-        drop_unrouted_handles(accessor, &pending).await
-    }
-
-    /// Release Wasmtime's lifted borrow slots before a callback can suspend.
+    /// Release Wasmtime's lifted borrow slots before the call can suspend.
     /// Ownership and borrow guards in transit are released even if routing fails.
-    pub(crate) fn capture(
+    pub(super) fn capture(
         store: &mut StoreContextMut<'_, SharedCtx>,
         params: &[Val],
     ) -> wasmtime::Result<Self> {
@@ -238,21 +113,6 @@ impl CapturedResources {
         val: &Val,
         ty: &Type,
     ) -> wasmtime::Result<CompanionVal> {
-        let extracted = self.extract_value(store, val, ty)?;
-        // Companion proxies were consumed at capture time. The other leaves
-        // transfer in traversal order, including inside records and variants.
-        if crate::engine::store::relocate::counts_extracted_handle(val) {
-            self.extracted_handles += 1;
-        }
-        Ok(extracted)
-    }
-
-    fn extract_value(
-        &mut self,
-        store: &mut StoreContextMut<'_, SharedCtx>,
-        val: &Val,
-        ty: &Type,
-    ) -> wasmtime::Result<CompanionVal> {
         if let Val::Resource(any) = val
             && let Some((captured, _)) = self.proxies.front()
             && captured == any
@@ -271,24 +131,8 @@ impl CapturedResources {
         {
             return Ok(owned_stream);
         }
-        if let (Val::Resource(any), Type::Borrow(_)) = (val, ty)
-            && any.ty() != ResourceType::host::<CompanionResource>()
-            && any.ty() != crate::engine::store::resource_bridge::proxy_resource_type()
-            && let Some(registry) = store.data_mut().resource_registry.as_mut()
-        {
-            let (proxy, drained) = registry.lend(*any);
-            self.plugin_loans.push((proxy.proxy_id, drained));
-            return Ok(CompanionVal::Relocated(
-                crate::engine::store::relocate::Relocated::Resource {
-                    proxy,
-                    owned: false,
-                },
-            ));
-        }
         if let Val::Resource(any) = val
-            && any.ty() != ResourceType::host::<CompanionResource>()
-            && (store.data().resource_registry.is_some()
-                || any.ty() == crate::engine::store::resource_bridge::proxy_resource_type())
+            && any.ty() == crate::engine::store::resource_bridge::proxy_resource_type()
         {
             return crate::engine::store::relocate::extract(
                 store.as_context_mut(),
@@ -494,9 +338,6 @@ pub(super) fn inject_param_into_callee(
             .as_ref()
             .and_then(|o| o.endpoint.upgrade())
             .context("resource owner retired")?;
-        if !Weak::ptr_eq(&entry.owner.deployment, &owner.deployment) {
-            wasmtime::bail!("callback resource belongs to another workload deployment");
-        }
         let same_store = Arc::ptr_eq(&entry.owner, &owner);
         if !same_store && entry.owner_component_id == *callee_id {
             wasmtime::bail!("resource belongs to a previous store incarnation");
@@ -543,7 +384,7 @@ pub(super) fn inject_param_into_callee(
         CompanionVal::Relocated(crate::engine::store::relocate::Relocated::Resource {
             proxy,
             owned: false,
-        }) if store.data().resource_registry.is_none() => {
+        }) => {
             let slot = store.data_mut().table.push(proxy)?;
             let borrow =
                 Resource::<crate::engine::store::resource_bridge::ProxyResource>::new_borrow(
@@ -1021,18 +862,6 @@ pub(super) fn extract_callee_result(
             "unsupported result handle type across companion boundary"
         )),
     }
-}
-
-/// Verify that companion values match the receiving signature arity.
-pub(super) async fn prepare_values(
-    _accessor: &Accessor<SharedCtx>,
-    values: &mut [CompanionVal],
-    types: &[Type],
-) -> wasmtime::Result<()> {
-    if values.len() != types.len() {
-        wasmtime::bail!("companion value count differs from its signature");
-    }
-    Ok(())
 }
 
 pub(super) fn inject_results(

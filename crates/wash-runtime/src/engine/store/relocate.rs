@@ -27,8 +27,6 @@ pub enum Relocated {
     /// A `future<T>`, carried the same way as a stream — a closure that builds
     /// the destination future from the paired receiver.
     Future(ValFactory),
-    /// An owned resource kept alive in its companion until delivery or cancellation.
-    CompanionResource(ValFactory),
     /// A `resource` handle, carried as a `proxy_id` into the plugin store's
     /// [`resource_bridge::ResourceRegistry`]. `owned` records whether it crossed
     /// as `own` (ownership transferred) or `borrow` (lent for the call).
@@ -189,10 +187,10 @@ fn extract_resource(
         };
         Ok(Relocated::Resource { proxy, owned })
     } else if store.data().resource_registry.is_some() {
-        // A plugin borrow is valid only until this import returns. A cancelled
-        // workload call may still be using its arguments after that point.
+        // Valid only until the plugin's call returns, which the call it would
+        // be lent to can outlive.
         if !owned {
-            wasmtime::bail!("relocating a plugin borrow requires a scoped callback loan");
+            wasmtime::bail!("a plugin cannot lend its own resource to another store");
         }
         let proxy = resource_bridge::ResourceRegistry::owned_proxy(store, any)?;
         Ok(Relocated::Resource { proxy, owned })
@@ -262,11 +260,70 @@ pub(crate) fn extract(
     extract_counted(store, val, ty, dones, &mut 0)
 }
 
-pub(crate) fn counts_extracted_handle(value: &Val) -> bool {
-    matches!(value, Val::Stream(_) | Val::Future(_))
-        || matches!(value, Val::Resource(resource) if resource.ty() != wasmtime::component::ResourceType::host::<crate::engine::companion::CompanionResource>())
+/// Visit every handle in `value`, in the order [`extract_counted`] counts them.
+pub(crate) fn visit_handles(value: &Val, visit: &mut dyn FnMut(&Val)) {
+    match value {
+        Val::Resource(_) | Val::Stream(_) | Val::Future(_) => visit(value),
+        Val::Tuple(items) | Val::List(items) | Val::FixedLengthList(items) => {
+            for item in items {
+                visit_handles(item, visit);
+            }
+        }
+        Val::Record(fields) => {
+            for (_, item) in fields {
+                visit_handles(item, visit);
+            }
+        }
+        Val::Map(entries) => {
+            for (key, item) in entries {
+                visit_handles(key, visit);
+                visit_handles(item, visit);
+            }
+        }
+        Val::Option(Some(item))
+        | Val::Variant(_, Some(item))
+        | Val::Result(Ok(Some(item)) | Err(Some(item))) => visit_handles(item, visit),
+        _ => {}
+    }
 }
 
+/// Close the streams and futures of a call that failed, past the first `moved`,
+/// which [`extract_counted`] took out of this store. Every one is closed even if
+/// another cannot be, and the first failure is returned.
+#[cfg(feature = "host-component-plugins")]
+pub(crate) fn close_unmoved(
+    mut store: StoreContextMut<SharedCtx>,
+    vals: &[Val],
+    mut moved: usize,
+) -> wasmtime::Result<()> {
+    let mut first_error = None;
+    for val in vals {
+        visit_handles(val, &mut |handle| {
+            if !is_stream_or_future(handle) {
+                return;
+            }
+            if moved > 0 {
+                moved -= 1;
+                return;
+            }
+            let closed = match handle {
+                Val::Stream(stream) => stream.clone().close(store.as_context_mut()),
+                Val::Future(future) => future.clone().close(store.as_context_mut()),
+                _ => Ok(()),
+            };
+            if let Err(error) = closed {
+                first_error.get_or_insert(error);
+            }
+        });
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+fn is_stream_or_future(value: &Val) -> bool {
+    matches!(value, Val::Stream(_) | Val::Future(_))
+}
+
+/// [`extract`], adding to `extracted` each stream and future it moves.
 pub(crate) fn extract_counted(
     mut store: StoreContextMut<SharedCtx>,
     val: &Val,
@@ -302,22 +359,6 @@ pub(crate) fn extract_counted(
             };
             dones.push(done);
             Ok(factory)
-        }
-        (Val::Resource(any), Type::Own(_))
-            if any.ty() == resource_bridge::proxy_resource_type() =>
-        {
-            extract_resource(store, *any, true)
-        }
-        (Val::Resource(any), Type::Own(_))
-            if store.data().payload_owner.is_some()
-                || any.ty()
-                    == wasmtime::component::ResourceType::host::<
-                        crate::engine::companion::CompanionResource,
-                    >() =>
-        {
-            Ok(Relocated::CompanionResource(
-                crate::engine::companion::take_payload_resource(store, *any, ty)?,
-            ))
         }
         (Val::Resource(any), Type::Own(_)) => extract_resource(store, *any, true),
         (Val::Resource(any), Type::Borrow(_)) => extract_resource(store, *any, false),
@@ -435,7 +476,7 @@ pub(crate) fn extract_counted(
         // A handle in a value/type mismatch (shouldn't happen for valid calls).
         _ => wasmtime::bail!("cross-store bridge: handle in an unexpected value/type position"),
     };
-    if result.is_ok() && counts_extracted_handle(val) {
+    if result.is_ok() && is_stream_or_future(val) {
         *extracted += 1;
     }
     result
@@ -443,86 +484,60 @@ pub(crate) fn extract_counted(
 
 /// Inject a relocated value into `store` (its destination), creating a fresh
 /// `stream<T>` from each producer.
-pub(crate) fn inject(store: StoreContextMut<SharedCtx>, r: Relocated) -> wasmtime::Result<Val> {
-    inject_argument(store, r, &mut Vec::new())
-}
-
-pub(crate) fn inject_argument(
-    mut store: StoreContextMut<SharedCtx>,
-    r: Relocated,
-    loans: &mut Vec<std::sync::Arc<tokio::sync::oneshot::Sender<()>>>,
-) -> wasmtime::Result<Val> {
+pub(crate) fn inject(mut store: StoreContextMut<SharedCtx>, r: Relocated) -> wasmtime::Result<Val> {
     match r {
         Relocated::Val(v) => Ok(v),
-        Relocated::CompanionResource(factory) => factory(store),
         Relocated::Stream(factory) | Relocated::Future(factory) => factory(store),
-        Relocated::Resource { proxy, owned } => {
-            if let Some(loan) = store
-                .data()
-                .resource_registry
-                .as_ref()
-                .and_then(|r| r.active_loan(proxy.proxy_id))
-            {
-                loans.push(loan);
-            }
-            inject_resource(store, proxy, owned)
-        }
+        Relocated::Resource { proxy, owned } => inject_resource(store, proxy, owned),
         Relocated::List(rs) => {
             let mut out = Vec::with_capacity(rs.len());
             for r in rs {
-                out.push(inject_argument(store.as_context_mut(), r, loans)?);
+                out.push(inject(store.as_context_mut(), r)?);
             }
             Ok(Val::List(out))
         }
         Relocated::FixedLengthList(rs) => {
             let mut out = Vec::with_capacity(rs.len());
             for r in rs {
-                out.push(inject_argument(store.as_context_mut(), r, loans)?);
+                out.push(inject(store.as_context_mut(), r)?);
             }
             Ok(Val::FixedLengthList(out))
         }
         Relocated::Tuple(rs) => {
             let mut out = Vec::with_capacity(rs.len());
             for r in rs {
-                out.push(inject_argument(store.as_context_mut(), r, loans)?);
+                out.push(inject(store.as_context_mut(), r)?);
             }
             Ok(Val::Tuple(out))
         }
         Relocated::Record(fs) => {
             let mut out = Vec::with_capacity(fs.len());
             for (n, r) in fs {
-                out.push((n, inject_argument(store.as_context_mut(), r, loans)?));
+                out.push((n, inject(store.as_context_mut(), r)?));
             }
             Ok(Val::Record(out))
         }
         Relocated::Variant(case, r) => Ok(Val::Variant(
             case,
-            Some(Box::new(inject_argument(
-                store.as_context_mut(),
-                *r,
-                loans,
-            )?)),
+            Some(Box::new(inject(store.as_context_mut(), *r)?)),
         )),
-        Relocated::Option(r) => Ok(Val::Option(Some(Box::new(inject_argument(
+        Relocated::Option(r) => Ok(Val::Option(Some(Box::new(inject(
             store.as_context_mut(),
             *r,
-            loans,
         )?)))),
-        Relocated::Result(Ok(r)) => Ok(Val::Result(Ok(Some(Box::new(inject_argument(
+        Relocated::Result(Ok(r)) => Ok(Val::Result(Ok(Some(Box::new(inject(
             store.as_context_mut(),
             *r,
-            loans,
         )?))))),
-        Relocated::Result(Err(r)) => Ok(Val::Result(Err(Some(Box::new(inject_argument(
+        Relocated::Result(Err(r)) => Ok(Val::Result(Err(Some(Box::new(inject(
             store.as_context_mut(),
             *r,
-            loans,
         )?))))),
         Relocated::Map(es) => {
             let mut out = Vec::with_capacity(es.len());
             for (k, v) in es {
-                let k = inject_argument(store.as_context_mut(), k, loans)?;
-                let v = inject_argument(store.as_context_mut(), v, loans)?;
+                let k = inject(store.as_context_mut(), k)?;
+                let v = inject(store.as_context_mut(), v)?;
                 out.push((k, v));
             }
             Ok(Val::Map(out))

@@ -349,23 +349,20 @@ async fn service_reuses_its_store_after_callee_success_failure_and_cancellation(
             .results()
             .collect::<Vec<_>>()
             .into();
-        let callee = CompanionEndpoint::start(store, instance, Arc::from("callee"), Weak::new());
+        let callee = CompanionEndpoint::start(store, instance, Arc::from("callee"));
         let weak = Arc::downgrade(&callee);
         group.register(&Arc::from("callee"), &callee, false)?;
         let (reply, response) = oneshot::channel();
         callee
             .tx
-            .send(CompanionCommand::Call(CompanionCallCommand {
-                flag: None,
-                func_idx: make,
-                import_name: Arc::from("test"),
-                export_name: Arc::from("make"),
-                args: vec![CompanionVal::Plain(Val::U32(rep))],
-                result_tys: result_types.clone(),
+            .send(test_call(
+                &callee,
+                make,
+                "make",
+                vec![CompanionVal::Plain(Val::U32(rep))],
+                result_types.clone(),
                 reply,
-                attributes: None,
-                work: None,
-            }))
+            ))
             .ok()
             .context("callee stopped before constructor")?;
         let token = response
@@ -410,17 +407,14 @@ async fn service_reuses_its_store_after_callee_success_failure_and_cancellation(
         let (reply, response) = oneshot::channel();
         callee
             .tx
-            .send(CompanionCommand::Call(CompanionCallCommand {
-                flag: None,
-                func_idx: component.get_export_index(None, export).unwrap(),
-                import_name: Arc::from("test"),
-                export_name: Arc::from(export),
+            .send(test_call(
+                &callee,
+                component.get_export_index(None, export).unwrap(),
+                export,
                 args,
-                result_tys: Arc::from([]),
+                Arc::from([]),
                 reply,
-                attributes: None,
-                work: None,
-            }))
+            ))
             .ok()
             .context("callee stopped before dispatch")?;
         let mut lease = Some(callee);
@@ -567,247 +561,6 @@ async fn failed_nested_argument_drops_foreign_proxy_before_the_callee_retires() 
 }
 
 #[cfg(feature = "host-component-plugins")]
-fn borrow_callback_component() -> anyhow::Result<(wasmtime::Engine, Component)> {
-    #[cfg(feature = "wasi-tls")]
-    crate::init_crypto();
-    let mut config = wasmtime::Config::new();
-    config
-        .wasm_component_model_async(true)
-        .wasm_component_model_async_stackful(true);
-    let engine = wasmtime::Engine::new(&config)?;
-    let component = borrow_forwarder(&engine)?;
-    Ok((engine, component))
-}
-
-#[cfg(feature = "host-component-plugins")]
-fn borrow_forwarder(engine: &wasmtime::Engine) -> anyhow::Result<Component> {
-    let component = Component::new(
-        engine,
-        wat::parse_str(
-            r#"(component
-        (import "token" (type $token (sub resource)))
-        (import "route" (func $route async (param "value" (borrow $token))))
-        (core func $route (canon lower (func $route)))
-        (core func $drop (canon resource.drop $token))
-        (core func $return (canon task.return))
-        (core module $m
-            (import "" "route" (func $route (param i32)))
-            (import "" "drop" (func $drop (param i32)))
-            (import "" "return" (func $return))
-            (func (export "invoke") (param i32)
-                local.get 0 call $route
-                local.get 0 call $drop call $return))
-        (core instance $m (instantiate $m (with "" (instance
-            (export "return" (func $return)) (export "route" (func $route)) (export "drop" (func $drop))))))
-        (func (export "invoke") async (param "value" (borrow $token))
-            (canon lift (core func $m "invoke") async)))"#,
-        )?,
-    )?;
-    Ok(component)
-}
-
-#[cfg(feature = "host-component-plugins")]
-#[tokio::test]
-async fn callback_without_a_route_releases_the_lifted_borrow() -> anyhow::Result<()> {
-    use wasmtime::component::Linker;
-    let (engine, component) = borrow_callback_component()?;
-    let mut linker = Linker::<SharedCtx>::new(&engine);
-    link_resource(&mut linker.root(), "token")?;
-    linker
-        .root()
-        .func_new_concurrent("route", |accessor, _, args, _| {
-            Box::pin(drop_unrouted_handles(accessor, args))
-        })?;
-    let mut store = wasmtime::Store::new(
-        &engine,
-        SharedCtx::new(Ctx::builder("test", "plugin").build()),
-    );
-    let instance = linker.instantiate_async(&mut store, &component).await?;
-    let invoke = instance.get_func(&mut store, "invoke").unwrap();
-    let (released, mut notifications) = mpsc::unbounded_channel();
-    let endpoint = test_endpoint(released);
-    let owner = Arc::downgrade(&endpoint);
-    let entry = Arc::new(CompanionResourceEntry::new(
-        Arc::from("callee"),
-        19,
-        endpoint,
-    ));
-    let resource = store
-        .data_mut()
-        .table
-        .push(CompanionResource { entry, owned: true })?
-        .try_into_resource_any(&mut store)?;
-    for _ in 0..2 {
-        store
-            .run_concurrent(async |accessor| {
-                invoke
-                    .call_concurrent(accessor, &[Val::Resource(resource)], &mut [])
-                    .await
-            })
-            .await??;
-    }
-    let proxy = resource.try_into_resource::<CompanionResource>(&mut store)?;
-    store.data_mut().table.delete(proxy)?;
-    assert!(matches!(
-        notifications.try_recv()?,
-        CompanionCommand::DropResource {
-            resource_id: 19,
-            ..
-        }
-    ));
-    assert!(owner.upgrade().is_none());
-    Ok(())
-}
-
-#[cfg(feature = "host-component-plugins")]
-#[tokio::test]
-async fn plugin_borrow_survives_callee_cancellation_and_releases_each_store() -> anyhow::Result<()>
-{
-    use crate::engine::store::resource_bridge::{ProxyResource, proxy_resource_type};
-    let (mut plugin, make, mut drops) = plugin_with_resource_destructor().await?;
-    let mut values = [Val::Bool(false)];
-    make.call_async(&mut plugin, &[Val::U32(37)], &mut values)
-        .await?;
-    let [Val::Resource(owner)] = values else {
-        unreachable!()
-    };
-    let engine = plugin.engine().clone();
-    let forwarder = borrow_forwarder(&engine)?;
-    let (entered, mut entries) = mpsc::unbounded_channel();
-    let mut workload_linker = wasmtime::component::Linker::<SharedCtx>::new(&engine);
-    workload_linker
-        .root()
-        .resource("token", proxy_resource_type(), |_, _| Ok(()))?;
-    workload_linker
-        .root()
-        .func_new_concurrent("route", move |accessor, _, args, _| {
-            let entered = entered.clone();
-            Box::pin(async move {
-                let [Val::Resource(handle)] = args else {
-                    unreachable!()
-                };
-                assert!(!handle.owned());
-                let id = accessor.with(|mut access| -> wasmtime::Result<_> {
-                    let proxy = handle.try_into_resource::<ProxyResource>(&mut access)?;
-                    Ok(access.data_mut().table.get(&proxy)?.proxy_id)
-                })?;
-                let (resume, wait) = oneshot::channel();
-                entered.send((id, resume)).unwrap();
-                let _ = wait.await;
-                Ok(())
-            })
-        })?;
-    let pre = workload_linker.instantiate_pre(&forwarder)?;
-    let func_idx = forwarder.get_export_index(None, "invoke").unwrap();
-    let (sent, mut pending) = mpsc::unbounded_channel();
-    let mut linker = wasmtime::component::Linker::<SharedCtx>::new(&engine);
-    linker.root().resource("token", owner.ty(), |_, _| Ok(()))?;
-    linker
-        .root()
-        .func_new_concurrent("route", move |accessor, signature, args, _| {
-            let pre = pre.clone();
-            let sent = sent.clone();
-            Box::pin(async move {
-                let mut store = wasmtime::Store::new(
-                    pre.engine(),
-                    SharedCtx::new(Ctx::builder("test", "callee").build()),
-                );
-                let released = store.data().dropped.token();
-                let instance = pre.instantiate_async(&mut store).await?;
-                let callee =
-                    CompanionEndpoint::start(store, instance, Arc::from("callee"), Weak::new());
-                let (mut captured, args) = accessor.with(|mut access| -> wasmtime::Result<_> {
-                    let mut store = access.as_context_mut();
-                    let mut captured = CapturedResources::capture(&mut store, args)?;
-                    let types = signature.params().map(|(_, ty)| ty).collect::<Vec<_>>();
-                    let args = captured.extract_params(&mut store, args, &types)?;
-                    Ok((captured, args))
-                })?;
-                let (reply, response) = oneshot::channel();
-                callee
-                    .tx
-                    .send(CompanionCommand::Call(CompanionCallCommand {
-                        flag: None,
-                        func_idx,
-                        import_name: "test".into(),
-                        export_name: "invoke".into(),
-                        args,
-                        result_tys: Arc::from([]),
-                        reply,
-                        attributes: None,
-                        work: None,
-                    }))
-                    .ok()
-                    .context("callee stopped")?;
-                let (cancel, cancelled) = oneshot::channel::<()>();
-                sent.send((cancel, released)).unwrap();
-                tokio::select! {
-                    result = response => { result.context("callee lost its reply")??; }
-                    Ok(()) = cancelled => {}
-                }
-                drop(callee);
-                captured.finish_loans(accessor).await
-            })
-        })?;
-    let forward = linker.instantiate_async(&mut plugin, &forwarder).await?;
-    let invoke = forward.get_func(&mut plugin, "invoke").unwrap();
-    for cancel_call in [true, false] {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            plugin.run_concurrent(async |accessor| -> wasmtime::Result<()> {
-                let call = async {
-                    invoke
-                        .call_concurrent(accessor, &[Val::Resource(owner)], &mut [])
-                        .await
-                };
-                let control = async {
-                    let (cancel, released) = pending.recv().await.unwrap();
-                    let (id, resume) = entries.recv().await.unwrap();
-                    accessor.with(|mut access| {
-                        let real = access
-                            .data_mut()
-                            .resource_registry
-                            .as_mut()
-                            .unwrap()
-                            .get(id)
-                            .unwrap();
-                        assert_eq!(real.ty(), owner.ty());
-                        assert!(!real.owned());
-                    });
-                    assert!(!released.is_cancelled());
-                    if cancel_call {
-                        cancel.send(()).unwrap();
-                        released.cancelled().await;
-                        assert!(resume.send(()).is_err());
-                    } else {
-                        resume.send(()).unwrap();
-                        released.cancelled().await;
-                    }
-                    Ok(())
-                };
-                tokio::try_join!(call, control)?;
-                Ok(())
-            }),
-        )
-        .await???;
-        assert!(
-            plugin
-                .data_mut()
-                .resource_registry
-                .as_mut()
-                .unwrap()
-                .drain_all()
-                .is_empty()
-        );
-        assert!(drops.try_recv().is_err());
-    }
-    owner.resource_drop_async(&mut plugin).await?;
-    assert_eq!(drops.try_recv()?, 37);
-    assert!(drops.try_recv().is_err());
-    Ok(())
-}
-
-#[cfg(feature = "host-component-plugins")]
 async fn plugin_with_resource_destructor() -> anyhow::Result<(
     wasmtime::Store<SharedCtx>,
     wasmtime::component::Func,
@@ -904,41 +657,6 @@ async fn cancelled_plugin_transfers_release_the_original_guest_resource() -> any
     Ok(())
 }
 
-#[cfg(feature = "host-component-plugins")]
-#[tokio::test]
-async fn rejected_callback_drops_nested_resources_and_closes_readers() -> anyhow::Result<()> {
-    use wasmtime::component::StreamReader;
-    let (mut store, make, mut drops) = plugin_with_resource_destructor().await?;
-    let mut token = [Val::Bool(false)];
-    make.call_async(&mut store, &[Val::U32(37)], &mut token)
-        .await?;
-    let stream = StreamReader::new(&mut store, vec![1u32])?;
-    let mut stream = stream.try_into_stream_any(&mut store)?;
-    let future = FutureReader::new(&mut store, std::future::pending::<wasmtime::Result<u32>>())?;
-    let mut future = future.try_into_future_any(&mut store)?;
-    let args = [Val::Record(vec![
-        (
-            "token".into(),
-            Val::Option(Some(Box::new(token[0].clone()))),
-        ),
-        (
-            "async".into(),
-            Val::Tuple(vec![
-                Val::Future(future.clone()),
-                Val::Stream(stream.clone()),
-            ]),
-        ),
-    ])];
-    store
-        .run_concurrent(async |accessor| drop_unrouted_handles(accessor, &args).await)
-        .await??;
-    assert_eq!(drops.try_recv()?, 37);
-    assert!(drops.try_recv().is_err());
-    assert!(stream.close(&mut store).is_err());
-    assert!(future.close(&mut store).is_err());
-    Ok(())
-}
-
 #[tokio::test]
 async fn sync_native_stream_borrow_releases_companion_after_return_trap_or_cancel()
 -> anyhow::Result<()> {
@@ -1026,7 +744,7 @@ async fn sync_native_stream_borrow_releases_companion_after_return_trap_or_cance
             .params()
             .map(|(_, ty)| ty)
             .collect::<Vec<_>>();
-        let owner = CompanionEndpoint::start(store, instance, Arc::from("callee"), Weak::new());
+        let owner = CompanionEndpoint::start(store, instance, Arc::from("callee"));
         let weak = Arc::downgrade(&owner);
         let borrow = Resource::<DynOutputStream>::new_borrow(output.rep())
             .try_into_resource_any(&mut service)?;
@@ -1037,17 +755,14 @@ async fn sync_native_stream_borrow_releases_companion_after_return_trap_or_cance
         let (reply, response) = oneshot::channel();
         owner
             .tx
-            .send(CompanionCommand::Call(CompanionCallCommand {
-                flag: None,
+            .send(test_call(
+                &owner,
                 func_idx,
-                import_name: "native".into(),
-                export_name: "send".into(),
+                "send",
                 args,
-                result_tys: Arc::from([]),
+                Arc::from([]),
                 reply,
-                attributes: None,
-                work: None,
-            }))
+            ))
             .ok()
             .context("companion closed before call")?;
         match mode {
@@ -1085,66 +800,38 @@ async fn sync_native_stream_borrow_releases_companion_after_return_trap_or_cance
 
 #[cfg(feature = "host-component-plugins")]
 #[tokio::test]
-async fn failed_callback_releases_only_untransferred_handles() -> anyhow::Result<()> {
+async fn a_failed_callback_closes_only_the_readers_that_did_not_move() -> anyhow::Result<()> {
+    use crate::engine::store::relocate::close_unmoved;
     use wasmtime::component::StreamReader;
-    let (mut store, make, mut drops) = plugin_with_resource_destructor().await?;
-    let token_ty = make.ty(&store).results().next().unwrap();
-    for partial in [false, true] {
-        let mut token = [Val::Bool(false)];
-        let rep = u32::from(partial);
-        make.call_async(&mut store, &[Val::U32(rep)], &mut token)
-            .await?;
-        let borrow = Resource::<u32>::new_borrow(7).try_into_resource_any(&mut store)?;
+    #[cfg(feature = "wasi-tls")]
+    crate::init_crypto();
+    let mut config = wasmtime::Config::new();
+    config.wasm_component_model_async(true);
+    let engine = wasmtime::Engine::new(&config)?;
+    for moved in 0..=2 {
+        let mut store = wasmtime::Store::new(
+            &engine,
+            SharedCtx::new(Ctx::builder("test", "plugin").build()),
+        );
         let mut stream =
             StreamReader::new(&mut store, vec![1u32])?.try_into_stream_any(&mut store)?;
         let mut future =
             FutureReader::new(&mut store, std::future::pending::<wasmtime::Result<u32>>())?
                 .try_into_future_any(&mut store)?;
-        let args = [
-            token[0].clone(),
-            Val::Resource(borrow),
-            Val::Tuple(vec![
-                Val::Stream(stream.clone()),
-                Val::Future(future.clone()),
-            ]),
-        ];
-        let mut captured = CapturedResources::capture(&mut store.as_context_mut(), &args)?;
-        if partial {
-            let err = captured
-                .extract_params(
-                    &mut store.as_context_mut(),
-                    &[args[0].clone(), Val::Tuple(vec![])],
-                    &[token_ty.clone(), Type::Borrow(borrow.ty())],
-                )
-                .err()
-                .unwrap();
-            assert!(
-                err.to_string()
-                    .contains("unsupported handle type across companion boundary")
-            );
-            assert_eq!(captured.extracted_handles, 1);
-        }
-        store
-            .run_concurrent(async |accessor| captured.release_remaining(accessor, &args).await)
-            .await??;
-        let dropped = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            store.run_concurrent(async |_| drops.recv().await),
-        )
-        .await??;
-        assert_eq!(dropped, Some(rep));
-        assert!(drops.try_recv().is_err());
-        assert!(
-            store
-                .data_mut()
-                .resource_registry
-                .as_mut()
-                .unwrap()
-                .drain_all()
-                .is_empty()
-        );
-        assert!(stream.close(&mut store).is_err());
-        assert!(future.close(&mut store).is_err());
+        let args = [Val::Record(vec![
+            ("plain".into(), Val::U32(1)),
+            (
+                "async".into(),
+                Val::Tuple(vec![
+                    Val::Option(Some(Box::new(Val::Stream(stream.clone())))),
+                    Val::Future(future.clone()),
+                ]),
+            ),
+        ])];
+        close_unmoved(store.as_context_mut(), &args, moved)?;
+        // Closing a reader again fails, so success means it was left alone.
+        assert_eq!(stream.close(&mut store).is_ok(), moved >= 1, "{moved}");
+        assert_eq!(future.close(&mut store).is_ok(), moved >= 2, "{moved}");
     }
     Ok(())
 }
