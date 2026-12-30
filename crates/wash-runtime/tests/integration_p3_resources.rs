@@ -8,18 +8,17 @@
 //! 2. `res-caller-p3` calls `res-producer-p3` (hop 1) and gets back a `token`
 //!    resource, created for the string `"world"`.
 //! 3. `res-caller-p3` passes that same `token` to `res-sink-p3` (hop 2) via
-//!    `accept(token)`. The handle crosses the linker as a host `ResourceAny`.
+//!    `accept(token)`. The handle crosses the linker as a proxy.
 //! 4. `res-sink-p3` calls `greet()` on the token (`"hello world"`) and wraps it
 //!    as `"sink:hello world"`, which `res-caller-p3` returns as the body.
 //!
 //! What this exercises:
 //!
-//! - Each linker hop lowers the `token` via `engine::value::lower_with_type`,
-//!   which must pass the resource by *identity* rather than re-lowering
-//!   (copying) it.
-//! - If identity were not preserved, `res-sink-p3` would receive a different /
-//!   stale resource and its `greet()` call would fail or read the wrong token,
-//!   so the body would not come back as `"sink:hello world"`.
+//! - `res-producer-p3` keeps the real `token` in its companion store, and the
+//!   other two components hold proxies for it.
+//! - If a hop lost that link, `res-sink-p3` would receive a different or stale
+//!   resource and its `greet()` call would fail or read the wrong token, so the
+//!   body would not come back as `"sink:hello world"`.
 //!
 //! Asserting the exact `"sink:hello world"` body therefore proves the one
 //! `token` resource survived both hops across the dynamic linker intact.

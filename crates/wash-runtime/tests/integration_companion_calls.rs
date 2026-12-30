@@ -134,6 +134,71 @@ async fn mixed_calls_share_one_instance() -> Result<()> {
     Ok(())
 }
 
+/// A handle is all that ties a callee of only resource functions to its caller.
+/// Its state has to outlast the last one, so the caller waits between handles for
+/// long enough that an instance held only by them would have ended.
+#[tokio::test]
+async fn resource_calls_share_one_instance_after_the_last_handle_drops() -> Result<()> {
+    let library = r#"(component
+        (type $token (resource (rep i32)))
+        (core func $new (canon resource.new $token))
+        (core module $m
+            (import "" "new" (func $new (param i32) (result i32)))
+            (global $made (mut i32) (i32.const 0))
+            (func (export "make") (result i32)
+                (global.set $made (i32.add (global.get $made) (i32.const 1)))
+                (call $new (global.get $made)))
+            (func (export "value") (param i32) (result i32) (local.get 0)))
+        (core instance $m (instantiate $m (with "" (instance (export "new" (func $new))))))
+        (func $make (result (own $token)) (canon lift (core func $m "make")))
+        (func $value (param "token" (borrow $token)) (result u32)
+            (canon lift (core func $m "value")))
+        (instance $api
+            (export "token" (type $token))
+            (export "make" (func $make))
+            (export "value" (func $value)))
+        (export "test:companion/api@1.0.0" (instance $api)))"#;
+    let command = r#"(component
+        (import "test:companion/api@1.0.0" (instance $api
+            (export "token" (type $token (sub resource)))
+            (export "make" (func (result (own $token))))
+            (export "value" (func (param "token" (borrow $token)) (result u32)))))
+        (import "wasi:clocks/monotonic-clock@0.3.0" (instance $clock
+            (export "wait-for" (func async (param "how-long" u64)))))
+        (alias export $api "token" (type $token))
+        (core func $make (canon lower (func $api "make")))
+        (core func $value (canon lower (func $api "value")))
+        (core func $drop (canon resource.drop $token))
+        (core func $wait (canon lower (func $clock "wait-for")))
+        (core module $m
+            (import "" "make" (func $make (result i32)))
+            (import "" "value" (func $value (param i32) (result i32)))
+            (import "" "drop" (func $drop (param i32)))
+            (import "" "wait" (func $wait (param i64)))
+            (func $once (result i32)
+                (local $token i32) (local $value i32)
+                (local.set $token (call $make))
+                (local.set $value (call $value (local.get $token)))
+                (call $drop (local.get $token))
+                (call $wait (i64.const 200000000))
+                (local.get $value))
+            (func (export "run") (result i32)
+                (drop (call $once))
+                (drop (call $once))
+                (i32.ne (call $once) (i32.const 3))))
+        (core instance $m (instantiate $m (with "" (instance
+            (export "make" (func $make))
+            (export "value" (func $value))
+            (export "drop" (func $drop))
+            (export "wait" (func $wait))))))
+        (func $run async (result (result)) (canon lift (core func $m "run")))
+        (instance $cli (export "run" (func $run)))
+        (export "wasi:cli/run@0.3.0" (instance $cli)))"#;
+    let outcome = run(library, command, &MemoryOutputPipe::new(64)).await?;
+    assert_eq!(outcome.exit_code, 0, "state was lost with the last handle");
+    Ok(())
+}
+
 /// The calls that carry the stream run on that same instance.
 #[tokio::test]
 async fn plain_and_stream_calls_share_one_instance() -> Result<()> {

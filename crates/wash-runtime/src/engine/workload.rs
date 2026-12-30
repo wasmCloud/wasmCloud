@@ -1114,8 +1114,6 @@ pub struct ResolvedWorkload {
     /// claimed it as a [`DispatchTarget`]. Present whether or not the workload
     /// has a service — an unclaimed one costs a lock and an empty option.
     service_calls: Arc<ServiceCalls>,
-    #[cfg(feature = "host-component-plugins")]
-    callback_group: Arc<std::sync::Mutex<Option<super::companion::CompanionGroupOwner>>>,
     /// Set when the workload is being torn down. A [`DispatchTarget`] outlives
     /// the workload it names — a plugin holds one until it is unbound, and is
     /// unbound only after teardown has begun — so a dispatch already on its way
@@ -1859,11 +1857,6 @@ impl ResolvedWorkload {
         // Close the dispatch ingress too, so a plugin mid-delivery to the
         // service is told now rather than waiting on a reply from a driver that
         // is about to be aborted.
-        #[cfg(feature = "host-component-plugins")]
-        self.callback_group
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
         self.service_calls.shutdown();
         self.stop_service();
     }
@@ -2197,9 +2190,9 @@ impl ResolvedWorkload {
     /// Refuses a callee that needs a companion and has a function that one
     /// cannot serve.
     ///
-    /// In a workload without a service, a callee whose plain sync functions are
-    /// mixed with either kind is also retained: a plain call leaves no handle
-    /// to keep the companion, and the state it set, until the next call.
+    /// In a workload without a service, these callees are also retained. A plain
+    /// call leaves no handle to keep the companion, and dropping the last handle
+    /// would end it, so the callee's state would not outlast either.
     async fn find_companion_components(
         &self,
         exports: &ExportMaps,
@@ -2269,12 +2262,10 @@ impl ResolvedWorkload {
                 return Ok(());
             }
             for (exporter_id, split) in routes {
-                if !split.sync_plain {
-                    continue;
-                }
-                if split.hosted || (split.async_bridged && !split.async_pinned) {
+                let mixed = split.sync_plain && split.async_bridged && !split.async_pinned;
+                if split.hosted || mixed {
                     companions.retained.insert(exporter_id);
-                } else if split.async_pinned {
+                } else if split.sync_plain && split.async_pinned {
                     // Its payloads cannot leave the caller's store, so neither
                     // can the calls that carry them.
                     warn!(
@@ -2317,9 +2308,10 @@ impl ResolvedWorkload {
                 bail!(
                     "component '{name}' runs in a store of its own, because another component \
                      passes it resources or calls it synchronously with a stream or future, but \
-                     {function} carries a stream or future payload that cannot cross stores; \
-                     register the payload with Engine::stream_payloads().register, or export \
-                     that function from a separate component"
+                     {function} carries an error-context, or a stream or future payload, that \
+                     cannot cross stores; register a payload with \
+                     Engine::stream_payloads().register, or export that function from a separate \
+                     component"
                 );
             }
         }
@@ -2545,7 +2537,6 @@ impl ResolvedWorkload {
                                 let target = if is_companion {
                                     LinkedTarget::Companion(Arc::new(
                                         crate::engine::companion::CompanionTarget {
-                                            callback_group: None,
                                             call: make_ephemeral_call(
                                                 EphemeralCallMode::PlainValue,
                                             ),
@@ -2575,7 +2566,6 @@ impl ResolvedWorkload {
                                     export_name: export_name.into(),
                                     plugin_component_id: plugin_component.id.clone(),
                                     func_idx,
-                                    param_tys: Arc::default(),
                                     target,
                                     is_cli_run: WitInterface::from(interface).is_cli_run(),
                                 };
@@ -2590,8 +2580,8 @@ impl ResolvedWorkload {
                                     linker_instance
                                         .func_new_concurrent(
                                             export_name.as_ref(),
-                                            move |accessor, func_ty, params, results| {
-                                                let inv = inv.for_caller(&func_ty);
+                                            move |accessor, _func_ty, params, results| {
+                                                let inv = inv.clone();
                                                 Box::pin(async move {
                                                     invoke_linked_async_export(
                                                         accessor, params, results, &inv,
@@ -2607,8 +2597,8 @@ impl ResolvedWorkload {
                                     linker_instance
                                         .func_new_async(
                                             export_name.as_ref(),
-                                            move |store, func_ty, params, results| {
-                                                let inv = inv.for_caller(&func_ty);
+                                            move |store, _func_ty, params, results| {
+                                                let inv = inv.clone();
                                                 Box::new(async move {
                                                     invoke_linked_sync_export(
                                                         store, params, results, &inv,
@@ -3273,9 +3263,8 @@ impl ResolvedWorkload {
     /// or one built for the call — and the workload's service on the instance
     /// it already runs as.
     ///
-    /// Binding validates each requested export. Resource-bearing callbacks share
-    /// the workload's companion directory so a plugin can return a handle to
-    /// its owning instance across calls.
+    /// A handle that cannot cross that boundary was refused when the plugin
+    /// loaded. The check is repeated here with this workload's payloads.
     #[cfg(feature = "host-component-plugins")]
     pub(crate) async fn external_export_invocations(
         &self,
@@ -3308,23 +3297,6 @@ impl ResolvedWorkload {
         let pre = self.instantiate_pre(component_id).await?;
         let component_id: Arc<str> = Arc::from(component_id);
 
-        let has_resource_exports =
-            component
-                .component_type()
-                .exports(component.engine())
-                .any(|(_, export)| {
-                    let ComponentItem::ComponentInstance(interface) = export.ty else {
-                        return false;
-                    };
-                    interface.exports(component.engine()).any(|(_, item)| {
-                        matches!(
-                            item.ty,
-                            ComponentItem::ComponentFunc(func)
-                                if func.params().any(|(_, ty)| super::value::carries_resource(&ty))
-                                    || func.results().any(|ty| super::value::carries_resource(&ty))
-                        )
-                    })
-                });
         let mut invocations = BTreeMap::new();
         for func in funcs {
             let Some((ComponentItem::ComponentFunc(_), func_idx)) =
@@ -3337,8 +3309,8 @@ impl ResolvedWorkload {
                     func.name
                 );
             };
-            if !super::linked_call::types_are_callback_safe(func.param_tys, &self.stream_payloads)
-                || !super::linked_call::types_are_callback_safe(
+            if !super::linked_call::types_are_bridge_safe(func.param_tys, &self.stream_payloads)
+                || !super::linked_call::types_are_bridge_safe(
                     func.result_tys,
                     &self.stream_payloads,
                 )
@@ -3360,7 +3332,7 @@ impl ResolvedWorkload {
                     result_tys: func.result_tys.into(),
                 }
             };
-            let call = Arc::new(EphemeralLinkedCall {
+            let target = LinkedTarget::Ephemeral(Arc::new(EphemeralLinkedCall {
                 pre: pre.clone(),
                 invocation: self.invocation.clone(),
                 engine: engine.clone(),
@@ -3372,28 +3344,7 @@ impl ResolvedWorkload {
                 #[cfg(feature = "wasi-tls")]
                 tls_provider: self.tls_provider.clone(),
                 mode,
-            });
-            let target = if !has_resource_exports
-                && super::linked_call::types_are_bridge_safe(func.param_tys, &self.stream_payloads)
-                && super::linked_call::types_are_bridge_safe(func.result_tys, &self.stream_payloads)
-            {
-                LinkedTarget::Ephemeral(call)
-            } else {
-                let groups = self
-                    .callback_group
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let group = groups
-                    .as_ref()
-                    .context("workload stopped during callback binding")?;
-                LinkedTarget::Companion(Arc::new(super::companion::CompanionTarget {
-                    call,
-                    callback_group: Some(Arc::downgrade(group.group())),
-                    param_tys: func.param_tys.into(),
-                    result_tys: func.result_tys.into(),
-                    retain: false,
-                }))
-            };
+            }));
             invocations.insert(
                 Arc::from(func.name),
                 LinkedExportInvocation {
@@ -3401,7 +3352,6 @@ impl ResolvedWorkload {
                     export_name: Arc::from(func.name),
                     plugin_component_id: Arc::clone(&component_id),
                     func_idx,
-                    param_tys: Arc::default(),
                     is_cli_run: WitInterface::from(interface).is_cli_run(),
                     target,
                 },
@@ -3421,8 +3371,10 @@ impl ResolvedWorkload {
     /// resolves these invocations and then discards them — a plugin routing to a
     /// component instead — must be able to take that back.
     ///
-    /// Resource proxies keep the service's identity across callbacks. The
-    /// running service processes destructor requests between calls.
+    /// Every argument and result crosses as a relocated value, so the same
+    /// signatures a component may serve are exactly the ones a service may:
+    /// plain values, `stream<T>` and `future<T>`, and nothing carrying a
+    /// `resource` handle.
     #[cfg(feature = "host-component-plugins")]
     pub(crate) fn service_export_invocations(
         &self,
@@ -3458,8 +3410,8 @@ impl ResolvedWorkload {
                     func.name
                 );
             };
-            if !super::linked_call::types_are_callback_safe(func.param_tys, &self.stream_payloads)
-                || !super::linked_call::types_are_callback_safe(
+            if !super::linked_call::types_are_bridge_safe(func.param_tys, &self.stream_payloads)
+                || !super::linked_call::types_are_bridge_safe(
                     func.result_tys,
                     &self.stream_payloads,
                 )
@@ -3480,11 +3432,9 @@ impl ResolvedWorkload {
                     export_name: Arc::from(func.name),
                     plugin_component_id: Arc::clone(&service_id),
                     func_idx,
-                    param_tys: Arc::default(),
                     is_cli_run: false,
                     target: LinkedTarget::Service(Arc::new(ServiceExportCall {
                         calls: Arc::clone(claim.calls()),
-                        components: Arc::downgrade(&self.components),
                         param_tys: func.param_tys.into(),
                         result_tys: func.result_tys.into(),
                         plain,
@@ -4180,9 +4130,6 @@ impl UnresolvedWorkload {
                 }
             }
         }
-
-        // Every required host interface below must bind for the deployment to
-        // succeed.
 
         // Entries the spec declares that no workload item uses. No item links
         // them, but declaring one still asks for the plugin serving it, so that
@@ -4916,14 +4863,6 @@ impl UnresolvedWorkload {
             components: Arc::new(RwLock::new(self.components)),
             service: self.service.map(Arc::new),
             service_calls: Arc::default(),
-            #[cfg(feature = "host-component-plugins")]
-            callback_group: Arc::new(std::sync::Mutex::new(Some(
-                super::companion::CompanionGroupOwner::new(Arc::new(
-                    super::companion::CompanionGroup::with_max_fibers(
-                        crate::host::trigger_service::SERVICE_FIBERS,
-                    ),
-                )),
-            ))),
             released,
             host_interfaces: Arc::new(self.host_interfaces),
             teardown_bindings: Arc::default(),

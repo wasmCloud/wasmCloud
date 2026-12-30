@@ -8552,7 +8552,7 @@ mod tests {
     /// A request the policy refuses must reach the guest as
     /// `http-request-denied`, and must not reach the transport at all.
     ///
-    /// wasmtime 48 removed the host's ability to trap out of the outgoing-handler
+    /// Wasmtime removed the host's ability to trap out of the outgoing-handler
     /// hook, so a `wasi:http` 0.2 guest now receives this as a handleable error
     /// where it used to be killed by a trap — the same semantics 0.3 always had.
     /// Both versions take this path, so the code is pinned here.
@@ -9256,7 +9256,7 @@ mod tests {
         let result =
             Box::into_pin(server.outgoing_request("test", request, None, no_io(), &[])).await;
         // A guest-visible `internal-error`, not a trap: `wasi:http` 0.2 used to
-        // trap here, and wasmtime 48's hook has no way to.
+        // trap here, and the hook has no way to.
         assert!(
             matches!(result, Err(wasmtime_wasi_http::Error::InternalError(Some(msg))) if msg == "http client not available"),
             "NullServer outgoing request should report that no client is available"

@@ -15,8 +15,10 @@
 //!   caller's [`SharedCtx`]. Dropping the root store drops the group and tears
 //!   down every companion store immediately.
 //! - A callee whose imported functions would otherwise be split between an
-//!   ephemeral store and the caller's store also runs in a companion, retained
-//!   for the life of the root store so that its calls share one instance.
+//!   ephemeral store and the caller's store also runs in a companion.
+//! - In a workload without a service, a companion is retained for the life of
+//!   the root store, so that all calls to it share one instance. In a service
+//!   workload it ends once no call, handle or stream needs it.
 //! - Guest resources owned by a companion store stay in that store; other
 //!   stores hold host [`CompanionResource`] proxies whose borrows defer drops
 //!   until every in-flight call finishes.
@@ -44,18 +46,17 @@ use crate::engine::linked_call::{
 use crate::engine::value::carries_cross_store_handle;
 
 pub(crate) mod native_stream;
-#[cfg(feature = "host-component-plugins")]
-pub(super) mod service;
 pub(crate) mod stream_lease;
 mod values;
-pub(crate) use values::CapturedResources;
-#[cfg(feature = "host-component-plugins")]
-pub(crate) use values::drop_unrouted_handles;
-use values::{extract_callee_results, inject_param_into_callee, inject_results};
+use values::{CapturedResources, extract_callee_results, inject_param_into_callee, inject_results};
+
+/// The least a companion store may be budgeted. Every call its callers have in
+/// flight runs on this one store, and none of them asked for a concurrency
+/// limit, so it gets what a service does.
+const COMPANION_FIBERS: u32 = crate::host::trigger_service::SERVICE_FIBERS;
 
 /// Link-time target recipe for a call routed into a companion store.
 pub(crate) struct CompanionTarget {
-    pub(crate) callback_group: Option<Weak<CompanionGroup>>,
     pub(crate) call: Arc<EphemeralLinkedCall>,
     pub(crate) param_tys: Arc<[Type]>,
     pub(crate) result_tys: Arc<[Type]>,
@@ -138,11 +139,10 @@ impl CommandSink for mpsc::UnboundedSender<CompanionCommand> {
 
 pub(super) struct CompanionEndpoint {
     tx: Box<dyn CommandSink>,
-    task: Option<AbortOnDropHandle<()>>,
-    failure: Option<watch::Receiver<Option<CompanionFailure>>>,
+    task: AbortOnDropHandle<()>,
+    failure: watch::Receiver<Option<CompanionFailure>>,
     /// Guest work queued on or running in the store; see [`StoreWork`].
     in_flight: Arc<AtomicUsize>,
-    deployment: Weak<super::linked_call::ComponentMap>,
 }
 
 /// Why a companion store ended, told to every caller still waiting on it.
@@ -222,9 +222,7 @@ impl CompanionGroup {
             )
         };
         for endpoint in companions.values().filter_map(Weak::upgrade) {
-            if let Some(task) = &endpoint.task {
-                task.abort();
-            }
+            endpoint.task.abort();
         }
         drop(retained);
     }
@@ -261,7 +259,10 @@ impl CompanionGroup {
         let mut store = new_ephemeral_store(call)
             .await
             .map_err(|error| wasmtime::format_err!("companion store creation failed: {error:#}"))?;
-        super::store_settings::apply_fiber_budget(&mut store, self.inherited_max_fibers);
+        super::store_settings::apply_fiber_budget(
+            &mut store,
+            self.inherited_max_fibers.max(COMPANION_FIBERS),
+        );
         store.data_mut().companion_group = Some(CompanionGroupHandle::Weak(Arc::downgrade(self)));
         let _initializing = store.data().abandoned.watch(flag);
         rearm_for_call(&mut store);
@@ -273,12 +274,7 @@ impl CompanionGroup {
                 crate::engine::pool_usage::explain_instantiate_failure(store.data(), error)
             })?;
 
-        let endpoint = CompanionEndpoint::start(
-            store,
-            instance,
-            call.active_component_id.clone(),
-            call.components.clone(),
-        );
+        let endpoint = CompanionEndpoint::start(store, instance, call.active_component_id.clone());
         self.register(&call.active_component_id, &endpoint, target.retain)?;
         Ok(endpoint)
     }
@@ -346,54 +342,11 @@ impl PayloadOwner {
     }
 }
 
-pub(crate) fn take_payload_resource(
-    mut store: StoreContextMut<'_, SharedCtx>,
-    any: ResourceAny,
-    ty: &Type,
-) -> wasmtime::Result<super::store::relocate::ValFactory> {
-    let value = CapturedResources::default().extract_val(&mut store, &Val::Resource(any), ty)?;
-    match value {
-        CompanionVal::OwnResource(guard) => {
-            Ok(Box::new(move |store| put_payload_resource(store, guard)))
-        }
-        _ => wasmtime::bail!("async payload resource must be owned"),
-    }
-}
-
-fn put_payload_resource(
-    mut store: StoreContextMut<'_, SharedCtx>,
-    guard: OwnedEntryGuard,
-) -> wasmtime::Result<Val> {
-    let value = CompanionVal::OwnResource(guard);
-    if let Some(owner) = store.data().payload_owner.clone() {
-        let mut transfers = PreparedArguments::default();
-        match values::inject_param_into_callee(
-            &mut store,
-            &owner.id,
-            &owner.resources,
-            value,
-            &mut transfers,
-        ) {
-            Ok(value) => {
-                transfers.commit(&owner.resources);
-                Ok(value)
-            }
-            Err(error) => {
-                transfers.rollback(&mut store)?;
-                Err(error)
-            }
-        }
-    } else {
-        values::inject_result_val(&mut store, value)
-    }
-}
-
 impl CompanionEndpoint {
     fn start(
         mut store: wasmtime::Store<SharedCtx>,
         instance: wasmtime::component::Instance,
         callee_id: Arc<str>,
-        deployment: Weak<super::linked_call::ComponentMap>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|owner: &Weak<Self>| {
             let owner = owner.clone();
@@ -476,10 +429,9 @@ impl CompanionEndpoint {
             }));
             Self {
                 tx: Box::new(tx),
-                failure: Some(failure),
-                task: Some(task),
+                failure,
+                task,
                 in_flight,
-                deployment,
             }
         })
     }
@@ -493,8 +445,8 @@ impl CompanionEndpoint {
             Err(_) => {
                 // A Wasm trap exits run_concurrent before the spawned call can
                 // reply. Every pending caller must see the store's terminal error.
-                if let Some(mut failure) = self.failure.clone()
-                    && let Ok(reason) = failure.wait_for(Option::is_some).await
+                let mut failure = self.failure.clone();
+                if let Ok(reason) = failure.wait_for(Option::is_some).await
                     && let Some(reason) = reason.as_ref()
                 {
                     return Err(reason.to_error());
@@ -541,18 +493,16 @@ enum CompanionCommand {
 }
 
 struct CompanionCallCommand {
-    // Service calls register with their service dispatcher.
-    flag: Option<Arc<AbandonFlag>>,
+    flag: Arc<AbandonFlag>,
     func_idx: ComponentExportIndex,
     import_name: Arc<str>,
     export_name: Arc<str>,
     args: Vec<CompanionVal>,
     result_tys: Arc<[Type]>,
     reply: oneshot::Sender<wasmtime::Result<Vec<CompanionVal>>>,
-    /// What to record the call as, or `None` when the dispatcher records it.
-    attributes: Option<Arc<[opentelemetry::KeyValue]>>,
-    /// `None` on a store that is not a companion's own.
-    work: Option<StoreWork>,
+    /// What to record the call as.
+    attributes: Arc<[opentelemetry::KeyValue]>,
+    work: StoreWork,
 }
 
 /// Host resource stored in a non-owning store's `ResourceTable` to represent a
@@ -752,7 +702,7 @@ pub(crate) async fn invoke_companion_sync_export(
         .map_err(|e| wasmtime::format_err!("{e:#}"))?;
     let mut lender = native_stream::Lender::new(store);
     let mut captured = CapturedResources::capture_sync(&mut lender, params)?;
-    let output = dispatch_companion(&group, None, inv, target, |types| {
+    let output = dispatch_companion(&group, inv, target, |types| {
         captured.extract_params(&mut lender.store, params, types)
     })
     .await?;
@@ -766,55 +716,25 @@ pub(crate) async fn invoke_companion_async_export(
     results: &mut [Val],
     inv: &LinkedExportInvocation,
     target: &CompanionTarget,
-    captured: &mut CapturedResources,
 ) -> wasmtime::Result<()> {
-    let group = if let Some(group) = &target.callback_group {
-        group.upgrade().context("callback workload has stopped")?
-    } else {
-        accessor
-            .with(|mut access| access.data_mut().companion_group())
-            .map_err(|e| wasmtime::format_err!("{e:#}"))?
-    };
-    // A plain callback sees the state of outstanding resources. With no live
-    // companion it can use the component's normal warm or ephemeral path.
-    let active = if target.callback_group.is_some()
-        && super::linked_call::types_are_bridge_safe(
-            &target.param_tys,
-            &target.call.stream_payloads,
-        )
-        && super::linked_call::types_are_bridge_safe(
-            &target.result_tys,
-            &target.call.stream_payloads,
-        ) {
-        match group.existing(&target.call.active_component_id) {
-            Some(endpoint) => Some(endpoint),
-            None => {
-                return super::linked_call::invoke_ephemeral_linked_export(
-                    accessor,
-                    params,
-                    results,
-                    inv,
-                    &target.call,
-                    &mut captured.extracted_handles,
-                )
-                .await;
-            }
-        }
-    } else {
-        None
-    };
-    let mut out = dispatch_companion(&group, active, inv, target, |types| {
+    let (group, mut captured) = accessor.with(|mut access| -> wasmtime::Result<_> {
+        let group = access
+            .data_mut()
+            .companion_group()
+            .map_err(|e| wasmtime::format_err!("{e:#}"))?;
+        let captured = CapturedResources::capture(&mut access.as_context_mut(), params)?;
+        Ok((group, captured))
+    })?;
+    let out = dispatch_companion(&group, inv, target, |types| {
         accessor
             .with(|mut access| captured.extract_params(&mut access.as_context_mut(), params, types))
     })
     .await?;
-    values::prepare_values(accessor, &mut out, &target.result_tys).await?;
     accessor.with(|mut access| inject_results(&mut access.as_context_mut(), out, results))
 }
 
 async fn dispatch_companion(
     group: &Arc<CompanionGroup>,
-    active: Option<Arc<CompanionEndpoint>>,
     inv: &LinkedExportInvocation,
     target: &CompanionTarget,
     extract: impl FnOnce(&[Type]) -> wasmtime::Result<Vec<CompanionVal>>,
@@ -824,10 +744,7 @@ async fn dispatch_companion(
     let flag = call.flag();
     let _timer = flag.clone().arm_after(deadline);
     call.await_reply(async {
-        let endpoint = match active {
-            Some(endpoint) => endpoint,
-            None => group.get_or_start(target, flag.clone()).await?,
-        };
+        let endpoint = group.get_or_start(target, flag.clone()).await?;
         let attributes = linked_attributes(&target.call, inv).await;
         let args = extract(&target.param_tys)?;
         send_companion_call(&endpoint, inv, target, args, attributes, flag).await
@@ -859,15 +776,15 @@ async fn send_companion_call(
     endpoint
         .tx
         .send(CompanionCommand::Call(CompanionCallCommand {
-            flag: Some(flag),
+            flag,
             func_idx: inv.func_idx,
             import_name: inv.import_name.clone(),
             export_name: inv.export_name.clone(),
             args,
             result_tys: Arc::clone(&target.result_tys),
             reply,
-            attributes: Some(attributes),
-            work: Some(StoreWork::begin(&endpoint.in_flight)),
+            attributes,
+            work: StoreWork::begin(&endpoint.in_flight),
         }))
         .map_err(|_| {
             wasmtime::format_err!(
@@ -961,10 +878,6 @@ impl PreparedArguments {
                 )
             {
                 store.data_mut().table.delete(proxy)?;
-            } else if let Ok(comp) =
-                any.try_into_resource::<CompanionResource>(store.as_context_mut())
-            {
-                store.data_mut().table.delete(comp)?;
             }
         }
         for temp in self.temporary.drain(..) {
@@ -1007,37 +920,26 @@ async fn run_companion_call(
         func_idx,
         import_name,
         export_name,
-        mut args,
+        args,
         result_tys,
         mut reply,
         attributes,
         work: _work,
     } = cmd;
 
-    let mut registration = flag.map(|flag| {
-        accessor.with(|mut access| {
-            rearm_for_call(&mut access);
-            access.as_context_mut().data().abandoned.watch(flag)
-        })
-    });
+    let mut registration = Some(accessor.with(|mut access| {
+        rearm_for_call(&mut access);
+        access.as_context_mut().data().abandoned.watch(flag)
+    }));
     if reply.is_closed() {
         return Ok(());
     }
-    let Some((func, signature)) = accessor.with(|mut access| {
-        instance
-            .get_func(&mut access, func_idx)
-            .map(|f| (f, f.ty(&access)))
-    }) else {
+    let Some(func) = accessor.with(|mut access| instance.get_func(&mut access, func_idx)) else {
         let _ = reply.send(Err(wasmtime::format_err!(
             "function not found for companion {import_name}.{export_name}"
         )));
         return Ok(());
     };
-    let params: Vec<_> = signature.params().map(|(_, ty)| ty).collect();
-    if let Err(error) = values::prepare_values(accessor, &mut args, &params).await {
-        let _ = reply.send(Err(error));
-        return Ok(());
-    }
     let mut transfers = PreparedArguments::default();
 
     let prepared = accessor.with(|mut access| -> wasmtime::Result<_> {
@@ -1051,11 +953,11 @@ async fn run_companion_call(
                 &mut transfers,
             )?);
         }
-        Ok((func, arg_vals))
+        Ok(arg_vals)
     });
 
-    let (func, arg_vals) = match prepared {
-        Ok(pair) => pair,
+    let arg_vals = match prepared {
+        Ok(arg_vals) => arg_vals,
         Err(e) => {
             accessor.with(|mut a| reject_call(&mut a.as_context_mut(), &mut transfers, reply, e));
             return Ok(());
@@ -1068,10 +970,8 @@ async fn run_companion_call(
             .with(|mut a| reject_call(&mut a.as_context_mut(), &mut transfers, reply, cancelled));
         return Ok(());
     }
-    let _sample = attributes.map(|attributes| {
-        let executed = accessor.with(|mut access| Arc::clone(&access.get().executed));
-        crate::engine::instance_driver::InvocationSample::start(&executed, attributes)
-    });
+    let executed = accessor.with(|mut access| Arc::clone(&access.get().executed));
+    let _sample = crate::engine::instance_driver::InvocationSample::start(&executed, attributes);
     transfers.commit(owned_resources);
     let mut results_buf = vec![Val::Bool(false); result_tys.len()];
     // The dispatcher owns the reply deadline. Dropping Wasmtime's call future
@@ -1113,13 +1013,6 @@ async fn run_companion_call(
             let _ = access.data_mut().table.delete(temp);
         }
         call_res?;
-        let concrete_types;
-        let result_tys = if result_tys.iter().any(super::value::resource_in_payload) {
-            concrete_types = signature.results().collect::<Vec<_>>();
-            concrete_types.as_slice()
-        } else {
-            result_tys.as_ref()
-        };
         extract_callee_results(
             &mut access.as_context_mut(),
             callee_id,
@@ -1127,7 +1020,7 @@ async fn run_companion_call(
             owned_resources,
             next_resource_id,
             results_buf,
-            result_tys,
+            &result_tys,
         )
     });
 
@@ -1140,10 +1033,32 @@ async fn run_companion_call(
 fn test_endpoint(tx: mpsc::UnboundedSender<CompanionCommand>) -> Arc<CompanionEndpoint> {
     Arc::new(CompanionEndpoint {
         tx: Box::new(tx),
-        task: Some(AbortOnDropHandle::new(tokio::spawn(std::future::pending()))),
-        failure: None,
+        task: AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
+        failure: watch::channel(None).1,
         in_flight: Arc::default(),
-        deployment: Weak::new(),
+    })
+}
+
+/// A call to send `endpoint`, as [`send_companion_call`] builds one.
+#[cfg(test)]
+fn test_call(
+    endpoint: &CompanionEndpoint,
+    func_idx: ComponentExportIndex,
+    export_name: &str,
+    args: Vec<CompanionVal>,
+    result_tys: Arc<[Type]>,
+    reply: oneshot::Sender<wasmtime::Result<Vec<CompanionVal>>>,
+) -> CompanionCommand {
+    CompanionCommand::Call(CompanionCallCommand {
+        flag: AbandonFlag::unarmed(),
+        func_idx,
+        import_name: Arc::from("test"),
+        export_name: Arc::from(export_name),
+        args,
+        result_tys,
+        reply,
+        attributes: Arc::from([]),
+        work: StoreWork::begin(&endpoint.in_flight),
     })
 }
 
@@ -1167,10 +1082,9 @@ mod tests {
         }));
         let endpoint = Arc::new(CompanionEndpoint {
             tx: Box::new(tx),
-            task: Some(task),
-            failure: None,
+            task,
+            failure: watch::channel(None).1,
             in_flight: Arc::default(),
-            deployment: Weak::new(),
         });
         group
             .register(&Arc::from("callee"), &endpoint, false)
