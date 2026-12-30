@@ -16,7 +16,6 @@
 //! 2. Routing requests to components based on the Host header
 //! 3. Creating isolated component instances for each request
 //! 4. Managing the request/response lifecycle through WASI-HTTP
-//! ```
 
 use std::sync::atomic::AtomicBool;
 use std::{
@@ -1333,9 +1332,7 @@ pub trait OutgoingHandler: Send + Sync + 'static {
     /// error channels can still deliver upload errors to the component after
     /// the response has been returned.
     ///
-    /// A request carrying
-    /// [`CarriesSecret`](crate::host::egress_credential::CarriesSecret)
-    /// reaches this only if [`Self::accepts_secrets`] says so.
+    /// A request carrying [`CarriesSecret`] reaches this only if [`Self::accepts_secrets`] says so.
     fn send_request(
         &self,
         workload_id: &str,
@@ -1501,7 +1498,7 @@ pub trait OutgoingHandler: Send + Sync + 'static {
     /// `false`, and the host then refuses any request that would carry one.
     ///
     /// Return `true` only if every such request (marked
-    /// [`CarriesSecret`](crate::host::egress_credential::CarriesSecret)) is
+    /// [`CarriesSecret`]) is
     /// sent over TLS verified against the host's own trust roots, or, to a
     /// destination the workload's identity grant names for mTLS, over the TLS
     /// that grant configures; never over trust roots or a client identity the

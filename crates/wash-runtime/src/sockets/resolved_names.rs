@@ -4,8 +4,9 @@
 //! A socket connects to an address and carries no name, so a name entry has
 //! nothing to match on its own. This table is the link: each address the guest
 //! was handed by `wasi:sockets/ip-name-lookup` is recorded against the name it
-//! asked for, and [`ResolvedNames::permits`] asks whether a destination is one
-//! of those addresses under a name the allowlist grants.
+//! asked for, and [`ResolvedNames::permitted_until`] asks whether, and for how
+//! long, a destination is one of those addresses under a name the allowlist
+//! grants.
 //!
 //! # What a grant is
 //!

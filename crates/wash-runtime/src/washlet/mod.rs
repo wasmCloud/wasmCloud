@@ -397,6 +397,9 @@ pub mod types {
     // style, complexity, performance and suspicious groups are the
     // generator's to answer for. Correctness lints stay on.
     #[allow(clippy::style, clippy::complexity, clippy::perf, clippy::suspicious)]
+    // Doc comments are copied from the .proto files, whose `<placeholders>`
+    // are not HTML.
+    #[allow(rustdoc::invalid_html_tags)]
     pub mod v2 {
         // Committed output of `cargo xtask generate-protos` — regenerate
         // after changing /proto/wasmcloud/runtime/v2.
@@ -557,7 +560,7 @@ impl ClusterHostBuilder {
 
     /// Registers multiplexed plugins with the host's NATS discovery policy.
     /// Pass the same value used for the host's [`NatsConnectionOptions`].
-    /// See [`HostBuilder::with_multiplexed_plugins_ignoring_discovered`].
+    /// See [`crate::host::HostBuilder::with_multiplexed_plugins_ignoring_discovered`].
     #[cfg(feature = "wasm_component_model_implements")]
     pub fn with_multiplexed_plugins_ignoring_discovered(
         mut self,

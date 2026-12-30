@@ -950,7 +950,7 @@ impl WorkloadComponent {
     /// Component name, as written in the manifest.
     ///
     /// This is the name an `(implements <name>)` import routes by, not
-    /// [`Self::id`], which is a runtime UUID.
+    /// [`WorkloadMetadata::id`], which is a runtime UUID.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -3330,7 +3330,8 @@ impl ResolvedWorkload {
 ///
 /// # Lifecycle
 ///
-/// 1. **Creation**: Built from a [`Workload`] specification via [`Engine::initialize_workload`]
+/// 1. **Creation**: Built from a [`Workload`](crate::types::Workload) specification via
+///    [`Engine::initialize_workload`](crate::engine::Engine::initialize_workload)
 /// 2. **Plugin Binding**: Components are bound to required host plugins
 /// 3. **Resolution**: Dependencies are resolved and the workload becomes [`ResolvedWorkload`]
 /// 4. **Execution**: The resolved workload can create component instances and handle requests

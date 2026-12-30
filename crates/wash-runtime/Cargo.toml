@@ -24,6 +24,10 @@ include = [
     "LICENSE",
 ]
 
+# docs.rs builds on nightly, where a new lint must not fail the published docs.
+[package.metadata.docs.rs]
+rustdoc-args = ["--cap-lints", "warn"]
+
 [lib]
 path = "src/lib.rs"
 
