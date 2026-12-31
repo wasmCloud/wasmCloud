@@ -1,6 +1,7 @@
 use super::*;
 use crate::host::trust_bundle::SpiffeId;
 
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum Credential {
     X509,
     Jwt(String),
@@ -106,7 +107,7 @@ pub(super) fn renew_in(received: SystemTime, expires: SystemTime) -> Duration {
 }
 
 /// Issue `credential` and install it. Returns when it expires.
-async fn issue(
+pub(super) async fn issue(
     inner: &Inner,
     entry: &Entry,
     request: &IssueRequest<'_>,
@@ -167,12 +168,21 @@ async fn issue_x509(
     }
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.as_slice()));
     entry.store(|| {
+        // A renewal may have dropped the last use of an SVID meanwhile.
+        anyhow::ensure!(
+            entry
+                .grant
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wants_x509(),
+            "the grant no longer needs an X.509-SVID"
+        );
         let (certified, expires) = RotatingClientIdentity::issued_key(svid.chain, &key)?;
         let mut config = (*inner.host_tls).clone();
         let client_cert = FixedClientCert::new(
             &certified,
             expires,
-            entry.revoked.clone(),
+            (**entry.x509_revoked.load()).clone(),
             Arc::clone(&entry.lease_expiry),
         );
         // Ingress and egress share the same signing guard, including keys
@@ -221,6 +231,10 @@ async fn issue_jwt(
         "the issued JWT-SVID has already expired"
     );
     entry.store(|| {
+        anyhow::ensure!(
+            !source.revoked.is_cancelled(),
+            "audience {audience} is no longer granted"
+        );
         source.current.store(Some(Arc::new((
             SecretBytes::new(svid.token.as_bytes()),
             expires,

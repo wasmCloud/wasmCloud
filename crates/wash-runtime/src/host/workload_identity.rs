@@ -322,53 +322,6 @@ impl IdentityGrant {
     fn wants_x509(&self) -> bool {
         !self.mtls_destinations.is_empty() || !self.ingress_hosts.is_empty()
     }
-
-    /// Refuses `next` if it drops anything this grant lets the workload use,
-    /// or stops pinning its components.
-    fn narrowed_by(&self, next: &Self) -> anyhow::Result<()> {
-        if matches!(
-            (&self.digest_policy, &next.digest_policy),
-            (DigestPolicy::Pinned(_), DigestPolicy::Unpinned)
-        ) {
-            anyhow::bail!("the renewed grant stops pinning component digests");
-        }
-        if let Some(d) = self
-            .mtls_destinations
-            .iter()
-            .find(|d| !next.mtls_destinations.contains(d))
-        {
-            anyhow::bail!(
-                "the renewed grant drops or changes mTLS destination {}:{}",
-                d.host,
-                d.port
-            );
-        }
-        if let Some(host) = self
-            .ingress_hosts
-            .iter()
-            .find(|host| !next.ingress_hosts.contains(host))
-        {
-            anyhow::bail!("the renewed grant drops ingress host {host}");
-        }
-        if let Some(audience) = self
-            .jwt_audiences
-            .iter()
-            .find(|audience| !next.jwt_audiences.contains(audience))
-        {
-            anyhow::bail!("the renewed grant drops JWT-SVID audience {audience}");
-        }
-        if let Some(current) = &self.peer_trust_domains {
-            let Some(next) = &next.peer_trust_domains else {
-                anyhow::bail!("the renewed grant drops the limit on peer trust domains");
-            };
-            if let Some(domain) = current.iter().find(|domain| !next.contains(domain)) {
-                anyhow::bail!("the renewed grant drops peer trust domain {domain}");
-            }
-        } else if next.peer_trust_domains.is_some() {
-            anyhow::bail!("the renewed grant limits peer trust domains it did not limit");
-        }
-        Ok(())
-    }
 }
 
 /// Check a grant's shape and put its ingress hosts in canonical form.
@@ -619,6 +572,14 @@ impl JwtSvidSource {
     }
 }
 
+impl JwtSvidSource {
+    /// Drop the SVID and end every credential derived from it.
+    fn revoke(&self) {
+        self.current.store(None);
+        self.revoked.cancel();
+    }
+}
+
 impl EgressCredentialSource for JwtSvidSource {
     fn current(&self) -> Result<SecretBytes, CredentialError> {
         let now = SystemTime::now();
@@ -764,6 +725,8 @@ impl rustls::sign::Signer for SvidSigner {
     }
 }
 
+type RenewalTasks = HashMap<Credential, tokio::task::JoinHandle<()>>;
+
 /// One workload's identity material.
 struct Entry {
     host_id: String,
@@ -789,15 +752,19 @@ struct Entry {
     presenting_stamps: Arc<std::sync::atomic::AtomicU64>,
     /// Cancelled by revoke, closing every connection that presented an SVID.
     revoked: tokio_util::sync::CancellationToken,
-    /// Only grows, as a renewed grant adds audiences.
+    /// A child of `revoked` that every issued X.509-SVID's key checks before
+    /// it signs. Cancelled and replaced when a renewed grant stops using one.
+    x509_revoked: ArcSwap<tokio_util::sync::CancellationToken>,
+    /// One for each audience the grant names now.
     jwts: Mutex<HashMap<String, Arc<JwtSvidSource>>>,
     /// Set by revoke. Every store of issued material holds this lock and
     /// checks it, so an issuance that finishes after revoke stores nothing.
     released: Mutex<bool>,
     /// `Some` once admitted: one task per credential.
-    renewal: Mutex<Option<Vec<tokio::task::JoinHandle<()>>>>,
+    renewal: Mutex<Option<RenewalTasks>>,
     lease_changed: Arc<tokio::sync::Notify>,
-    /// Wakes connections to ungranted destinations when a renewal adds one.
+    /// Wakes connections to check whether a renewal changed the grant for the
+    /// destination each was made to.
     destinations_changed: Arc<tokio::sync::Notify>,
     /// The scheduling lease's expiry, kept in step with `grant`.
     lease_expiry: LeaseExpiry,
@@ -848,6 +815,15 @@ impl Entry {
         self.presenting_rotation.fetch_max(stamp, Ordering::Release);
     }
 
+    /// Stop presenting an X.509-SVID, and refuse signatures with every key
+    /// issued so far, including those a handshake already selected.
+    fn drop_x509(&self) {
+        self.presenting.store(None);
+        self.x509_revoked
+            .swap(Arc::new(self.revoked.child_token()))
+            .cancel();
+    }
+
     fn admitted(&self) -> bool {
         self.renewal
             .lock()
@@ -871,8 +847,7 @@ impl Entry {
             // the workload's other pooled connections for nothing.
             self.presenting.store(None);
             for jwt in self.jwts.lock().unwrap_or_else(|e| e.into_inner()).values() {
-                jwt.current.store(None);
-                jwt.revoked.cancel();
+                jwt.revoke();
             }
         }
         self.revoked.cancel();
@@ -904,9 +879,9 @@ impl Entry {
     }
 }
 
-fn abort(renewal: &Mutex<Option<Vec<tokio::task::JoinHandle<()>>>>) {
+fn abort(renewal: &Mutex<Option<RenewalTasks>>) {
     let tasks = renewal.lock().unwrap_or_else(|e| e.into_inner()).take();
-    for task in tasks.into_iter().flatten() {
+    for task in tasks.into_iter().flat_map(HashMap::into_values) {
         task.abort();
     }
 }
@@ -1257,6 +1232,7 @@ impl WorkloadCredentials {
             .collect();
         let ingress_hosts = ArcSwap::from_pointee(grant.ingress_hosts.clone());
         let presenting_rotation = Arc::<std::sync::atomic::AtomicU64>::default();
+        let revoked = tokio_util::sync::CancellationToken::new();
         self.inner.presenting_rotations.rcu(|rotations| {
             let mut rotations = (**rotations).clone();
             rotations.insert(workload_id.to_string(), Arc::clone(&presenting_rotation));
@@ -1275,7 +1251,8 @@ impl WorkloadCredentials {
                 presenting: ArcSwapOption::empty(),
                 presenting_rotation,
                 presenting_stamps: Arc::clone(&self.inner.presenting_stamps),
-                revoked: tokio_util::sync::CancellationToken::new(),
+                x509_revoked: ArcSwap::from_pointee(revoked.child_token()),
+                revoked,
                 jwts: Mutex::new(jwts),
                 released: Mutex::new(false),
                 renewal: Mutex::new(None),
@@ -1405,18 +1382,28 @@ impl WorkloadCredentials {
     /// Replace `workload_id`'s grant with `grant`, its lease checked as
     /// [`Self::renew_lease`] checks one.
     ///
-    /// A grant may add JWT-SVID audiences, mTLS destinations and ingress
-    /// hosts, which take effect at once: the host starts keeping an SVID for
-    /// each new audience and presents its X.509-SVID to each new destination,
-    /// closing connections already open to it, requests in flight included.
-    /// It may add peer trust domains to a list, but neither drop one nor add
-    /// or remove the list itself.
-    /// A grant that drops or changes any of these, approves digests that leave
-    /// out a loaded component, or names another namespace or identity is
-    /// refused, changing nothing, so its lease lapses rather than leaving a
-    /// narrowed grant served from the old one. So is one that replaces
-    /// [`DigestPolicy::Pinned`] with [`DigestPolicy::Unpinned`]; the reverse
-    /// is accepted if it approves every loaded component.
+    /// The workload runs under the new grant at once, whether it adds to the
+    /// old one or drops from it:
+    ///
+    /// - An added JWT-SVID audience starts being kept. A dropped one is
+    ///   revoked, along with every credential derived from its SVID. Granting
+    ///   it again does not bring those back: ask [`Self::jwt_source`] for the
+    ///   new source and rebuild them from it.
+    /// - Connections open to an added, dropped or changed mTLS destination
+    ///   close, requests in flight included. A dropped destination is then an
+    ///   ordinary one: the SVID is not presented to it, and its server is
+    ///   verified as any other the workload may reach.
+    /// - Ingress hosts and peer trust domains apply to the next handshake and
+    ///   to the next request on a connection already open.
+    /// - The X.509-SVID is dropped once neither a destination nor an ingress
+    ///   host needs it.
+    ///
+    /// Refused are a grant that approves digests that leave out a loaded
+    /// component, one that names another namespace or identity, and one that
+    /// lifts a limit rather than widening it: [`DigestPolicy::Pinned`] to
+    /// [`DigestPolicy::Unpinned`], or a list of peer trust domains to none. A
+    /// refused grant changes nothing, so the workload's lease lapses unless a
+    /// valid one follows.
     ///
     /// Call from within a Tokio runtime. Only Rust embedders renew a grant;
     /// the `WorkloadIdentityRenew` RPC renews the lease alone.
@@ -1460,7 +1447,7 @@ impl WorkloadCredentials {
                 .is_some_and(|bound| Arc::ptr_eq(bound, &entry)),
             "workload {workload_id} was replaced during the renewal"
         );
-        let (added, added_destination) = entry.store(|| {
+        let (added, dropped, destinations_changed) = entry.store(|| {
             let mut current = entry.grant.lock().unwrap_or_else(|e| e.into_inner());
             anyhow::ensure!(
                 current.namespace == grant.namespace && current.identity_ref == grant.identity_ref,
@@ -1489,7 +1476,11 @@ impl WorkloadCredentials {
             {
                 anyhow::bail!("the renewed grant no longer approves loaded digest {digest}");
             }
-            current.narrowed_by(&grant)?;
+            anyhow::ensure!(
+                grant.digest_policy != DigestPolicy::Unpinned
+                    || current.digest_policy == DigestPolicy::Unpinned,
+                "the renewed grant stops pinning component digests"
+            );
             ingress_hosts_free(
                 &entries,
                 workload_id,
@@ -1497,11 +1488,31 @@ impl WorkloadCredentials {
                 &grant.ingress_hosts,
             )?;
 
-            let mut added = Vec::new();
-            if grant.wants_x509() && !current.wants_x509() {
-                added.push(Credential::X509);
+            // Leaving the list out would accept every federated trust domain.
+            anyhow::ensure!(
+                grant.peer_trust_domains.is_some() || current.peer_trust_domains.is_none(),
+                "the renewed grant drops the limit on peer trust domains"
+            );
+
+            // Nothing below fails, so a refused grant changes nothing.
+            let (mut added, mut dropped) = (Vec::new(), Vec::new());
+            match (current.wants_x509(), grant.wants_x509()) {
+                (false, true) => added.push(Credential::X509),
+                (true, false) => {
+                    entry.drop_x509();
+                    dropped.push(Credential::X509);
+                }
+                _ => {}
             }
             let mut jwts = entry.jwts.lock().unwrap_or_else(|e| e.into_inner());
+            jwts.retain(|audience, source| {
+                let kept = grant.jwt_audiences.contains(audience);
+                if !kept {
+                    source.revoke();
+                    dropped.push(Credential::Jwt(audience.clone()));
+                }
+                kept
+            });
             for audience in &grant.jwt_audiences {
                 if !jwts.contains_key(audience) {
                     let source = JwtSvidSource::new(Arc::clone(&entry.lease_expiry));
@@ -1514,12 +1525,12 @@ impl WorkloadCredentials {
                 .store(Arc::new(grant.ingress_hosts.clone()));
             *entry.lease_expiry.lock().unwrap_or_else(|e| e.into_inner()) =
                 grant.scheduling_lease.expires_at;
-            let added_destination = grant.mtls_destinations.len() > current.mtls_destinations.len();
+            let destinations_changed = grant.mtls_destinations != current.mtls_destinations;
             *current = grant;
-            Ok((added, added_destination))
+            Ok((added, dropped, destinations_changed))
         })?;
         entry.lease_changed.notify_waiters();
-        if added_destination {
+        if destinations_changed {
             entry.destinations_changed.notify_waiters();
         }
 
@@ -1528,9 +1539,16 @@ impl WorkloadCredentials {
         if let Some(tasks) = renewal.as_mut()
             && !entry.released()
         {
+            for credential in dropped {
+                debug!(workload_id, %credential, "renewed grant drops a credential");
+                if let Some(task) = tasks.remove(&credential) {
+                    task.abort();
+                }
+            }
             for credential in added {
                 debug!(workload_id, %credential, "renewed grant adds a credential");
-                tasks.push(self.spawn_renewal(&runtime, &entry, workload_id, credential));
+                let task = self.spawn_renewal(&runtime, &entry, workload_id, credential.clone());
+                tasks.insert(credential, task);
             }
         }
         Ok(())
@@ -1611,13 +1629,17 @@ impl WorkloadCredentials {
         *entry.loaded.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
         let runtime =
             tokio::runtime::Handle::try_current().context("a workload starts within a runtime")?;
-        let tasks: Vec<_> = {
+        let tasks: RenewalTasks = {
             let jwts = entry.jwts.lock().unwrap_or_else(|e| e.into_inner());
             wants_x509
                 .then_some(Credential::X509)
                 .into_iter()
                 .chain(jwts.keys().cloned().map(Credential::Jwt))
-                .map(|credential| self.spawn_renewal(&runtime, &entry, workload_id, credential))
+                .map(|credential| {
+                    let task =
+                        self.spawn_renewal(&runtime, &entry, workload_id, credential.clone());
+                    (credential, task)
+                })
                 .collect()
         };
         let previous = {
@@ -1625,13 +1647,13 @@ impl WorkloadCredentials {
             // marking the entry, so it either sees these tasks or they see it.
             let mut renewal = entry.renewal.lock().unwrap_or_else(|e| e.into_inner());
             if entry.released() {
-                tasks.iter().for_each(tokio::task::JoinHandle::abort);
+                tasks.values().for_each(tokio::task::JoinHandle::abort);
                 anyhow::bail!("workload {workload_id}'s identity was revoked");
             }
             renewal.replace(tasks)
         };
         drop(entries);
-        for task in previous.into_iter().flatten() {
+        for task in previous.into_iter().flat_map(HashMap::into_values) {
             task.abort();
         }
         Ok(true)
@@ -1724,6 +1746,30 @@ impl WorkloadCredentials {
             .is_some_and(|svid| svid.spiffe_id == served)
     }
 
+    /// Whether a new connection to `server_name` could still be served as
+    /// `spiffe_id`, so one already open may carry another request. Like the
+    /// handshake, this counts any replica that lists the name, which during a
+    /// rollout need not be `workload_id`, the one the request routes to.
+    pub(crate) fn serves_name(
+        &self,
+        workload_id: &str,
+        server_name: &str,
+        spiffe_id: &str,
+    ) -> bool {
+        let Some(name) = ingress_dns_name(server_name) else {
+            return false;
+        };
+        let serves = |entry: &Entry| {
+            entry.ingress_hosts.load().contains(&name)
+                && entry
+                    .presentable()
+                    .is_some_and(|svid| svid.spiffe_id == spiffe_id)
+        };
+        let entries = self.entries();
+        entries.get(workload_id).is_some_and(|entry| serves(entry))
+            || entries.values().any(|entry| serves(entry))
+    }
+
     /// Whether `workload_id` has no SVID of its own yet while a replica of
     /// the same identity presents `served`. Ingress answers such a request
     /// with 503 instead of 421, so the client retries rather than treating
@@ -1736,7 +1782,14 @@ impl WorkloadCredentials {
         else {
             return false;
         };
-        entry.presentable().is_none()
+        // One whose grant needs no SVID will never be issued one.
+        let wants_x509 = entry
+            .grant
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wants_x509();
+        wants_x509
+            && entry.presentable().is_none()
             && entry.identity.is_some()
             && entries.values().any(|other| {
                 other.identity == entry.identity
@@ -1876,15 +1929,15 @@ impl ClientTlsConfigResolver for IdentityTls {
         };
         let Some(destination) = entry.mtls_destination(host, port) else {
             let mut tls = self.inner.destination_tls(workload_id, host, port)?;
-            let granted = destination_granted(Arc::downgrade(&entry), host.to_string(), port);
+            let changed = destination_changed(&entry, host, port, None);
             tls.closes = Some(match tls.closes {
                 Some(closes) => Box::pin(async move {
                     tokio::select! {
                         () = closes => {}
-                        () = granted => {}
+                        () = changed => {}
                     }
                 }),
-                None => Box::pin(granted),
+                None => Box::pin(changed),
             });
             return Some(tls);
         };
@@ -1896,6 +1949,7 @@ impl ClientTlsConfigResolver for IdentityTls {
             .duration_since(SystemTime::now())
             .unwrap_or_default();
         let lease = presented_until(Arc::downgrade(&entry), presenting.not_after);
+        let changed = destination_changed(&entry, host, port, Some(destination.clone()));
         let (config, dropped) = match destination.server() {
             None => (Arc::clone(&presenting.config), None),
             Some(server) => {
@@ -1925,6 +1979,7 @@ impl ClientTlsConfigResolver for IdentityTls {
                 tokio::select! {
                     () = tokio::time::sleep_until(deadline) => {}
                     () = lease => {}
+                    () = changed => {}
                     () = dropped => {}
                 }
             })),
@@ -1941,35 +1996,44 @@ impl ClientTlsConfigResolver for IdentityTls {
         let Some(entry) = self.credentials.entry(workload_id) else {
             return inner;
         };
-        let granted = destination_granted(Arc::downgrade(&entry), host.to_string(), port);
+        let changed = destination_changed(&entry, host, port, None);
         Some(match inner {
             Some(inner) => Box::pin(async move {
                 tokio::select! {
                     () = inner => {}
-                    () = granted => {}
+                    () = changed => {}
                 }
             }),
-            None => Box::pin(granted),
+            None => Box::pin(changed),
         })
     }
 }
 
-/// Resolves once a renewed grant names `host:port`, so a connection made
-/// without the workload's SVID or its destination's server check closes.
-async fn destination_granted(entry: Weak<Entry>, host: String, port: u16) {
-    loop {
-        let Some(held) = entry.upgrade() else {
-            return;
-        };
-        let destinations_changed = Arc::clone(&held.destinations_changed);
-        let renewed = destinations_changed.notified();
-        tokio::pin!(renewed);
-        renewed.as_mut().enable();
-        if held.mtls_destination(&host, port).is_some() {
-            return;
+/// Resolves once the grant for `host:port` is no longer `granted`, so a
+/// connection closes when a renewal adds, drops or changes the destination it
+/// was made to: its SVID and server check are no longer the ones to use.
+fn destination_changed(
+    entry: &Arc<Entry>,
+    host: &str,
+    port: u16,
+    granted: Option<MtlsDestination>,
+) -> impl Future<Output = ()> + Send + Sync + 'static {
+    let (entry, host) = (Arc::downgrade(entry), host.to_string());
+    async move {
+        loop {
+            let Some(held) = entry.upgrade() else {
+                return;
+            };
+            let destinations_changed = Arc::clone(&held.destinations_changed);
+            let renewed = destinations_changed.notified();
+            tokio::pin!(renewed);
+            renewed.as_mut().enable();
+            if held.mtls_destination(&host, port) != granted {
+                return;
+            }
+            drop(held);
+            renewed.await;
         }
-        drop(held);
-        renewed.await;
     }
 }
 

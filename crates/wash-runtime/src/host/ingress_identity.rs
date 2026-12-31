@@ -68,13 +68,18 @@ pub(crate) type IdentitySlot = Arc<OnceLock<WorkloadCredentials>>;
 /// What one TLS connection established about identity.
 pub(crate) struct IngressConnection {
     credentials: WorkloadCredentials,
-    /// The SPIFFE ID whose X.509-SVID this connection was served with.
-    served_as: Option<String>,
+    /// The X.509-SVID this connection was served with, if any.
+    served: Option<Served>,
     /// The client's X.509-SVID chain, taken only from a handshake the
     /// listener or bundle verified. SPIFFE identity is checked against the
     /// current bundle before a request receives peer headers.
     peer: Option<Vec<CertificateDer<'static>>>,
     verified: Mutex<Option<Verified>>,
+}
+
+struct Served {
+    server_name: String,
+    spiffe_id: String,
 }
 
 struct Verified {
@@ -221,22 +226,25 @@ pub(crate) async fn accept(
         .client_hello()
         .server_name()
         .and_then(|name| Some((name.to_string(), credentials.ingress_svid(name)?)));
-    let (config, served_as) = match served {
+    let (config, served) = match served {
         Some((server_name, (id, key))) => (
             served_config(
                 default.config(),
                 require_listener_ca,
                 credentials,
-                server_name,
+                server_name.clone(),
                 id.clone(),
                 key,
             ),
-            Some(id),
+            Some(Served {
+                server_name,
+                spiffe_id: id,
+            }),
         ),
         None => (Arc::clone(default.config()), None),
     };
     let tls = start.into_stream(config).await?;
-    let peer = served_as
+    let peer = served
         .is_some()
         .then(|| tls.get_ref().1.peer_certificates())
         .flatten()
@@ -244,7 +252,7 @@ pub(crate) async fn accept(
         .map(|chain| chain.iter().map(|c| c.clone().into_owned()).collect());
     let connection = IngressConnection {
         credentials: credentials.clone(),
-        served_as,
+        served,
         peer,
         verified: Mutex::default(),
     };
@@ -259,25 +267,28 @@ pub(crate) fn strip(headers: &mut HeaderMap) {
 
 /// Pass the verified caller to `workload_id`. Refuses, with 421, a request
 /// that routes to a workload with another SPIFFE ID than the one served on
-/// the connection, since the client authenticated that one.
+/// the connection, since the client authenticated that one, and any request
+/// once a renewed grant no longer has that ID served under the connection's
+/// name.
 pub(crate) fn admit(
     connection: &IngressConnection,
     workload_id: &str,
     headers: &mut HeaderMap,
 ) -> Result<(), u16> {
-    if let Some(served) = connection.served_as.as_deref()
-        && !connection.credentials.serves_as(workload_id, served)
-    {
-        return Err(
-            if connection
-                .credentials
-                .awaiting_issuance(workload_id, served)
-            {
-                503
-            } else {
-                421
-            },
-        );
+    if let Some(served) = &connection.served {
+        let credentials = &connection.credentials;
+        if !credentials.serves_as(workload_id, &served.spiffe_id) {
+            return Err(
+                if credentials.awaiting_issuance(workload_id, &served.spiffe_id) {
+                    503
+                } else {
+                    421
+                },
+            );
+        }
+        if !credentials.serves_name(workload_id, &served.server_name, &served.spiffe_id) {
+            return Err(421);
+        }
     }
     let verified = match verified_x509_peer(connection, workload_id, SystemTime::now()) {
         Some(id) => accept_x509_peer(connection, workload_id, id).map(|id| (id, "x509")),
