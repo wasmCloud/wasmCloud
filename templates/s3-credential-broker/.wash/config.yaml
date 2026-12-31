@@ -1,0 +1,43 @@
+version: 2.0.0
+
+build:
+  command: cargo build --target wasm32-wasip2 --release --locked
+  component_path: target/wasm32-wasip2/release/s3_credential_broker.wasm
+
+# These values are resolved into the host plugin, never the component's env.
+secrets:
+  s3-credentials:
+    fromEnv:
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+
+dev:
+  address: 127.0.0.1:8000
+  plugins:
+    - id: wasi-blobstore-multiplexed
+      workloadConfig: deny
+      config:
+        backend: s3
+        region: us-east-1
+        endpoint: http://127.0.0.1:9000
+        allow_http: "true"
+      secretFrom:
+        - s3-credentials
+      # Only the host plugin needs access to the local S3 server.
+      allowedHosts:
+        - 127.0.0.1:9000
+      allowedHostLoopbackPorts:
+        - 9000
+  host_interfaces:
+    - namespace: wasi
+      package: blobstore
+      version: 0.2.0-draft
+      interfaces:
+        - blobstore
+        - container
+        - types
+      config: {}
+
+# The component needs no outbound network access or secretFrom declaration.
+workload:
+  allowedHosts: []
