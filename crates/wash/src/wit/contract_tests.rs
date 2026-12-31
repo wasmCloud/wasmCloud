@@ -159,14 +159,15 @@ async fn overridden(dir: &Path) -> Result<(WkgFetcher, PathBuf)> {
     Ok((fetcher, root))
 }
 
-/// Takes the cache lock as another wash process does. The name is spelled out
-/// because every version of wash that shares the cache has to agree on it.
+/// Takes the cache lock as another wash process does.
 fn hold_cache_lock(dir: &Path) -> Result<std::fs::File> {
+    // Every version of wash that shares the cache has to agree on the name.
+    assert_eq!(CACHE_LOCK_FILE, ".wash-cache.lock");
     let held = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join("cache").join(".wash-cache.lock"))?;
+        .open(dir.join("cache").join(CACHE_LOCK_FILE))?;
     held.lock()?;
     Ok(held)
 }

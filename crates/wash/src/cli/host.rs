@@ -2145,9 +2145,12 @@ mod test_cli {
             .map(|cli| cli.host)
     }
 
+    /// The panics here leave `args` out: some name credential flags, which CodeQL
+    /// reports as cleartext logging. `track_caller` and clap's error identify the
+    /// case instead.
     #[track_caller]
     pub(super) fn parse(args: &[&str]) -> HostCommand {
-        try_parse(args).unwrap_or_else(|error| panic!("{args:?} should parse: {error}"))
+        try_parse(args).unwrap_or_else(|error| panic!("the arguments should parse: {error}"))
     }
 
     /// Asserts that `args` are refused, and for the expected reason: a bare
@@ -2155,8 +2158,8 @@ mod test_cli {
     #[track_caller]
     pub(super) fn assert_refused(args: &[&str], kind: ErrorKind) {
         match try_parse(args) {
-            Ok(_) => panic!("{args:?} should be refused"),
-            Err(error) => assert_eq!(error.kind(), kind, "{args:?}: {error}"),
+            Ok(_) => panic!("the arguments should be refused as {kind:?}"),
+            Err(error) => assert_eq!(error.kind(), kind, "{error}"),
         }
     }
 }
