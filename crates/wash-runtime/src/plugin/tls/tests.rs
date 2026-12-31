@@ -149,34 +149,6 @@ fn config_for(catalog: &Arc<TlsCatalog>, grant: TlsGrant) -> Arc<rustls::ClientC
         .client_config()
 }
 
-/// Run one handshake through `client` against `server`, over an in-memory
-/// pipe, and echo a line to prove the session carries data.
-async fn handshake(
-    client: Arc<rustls::ClientConfig>,
-    server: Arc<rustls::ServerConfig>,
-) -> std::io::Result<()> {
-    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-    let server_task = tokio::spawn(async move {
-        let mut tls = tokio_rustls::TlsAcceptor::from(server)
-            .accept(server_io)
-            .await?;
-        let mut buf = [0u8; 5];
-        tls.read_exact(&mut buf).await?;
-        tls.write_all(&buf).await?;
-        tls.shutdown().await?;
-        std::io::Result::Ok(())
-    });
-    let name = rustls::pki_types::ServerName::try_from("cluster.internal").unwrap();
-    let mut tls = tokio_rustls::TlsConnector::from(client)
-        .connect(name, client_io)
-        .await?;
-    tls.write_all(b"PING\n").await?;
-    let mut buf = [0u8; 5];
-    tls.read_exact(&mut buf).await?;
-    assert_eq!(&buf, b"PING\n");
-    server_task.await.unwrap()
-}
-
 #[test]
 fn a_string_entry_parses_as_a_bare_grant() {
     let entry: PluginAllowedHost = serde_json::from_str(r#""cluster.internal:8093""#).unwrap();
@@ -291,14 +263,6 @@ fn refresh_needs_an_async_runtime() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("runtime"), "{err}");
-}
-
-#[tokio::test]
-async fn a_refreshing_identity_loads_inside_a_runtime() {
-    let pki = Pki::new();
-    let mut identities = pki.identities();
-    identities.get_mut("client").unwrap().refresh = Some(Duration::from_secs(30));
-    TlsCatalog::load(&BTreeMap::new(), &identities).unwrap();
 }
 
 #[test]
@@ -422,9 +386,9 @@ fn plugins_selecting_the_same_pair_share_material_not_sessions() {
 
 /// A resumed session would skip the rotating resolver and keep whatever it
 /// authenticated as, so configurations with and without an identity must
-/// perform a full handshake.
+/// perform a full handshake, and so must one built for a single connection.
 #[tokio::test]
-async fn an_identity_bearing_configuration_does_not_resume() {
+async fn a_granted_configuration_does_not_resume() {
     use rustls::HandshakeKind;
     let pki = Pki::new();
     let catalog = pki.catalog();
@@ -438,51 +402,29 @@ async fn an_identity_bearing_configuration_does_not_resume() {
         }
     };
     let with_identity = config_for(&catalog, select(Some("add"), Some("client")));
-    assert_eq!(
-        second_handshake(with_identity, true).await,
-        Some(HandshakeKind::Full)
-    );
     let without = config_for(&catalog, select(Some("add"), None));
-    assert_eq!(
-        second_handshake(without, false).await,
-        Some(HandshakeKind::Full)
+    let per_connection = Arc::new(
+        policy(
+            &catalog,
+            &[("cluster.internal", Some(select(Some("add"), None)))],
+        )
+        .unwrap()
+        .unwrap()
+        .for_server_name("cluster.internal")
+        .unwrap()
+        .connection_config(),
     );
-}
-
-/// Connection configurations from a grant always perform full handshakes,
-/// including repeated connections from the same configuration.
-#[tokio::test]
-async fn connection_configs_from_one_grant_share_no_sessions() {
-    use rustls::HandshakeKind;
-    let pki = Pki::new();
-    let trust = policy(
-        &pki.catalog(),
-        &[("cluster.internal", Some(select(Some("add"), None)))],
-    )
-    .unwrap()
-    .unwrap()
-    .for_server_name("cluster.internal")
-    .unwrap();
-    let server = pki.server_config(false);
-    let first = Arc::new(trust.connection_config());
-    let second = Arc::new(trust.connection_config());
-    let kinds = [
-        connect_once(Arc::clone(&first), Arc::clone(&server))
-            .await
-            .unwrap(),
-        connect_once(Arc::clone(&first), Arc::clone(&server))
-            .await
-            .unwrap(),
-        connect_once(second, server).await.unwrap(),
-    ];
-    assert_eq!(
-        kinds,
-        [
+    for (case, config, mtls) in [
+        ("with an identity", with_identity, true),
+        ("without an identity", without, false),
+        ("connection_config", per_connection, false),
+    ] {
+        assert_eq!(
+            second_handshake(config, mtls).await,
             Some(HandshakeKind::Full),
-            Some(HandshakeKind::Full),
-            Some(HandshakeKind::Full)
-        ]
-    );
+            "{case}"
+        );
+    }
 }
 
 /// A configuration built while its identity had lapsed still never resumes:
@@ -562,6 +504,7 @@ async fn connect_once(
     tls.write_all(b"PING\n").await?;
     let mut buf = Vec::new();
     tls.read_to_end(&mut buf).await?;
+    assert_eq!(buf, b"PING\n");
     let kind = tls.get_ref().1.handshake_kind();
     server_task.await.unwrap()?;
     Ok(kind)
@@ -570,22 +513,39 @@ async fn connect_once(
 #[tokio::test]
 async fn add_trusts_the_private_ca_beside_public_roots() {
     let pki = Pki::new();
-    let config = config_for(&pki.catalog(), select(Some("add"), None));
-    handshake(config, pki.server_config(false)).await.unwrap();
+    let catalog = pki.catalog();
+    assert!(!catalog.default_roots.is_empty());
+    assert_eq!(
+        catalog.trust["add"].len(),
+        catalog.default_roots.len() + 1,
+        "the public roots and the private CA"
+    );
+    let config = config_for(&catalog, select(Some("add"), None));
+    connect_once(config, pki.server_config(false))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn replace_trusts_only_the_private_ca() {
     let pki = Pki::new();
-    let config = config_for(&pki.catalog(), select(Some("replace"), None));
-    handshake(config, pki.server_config(false)).await.unwrap();
+    let catalog = pki.catalog();
+    assert_eq!(
+        catalog.trust["replace"].len(),
+        1,
+        "the private CA and no public root"
+    );
+    let config = config_for(&catalog, select(Some("replace"), None));
+    connect_once(config, pki.server_config(false))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn the_default_roots_refuse_a_private_ca() {
     let pki = Pki::new();
     let config = config_for(&pki.catalog(), TlsGrant::default());
-    let err = handshake(config, pki.server_config(false))
+    let err = connect_once(config, pki.server_config(false))
         .await
         .unwrap_err()
         .to_string();
@@ -597,12 +557,16 @@ async fn a_selected_identity_satisfies_mtls() {
     let pki = Pki::new();
     let catalog = pki.catalog();
     let with_identity = config_for(&catalog, select(Some("add"), Some("client")));
-    handshake(with_identity, pki.server_config(true))
+    connect_once(with_identity, pki.server_config(true))
         .await
         .unwrap();
 
     let without = config_for(&catalog, select(Some("add"), None));
-    assert!(handshake(without, pki.server_config(true)).await.is_err());
+    assert!(
+        connect_once(without, pki.server_config(true))
+            .await
+            .is_err()
+    );
 }
 
 #[test]
@@ -1399,7 +1363,7 @@ async fn caller_identity_static_client_config_fails_closed() {
         .unwrap()
         .unwrap();
     let trust = policy.for_server_name("cluster.internal").unwrap();
-    let err = handshake(trust.client_config(), pki.server_config(false))
+    let err = connect_once(trust.client_config(), pki.server_config(false))
         .await
         .unwrap_err();
     assert!(

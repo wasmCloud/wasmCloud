@@ -718,6 +718,12 @@ mod tests {
             err.to_string().contains("other"),
             "error should name the unmatched import: {err}"
         );
+        assert!(
+            err.to_string().contains("wasi:keyvalue"),
+            "error should name the package: {err}"
+        );
+        // Nor does a sole named backend stand in for another name.
+        assert!(mux.resolve(&registry(&[("team-a", 1)]), "other").is_err());
     }
 
     #[test]
@@ -836,16 +842,6 @@ mod tests {
             },
         )]));
         assert!(!mux().routes_unnamed(&plain(None, &[]), &address_only));
-    }
-
-    #[test]
-    fn resolve_errors_without_match_or_default() {
-        let reg = registry(&[("team-a", 1)]);
-        let err = mux().resolve(&reg, "nope").unwrap_err();
-        assert!(
-            err.to_string().contains("wasi:keyvalue"),
-            "error should name the package: {err}"
-        );
     }
 
     // A provider that counts `instantiate` calls and pools (by `url`) when
@@ -1062,7 +1058,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pool_reaps_idle_entries() {
+    async fn a_bind_reaps_idle_entries() {
         let provider = CountingProvider::new(true);
         let mux = Multiplexer::new("wasi", "keyvalue", "test")
             .with_provider(provider.clone())
@@ -1071,11 +1067,30 @@ mod tests {
         let _a = mux.instantiate(&url_iface("redis://a")).await.unwrap();
         assert_eq!(mux.pool_len().await, 1);
 
-        // After the TTL the idle entry is reaped — by the background reaper
-        // and/or opportunistically on the next bind.
+        // Past the TTL, the next bind reaps the idle entry. The background
+        // reaper ticks once a second at most, so it has not run since.
         tokio::time::sleep(Duration::from_millis(60)).await;
         let _b = mux.instantiate(&url_iface("redis://b")).await.unwrap();
         assert_eq!(mux.pool_len().await, 1, "idle 'a' should have been reaped");
+    }
+
+    /// A host that goes quiet has no next bind, so the background reaper has to
+    /// drop its idle connections.
+    #[tokio::test]
+    async fn the_background_reaper_drops_idle_entries_without_a_bind() {
+        let mux = Multiplexer::new("wasi", "keyvalue", "test")
+            .with_provider(CountingProvider::new(true))
+            .with_idle_ttl(Duration::from_millis(500));
+        let _a = mux.instantiate(&url_iface("redis://a")).await.unwrap();
+        assert_eq!(mux.pool_len().await, 1);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while mux.pool_len().await > 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("idle 'a' should have been reaped with no further bind");
     }
 
     /// The check runs on every bind, so a connection some earlier bind pooled

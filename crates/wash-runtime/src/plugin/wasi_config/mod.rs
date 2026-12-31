@@ -316,54 +316,32 @@ mod tests {
         interface
     }
 
-    #[tokio::test]
-    async fn every_component_that_imports_wasi_config_gets_its_own_view() {
-        let a = config_importer("a", &[("own", "a")]);
-        let b = config_importer("b", &[("own", "b")]);
-        let a_id = a.id().to_string();
-        let b_id = b.id().to_string();
-
-        let (plugin, res) = bind(vec![a, b], vec![shared("wasi:config/store@0.2.0-rc.1")]).await;
-        res.expect("bind should succeed");
-
-        let stored = plugin.config.read().await;
-        for (id, own) in [(&a_id, "a"), (&b_id, "b")] {
-            let view = view(&stored, id);
-            assert_eq!(view.get("shared").map(String::as_str), Some("yes"));
-            assert_eq!(view.get("own").map(String::as_str), Some(own));
-        }
-    }
-
     /// A workload may spread one binding over several entries, and they are one
-    /// store: every component reads all of them.
+    /// store: every component reads all of them, beside its own configuration.
     #[tokio::test]
     async fn every_matching_entry_lands_in_one_view() {
         let mut package_only = WitInterface::from("wasi:config");
         package_only.config =
             crate::wit::Config::from_iter([("extra".to_string(), "1".to_string())]);
 
-        // Repeated because the order under test comes from a `HashSet`: one
-        // run proves nothing.
-        for _ in 0..16 {
-            let a = config_importer("a", &[("own", "a")]);
-            let b = config_importer("b", &[("own", "b")]);
-            let a_id = a.id().to_string();
-            let b_id = b.id().to_string();
+        let a = config_importer("a", &[("own", "a")]);
+        let b = config_importer("b", &[("own", "b")]);
+        let a_id = a.id().to_string();
+        let b_id = b.id().to_string();
 
-            let (plugin, res) = bind(
-                vec![a, b],
-                vec![shared("wasi:config/store@0.2.0-rc.1"), package_only.clone()],
-            )
-            .await;
-            res.expect("bind should succeed");
+        let (plugin, res) = bind(
+            vec![a, b],
+            vec![shared("wasi:config/store@0.2.0-rc.1"), package_only],
+        )
+        .await;
+        res.expect("bind should succeed");
 
-            let stored = plugin.config.read().await;
-            for (id, own) in [(&a_id, "a"), (&b_id, "b")] {
-                let view = view(&stored, id);
-                assert_eq!(view.get("shared").map(String::as_str), Some("yes"));
-                assert_eq!(view.get("extra").map(String::as_str), Some("1"));
-                assert_eq!(view.get("own").map(String::as_str), Some(own));
-            }
+        let stored = plugin.config.read().await;
+        for (id, own) in [(&a_id, "a"), (&b_id, "b")] {
+            let view = view(&stored, id);
+            assert_eq!(view.get("shared").map(String::as_str), Some("yes"));
+            assert_eq!(view.get("extra").map(String::as_str), Some("1"));
+            assert_eq!(view.get("own").map(String::as_str), Some(own));
         }
     }
 

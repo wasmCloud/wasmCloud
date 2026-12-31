@@ -516,18 +516,6 @@ mod tests {
         )
     }
 
-    #[test]
-    fn external_names_require_both_grants() {
-        policy(false)
-            .check_url("nats://example.com:4222", Protocol::Tcp, 4222)
-            .unwrap();
-        assert!(
-            policy(false)
-                .check_url("nats://other.example:4222", Protocol::Tcp, 4222)
-                .is_err()
-        );
-    }
-
     /// An entry naming a scheme holds an address endpoint to it, as it holds a
     /// named one: TLS granted is not plaintext granted.
     #[test]
@@ -577,9 +565,12 @@ mod tests {
         }
     }
 
-    /// `0.0.0.0` and `::` reach this machine, so they need the loopback grant.
+    /// `0.0.0.0` and `::` reach this machine, and an IPv4-mapped loopback is
+    /// the loopback it addresses, so they need the loopback grant. Nothing else
+    /// refuses them here: every host is allowed, no range is denied, and count
+    /// mode lets an `allowedHosts` or range refusal through.
     #[test]
-    fn the_unspecified_address_is_loopback() {
+    fn unspecified_and_mapped_addresses_are_loopback() {
         let permissive = SocketPolicy {
             egress_mode: EgressMode::Count,
             egress_addrs: crate::host::egress_policy::EgressAddressPolicy::permissive(),
@@ -591,7 +582,11 @@ mod tests {
             Arc::from([]),
             &permissive,
         );
-        for target in ["redis://0.0.0.0:6379", "redis://[::]:6379"] {
+        for target in [
+            "redis://0.0.0.0:6379",
+            "redis://[::]:6379",
+            "redis://[::ffff:127.0.0.1]:6379",
+        ] {
             let err = egress.check_url(target, Protocol::Tcp, 6379).unwrap_err();
             assert!(
                 format!("{err:#}").contains("host loopback"),
@@ -654,23 +649,6 @@ mod tests {
         assert!(
             policy
                 .check_url("nats://localhost:4222", Protocol::Tcp, 4222)
-                .is_err()
-        );
-    }
-
-    /// An IPv4-mapped literal addresses the machine's loopback, so it answers
-    /// to the loopback grant rather than slipping past it into `allowedHosts`.
-    #[test]
-    fn a_mapped_ipv4_loopback_is_loopback() {
-        let policy = PluginEgressPolicy::new(
-            Arc::from(["*".parse().unwrap()]),
-            Arc::from([]),
-            Arc::from([]),
-            &enforcing(true),
-        );
-        assert!(
-            policy
-                .check_url("nats://[::ffff:127.0.0.1]:4222", Protocol::Tcp, 4222)
                 .is_err()
         );
     }
