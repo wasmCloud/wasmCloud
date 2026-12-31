@@ -980,6 +980,16 @@ struct X509Trust {
     verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 }
 
+/// The identity a workload currently holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ActiveIdentity {
+    pub namespace: Option<String>,
+    pub identity_ref: Option<String>,
+    /// When the scheduling lease expires, unless it is renewed first.
+    pub expires_at: SystemTime,
+}
+
 /// The identity material for every workload on this host.
 ///
 /// Cloning is cheap and shares the store.
@@ -1306,6 +1316,23 @@ impl WorkloadCredentials {
     /// Whether `workload_id` has a grant.
     pub fn is_bound(&self, workload_id: &str) -> bool {
         self.entries().contains_key(workload_id)
+    }
+
+    /// The identity `workload_id` holds now: bound, not revoked, and with a
+    /// current scheduling lease. An identity bound for a start still under way
+    /// counts, whether or not an SVID has been issued for it yet.
+    pub fn active_identity(&self, workload_id: &str) -> Option<ActiveIdentity> {
+        let entry = self.entry(workload_id)?;
+        let expires_at = entry.lease_expires_at();
+        if entry.released() || expires_at <= SystemTime::now() {
+            return None;
+        }
+        let grant = entry.grant.lock().unwrap_or_else(|e| e.into_inner());
+        Some(ActiveIdentity {
+            namespace: grant.namespace.clone(),
+            identity_ref: grant.identity_ref.clone(),
+            expires_at,
+        })
     }
 
     /// Whether `host:port` is one of `workload_id`'s granted mTLS
