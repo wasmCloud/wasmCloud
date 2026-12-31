@@ -97,6 +97,8 @@ fn invalid_claims() -> anyhow::Result<Vec<Value>> {
         ("namespace", json!("other-tenant")),
         ("identity_ref", json!("other-identity")),
         ("approved_digests", json!([digest(2)])),
+        ("approved_digests", Value::Null),
+        ("allow_any_digest", json!(true)),
         ("seq", json!(0)),
         (
             "iat",
@@ -383,7 +385,7 @@ async fn native_signed_start_checks_namespace_and_admits_approved_bytes() -> any
     signed["owner"] = json!({"kind":"Workload", "name":"payments", "uid":"w1"});
     signed["approved_digests"] = json!([digest]);
     let mut grant = signed_grant(&signed)?;
-    grant.approved_digests = vec![digest.clone()];
+    grant.digest_policy = DigestPolicy::Pinned(vec![digest.clone()]);
     let request = |namespace: &str| WorkloadStartRequest {
         workload_id: "w1".into(),
         workload: Workload {
@@ -415,7 +417,7 @@ async fn native_signed_start_checks_namespace_and_admits_approved_bytes() -> any
     assert_eq!(refused.workload_status.workload_state, WorkloadState::Error);
     assert!(!credentials.is_bound("w1"));
     let mut grant = signed_grant(&signed)?;
-    grant.approved_digests = vec![digest];
+    grant.digest_policy = DigestPolicy::Pinned(vec![digest]);
     let started = host
         .workload_start_with_identity(request("tenant-a"), grant)
         .await?;
@@ -601,6 +603,64 @@ async fn heartbeat_reports_configured_lease_verification() -> anyhow::Result<()>
 }
 
 #[tokio::test]
+async fn an_unpinned_grant_needs_a_lease_that_allows_any_digest() -> anyhow::Result<()> {
+    let unpinned = |claims: &Value| -> anyhow::Result<IdentityGrant> {
+        let mut grant = signed_grant(claims)?;
+        grant.digest_policy = DigestPolicy::Unpinned;
+        Ok(grant)
+    };
+    let credentials = signed_store()?;
+    let mut nothing_approved = claims(1, 600)?;
+    nothing_approved["approved_digests"] = json!([]);
+    let mut contradictory = claims(1, 600)?;
+    contradictory["allow_any_digest"] = json!(true);
+    for bad in [claims(1, 600)?, nothing_approved.clone(), contradictory] {
+        assert!(credentials.bind("w1", unpinned(&bad)?).is_err());
+        assert!(!credentials.is_bound("w1"));
+    }
+
+    let mut any_digest = nothing_approved;
+    any_digest["allow_any_digest"] = json!(true);
+    credentials.bind("w1", unpinned(&any_digest)?)?;
+    credentials.admit("w1", &[loaded(7)])?;
+
+    // A lease renewed alone is held to the policy the grant was bound with.
+    assert!(
+        credentials
+            .renew_lease("w1", Some("payments"), sign_claims(&claims(2, 900)?)?)
+            .is_err()
+    );
+    let mut renewed = claims(2, 900)?;
+    renewed["approved_digests"] = Value::Null;
+    renewed["allow_any_digest"] = json!(true);
+    credentials.renew_lease("w1", Some("payments"), sign_claims(&renewed)?)?;
+    credentials.release_all();
+    Ok(())
+}
+
+#[test]
+fn claims_built_from_a_request_carry_its_digest_policy() -> anyhow::Result<()> {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let expires = now + Duration::from_secs(600);
+    let digests = [digest(1)];
+    let pinned = LeaseRequest::new("host-1", "w1", None, None, &digests);
+    let unpinned = LeaseRequest::new("host-1", "w1", None, None, &digests).allowing_any_digest();
+    for (request, other) in [(&pinned, &unpinned), (&unpinned, &pinned)] {
+        let claims = LeaseClaims::new(request, now, expires, 1)?;
+        assert!(claims.validate(request, expires, now).is_ok());
+        assert!(claims.validate(other, expires, now).is_err());
+
+        // Hosts that predate the claim refuse unknown ones.
+        let wire = serde_json::to_value(&claims)?;
+        assert_eq!(
+            wire.get("allow_any_digest").is_some(),
+            request.allows_any_digest()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_signed_grant_renewal_authenticates_the_grant_it_carries() -> anyhow::Result<()> {
     let credentials = signed_store()?;
     credentials.bind("w1", signed_grant(&claims(1, 600)?)?)?;
@@ -625,7 +685,7 @@ async fn a_signed_grant_renewal_authenticates_the_grant_it_carries() -> anyhow::
     assert!(credentials.jwt_source("w1", "sts").is_none());
 
     let mut approved = renewed(&other_digests)?;
-    approved.approved_digests = vec![digest(1), digest(2)];
+    approved.digest_policy = DigestPolicy::Pinned(vec![digest(1), digest(2)]);
     credentials.renew_grant("w1", approved)?;
     assert!(credentials.jwt_source("w1", "sts").is_some());
     let entry = credentials

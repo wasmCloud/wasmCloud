@@ -202,7 +202,7 @@ fn grant(destinations: Vec<MtlsDestination>, audiences: &[&str]) -> IdentityGran
     IdentityGrant {
         namespace: Some("tenant-a".into()),
         identity_ref: None,
-        approved_digests: vec![digest(1)],
+        digest_policy: DigestPolicy::Pinned(vec![digest(1)]),
         scheduling_lease: SchedulingLease::new(
             b"lease".to_vec(),
             SystemTime::now() + Duration::from_secs(600),
@@ -223,8 +223,17 @@ fn store(issuer: Arc<FakeIssuer>) -> WorkloadCredentials {
         .with_retry(Duration::from_millis(20))
 }
 
-fn app() -> [(String, String); 1] {
-    [("app".into(), digest(1))]
+/// A pulled component whose bytes hash to `digest(byte)`.
+fn loaded(byte: u8) -> LoadedDigests {
+    LoadedDigests {
+        component: Some("app".into()),
+        content_digest: digest(byte),
+        manifest_digest: None,
+    }
+}
+
+fn app() -> [LoadedDigests; 1] {
+    [loaded(1)]
 }
 
 async fn eventually(mut check: impl FnMut() -> bool) {
@@ -255,9 +264,7 @@ async fn a_component_outside_the_approved_digests_is_refused() {
         "no grant, no identity"
     );
     credentials.bind("w1", grant(vec![], &["sts"])).unwrap();
-    let err = credentials
-        .admit("w1", &[("app".into(), digest(2))])
-        .unwrap_err();
+    let err = credentials.admit("w1", &[loaded(2)]).unwrap_err();
     assert!(err.to_string().contains("not approved"), "{err}");
     assert!(credentials.admit("w1", &app()).unwrap());
     assert!(
@@ -267,16 +274,128 @@ async fn a_component_outside_the_approved_digests_is_refused() {
 }
 
 #[tokio::test]
+async fn an_unpinned_grant_admits_any_component_and_reports_its_digest() {
+    let issuer = FakeIssuer::new(Duration::from_secs(60));
+    let credentials = store(Arc::clone(&issuer));
+    let mut unpinned = grant(vec![], &[]).with_ingress_hosts(vec!["svc.test".into()]);
+    unpinned.digest_policy = DigestPolicy::Unpinned;
+    credentials.bind("w1", unpinned).unwrap();
+    assert!(
+        credentials.admit("w1", &[]).is_err(),
+        "an identity still needs a loaded component"
+    );
+    assert!(credentials.admit("w1", &[loaded(7)]).unwrap());
+    eventually(|| credentials.spiffe_id("w1").is_some()).await;
+    assert_eq!(
+        *issuer.seen.lock().unwrap(),
+        [digest(7), "tenant-a".to_string()]
+    );
+    credentials.release_all();
+}
+
+/// A digest named by a start request is neither reported as a manifest digest
+/// nor kept as the key the component's compile is shared under.
+#[tokio::test]
+async fn a_native_start_reports_only_the_digests_the_host_hashed() {
+    use crate::types::{Component, Workload, WorkloadStartRequest, WorkloadState};
+
+    let bytes = wat::parse_str("(component)").unwrap();
+    let credentials = store(FakeIssuer::new(Duration::from_secs(60)));
+    let host = crate::host::Host::builder()
+        .with_workload_credentials(credentials.clone())
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    let mut unpinned = grant(vec![], &[]);
+    unpinned.digest_policy = DigestPolicy::Unpinned;
+    let request = WorkloadStartRequest {
+        workload_id: "w1".into(),
+        workload: Workload {
+            namespace: "tenant-a".into(),
+            name: "app".into(),
+            owner: None,
+            plugin_secrets: Vec::new(),
+            annotations: HashMap::new(),
+            service: None,
+            components: vec![Component {
+                name: "app".into(),
+                bytes: bytes.clone().into(),
+                digest: Some(sha256_digest(b"claimed")),
+                ..Default::default()
+            }],
+            host_interfaces: Vec::new(),
+            volumes: Vec::new(),
+        },
+    };
+    let started = host
+        .workload_start_with_identity(request, unpinned)
+        .await
+        .unwrap();
+    assert_eq!(
+        started.workload_status.workload_state,
+        WorkloadState::Running,
+        "{}",
+        started.workload_status.message
+    );
+
+    let parts = credentials.entry("w1").unwrap().request_parts().unwrap();
+    let request = parts.request("w1");
+    assert_eq!(request.loaded_digests, [sha256_digest(&bytes)]);
+    assert!(request.manifest_digests.is_empty());
+    host.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pulled_manifest_digests_stay_paired_with_their_components() {
+    let credentials = store(FakeIssuer::new(Duration::from_secs(60)));
+    let manifest = sha256_digest(b"manifest");
+    let service = LoadedDigests {
+        component: None,
+        ..loaded(2)
+    };
+    let mut unpinned = grant(vec![], &[]);
+    unpinned.digest_policy = DigestPolicy::Unpinned;
+    credentials.bind("w1", unpinned).unwrap();
+    credentials.record_pulled_manifests(
+        "w1",
+        [Some("not-a-digest".to_string()), Some(manifest.clone())],
+    );
+    credentials
+        .admit("w1", &[loaded(1), service.clone()])
+        .unwrap();
+
+    let parts = credentials.entry("w1").unwrap().request_parts().unwrap();
+    let request = parts.request("w1");
+    assert_eq!(request.loaded_digests, [digest(1), digest(2)]);
+    assert_eq!(request.manifest_digests, std::slice::from_ref(&manifest));
+    assert_eq!(
+        request.loaded_components,
+        [
+            loaded(1),
+            LoadedDigests {
+                manifest_digest: Some(manifest),
+                ..service
+            }
+        ]
+    );
+    credentials.release_all();
+}
+
+#[tokio::test]
 async fn a_grant_needs_a_lease_and_well_formed_digests() {
     let credentials = store(FakeIssuer::new(Duration::from_secs(60)));
     let mut bad = grant(vec![], &[]);
-    bad.approved_digests = vec!["latest".into()];
+    bad.digest_policy = DigestPolicy::Pinned(vec!["latest".into()]);
     assert!(credentials.bind("w1", bad).is_err());
     let mut upper = grant(vec![], &[]);
-    upper.approved_digests = vec![digest(1).to_ascii_uppercase().replace("SHA256", "sha256")];
+    upper.digest_policy = DigestPolicy::Pinned(vec![
+        digest(1).to_ascii_uppercase().replace("SHA256", "sha256"),
+    ]);
     assert!(credentials.bind("w1", upper).is_err());
     let mut none = grant(vec![], &[]);
-    none.approved_digests.clear();
+    none.digest_policy = DigestPolicy::Pinned(Vec::new());
     assert!(credentials.bind("w1", none).is_err());
     let mut unleased = grant(vec![], &[]);
     unleased.scheduling_lease = SchedulingLease::new(Vec::new(), SystemTime::now());
@@ -1073,6 +1192,8 @@ fn an_issue_request_never_prints_its_lease() {
         namespace: None,
         identity_ref: None,
         loaded_digests: &digests,
+        manifest_digests: &[],
+        loaded_components: &[],
         scheduling_lease: b"secret-lease",
     };
     let printed = format!("{request:?}");

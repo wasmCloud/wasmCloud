@@ -41,7 +41,7 @@ mod test_ca;
 #[cfg(test)]
 #[path = "../tests/common/oci_registry.rs"]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod test_registry;
+pub(crate) mod test_registry;
 use crate::cache::{ArtifactKey, Identity, OciCache, PullKey, Pulled};
 use coalescer::Coalescer;
 use credentials::CredentialResolver;

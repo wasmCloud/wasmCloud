@@ -204,17 +204,19 @@ Native embedders use `SchedulingLease::new(...).with_signed_lease(jws_bytes)` an
 The operator and host limit the complete compact JWS to 65,536 bytes.
 The compact JWS has protected header `{"alg":"EdDSA","typ":"wasmcloud-lease+jwt","kid":"<configured key ID>"}`.
 Claims are `host_id`, `workload_id`, `namespace`, `identity_ref`, `owner`, `approved_digests`, `iat`, `exp`, and positive `seq`.
+A lease for a grant that pins no digests sets `"allow_any_digest": true` with an empty `approved_digests`; every other lease leaves the claim out.
 The owner is an object with `kind`, `name`, and `uid`; it must match the actual start's owner.
 For a native start with no owner, the claim may be absent or null.
 Custom verifiers can construct this binding with `LeaseRequest::with_owner`.
 Renewals must match the owner stored at start, including its UID.
-Names and digests must match the start's grant; `renew_lease` checks the stored binding, and every renewal requires a higher sequence.
+Names and the digest policy must match the start's grant; `renew_lease` checks the stored binding, and every renewal requires a higher sequence.
 `WorkloadCredentials::renew_grant` renews the lease together with a new grant, whose lease is checked against the digests it carries.
 It applies added JWT-SVID audiences, mTLS destinations and ingress hosts at once,
 and closes connections already open to an added mTLS destination.
 Peer trust domains can be added to a list, but the list itself cannot be added or removed.
 It refuses a grant that drops or changes any of these, so the workload's lease lapses instead.
 Digest order is immaterial. Changing the approved set requires a new start or a `renew_grant` that still approves every loaded component.
+`renew_grant` may start pinning digests but never stop: replacing `DigestPolicy::Pinned` with `DigestPolicy::Unpinned` requires a new start.
 After release, the highest accepted sequence remains reserved for one hour plus 60 seconds.
 This replay-protection state is in memory and is lost when the credentials store is recreated or the host restarts.
 A new start with the same workload ID must use a higher sequence, including after failed startup cleanup and `release_all`.
@@ -287,6 +289,29 @@ Use `started_at.elapsed()` to calculate uptime,
 or `started_at.duration_since(std::time::UNIX_EPOCH)` to obtain a Unix timestamp.
 Code that formats this field should convert the system time with its chosen date formatter.
 Heartbeat messages continue to carry seconds and nonnegative nanoseconds.
+
+### Component digest policy
+
+`IdentityGrant::new` pins a grant to `sha256:<64 lowercase hex>` digests that every loaded component must match, and refuses an empty list.
+`IdentityGrant::unpinned` runs whatever components the control plane scheduled,
+so whoever can start the workload chooses the code that runs as its identity.
+A signed lease for an unpinned grant is built with `LeaseRequest::allowing_any_digest`.
+Under either policy the host hashes the bytes it loads, compiles exactly those bytes,
+and passes their digests to the issuer in `IssueRequest::loaded_digests`.
+
+For images the host pulled for a control-plane start, `IssueRequest::manifest_digests` carries their OCI image manifest digests.
+A control plane that uses unpinned grants can therefore approve in its issuer by either digest.
+Match each entry of `IssueRequest::loaded_components`, which pairs a component's name (`None` for the service) with both digests:
+the flat lists do not show which component has no manifest digest.
+Native starts report no manifest digest, since the host did not pull their bytes.
+A reference to an image index, by tag or by digest, reports the manifest selected from the index, not the index itself.
+A pinned grant always compares the digest of the bytes, never the manifest digest.
+
+On the wire, set `WorkloadIdentity.allow_any_digest` for an unpinned grant.
+An empty `approved_digests` without it is refused, and so is setting both.
+A host that predates the field refuses the start.
+Hosts that accept it report the heartbeat label `runtime.wasmcloud.dev/feature.identity-any-digest=true`.
+Generated Rust `WorkloadIdentity` struct literals must initialize `allow_any_digest` (or use `..Default::default()`).
 
 ### Federated workload identities
 
