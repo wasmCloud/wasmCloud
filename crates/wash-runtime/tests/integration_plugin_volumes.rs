@@ -213,14 +213,21 @@ async fn test_plugin_cannot_reach_outside_its_volumes() -> Result<()> {
 /// plugin had before volumes existed.
 #[tokio::test]
 async fn test_plugin_without_volumes_has_no_filesystem() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let on_host = dir.path().join("secret.txt");
+    std::fs::write(&on_host, "not for plugins")?;
     let (addr, _host) = start_host_with_volumes(vec![]).await?;
     let client = reqwest::Client::new();
 
-    let outcome = get(&client, &addr, "/read?path=/models/hello.txt").await?;
-    assert!(
-        outcome.starts_with("error"),
-        "a plugin without volumes must reach no files, got {outcome:?}"
-    );
+    // Both exist on the host (the latter on Unix), so a preopen of its root
+    // would read them.
+    for path in [&*on_host.to_string_lossy(), "/etc/passwd"] {
+        let outcome = get(&client, &addr, &format!("/read?path={path}")).await?;
+        assert!(
+            outcome.starts_with("error"),
+            "a plugin without volumes must not reach {path}, got {outcome:?}"
+        );
+    }
 
     Ok(())
 }

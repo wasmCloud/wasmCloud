@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tokio::time::timeout;
 
 use wash_runtime::host::HostApi;
@@ -103,33 +103,6 @@ async fn test_component_plugin_missing_provider_errors() -> Result<()> {
             && resp.workload_status.message.contains("kv"),
         "error should name the unsatisfied interface, got: {}",
         resp.workload_status.message
-    );
-    Ok(())
-}
-
-/// B: the plugin is a host-scoped singleton — two workloads bound to it reach
-/// the SAME instance, so state written through one is visible through the other.
-///
-/// Uses the host-header router so the two callers are genuinely distinct
-/// workloads (the `DevRouter` would send both requests to the last-resolved
-/// workload, making the assertion vacuous). Runs multi-threaded so the live
-/// HTTP server serves requests in parallel with the test's request loop.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_component_plugin_shared_across_workloads() -> Result<()> {
-    let (addr, h) =
-        start_host_with_component_plugin_by_host("127.0.0.1:0", PLUGIN_ID, KV_PLUGIN_WASM).await?;
-    h.workload_start(caller_workload("caller-a")).await?;
-    h.workload_start(caller_workload("caller-b")).await?;
-    let client = reqwest::Client::new();
-
-    let (status, _) = req(&client, &addr, "caller-a", "/set?key=shared&value=fromA").await?;
-    assert!(status.is_success());
-
-    let (status, body) = req(&client, &addr, "caller-b", "/get?key=shared").await?;
-    assert_eq!(status.as_u16(), 200);
-    assert_eq!(
-        body, "fromA",
-        "a second workload must see the first's write — proving one shared instance"
     );
     Ok(())
 }
@@ -294,56 +267,6 @@ async fn test_component_plugin_reentrancy_and_ceiling() -> Result<()> {
     Ok(())
 }
 
-/// D (resilience): a guest trap in one capability call must not permanently
-/// poison the shared plugin store. `/boom` panics inside the plugin; the
-/// caller's request fails, but the plugin recovers under supervision and keeps
-/// serving other callers — genuinely distinct workloads via the host-header
-/// router (the `DevRouter` would collapse both callers onto one workload).
-///
-/// NOTE on blast radius: because the plugin is a host-scoped singleton, a guest
-/// trap faults the driver and the supervisor restarts the whole store — so all
-/// tenants' in-memory state is lost on recovery (a documented consequence of
-/// the shared-singleton model). This test asserts *recovery* (the plugin serves
-/// again), not state survival.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_component_plugin_survives_guest_trap() -> Result<()> {
-    let (addr, h) =
-        start_host_with_component_plugin_by_host("127.0.0.1:0", PLUGIN_ID, KV_PLUGIN_WASM).await?;
-    h.workload_start(caller_workload("boom-a")).await?;
-    h.workload_start(caller_workload("boom-b")).await?;
-    let client = reqwest::Client::new();
-
-    // Trigger a guest trap; the trapping call must fail (not hang).
-    let (status, _) = req(&client, &addr, "boom-a", "/boom").await?;
-    assert!(
-        status.is_server_error(),
-        "the trapping call must fail, got {status}"
-    );
-
-    // The plugin must recover and serve other callers. Allow a brief window for
-    // the supervisor to restart the store.
-    let mut recovered = false;
-    for _ in 0..50 {
-        let set = req(&client, &addr, "boom-b", "/set?key=post&value=ok").await;
-        let get = req(&client, &addr, "boom-b", "/get?key=post").await;
-        if let (Ok((s1, _)), Ok((s2, body))) = (set, get)
-            && s1.is_success()
-            && s2.as_u16() == 200
-            && body == "ok"
-        {
-            recovered = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        recovered,
-        "plugin must recover and serve requests after a guest trap poisons its instance"
-    );
-
-    Ok(())
-}
-
 /// D (resilience): a guest trap must fail sibling IN-FLIGHT calls promptly —
 /// not leave them hanging. A long-running `begin` from one workload is
 /// mid-flight when another workload traps the store; the begin request must
@@ -391,11 +314,16 @@ async fn test_component_plugin_trap_fails_inflight_calls_cleanly() -> Result<()>
         "an in-flight call must error when the store faults, got {status}"
     );
 
-    // And the plugin recovers for both workloads.
+    // And the plugin recovers, for a workload other than the one that trapped
+    // it: the restart loses the store's state, so check a fresh round-trip.
     let mut recovered = false;
     for _ in 0..50 {
-        if let Ok((s, _)) = req(&client, &addr, "mid-b", "/set?key=r&value=1").await
-            && s.is_success()
+        let set = req(&client, &addr, "mid-b", "/set?key=r&value=1").await;
+        let get = req(&client, &addr, "mid-b", "/get?key=r").await;
+        if let (Ok((set, _)), Ok((get, body))) = (set, get)
+            && set.is_success()
+            && get.as_u16() == 200
+            && body == "1"
         {
             recovered = true;
             break;
@@ -434,58 +362,6 @@ async fn test_component_plugin_concurrent_reentrancy_no_deadlock() -> Result<()>
     for handle in handles {
         timeout(Duration::from_secs(30), handle).await???;
     }
-    Ok(())
-}
-
-/// F (resources): a cross-store `resource`. `open` returns `own<bucket>` (a
-/// proxy in the caller), `set`/`get` are `borrow<bucket>` methods routed to the
-/// real resource in the plugin store, and dropping the proxy frees the real one.
-#[tokio::test]
-async fn test_component_plugin_resource_roundtrip_and_drop() -> Result<()> {
-    let host = "kv-resource";
-    let (addr, h) =
-        start_host_with_component_plugin("127.0.0.1:0", PLUGIN_ID, KV_PLUGIN_WASM).await?;
-    h.workload_start(caller_workload(host)).await?;
-    let client = reqwest::Client::new();
-
-    // own<bucket> result + borrow<bucket> method calls round-trip a value.
-    let (status, body) = req(&client, &addr, host, "/bucket?name=b1&key=k&value=hello").await?;
-    assert_eq!(
-        status.as_u16(),
-        200,
-        "bucket set/get via proxy should succeed"
-    );
-    assert_eq!(
-        body, "hello",
-        "value should round-trip through the bucket proxy"
-    );
-
-    // Each request opens then drops a bucket; dropping the proxy must route a
-    // drop that frees the real resource in the plugin store (no leak).
-    let baseline: u64 = {
-        let (_, b) = req(&client, &addr, host, "/dropped-buckets").await?;
-        b.parse().unwrap_or(0)
-    };
-    for _ in 0..3 {
-        let (s, _) = req(&client, &addr, host, "/bucket?name=b&key=k&value=v").await?;
-        assert_eq!(s.as_u16(), 200);
-    }
-    // Allow for async drop routing to settle.
-    let mut dropped = baseline;
-    for _ in 0..50 {
-        let (_, b) = req(&client, &addr, host, "/dropped-buckets").await?;
-        dropped = b.parse().unwrap_or(0);
-        if dropped >= baseline + 3 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        dropped >= baseline + 3,
-        "dropping each caller proxy must free the real bucket in the plugin store \
-         (dropped {dropped}, expected >= {})",
-        baseline + 3
-    );
     Ok(())
 }
 
@@ -621,8 +497,10 @@ async fn test_component_plugin_resource_isolation() -> Result<()> {
 /// threading + the identity import; concurrent interleaving is covered by
 /// [`test_component_plugin_partitioning_under_concurrency`].
 ///
-/// Runs multi-threaded so the live HTTP server serves requests in parallel with
-/// the test's request loop.
+/// Uses the host-header router so the two callers are genuinely distinct
+/// workloads (the `DevRouter` would send both requests to the last-resolved
+/// workload, making the assertions vacuous). Runs multi-threaded so the live
+/// HTTP server serves requests in parallel with the test's request loop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_component_plugin_per_caller_partitioning() -> Result<()> {
     let (addr, h) =
@@ -653,7 +531,8 @@ async fn test_component_plugin_per_caller_partitioning() -> Result<()> {
         "A's partition must be unaffected by B's write to the same key"
     );
 
-    // Sanity: the GLOBAL map stays shared across the two workloads.
+    // The GLOBAL map stays shared across the two workloads: one instance
+    // serves both.
     let (s, _) = req(&client, &addr, "part-a", "/set?key=g&value=shared").await?;
     assert!(s.is_success());
     let (_, body) = req(&client, &addr, "part-b", "/get?key=g").await?;
@@ -797,24 +676,6 @@ async fn wait_progress(
     Ok(last)
 }
 
-/// Cancellation baseline: an uncancelled `begin` runs to completion — it reaches
-/// every tick and `progress` reports the full count. Establishes that the
-/// long-running op is well-behaved before the cancel cases truncate it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_component_plugin_begin_runs_to_completion() -> Result<()> {
-    let (addr, h) =
-        start_host_with_component_plugin_by_host("127.0.0.1:0", PLUGIN_ID, KV_PLUGIN_WASM).await?;
-    h.workload_start(caller_workload("cbeg")).await?;
-    let client = reqwest::Client::new();
-
-    let (s, body) = req(&client, &addr, "cbeg", "/begin?name=b1&ticks=4&tick-ms=10").await?;
-    assert_eq!(s.as_u16(), 200, "an uncancelled begin should complete");
-    assert_eq!(body, "4", "begin reaches every tick when not cancelled");
-    let (_, p) = req(&client, &addr, "cbeg", "/progress?name=b1").await?;
-    assert_eq!(p, "4", "progress records the full run");
-    Ok(())
-}
-
 /// Per-invocation cooperative cancellation: a same-workload caller cancels a
 /// long-running `begin` mid-flight. `cancel-job` marks the job, the guest observes
 /// it on its next tick and returns early — cleanly, with a partial count (a normal
@@ -945,35 +806,6 @@ async fn test_component_plugin_cancel_after_completion_is_refused() -> Result<()
     assert_eq!(
         body, "false",
         "cancelling a completed (retired) job must be refused"
-    );
-    Ok(())
-}
-
-/// E (identity): both halves of the ambient caller identity — workload id AND
-/// component id — resolve end-to-end through the `wasmcloud:host/identity`
-/// import while the call is in flight.
-#[tokio::test]
-async fn test_component_plugin_caller_identity_both_halves() -> Result<()> {
-    let (addr, h) =
-        start_host_with_component_plugin("127.0.0.1:0", PLUGIN_ID, KV_PLUGIN_WASM).await?;
-    let request = caller_workload("who");
-    let workload_id = request.workload_id.clone();
-    h.workload_start(request).await?;
-    let client = reqwest::Client::new();
-
-    let (s, body) = req(&client, &addr, "who", "/whoami").await?;
-    assert_eq!(s.as_u16(), 200);
-    let (seen_workload, seen_component) = body
-        .split_once('|')
-        .with_context(|| format!("whoami returns 'workload|component', got {body}"))?;
-    assert_eq!(
-        seen_workload, workload_id,
-        "the plugin must see the calling workload's id"
-    );
-    assert!(
-        !seen_component.is_empty(),
-        "the plugin must see a non-empty calling component id (empty means the \
-         identity lookup fell back to 'unknown caller')"
     );
     Ok(())
 }
