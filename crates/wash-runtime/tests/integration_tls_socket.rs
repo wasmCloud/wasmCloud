@@ -112,7 +112,9 @@ async fn test_p3_tls_tcp_round_trip() -> Result<()> {
 }
 
 /// A host component plugin uses the standard wasi:tls implementation with
-/// trust selected from its own grant.
+/// trust selected from its own grant, which wins over the embedder's TLS
+/// provider. That provider trusts only an unrelated certificate here, so the
+/// handshake completes through the grant or not at all.
 #[cfg(all(
     feature = "host-component-plugins",
     feature = "oci",
@@ -130,7 +132,8 @@ async fn test_component_plugin_tls_uses_granted_trust() -> Result<()> {
         cert_der,
         ping_rx,
     } = start_tls_echo_server().await?;
-    let engine = engine_with_p3_and_tls(&cert_der)?;
+    let unrelated = start_tls_echo_server().await?;
+    let engine = engine_with_p3_and_tls(&unrelated.cert_der)?;
     use base64::Engine as _;
     use std::collections::BTreeMap;
     use wash_runtime::plugin::{

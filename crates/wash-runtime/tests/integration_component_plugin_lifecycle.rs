@@ -240,10 +240,11 @@ async fn test_lifecycle_bind_delivers_typed_workload_info() -> Result<()> {
     // exactly the single-component workload's `components` entry.
     let (status, whoami) = req(&client, &addr, host, "/whoami").await?;
     assert_eq!(status.as_u16(), 200);
-    let call_component = whoami
-        .split_once('|')
-        .map(|(_, component)| component)
-        .unwrap_or_default();
+    let (call_workload, call_component) = whoami.split_once('|').unwrap_or_default();
+    assert_eq!(
+        call_workload, workload_id,
+        "whoami must report the calling workload, got: {whoami}"
+    );
     assert!(
         !call_component.is_empty(),
         "whoami must report a component id, got: {whoami}"
@@ -380,74 +381,13 @@ async fn test_lifecycle_unbind_on_workload_stop() -> Result<()> {
     Ok(())
 }
 
-/// Bind replay: a guest trap rebuilds the plugin store, wiping all guest state
-/// — including everything `on-workload-bind` provisioned. The fresh
-/// incarnation must re-receive a bind for the still-running workload before
-/// serving its calls, so bind-time config is available again without the
-/// workload redeploying.
-#[tokio::test]
-async fn test_lifecycle_replay_after_trap_restart() -> Result<()> {
-    let host = "kv-lc-replay";
-    let (addr, h) =
-        start_host_with_component_plugin("127.0.0.1:0", PLUGIN_ID, KV_PLUGIN_WASM).await?;
-    let request = caller_workload_with_config(host, &[("tier", "gold")]);
-    let workload_id = request.workload_id.clone();
-    h.workload_start(request).await?;
-    let client = reqwest::Client::new();
-
-    let (status, body) = req(&client, &addr, host, "/bound-config?key=tier").await?;
-    assert_eq!((status.as_u16(), body.as_str()), (200, "gold"));
-
-    // Trap the plugin store; the supervisor rebuilds it.
-    let (status, _) = req(&client, &addr, host, "/boom").await?;
-    assert!(status.is_server_error(), "the trap must fail, got {status}");
-
-    // The fresh incarnation starts with EMPTY guest state, so a 200 here can
-    // only come from the host replaying the bind into it. The status split is
-    // the ordering assertion itself: a 5xx is the fault/restart window (retry),
-    // but a 404 means a capability call was served BEFORE the replayed bind
-    // completed — the replay-before-serving guarantee is broken — so it fails
-    // the test immediately rather than being retried into a false pass.
-    let mut recovered = false;
-    for _ in 0..50 {
-        if let Ok((status, body)) = req(&client, &addr, host, "/bound-config?key=tier").await {
-            anyhow::ensure!(
-                status.as_u16() != 404,
-                "a capability call was served before the replayed bind completed"
-            );
-            if status.as_u16() == 200 && body == "gold" {
-                recovered = true;
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        recovered,
-        "bind-time config must be replayed into the restarted plugin"
-    );
-
-    // And the new incarnation's log shows exactly the one replayed bind.
-    let log = lifecycle_log(&client, &addr, host).await?;
-    assert_eq!(
-        log,
-        vec![format!("bind:{workload_id}")],
-        "the fresh incarnation sees exactly one (replayed) bind"
-    );
-    Ok(())
-}
-
-/// Unix epoch seconds `secs_from_now` in the future — the wall-clock threshold
-/// after which a `trap-after-epoch-secs` bind starts trapping. The plugin reads
-/// the same real clock, which (unlike the store) survives a restart.
 /// How long the poison workload's bind stays clean before it is armed to trap.
 ///
 /// Both deploys must complete inside this window, and the guest compares
 /// `system_clock` at whole-second granularity — so a threshold `N` seconds out
 /// is worth as little as `N-1` seconds depending on where in the current second
 /// the test starts. Sized for headroom on a loaded runner rather than for
-/// speed; the test's own sleep is derived from it below so the two cannot drift
-/// apart.
+/// speed.
 const POISON_ARM_SECS: u64 = 5;
 
 /// Bounded settle budget for the post-fault polling loops: eviction needs two
@@ -456,12 +396,25 @@ const POISON_ARM_SECS: u64 = 5;
 /// every bound workload. 50ms x this is the ceiling, not the expected wait.
 const SETTLE_POLLS: usize = 200;
 
+/// Unix epoch seconds `secs_from_now` in the future — the wall-clock threshold
+/// after which a `trap-after-epoch-secs` bind starts trapping. The plugin reads
+/// the same real clock, which (unlike the store) survives a restart.
 fn epoch_secs_from_now(secs_from_now: u64) -> u64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     now + secs_from_now
+}
+
+/// Sleep until the wall clock reaches `epoch_secs`, and no longer.
+async fn sleep_until_epoch(epoch_secs: u64) {
+    let threshold = std::time::UNIX_EPOCH + Duration::from_secs(epoch_secs);
+    while let Ok(left) = threshold.duration_since(std::time::SystemTime::now())
+        && !left.is_zero()
+    {
+        tokio::time::sleep(left).await;
+    }
 }
 
 /// Quarantine + attribution + failed health, end to end. A workload's bind
@@ -477,15 +430,14 @@ fn epoch_secs_from_now(secs_from_now: u64) -> u64 {
 async fn test_poison_replay_bind_is_quarantined_and_evicted() -> Result<()> {
     let (addr, h, plugin) = start_host_keeping_plugin_by_host("127.0.0.1:0").await?;
 
-    // A: a well-behaved co-tenant. P: armed to trap on any bind after ~2s.
+    // A: a well-behaved co-tenant. P: armed to trap on any bind once
+    // `armed_at` passes.
     let good = caller_workload_with_config("kv-lc-good2", &[("tier", "gold")]);
     h.workload_start(good).await?;
+    let armed_at = epoch_secs_from_now(POISON_ARM_SECS);
     let poison = caller_workload_with_config(
         "kv-lc-poison",
-        &[(
-            "trap-after-epoch-secs",
-            &epoch_secs_from_now(POISON_ARM_SECS).to_string(),
-        )],
+        &[("trap-after-epoch-secs", &armed_at.to_string())],
     );
     let poison_id = poison.workload_id.clone();
     h.workload_start(poison).await?;
@@ -502,9 +454,7 @@ async fn test_poison_replay_bind_is_quarantined_and_evicted() -> Result<()> {
 
     // Let the wall-clock threshold pass, then fault the shared store so a
     // restart replays both binds — P's now traps.
-    // Overshoot the threshold rather than landing on it: the guest's
-    // comparison is `>=` at second granularity.
-    tokio::time::sleep(Duration::from_millis(POISON_ARM_SECS * 1000 + 500)).await;
+    sleep_until_epoch(armed_at).await;
     let (s, _) = req(&client, &addr, "kv-lc-good2", "/boom").await?;
     assert!(s.is_server_error(), "the boom must fault the store");
 
@@ -793,64 +743,6 @@ async fn test_malformed_lifecycle_signature_rejected_at_registration() -> Result
     Ok(())
 }
 
-/// Direct hook drive: the plugin delivers a bind whose typed fields include
-/// the `Some` shapes (instance label, pre-release + build version metadata),
-/// rejects one carrying the fixture's `reject` config with the guest's
-/// message, and treats unbind as best-effort success.
-#[tokio::test]
-async fn test_lifecycle_hooks_driven_directly() -> Result<()> {
-    let engine = Engine::builder().build()?;
-    let plugin = ComponentHostPlugin::builder()
-        .id(PLUGIN_ID)
-        .wasm(KV_PLUGIN_WASM)
-        .native_plugins(secrets_native())
-        .engine(engine)
-        .build()
-        .await?;
-    plugin.start().await?;
-
-    // A bind exercising every optional field of the typed records: an instance
-    // label and a version with pre-release and build metadata. Acceptance
-    // proves the host-built values typecheck against the plugin's compiled
-    // lifecycle types.
-    let mut labeled = acme_kv_interface();
-    labeled.name = Some("cache".to_string());
-    labeled.version = Some(semver::Version::parse("0.1.0-rc.1+build5").unwrap());
-    labeled.config =
-        wash_runtime::wit::Config::from_iter([("tier".to_string(), "gold".to_string())]);
-    let labeled: HashSet<WitInterface> = [labeled].into_iter().collect();
-    plugin
-        .on_workload_bind(&bare_workload("wl-labeled"), WitInterfaces::new(&labeled))
-        .await
-        .context("a bind with labeled + pre-release interface data must be accepted")?;
-
-    // The fixture's reject knob fails the bind with the configured message.
-    let rejecting = acme_kv_matched(&[("reject", "no thanks")]);
-    let err = plugin
-        .on_workload_bind(
-            &bare_workload("wl-rejected"),
-            WitInterfaces::new(&rejecting),
-        )
-        .await
-        .expect_err("a bind the guest rejects must fail");
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("rejected") && msg.contains("no thanks"),
-        "the rejection must carry the guest's message, got: {msg}"
-    );
-
-    // Unbind is best-effort success, including for ids never bound.
-    plugin
-        .on_workload_unbind("wl-labeled", WitInterfaces::new(&labeled))
-        .await?;
-    plugin
-        .on_workload_unbind("wl-never-bound", WitInterfaces::new(&labeled))
-        .await?;
-
-    plugin.stop().await?;
-    Ok(())
-}
-
 /// A plugin that is not running cannot accept a bind (the workload deploy must
 /// fail loudly), while unbind stays best-effort success.
 #[tokio::test]
@@ -953,8 +845,7 @@ async fn start_host_with_lifecycle_timeout(
 /// Replay covers EVERY bound workload, not just one: two workloads bind with
 /// distinct config, one traps the shared store, and the fresh incarnation must
 /// re-receive both binds — each completing before that workload's capability
-/// calls are served (a 404 mid-recovery would mean a call outran its replayed
-/// bind and fails immediately).
+/// calls are served.
 ///
 /// Multi-threaded: the host-header router uses `block_in_place`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -977,6 +868,12 @@ async fn test_lifecycle_replay_covers_all_bound_workloads() -> Result<()> {
     let (status, _) = req(&client, &addr, "kv-lc-multi-a", "/boom").await?;
     assert!(status.is_server_error(), "the trap must fail, got {status}");
 
+    // The fresh incarnation starts with EMPTY guest state, so a 200 here can
+    // only come from the host replaying the bind into it. The status split is
+    // the ordering assertion itself: a 5xx is the fault/restart window (retry),
+    // but a 404 means a capability call was served BEFORE the replayed bind
+    // completed, so it fails the test immediately rather than being retried
+    // into a false pass.
     for (host, want) in [("kv-lc-multi-a", "gold"), ("kv-lc-multi-b", "silver")] {
         let mut recovered = false;
         for _ in 0..50 {
@@ -1036,7 +933,8 @@ async fn test_lifecycle_replay_after_stop_start_cycle() -> Result<()> {
     );
 
     plugin.start().await?;
-    // Same 404-is-failure semantics as the trap-restart test: the leftover
+    // Same 404-is-failure semantics as
+    // `test_lifecycle_replay_covers_all_bound_workloads`: the leftover
     // bind must be replayed before the fresh incarnation serves any call.
     let mut recovered = false;
     for _ in 0..50 {
@@ -1092,6 +990,12 @@ async fn test_lifecycle_optional_fields_round_trip() -> Result<()> {
         info.contains("ifaces=acme:kv/store@0.1.0-rc.1+build5#cache?tier=gold"),
         "label, pre-release, and build metadata must round-trip, got: {info}"
     );
+
+    // Unbind is best-effort success, for an id never bound too.
+    plugin
+        .on_workload_unbind("wl-never-bound", WitInterfaces::new(&labeled))
+        .await
+        .context("an unbind for a workload never bound must succeed")?;
     Ok(())
 }
 
@@ -1116,6 +1020,10 @@ async fn test_plugin_without_lifecycle_export_is_unaffected() -> Result<()> {
         .on_workload_bind(&bare_workload("wl-plain"), WitInterfaces::new(&matched))
         .await
         .context("a bind on a lifecycle-less plugin must be a no-op success")?;
+    assert!(
+        !plugin.is_bound("wl-plain"),
+        "a plugin with no bind hook has nothing to replay"
+    );
     plugin
         .on_workload_unbind("wl-plain", WitInterfaces::new(&matched))
         .await?;
