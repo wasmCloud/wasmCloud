@@ -122,7 +122,9 @@ async fn a_narrowed_renewal_is_refused_and_changes_nothing() {
     let mut wrong_identity = ingress(renewal(vec![destination()], &["sts"]));
     wrong_identity.identity_ref = Some("other".into());
     let mut unapproved = ingress(renewal(vec![destination()], &["sts"]));
-    unapproved.approved_digests = vec![digest(2)];
+    unapproved.digest_policy = DigestPolicy::Pinned(vec![digest(2)]);
+    let mut unpinned = ingress(renewal(vec![destination()], &["sts"]));
+    unpinned.digest_policy = DigestPolicy::Unpinned;
     for (why, narrowed) in [
         (
             "drops an audience",
@@ -139,6 +141,7 @@ async fn a_narrowed_renewal_is_refused_and_changes_nothing() {
         ),
         ("names another identity", wrong_identity),
         ("no longer approves the loaded component", unapproved),
+        ("stops pinning digests", unpinned),
     ] {
         assert!(credentials.renew_grant("w1", narrowed).is_err(), "{why}");
         assert_eq!(lease_expiry(&credentials), before, "{why}");
@@ -156,6 +159,30 @@ async fn a_narrowed_renewal_is_refused_and_changes_nothing() {
         credentials.renew_grant("w1", earlier).is_err(),
         "a lease cannot move backward"
     );
+    credentials.release_all();
+}
+
+#[tokio::test]
+async fn an_unpinned_grant_may_be_renewed_or_pinned_to_what_it_loaded() {
+    let credentials = store(FakeIssuer::new(Duration::from_secs(600)));
+    let with_policy = |mut grant: IdentityGrant, policy| {
+        grant.digest_policy = policy;
+        grant
+    };
+    let renew = |policy| credentials.renew_grant("w1", with_policy(renewal(vec![], &[]), policy));
+    credentials
+        .bind(
+            "w1",
+            with_policy(grant(vec![], &[]), DigestPolicy::Unpinned),
+        )
+        .unwrap();
+    credentials.admit("w1", &app()).unwrap();
+
+    renew(DigestPolicy::Unpinned).unwrap();
+    assert!(renew(DigestPolicy::Pinned(vec![digest(2)])).is_err());
+    assert!(renew(DigestPolicy::Pinned(Vec::new())).is_err());
+    renew(DigestPolicy::Pinned(vec![digest(1)])).unwrap();
+    assert!(renew(DigestPolicy::Unpinned).is_err(), "now pinned");
     credentials.release_all();
 }
 

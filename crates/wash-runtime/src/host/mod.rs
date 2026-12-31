@@ -1173,6 +1173,7 @@ impl Host {
     /// `content:` namespace no request may name: what runs is what was hashed,
     /// whatever digest the source or another workload reported.
     async fn admit_identity(&self, request: &mut WorkloadStartRequest) -> anyhow::Result<()> {
+        use workload_identity::LoadedDigests;
         let Some(credentials) = &self.workload_credentials else {
             return Ok(());
         };
@@ -1184,19 +1185,23 @@ impl Host {
             );
             return Ok(());
         }
-        let mut pieces: Vec<(String, bytes::Bytes)> = request
+        let mut pieces: Vec<(Option<String>, bytes::Bytes)> = request
             .workload
             .components
             .iter()
-            .map(|c| (c.name.clone(), c.bytes.clone()))
+            .map(|c| (Some(c.name.clone()), c.bytes.clone()))
             .collect();
         if let Some(service) = &request.workload.service {
-            pieces.push(("service".to_string(), service.bytes.clone()));
+            pieces.push((None, service.bytes.clone()));
         }
         let loaded = tokio::task::spawn_blocking(move || {
             pieces
                 .into_iter()
-                .map(|(name, bytes)| (name, crate::host::workload_identity::sha256_digest(&bytes)))
+                .map(|(component, bytes)| LoadedDigests {
+                    component,
+                    content_digest: workload_identity::sha256_digest(&bytes),
+                    manifest_digest: None,
+                })
                 .collect::<Vec<_>>()
         })
         .await
@@ -1207,7 +1212,7 @@ impl Host {
         );
         let mut digests = loaded
             .into_iter()
-            .map(|(_, digest)| Some(format!("{CONTENT_DIGEST_PREFIX}{digest}")));
+            .map(|loaded| Some(format!("{CONTENT_DIGEST_PREFIX}{}", loaded.content_digest)));
         for component in &mut request.workload.components {
             component.digest = digests.next().flatten();
         }
@@ -1488,6 +1493,7 @@ impl HostApi for Host {
             features: {
                 let mut features = vec![
                     crate::types::FEATURE_IDENTITY_PEER_TRUST_DOMAINS.to_string(),
+                    crate::types::FEATURE_IDENTITY_ANY_DIGEST.to_string(),
                     crate::types::FEATURE_SERVICE_PORTS.to_string(),
                 ];
                 if self
@@ -3544,7 +3550,7 @@ mod tests {
         crate::host::workload_identity::IdentityGrant {
             namespace: None,
             identity_ref: None,
-            approved_digests: vec![digest],
+            digest_policy: crate::host::workload_identity::DigestPolicy::Pinned(vec![digest]),
             scheduling_lease: crate::host::workload_identity::SchedulingLease::new(
                 b"lease".to_vec(),
                 std::time::SystemTime::now() + Duration::from_secs(60),

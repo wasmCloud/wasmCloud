@@ -158,6 +158,7 @@ func TestLoadLocalSigningConfiguration(t *testing.T) {
 		config + ` {}`,
 		`{"key_id":"operator-1","private_key_file":"key.pem","unknown":true}`,
 		strings.Replace(config, "sha256:", "sha512:", 1),
+		strings.Replace(config, `"identity_ref"`, `"allow_any_digest":true, "identity_ref"`, 1),
 	} {
 		if err := os.WriteFile(configFile, []byte(invalid), 0600); err != nil {
 			t.Fatal(err)

@@ -2827,6 +2827,9 @@ impl serde::Serialize for WorkloadIdentity {
         if self.peer_trust_domains.is_some() {
             len += 1;
         }
+        if self.allow_any_digest {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("wasmcloud.runtime.v2.WorkloadIdentity", len)?;
         if !self.identity_ref.is_empty() {
             struct_ser.serialize_field("identityRef", &self.identity_ref)?;
@@ -2861,6 +2864,9 @@ impl serde::Serialize for WorkloadIdentity {
         if let Some(v) = self.peer_trust_domains.as_ref() {
             struct_ser.serialize_field("peerTrustDomains", v)?;
         }
+        if self.allow_any_digest {
+            struct_ser.serialize_field("allowAnyDigest", &self.allow_any_digest)?;
+        }
         struct_ser.end()
     }
 }
@@ -2889,6 +2895,8 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
             "signedLease",
             "peer_trust_domains",
             "peerTrustDomains",
+            "allow_any_digest",
+            "allowAnyDigest",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -2902,6 +2910,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
             IngressHosts,
             SignedLease,
             PeerTrustDomains,
+            AllowAnyDigest,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -2932,6 +2941,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
                             "ingressHosts" | "ingress_hosts" => Ok(GeneratedField::IngressHosts),
                             "signedLease" | "signed_lease" => Ok(GeneratedField::SignedLease),
                             "peerTrustDomains" | "peer_trust_domains" => Ok(GeneratedField::PeerTrustDomains),
+                            "allowAnyDigest" | "allow_any_digest" => Ok(GeneratedField::AllowAnyDigest),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -2960,6 +2970,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
                 let mut ingress_hosts__ = None;
                 let mut signed_lease__ = None;
                 let mut peer_trust_domains__ = None;
+                let mut allow_any_digest__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::IdentityRef => {
@@ -3022,6 +3033,12 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
                             }
                             peer_trust_domains__ = map_.next_value()?;
                         }
+                        GeneratedField::AllowAnyDigest => {
+                            if allow_any_digest__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("allowAnyDigest"));
+                            }
+                            allow_any_digest__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(WorkloadIdentity {
@@ -3034,6 +3051,7 @@ impl<'de> serde::Deserialize<'de> for WorkloadIdentity {
                     ingress_hosts: ingress_hosts__.unwrap_or_default(),
                     signed_lease: signed_lease__.unwrap_or_default(),
                     peer_trust_domains: peer_trust_domains__,
+                    allow_any_digest: allow_any_digest__.unwrap_or_default(),
                 })
             }
         }

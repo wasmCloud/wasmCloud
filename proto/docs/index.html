@@ -1601,7 +1601,8 @@ carries the values. </p></td>
                   <td><p>Digests every component, and the service if any, must have to start with
 this identity: sha256:&lt;lowercase hex&gt; of the component&#39;s wasm bytes as the
 host compiles them. For an OCI artifact that is the digest of its
-uncompressed wasm layer, not of its manifest. Required. </p></td>
+uncompressed wasm layer, not of its manifest. Required unless
+allow_any_digest is set. </p></td>
                 </tr>
               
                 <tr>
@@ -1646,7 +1647,8 @@ picked by SNI. Requests on such a connection must route to this workload. </p></
                   <td><a href="#bytes">bytes</a></td>
                   <td></td>
                   <td><p>Compact Ed25519 JWS authenticating the host, workload, namespace,
-identity and owner, approved digests, iat, exp and increasing seq.
+identity and owner, approved digests or allow_any_digest, iat, exp and
+increasing seq.
 Required by hosts with a lease verifier unless legacy leases are enabled. </p></td>
                 </tr>
               
@@ -1657,6 +1659,15 @@ Required by hosts with a lease verifier unless legacy leases are enabled. </p></
                   <td><p>Peer trust domains whose callers the host&#39;s HTTPS ingress accepts for
 this workload, besides the host&#39;s own. Unset accepts every trust domain
 the host holds a bundle for. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>allow_any_digest</td>
+                  <td><a href="#bool">bool</a></td>
+                  <td></td>
+                  <td><p>Start with this identity whatever the components&#39; digests are, trusting
+what the control plane scheduled. Refused together with approved_digests.
+The issuer still receives the digests of what loaded. </p></td>
                 </tr>
               
             </tbody>

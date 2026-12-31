@@ -458,7 +458,10 @@ threats:
       ingress hosts, mTLS destinations and peer trust domains) stay unsigned
       control-plane grants. A publisher holding a valid, unconsumed lease
       can start the approved workload with a wider scope, for example
-      accepting callers from every federated trust domain. OAuth
+      accepting callers from every federated trust domain. A lease can
+      explicitly allow any digest instead of listing approved ones; whoever
+      can publish that start then chooses the code that runs as the identity,
+      and the issuer is still told the digests that loaded. OAuth
       and STS credentials derived from the JWT-SVID stop serving at the
       shared lease deadline. Unsigned leases require an explicit migration
       setting with a verifier and retain trust in the control plane.
