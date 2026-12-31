@@ -4444,8 +4444,12 @@ impl UnresolvedWorkload {
                     .instrument(bind_span)
                     .await
                 {
-                    let e = bind_errors.explain(e);
-                    tracing::error!(
+                    let e = bind_errors
+                        .explain(e)
+                        .context(format!("failed to bind plugin '{plugin_id}'"));
+                    // The caller reports the error, and knows whether a stop
+                    // makes it expected.
+                    debug!(
                         plugin_id = plugin_id,
                         err = ?e,
                         "failed to bind plugin to workload"
@@ -4540,8 +4544,18 @@ impl UnresolvedWorkload {
                     }
                     .await;
                     if let Err(e) = bound {
-                        let e = bind_errors.explain(e);
-                        tracing::error!(
+                        // By name: the component id is minted per start, and
+                        // would make every retry's message differ.
+                        let item = match &workload_item {
+                            WorkloadItem::Component(component) => {
+                                format!("component '{}'", component.name())
+                            }
+                            WorkloadItem::Service(_) => "the workload service".to_string(),
+                        };
+                        let e = bind_errors
+                            .explain(e)
+                            .context(format!("failed to bind plugin '{plugin_id}' to {item}"));
+                        debug!(
                             plugin_id = plugin_id,
                             component_id = workload_item.id(),
                             err = ?e,
@@ -4944,8 +4958,21 @@ impl UnresolvedWorkload {
                     .on_workload_resolved(&resolved_workload, component_id.as_str())
                     .await
                 {
+                    let item = match resolved_workload
+                        .components
+                        .read()
+                        .await
+                        .get(component_id.as_str())
+                    {
+                        Some(component) => format!("component '{}'", component.name()),
+                        None if resolved_workload.is_service_item(component_id) => {
+                            "the workload service".to_string()
+                        }
+                        None => "the workload".to_string(),
+                    };
+                    let e = e.context(format!("plugin '{}' failed to resolve {item}", plugin.id()));
                     // If we fail to notify a plugin, unbind all plugins that were already bound
-                    warn!(
+                    debug!(
                         plugin_id = plugin.id(),
                         component_id,
                         error = ?e,
@@ -7340,7 +7367,7 @@ mod tests {
             .err()
             .context("binding a sealed linker unexpectedly succeeded")?;
 
-        assert!(error.to_string().contains("sealed"));
+        assert!(format!("{error:#}").contains("sealed"), "{error:#}");
         let methods = plugin
             .get_call_records()
             .into_iter()

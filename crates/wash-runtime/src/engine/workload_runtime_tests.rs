@@ -441,7 +441,7 @@ async fn every_failed_plugin_callback_releases_component_and_service_bindings() 
                     )
                     .await
                     .unwrap_err();
-                assert!(error.to_string().contains("refused"), "{error:#}");
+                assert!(format!("{error:#}").contains("refused"), "{error:#}");
                 if journaled {
                     assert!(
                         !events
