@@ -309,30 +309,30 @@ async fn a_start_waits_until_the_server_has_the_subscription() -> Result<()> {
     let harness = setup().await?;
 
     harness.proxy.hold();
-    let start = tokio::spawn({
-        let host = Arc::clone(&harness.host);
-        async move { host.workload_start(handler_workload()).await }
-    });
+    // Polled here rather than spawned, so the compiler need not prove this large
+    // future `Send`: a coverage build overflowed the recursion limit doing it.
+    let mut start = std::pin::pin!(harness.host.workload_start(handler_workload()));
     // Compiling the component comes first, so wait for the SUB itself. Past
     // it, only the wait for the server is left to keep the start from
     // returning.
-    harness
-        .proxy
-        .client_wrote(
-            &format!("SUB {SUBSCRIPTION_SUBJECT} "),
-            Duration::from_secs(60),
-        )
-        .await?;
+    let sub = format!("SUB {SUBSCRIPTION_SUBJECT} ");
+    tokio::select! {
+        wrote = harness.proxy.client_wrote(&sub, Duration::from_secs(60)) => wrote?,
+        started = start.as_mut() => {
+            started.context("workload_start failed before subscribing")?;
+            anyhow::bail!("workload_start returned before the server had the subscription");
+        }
+    }
     // Well short of the 5s after which the plugin gives up on the server.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = tokio::time::timeout(Duration::from_secs(1), start.as_mut()).await;
     assert!(
-        !start.is_finished(),
+        early.is_err(),
         "workload_start returned before the server had the subscription"
     );
 
     harness.proxy.release();
     start
-        .await?
+        .await
         .context("workload_start failed once the server had the subscription")?;
 
     // One read, no retries: this is what the start promised.
@@ -343,7 +343,7 @@ async fn a_start_waits_until_the_server_has_the_subscription() -> Result<()> {
     assert!(
         connz.contains(SUBSCRIPTION_SUBJECT),
         "`{SUBSCRIPTION_SUBJECT}` is not subscribed on the server after \
-         workload_start returned. /connz:\n{connz}"
+         workload_start returned"
     );
     Ok(())
 }
