@@ -217,6 +217,8 @@ Peer trust domains can be added to a list, but the list itself cannot be added o
 It refuses a grant that drops or changes any of these, so the workload's lease lapses instead.
 Digest order is immaterial. Changing the approved set requires a new start or a `renew_grant` that still approves every loaded component.
 `renew_grant` may start pinning digests but never stop: replacing `DigestPolicy::Pinned` with `DigestPolicy::Unpinned` requires a new start.
+`WorkloadCredentials::active_identity` reports the namespace, `identity_ref` and lease expiry a workload holds now,
+and `None` once it is revoked, released or its lease lapses, so an embedder can gate other capabilities on it.
 After release, the highest accepted sequence remains reserved for one hour plus 60 seconds.
 This replay-protection state is in memory and is lost when the credentials store is recreated or the host restarts.
 A new start with the same workload ID must use a higher sequence, including after failed startup cleanup and `release_all`.
