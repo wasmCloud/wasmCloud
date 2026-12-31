@@ -428,12 +428,12 @@ func TestDeploymentReadyLeavesTrueWhenArtifactRollsOut(t *testing.T) {
 			WorkloadReplicaSetSpec: runtimev1alpha1.WorkloadReplicaSetSpec{
 				Replicas: &replicas,
 				Template: runtimev1alpha1.WorkloadReplicaTemplate{Spec: runtimev1alpha1.WorkloadSpec{
-					Components: []runtimev1alpha1.WorkloadComponent{{Name: "app", Image: "artifact://app"}},
+					Components: []runtimev1alpha1.WorkloadComponent{{Name: "edge", Image: "artifact://edge"}},
 				}},
 			},
 			DeployPolicy: runtimev1alpha1.WorkloadDeployPolicyRollingUpdate,
 			Artifacts: []runtimev1alpha1.WorkloadDeploymentArtifact{{
-				Name:         "app",
+				Name:         "edge",
 				ArtifactFrom: corev1.LocalObjectReference{Name: artifact.Name},
 			}},
 		},

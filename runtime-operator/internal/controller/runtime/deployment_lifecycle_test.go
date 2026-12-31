@@ -276,7 +276,7 @@ func TestDeploymentStaleReadCreatesOneReplicaSet(t *testing.T) {
 	}
 	// Each pass stamps its transition times, so compare the condition states
 	// and leave the times out.
-	if !stale.Status.ConditionedStatus.Equal(&d.Status.ConditionedStatus) {
+	if !stale.Status.Equal(&d.Status.ConditionedStatus) {
 		t.Fatalf("stale pass conditions = %+v, want %+v", stale.Status.Conditions, d.Status.Conditions)
 	}
 	stale.Status.ConditionedStatus = d.Status.ConditionedStatus
