@@ -14,6 +14,7 @@ pub mod tls;
 pub mod postgres;
 
 pub mod guests;
+pub mod oci_registry;
 pub mod streaming;
 
 use anyhow::{Context, Result};

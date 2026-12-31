@@ -7,9 +7,7 @@ use std::time::Duration;
 
 use wash_runtime::oci::{OciConfig, OciPullPolicy, pull_component};
 
-#[path = "common/oci_registry.rs"]
-mod registry;
-use registry::{Image, Registry};
+use crate::common::oci_registry::{Image, Registry};
 
 #[tokio::test]
 async fn private_cached_images_do_not_cross_credentials() {

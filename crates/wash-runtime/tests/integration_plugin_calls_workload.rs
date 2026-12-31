@@ -131,30 +131,10 @@ async fn test_a_lifecycle_hook_cannot_call_its_workload() -> Result<()> {
     Ok(())
 }
 
-/// A plugin call that names no target goes back to the workload whose
-/// capability call it is serving — the callback shape, where the plugin never
-/// has to address anyone.
-#[tokio::test]
-async fn test_plugin_calls_back_into_its_caller() -> Result<()> {
-    let (addr, h) =
-        start_host_with_component_plugin_by_host("127.0.0.1:0", PLUGIN_ID, EVENTS_PLUGIN_WASM)
-            .await?;
-    h.workload_start(events_workload("wl-alpha", "alpha", "alpha"))
-        .await?;
-    let client = reqwest::Client::new();
-
-    let (status, body) = req(&client, &addr, "alpha", "/echo?msg=hi").await?;
-    assert_eq!(status.as_u16(), 200, "/echo should succeed");
-    assert_eq!(
-        body, "alpha:echo:hi",
-        "the plugin's unaddressed call should reach the calling workload's own handler export"
-    );
-
-    Ok(())
-}
-
 /// A plugin call under a target handle goes to the workload that handle names,
 /// not to the one that called in — the trigger shape, where the plugin picks.
+/// One that names no target goes back to the workload whose capability call it
+/// is serving — the callback shape, where the plugin never addresses anyone.
 #[tokio::test]
 async fn test_plugin_dispatches_to_a_named_workload() -> Result<()> {
     let (addr, h) =
@@ -180,6 +160,13 @@ async fn test_plugin_dispatches_to_a_named_workload() -> Result<()> {
     assert_eq!(
         body, "alpha:dispatch:wl-alpha:yo",
         "dispatch should route both ways"
+    );
+
+    let (status, body) = req(&client, &addr, "alpha", "/echo?msg=hi").await?;
+    assert_eq!(status.as_u16(), 200, "/echo should succeed");
+    assert_eq!(
+        body, "alpha:echo:hi",
+        "the plugin's unaddressed call should reach the calling workload's own handler export"
     );
 
     Ok(())
