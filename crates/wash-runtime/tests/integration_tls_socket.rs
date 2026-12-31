@@ -86,7 +86,8 @@ async fn test_p3_tls_tcp_round_trip() -> Result<()> {
     let req =
         echo_client_workload_request("tls-echo-client-p3", TLS_ECHO_CLIENT_P3_WASM, echo_addr);
 
-    let resp = timeout(Duration::from_secs(15), host.workload_start(req))
+    // Compiling the guest competes for CPU with the other tests in this binary.
+    let resp = timeout(Duration::from_secs(60), host.workload_start(req))
         .await
         .context("P3 tls round-trip test timed out")?
         .context("workload_start failed")?;
