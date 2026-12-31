@@ -187,6 +187,49 @@ async fn an_unpinned_grant_may_be_renewed_or_pinned_to_what_it_loaded() {
 }
 
 #[tokio::test]
+async fn the_active_identity_follows_renewals_and_ends_with_the_lease() {
+    let credentials = store(FakeIssuer::new(Duration::from_secs(600)));
+    let bind = |id: &str| {
+        let granted = grant(vec![], &[]).with_identity_ref("i1".into());
+        let expires_at = granted.scheduling_lease.expires_at();
+        credentials.bind(id, granted).unwrap();
+        ActiveIdentity {
+            namespace: Some("tenant-a".into()),
+            identity_ref: Some("i1".into()),
+            expires_at,
+        }
+    };
+    assert_eq!(credentials.active_identity("w1"), None);
+    let mut held = bind("w1");
+    assert_eq!(credentials.active_identity("w1"), Some(held.clone()));
+
+    let lease = SchedulingLease::new(
+        b"renewed".to_vec(),
+        SystemTime::now() + Duration::from_secs(700),
+    );
+    held.expires_at = lease.expires_at();
+    credentials.renew_lease("w1", Some("i1"), lease).unwrap();
+    assert_eq!(credentials.active_identity("w1"), Some(held.clone()));
+    let renewed = renewal(vec![], &[]).with_identity_ref("i1".into());
+    held.expires_at = renewed.scheduling_lease.expires_at();
+    credentials.renew_grant("w1", renewed).unwrap();
+    assert_eq!(credentials.active_identity("w1"), Some(held));
+
+    set_lease_expiry(&credentials, "w1", SystemTime::now());
+    assert_eq!(credentials.active_identity("w1"), None, "lapsed");
+    bind("revoked");
+    credentials.revoke("revoked");
+    assert!(credentials.is_bound("revoked"));
+    assert_eq!(credentials.active_identity("revoked"), None);
+    bind("released");
+    credentials.release("released");
+    assert_eq!(credentials.active_identity("released"), None);
+    bind("stopped");
+    credentials.release_all();
+    assert_eq!(credentials.active_identity("stopped"), None);
+}
+
+#[tokio::test]
 async fn an_added_ingress_host_is_presented_unless_another_identity_holds_it() {
     let issuer = FakeIssuer::new(Duration::from_secs(600));
     let credentials = store(issuer.clone());
