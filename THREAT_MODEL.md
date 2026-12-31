@@ -77,6 +77,9 @@ With a verifier, the host requires signed leases by default and authenticates ea
 The built-in verifier checks a compact Ed25519 JWS using locally configured public keys.
 Its claims bind the host ID, workload ID, namespace, `identity_ref`, the owner's kind/name/UID, and approved component digests,
 with bounded issue and expiry times and a strictly increasing renewal sequence.
+A lease can explicitly allow any digest instead. It then authenticates the workload but not its code:
+whoever can publish that workload's start chooses the components that run as its identity.
+The host still hashes what it loads and reports those digests to the issuer.
 A refused renewal changes neither the issuer token, sequence, lease expiry nor identity presentation.
 Publishing to the host's control subjects alone cannot assign an identity to a workload the operator did not approve, extend its authenticated lease, or poison the issuer token.
 The authenticated JWS itself is presented to the issuer, which still decides whether to issue an SVID.

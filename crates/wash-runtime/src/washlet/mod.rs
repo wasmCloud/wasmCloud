@@ -2243,6 +2243,9 @@ async fn workload_start(
         start_guard.disarm();
         return Ok(workload_start_error(&workload_id, message));
     }
+    if let Some(credentials) = host.workload_credentials() {
+        credentials.record_pulled_manifests(&workload_id, pulled_manifests(&request.workload));
+    }
 
     info!(
         workload_id=?workload_id,
@@ -2256,6 +2259,24 @@ async fn workload_start(
         .workload_start_reserved(reservation, request)
         .await?
         .into())
+}
+
+/// The manifest digest each image of `workload` was pulled by, components
+/// first. Only for a workload this module built, whose digests come from its
+/// own pulls.
+fn pulled_manifests(
+    workload: &crate::types::Workload,
+) -> impl Iterator<Item = Option<String>> + '_ {
+    workload
+        .components
+        .iter()
+        .map(|component| component.digest.clone())
+        .chain(
+            workload
+                .service
+                .iter()
+                .map(|service| service.digest.clone()),
+        )
 }
 
 /// Record the identity the control plane granted `workload_id`, for the host
@@ -2281,7 +2302,9 @@ fn identity_grant_from_wire(
     mut identity: types::v2::WorkloadIdentity,
 ) -> Result<crate::host::workload_identity::IdentityGrant, String> {
     use crate::host::trust_bundle::{SpiffePeer, TrustDomain};
-    use crate::host::workload_identity::{IdentityGrant, MtlsDestination, SchedulingLease};
+    use crate::host::workload_identity::{
+        DigestPolicy, IdentityGrant, MtlsDestination, SchedulingLease,
+    };
     let lease = zeroize::Zeroizing::new(std::mem::take(&mut identity.scheduling_lease));
     let expires_at = lease_expiry(identity.scheduling_lease_expires_at)?;
     let mut scheduling_lease = SchedulingLease::new(lease.to_vec(), expires_at);
@@ -2317,10 +2340,21 @@ fn identity_grant_from_wire(
                 .collect::<Result<Vec<_>, String>>()
         })
         .transpose()?;
+    // An empty list stays pinned, so a caller that forgot its digests is refused.
+    let digest_policy = match (
+        identity.allow_any_digest,
+        identity.approved_digests.is_empty(),
+    ) {
+        (true, true) => DigestPolicy::Unpinned,
+        (true, false) => {
+            return Err("allow_any_digest cannot be set together with approved_digests".into());
+        }
+        (false, _) => DigestPolicy::Pinned(identity.approved_digests),
+    };
     Ok(IdentityGrant {
         namespace: Some(namespace.to_string()).filter(|n| !n.is_empty()),
         identity_ref: Some(identity.identity_ref).filter(|r| !r.is_empty()),
-        approved_digests: identity.approved_digests,
+        digest_policy,
         scheduling_lease,
         mtls_destinations,
         jwt_audiences: identity.jwt_audiences,
@@ -2674,6 +2708,10 @@ mod tests {
     use super::*;
     use crate::host::allowed_hosts::AllowedHost;
     use crate::host::allowed_ip_name::AllowedIpName;
+    use crate::host::workload_identity::{
+        IdentityIssuer, IssueRequest, IssuerError, JwtSvid, WorkloadCredentials, X509Svid,
+        sha256_digest,
+    };
 
     fn wire_port(protocol: &str, port: u32, publish: u32) -> types::v2::Port {
         types::v2::Port {
@@ -2730,6 +2768,11 @@ mod tests {
             crate::types::FEATURE_IDENTITY_PEER_TRUST_DOMAINS
         );
         assert_eq!(wire["labels"][peers_label.as_str()], "true");
+        let any_digest_label = format!(
+            "{HOST_FEATURE_LABEL_PREFIX}{}",
+            crate::types::FEATURE_IDENTITY_ANY_DIGEST
+        );
+        assert_eq!(wire["labels"][any_digest_label.as_str()], "true");
         let ports_label = format!(
             "{HOST_FEATURE_LABEL_PREFIX}{}",
             crate::types::FEATURE_SERVICE_PORTS
@@ -2899,6 +2942,157 @@ mod tests {
         assert!(
             peers(Some(&["spiffe://peer.test/x"])).is_err_and(|e| e.contains("peer trust domain"))
         );
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct ReportedDigests {
+        content: Vec<String>,
+        manifests: Vec<String>,
+        components: Vec<(Option<String>, Option<String>)>,
+    }
+
+    /// Records what the host tells it about the components that loaded.
+    struct RecordingIssuer(tokio::sync::mpsc::UnboundedSender<ReportedDigests>);
+
+    #[async_trait::async_trait]
+    impl IdentityIssuer for RecordingIssuer {
+        async fn issue_x509(
+            &self,
+            _: &IssueRequest<'_>,
+            _: &[u8],
+        ) -> Result<X509Svid, IssuerError> {
+            Err(IssuerError::Unavailable("test".into()))
+        }
+
+        async fn issue_jwt(
+            &self,
+            request: &IssueRequest<'_>,
+            _: &str,
+        ) -> Result<JwtSvid, IssuerError> {
+            let _ = self.0.send(ReportedDigests {
+                content: request.loaded_digests.to_vec(),
+                manifests: request.manifest_digests.to_vec(),
+                components: request
+                    .loaded_components
+                    .iter()
+                    .map(|loaded| (loaded.component.clone(), loaded.manifest_digest.clone()))
+                    .collect(),
+            });
+            Err(IssuerError::Unavailable("test".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_reports_the_manifest_digest_it_pulled_by() -> anyhow::Result<()> {
+        let wasm = wat::parse_str("(component)")?;
+        let registry = oci::test_registry::Registry::start().await;
+        *registry.image.write().unwrap() =
+            oci::test_registry::Image::build(wasm.clone(), None, Vec::new());
+        let cache = tempfile::tempdir()?;
+        let (issuer, mut reported) = tokio::sync::mpsc::unbounded_channel();
+        let host = crate::host::Host::builder()
+            .with_config(
+                HostConfig::default()
+                    .with_allow_oci_insecure(true)
+                    .with_oci_cache_dir(Some(cache.path().to_path_buf())),
+            )
+            .with_workload_credentials(WorkloadCredentials::new(
+                Arc::new(RecordingIssuer(issuer)),
+                crate::host::http_client::default_client_tls_config(),
+            ))
+            .build()?
+            .start()
+            .await?;
+        let pull_config = OciConfig {
+            credentials: Some(("user".into(), "secret".into())),
+            insecure: true,
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..Default::default()
+        };
+        let (_, manifest) = oci::pull_component(
+            &registry.reference(),
+            pull_config,
+            oci::OciPullPolicy::Always,
+        )
+        .await?;
+        assert_ne!(manifest, sha256_digest(&wasm));
+
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            + 600;
+        let component = types::v2::Component {
+            name: "app".into(),
+            image: registry.reference(),
+            image_pull_secret: Some(types::v2::ImagePullSecret {
+                username: "user".into(),
+                password: "secret".into(),
+            }),
+            ..Default::default()
+        };
+        let request = types::v2::WorkloadStartRequest {
+            workload_id: "w1".into(),
+            workload: Some(types::v2::Workload {
+                namespace: "tenant-a".into(),
+                name: "app".into(),
+                wit_world: Some(types::v2::WitWorld {
+                    components: vec![component],
+                    ..Default::default()
+                }),
+                identity: Some(types::v2::WorkloadIdentity {
+                    allow_any_digest: true,
+                    scheduling_lease: b"lease".to_vec(),
+                    scheduling_lease_expires_at: expires_at.try_into()?,
+                    jwt_audiences: vec!["sts".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        let permits = tokio::sync::Semaphore::new(1);
+        let started = workload_start(&host, request, host.config(), &permits).await?;
+        let status = started.workload_status.unwrap_or_default();
+        assert_eq!(
+            status.workload_state(),
+            types::v2::WorkloadState::Running,
+            "{}",
+            status.message
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), reported.recv()).await?,
+            Some(ReportedDigests {
+                content: vec![sha256_digest(&wasm)],
+                manifests: vec![manifest.clone()],
+                components: vec![(Some("app".into()), Some(manifest))],
+            })
+        );
+        host.stop().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_explicit_allow_any_digest_unpins_a_grant() {
+        use crate::host::workload_identity::DigestPolicy;
+
+        let policy = |allow_any_digest, approved: &[&str]| {
+            identity_grant_from_wire(
+                "tenant-a",
+                types::v2::WorkloadIdentity {
+                    scheduling_lease_expires_at: 4_000_000_000,
+                    approved_digests: approved.iter().map(|d| d.to_string()).collect(),
+                    allow_any_digest,
+                    ..Default::default()
+                },
+            )
+            .map(|grant| grant.digest_policy().clone())
+        };
+        assert_eq!(policy(true, &[]), Ok(DigestPolicy::Unpinned));
+        assert_eq!(policy(false, &[]), Ok(DigestPolicy::Pinned(vec![])));
+        assert_eq!(
+            policy(false, &["sha256:a"]),
+            Ok(DigestPolicy::Pinned(vec!["sha256:a".into()]))
+        );
+        assert!(policy(true, &["sha256:a"]).is_err_and(|e| e.contains("allow_any_digest")));
     }
 
     #[test]

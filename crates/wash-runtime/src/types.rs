@@ -321,6 +321,10 @@ pub const FEATURE_PLUGIN_SECRET_REFS: &str = "plugin-secret-refs";
 /// accepts. An older host refuses the start for an unknown field.
 pub const FEATURE_IDENTITY_PEER_TRUST_DOMAINS: &str = "identity-peer-trust-domains";
 
+/// A start request whose identity allows any component digest. An older host
+/// refuses the start, which approves no digests.
+pub const FEATURE_IDENTITY_ANY_DIGEST: &str = "identity-any-digest";
+
 /// A start request whose service declares `ports`. An older host refuses the
 /// start for an unknown field.
 pub const FEATURE_SERVICE_PORTS: &str = "service-ports";
@@ -329,6 +333,7 @@ pub const FEATURE_SERVICE_PORTS: &str = "service-ports";
 pub const HOST_FEATURES: &[&str] = &[
     FEATURE_PLUGIN_SECRET_REFS,
     FEATURE_IDENTITY_PEER_TRUST_DOMAINS,
+    FEATURE_IDENTITY_ANY_DIGEST,
     FEATURE_SERVICE_PORTS,
 ];
 

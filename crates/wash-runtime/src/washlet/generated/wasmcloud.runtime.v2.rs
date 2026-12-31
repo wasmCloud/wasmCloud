@@ -480,7 +480,8 @@ pub struct WorkloadIdentity {
     /// Digests every component, and the service if any, must have to start with
     /// this identity: sha256:<lowercase hex> of the component's wasm bytes as the
     /// host compiles them. For an OCI artifact that is the digest of its
-    /// uncompressed wasm layer, not of its manifest. Required.
+    /// uncompressed wasm layer, not of its manifest. Required unless
+    /// allow_any_digest is set.
     #[prost(string, repeated, tag = "2")]
     pub approved_digests: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Opaque proof that this host may run the workload, passed to the issuer.
@@ -501,7 +502,8 @@ pub struct WorkloadIdentity {
     #[prost(string, repeated, tag = "7")]
     pub ingress_hosts: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Compact Ed25519 JWS authenticating the host, workload, namespace,
-    /// identity and owner, approved digests, iat, exp and increasing seq.
+    /// identity and owner, approved digests or allow_any_digest, iat, exp and
+    /// increasing seq.
     /// Required by hosts with a lease verifier unless legacy leases are enabled.
     #[prost(bytes = "vec", tag = "8")]
     pub signed_lease: ::prost::alloc::vec::Vec<u8>,
@@ -510,6 +512,11 @@ pub struct WorkloadIdentity {
     /// the host holds a bundle for.
     #[prost(message, optional, tag = "9")]
     pub peer_trust_domains: ::core::option::Option<PeerTrustDomains>,
+    /// Start with this identity whatever the components' digests are, trusting
+    /// what the control plane scheduled. Refused together with approved_digests.
+    /// The issuer still receives the digests of what loaded.
+    #[prost(bool, tag = "10")]
+    pub allow_any_digest: bool,
 }
 /// A list of SPIFFE trust domains, set even when empty.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

@@ -20,6 +20,7 @@ pub struct LeaseRequest<'a> {
     pub(super) namespace: Option<&'a str>,
     pub(super) identity_ref: Option<&'a str>,
     pub(super) approved_digests: &'a [String],
+    pub(super) allow_any_digest: bool,
     pub(super) owner: Option<&'a WorkloadOwner>,
 }
 
@@ -37,12 +38,20 @@ impl<'a> LeaseRequest<'a> {
             namespace,
             identity_ref,
             approved_digests,
+            allow_any_digest: false,
             owner: None,
         }
     }
 
     pub fn with_owner(mut self, owner: &'a WorkloadOwner) -> Self {
         self.owner = Some(owner);
+        self
+    }
+
+    /// Bind a grant that pins no digests, in place of any approved ones.
+    pub fn allowing_any_digest(mut self) -> Self {
+        self.approved_digests = &[];
+        self.allow_any_digest = true;
         self
     }
 
@@ -62,8 +71,12 @@ impl<'a> LeaseRequest<'a> {
     pub fn identity_ref(&self) -> Option<&str> {
         self.identity_ref
     }
+    /// Empty when [`Self::allows_any_digest`].
     pub fn approved_digests(&self) -> &[String] {
         self.approved_digests
+    }
+    pub fn allows_any_digest(&self) -> bool {
+        self.allow_any_digest
     }
 }
 
@@ -76,11 +89,23 @@ pub struct LeaseClaims {
     workload_id: String,
     namespace: String,
     identity_ref: String,
+    /// Empty only with `allow_any_digest`, when a signer may also leave it out
+    /// or send null.
+    #[serde(default, deserialize_with = "null_as_empty")]
     approved_digests: Vec<String>,
+    /// Left out of a pinned lease, which hosts that predate it still accept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_any_digest: bool,
     owner: Option<LeaseOwner>,
     iat: u64,
     exp: u64,
     seq: u64,
+}
+
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -116,6 +141,7 @@ impl LeaseClaims {
             namespace: request.namespace.unwrap_or_default().to_owned(),
             identity_ref: request.identity_ref.unwrap_or_default().to_owned(),
             approved_digests: request.approved_digests.to_vec(),
+            allow_any_digest: request.allow_any_digest,
             owner: request.owner.map(LeaseOwner::from),
             iat: issued_at.duration_since(UNIX_EPOCH)?.as_secs(),
             exp: expires_at.duration_since(UNIX_EPOCH)?.as_secs(),
@@ -153,7 +179,10 @@ impl LeaseClaims {
         let mut signed: Vec<_> = self.approved_digests.iter().collect();
         approved.sort_unstable();
         signed.sort_unstable();
-        anyhow::ensure!(signed == approved, "the lease approves different digests");
+        anyhow::ensure!(
+            self.allow_any_digest == request.allow_any_digest && signed == approved,
+            "the lease approves different digests"
+        );
 
         let issued = UNIX_EPOCH
             .checked_add(Duration::from_secs(self.iat))

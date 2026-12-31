@@ -65,6 +65,10 @@ func NewSigner(keyID string, key ed25519.PrivateKey, policies []Policy) (*Signer
 			len(policy.Identity.GetApprovedDigests()) == 0 {
 			return nil, errors.New("identity policies require namespace, identity_ref and approved_digests")
 		}
+		// The signed claims have no such grant, so hosts would refuse every start.
+		if policy.Identity.AllowAnyDigest {
+			return nil, errors.New("identity policies cannot set allow_any_digest")
+		}
 		for _, digest := range policy.Identity.ApprovedDigests {
 			if len(digest) != 71 || digest[:7] != "sha256:" {
 				return nil, errors.New("approved digests must be sha256:<64 lowercase hex>")

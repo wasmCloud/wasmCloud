@@ -175,6 +175,37 @@ fn ingress_dns_name(host: &str) -> Option<String> {
         .then(|| host.to_ascii_lowercase())
 }
 
+/// Which component bytes may run as an identity.
+///
+/// Whatever the policy, the host hashes the bytes it loads, compiles exactly
+/// those bytes, and reports their digests to the [`IdentityIssuer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DigestPolicy {
+    /// Every loaded component must have one of these digests, as
+    /// `sha256:<64 lowercase hex>` of the component's bytes. An empty list is
+    /// refused rather than read as [`Self::Unpinned`].
+    Pinned(Vec<String>),
+    /// Run whatever components the control plane scheduled.
+    Unpinned,
+}
+
+impl DigestPolicy {
+    fn approved(&self) -> &[String] {
+        match self {
+            Self::Pinned(approved) => approved,
+            Self::Unpinned => &[],
+        }
+    }
+
+    fn approves(&self, digest: &str) -> bool {
+        match self {
+            Self::Pinned(approved) => approved.iter().any(|known| known == digest),
+            Self::Unpinned => true,
+        }
+    }
+}
+
 /// What the control plane granted one workload.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -183,9 +214,8 @@ pub struct IdentityGrant {
     pub(crate) namespace: Option<String>,
     /// The named `WorkloadIdentity` the workload runs as, if it names one.
     pub(crate) identity_ref: Option<String>,
-    /// Digests every loaded component must have, as `sha256:<hex>` of the
-    /// component's bytes. Required.
-    pub(crate) approved_digests: Vec<String>,
+    /// Which components may load. Required.
+    pub(crate) digest_policy: DigestPolicy,
     /// Required.
     pub(crate) scheduling_lease: SchedulingLease,
     /// Destinations the X.509-SVID is presented to. Empty requests none.
@@ -248,8 +278,13 @@ impl IdentityGrant {
     pub fn identity_ref(&self) -> Option<&str> {
         self.identity_ref.as_deref()
     }
+    pub fn digest_policy(&self) -> &DigestPolicy {
+        &self.digest_policy
+    }
+    /// The digests [`DigestPolicy::Pinned`] lists. Also empty for an unpinned
+    /// grant, which [`Self::digest_policy`] tells apart.
     pub fn approved_digests(&self) -> &[String] {
-        &self.approved_digests
+        self.digest_policy.approved()
     }
     pub fn scheduling_lease(&self) -> &SchedulingLease {
         &self.scheduling_lease
@@ -260,11 +295,22 @@ impl IdentityGrant {
     pub fn jwt_audiences(&self) -> &[String] {
         &self.jwt_audiences
     }
+    /// A grant pinned to `approved_digests`, which must not be empty.
     pub fn new(approved_digests: Vec<String>, scheduling_lease: SchedulingLease) -> Self {
+        Self::with_policy(DigestPolicy::Pinned(approved_digests), scheduling_lease)
+    }
+
+    /// A grant for whatever components the control plane schedules; see
+    /// [`DigestPolicy::Unpinned`].
+    pub fn unpinned(scheduling_lease: SchedulingLease) -> Self {
+        Self::with_policy(DigestPolicy::Unpinned, scheduling_lease)
+    }
+
+    fn with_policy(digest_policy: DigestPolicy, scheduling_lease: SchedulingLease) -> Self {
         Self {
             namespace: None,
             identity_ref: None,
-            approved_digests,
+            digest_policy,
             scheduling_lease,
             mtls_destinations: Vec::new(),
             jwt_audiences: Vec::new(),
@@ -277,8 +323,15 @@ impl IdentityGrant {
         !self.mtls_destinations.is_empty() || !self.ingress_hosts.is_empty()
     }
 
-    /// Refuses `next` if it drops anything this grant lets the workload use.
+    /// Refuses `next` if it drops anything this grant lets the workload use,
+    /// or stops pinning its components.
     fn narrowed_by(&self, next: &Self) -> anyhow::Result<()> {
+        if matches!(
+            (&self.digest_policy, &next.digest_policy),
+            (DigestPolicy::Pinned(_), DigestPolicy::Unpinned)
+        ) {
+            anyhow::bail!("the renewed grant stops pinning component digests");
+        }
         if let Some(d) = self
             .mtls_destinations
             .iter()
@@ -320,15 +373,17 @@ impl IdentityGrant {
 
 /// Check a grant's shape and put its ingress hosts in canonical form.
 fn validate_grant(grant: &mut IdentityGrant) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !grant.approved_digests.is_empty(),
-        "an identity grant needs the digests its components must have"
-    );
-    for digest in &grant.approved_digests {
+    if let DigestPolicy::Pinned(approved) = &grant.digest_policy {
         anyhow::ensure!(
-            is_sha256_digest(digest),
-            "approved digest {digest:?} is not sha256:<64 hex>"
+            !approved.is_empty(),
+            "an identity grant that pins digests needs at least one"
         );
+        for digest in approved {
+            anyhow::ensure!(
+                is_sha256_digest(digest),
+                "approved digest {digest:?} is not sha256:<64 hex>"
+            );
+        }
     }
     anyhow::ensure!(
         grant.jwt_audiences.iter().all(|a| !a.is_empty()),
@@ -385,6 +440,26 @@ fn ingress_hosts_free(
     Ok(())
 }
 
+/// The digests of one component a workload loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LoadedDigests {
+    /// The component's name in the workload, or `None` for its service.
+    pub component: Option<String>,
+    /// `sha256:<hex>` of the bytes that run, as the host hashed them.
+    pub content_digest: String,
+    /// The OCI image manifest digest the host pulled the component by, if it
+    /// pulled one for a start that arrived over the control plane.
+    ///
+    /// The host checked the manifest against this digest and the bytes against
+    /// the manifest when it pulled them, and a later cache hit relies on the
+    /// host's OCI cache keeping the two together. A reference that names an
+    /// image index, by tag or by digest, gives the manifest selected from it,
+    /// not the index's own digest. Never taken from a start request, so a
+    /// native start reports none.
+    pub manifest_digest: Option<String>,
+}
+
 /// What the host tells the issuer about the workload it asks for.
 #[non_exhaustive]
 pub struct IssueRequest<'a> {
@@ -393,6 +468,12 @@ pub struct IssueRequest<'a> {
     pub identity_ref: Option<&'a str>,
     /// Digests of the components the host loaded, as `sha256:<hex>`.
     pub loaded_digests: &'a [String],
+    /// The OCI manifest digests known for those components. A component
+    /// without one is left out, so an issuer that approves by either kind of
+    /// digest must match per component, with [`Self::loaded_components`].
+    pub manifest_digests: &'a [String],
+    /// The same components, each with its name and both of its digests.
+    pub loaded_components: &'a [LoadedDigests],
     pub scheduling_lease: &'a [u8],
 }
 
@@ -403,6 +484,8 @@ impl std::fmt::Debug for IssueRequest<'_> {
             .field("namespace", &self.namespace)
             .field("identity_ref", &self.identity_ref)
             .field("loaded_digests", &self.loaded_digests)
+            .field("manifest_digests", &self.manifest_digests)
+            .field("loaded_components", &self.loaded_components)
             .finish_non_exhaustive()
     }
 }
@@ -464,11 +547,14 @@ impl std::error::Error for IssuerError {}
 ///
 /// The implementer authenticates as the host and decides, from the scheduling
 /// lease alone, which identity the caller may act as. Nothing in the request
-/// comes from the guest, but `workload_id`, `namespace`, `identity_ref` and
-/// `loaded_digests` come from whoever may start workloads on this host, so
-/// they are claims to check against the lease, never grounds to issue. An
+/// comes from the guest, but `workload_id`, `namespace`, `identity_ref`,
+/// `loaded_digests` and `loaded_components` come from whoever may start
+/// workloads on this host, so they are claims to check against the lease,
+/// never grounds to issue. An
 /// issuer must refuse a lease that was not minted for exactly this workload
-/// id, namespace, identity and host, and digests the lease does not approve.
+/// id, namespace, identity and host, and digests the lease does not approve,
+/// unless the lease explicitly allows any digest. Under such a lease it may
+/// still refuse components by digest, against approvals of its own.
 /// Calls that take longer than 30 seconds are abandoned and retried.
 #[async_trait]
 pub trait IdentityIssuer: Send + Sync + 'static {
@@ -687,7 +773,10 @@ struct Entry {
     /// The grant's namespace and identity_ref, when it names one.
     identity: Option<(Option<String>, String)>,
     grant: Mutex<IdentityGrant>,
-    loaded_digests: Mutex<Vec<String>>,
+    loaded: Mutex<Vec<LoadedDigests>>,
+    /// The manifest digest the host pulled each component by, in the order
+    /// [`WorkloadCredentials::admit`] is given them.
+    pulled_manifests: Mutex<Vec<Option<String>>>,
     /// The identity, key and expiry of the same issuance.
     presenting: ArcSwapOption<Presenting>,
     /// The stamp of the latest SVID installed, from `presenting_stamps`, so
@@ -796,14 +885,20 @@ impl Entry {
         if !grant.scheduling_lease.is_current(SystemTime::now()) {
             return None;
         }
+        let loaded = self
+            .loaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         Some(RequestParts {
             namespace: grant.namespace.clone(),
             identity_ref: grant.identity_ref.clone(),
-            digests: self
-                .loaded_digests
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            digests: loaded.iter().map(|l| l.content_digest.clone()).collect(),
+            manifests: loaded
+                .iter()
+                .filter_map(|l| l.manifest_digest.clone())
+                .collect(),
+            loaded,
             lease: grant.scheduling_lease.token.clone(),
         })
     }
@@ -826,6 +921,8 @@ struct RequestParts {
     namespace: Option<String>,
     identity_ref: Option<String>,
     digests: Vec<String>,
+    manifests: Vec<String>,
+    loaded: Vec<LoadedDigests>,
     lease: Zeroizing<Vec<u8>>,
 }
 
@@ -836,6 +933,8 @@ impl RequestParts {
             namespace: self.namespace.as_deref(),
             identity_ref: self.identity_ref.as_deref(),
             loaded_digests: &self.digests,
+            manifest_digests: &self.manifests,
+            loaded_components: &self.loaded,
             scheduling_lease: &self.lease,
         }
     }
@@ -1065,8 +1164,8 @@ impl WorkloadCredentials {
     ///
     /// Refused once the workload has been admitted: a running workload's grant
     /// changes only through [`Self::renew_lease`], [`Self::renew_grant`] or a
-    /// new start. Refused too
-    /// without a scheduling lease or approved digests.
+    /// new start. Refused too without a scheduling lease, or if it pins
+    /// digests but lists none.
     pub(crate) fn bind_for_host(
         &self,
         host_id: &str,
@@ -1090,7 +1189,8 @@ impl WorkloadCredentials {
                 owner,
                 namespace: grant.namespace.as_deref(),
                 identity_ref: grant.identity_ref.as_deref(),
-                approved_digests: &grant.approved_digests,
+                approved_digests: grant.digest_policy.approved(),
+                allow_any_digest: grant.digest_policy == DigestPolicy::Unpinned,
             },
             &mut grant.scheduling_lease,
         )?;
@@ -1160,7 +1260,8 @@ impl WorkloadCredentials {
                 ingress_hosts,
                 identity,
                 grant: Mutex::new(grant),
-                loaded_digests: Mutex::default(),
+                loaded: Mutex::default(),
+                pulled_manifests: Mutex::default(),
                 presenting: ArcSwapOption::empty(),
                 presenting_rotation,
                 presenting_stamps: Arc::clone(&self.inner.presenting_stamps),
@@ -1179,6 +1280,27 @@ impl WorkloadCredentials {
     #[cfg(test)]
     pub(crate) fn bind(&self, workload_id: &str, grant: IdentityGrant) -> anyhow::Result<()> {
         self.bind_for_host("host-1", workload_id, None, grant)
+    }
+
+    /// Record the manifest digests `workload_id`'s images were pulled by, one
+    /// for each component and then its service, to report once it is admitted.
+    ///
+    /// Only for digests the host's own pull verified, under the start's
+    /// reservation: an issuer may approve code by them.
+    pub(crate) fn record_pulled_manifests(
+        &self,
+        workload_id: &str,
+        manifests: impl IntoIterator<Item = Option<String>>,
+    ) {
+        if let Some(entry) = self.entry(workload_id) {
+            *entry
+                .pulled_manifests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = manifests
+                .into_iter()
+                .map(|digest| digest.filter(|digest| is_sha256_digest(digest)))
+                .collect();
+        }
     }
 
     /// Whether `workload_id` has a grant.
@@ -1231,7 +1353,8 @@ impl WorkloadCredentials {
                     owner: entry.owner.as_ref(),
                     namespace: grant.namespace.as_deref(),
                     identity_ref: grant.identity_ref.as_deref(),
-                    approved_digests: &grant.approved_digests,
+                    approved_digests: grant.digest_policy.approved(),
+                    allow_any_digest: grant.digest_policy == DigestPolicy::Unpinned,
                 },
                 &mut lease,
             )?;
@@ -1264,7 +1387,9 @@ impl WorkloadCredentials {
     /// A grant that drops or changes any of these, approves digests that leave
     /// out a loaded component, or names another namespace or identity is
     /// refused, changing nothing, so its lease lapses rather than leaving a
-    /// narrowed grant served from the old one.
+    /// narrowed grant served from the old one. So is one that replaces
+    /// [`DigestPolicy::Pinned`] with [`DigestPolicy::Unpinned`]; the reverse
+    /// is accepted if it approves every loaded component.
     ///
     /// Call from within a Tokio runtime. Only Rust embedders renew a grant;
     /// the `WorkloadIdentityRenew` RPC renews the lease alone.
@@ -1294,7 +1419,8 @@ impl WorkloadCredentials {
                 owner: entry.owner.as_ref(),
                 namespace: grant.namespace.as_deref(),
                 identity_ref: grant.identity_ref.as_deref(),
-                approved_digests: &grant.approved_digests,
+                approved_digests: grant.digest_policy.approved(),
+                allow_any_digest: grant.digest_policy == DigestPolicy::Unpinned,
             },
             &mut grant.scheduling_lease,
         )?;
@@ -1327,11 +1453,12 @@ impl WorkloadCredentials {
                 "the scheduling lease expires before the one it would replace"
             );
             if let Some(digest) = entry
-                .loaded_digests
+                .loaded
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .find(|digest| !grant.approved_digests.contains(digest))
+                .map(|loaded| &loaded.content_digest)
+                .find(|digest| !grant.digest_policy.approves(digest))
             {
                 anyhow::bail!("the renewed grant no longer approves loaded digest {digest}");
             }
@@ -1402,11 +1529,11 @@ impl WorkloadCredentials {
     /// grant.
     ///
     /// `loaded` names each component with the digest of the bytes that will
-    /// run. One outside the approved set refuses the start.
+    /// run. One the grant's [`DigestPolicy`] does not approve refuses the start.
     pub(crate) fn admit(
         &self,
         workload_id: &str,
-        loaded: &[(String, String)],
+        loaded: &[LoadedDigests],
     ) -> anyhow::Result<bool> {
         // Held throughout, so a bind cannot replace the entry being admitted.
         let entries = self.entries();
@@ -1423,10 +1550,12 @@ impl WorkloadCredentials {
         );
         let wants_x509 = {
             let grant = entry.grant.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((name, digest)) = loaded
+            if let Some(unapproved) = loaded
                 .iter()
-                .find(|(_, digest)| !grant.approved_digests.contains(digest))
+                .find(|loaded| !grant.digest_policy.approves(&loaded.content_digest))
             {
+                let digest = &unapproved.content_digest;
+                let name = unapproved.component.as_deref().unwrap_or("service");
                 warn!(
                     workload_id,
                     component = name,
@@ -1440,10 +1569,19 @@ impl WorkloadCredentials {
             }
             grant.wants_x509()
         };
-        *entry
-            .loaded_digests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = loaded.iter().map(|(_, d)| d.clone()).collect();
+        let mut loaded = loaded.to_vec();
+        let manifests = std::mem::take(
+            &mut *entry
+                .pulled_manifests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        if manifests.len() == loaded.len() {
+            for (component, manifest) in loaded.iter_mut().zip(manifests) {
+                component.manifest_digest = manifest;
+            }
+        }
+        *entry.loaded.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
         let runtime =
             tokio::runtime::Handle::try_current().context("a workload starts within a runtime")?;
         let tasks: Vec<_> = {
