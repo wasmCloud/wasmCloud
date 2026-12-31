@@ -104,18 +104,34 @@ pub(super) fn lookup(normalized: &str) -> Option<&'static ConfigKeySpec> {
     CONFIG_KEYS.iter().find(|k| k.aliases.contains(&normalized))
 }
 
+pub(super) fn virtual_hosted(builder: &AmazonS3Builder) -> anyhow::Result<bool> {
+    flag(
+        builder,
+        AmazonS3ConfigKey::VirtualHostedStyleRequest,
+        "config key 'virtual_hosted_style_request'",
+    )
+}
+
+/// Not a binding key: only the host's `AWS_USE_DUALSTACK_ENDPOINT` sets it,
+/// under `use_host_identity`.
+pub(super) fn dualstack(builder: &AmazonS3Builder) -> anyhow::Result<bool> {
+    flag(
+        builder,
+        AmazonS3ConfigKey::UseDualstackEndpoint,
+        "host variable 'AWS_USE_DUALSTACK_ENDPOINT'",
+    )
+}
+
 /// Match `object_store`'s boolean spellings, including values inherited from
 /// the host environment. `get_config_value` returns the unparsed spelling.
-pub(super) fn virtual_hosted(builder: &AmazonS3Builder) -> anyhow::Result<bool> {
+fn flag(builder: &AmazonS3Builder, key: AmazonS3ConfigKey, what: &str) -> anyhow::Result<bool> {
     let value = builder
-        .get_config_value(&AmazonS3ConfigKey::VirtualHostedStyleRequest)
+        .get_config_value(&key)
         .unwrap_or_else(|| "false".into());
     match value.to_ascii_lowercase().as_str() {
         "1" | "true" | "on" | "yes" | "y" => Ok(true),
         "0" | "false" | "off" | "no" | "n" => Ok(false),
-        _ => anyhow::bail!(
-            "invalid s3 blobstore config key 'virtual_hosted_style_request'; expected a boolean"
-        ),
+        _ => anyhow::bail!("invalid s3 blobstore {what}; expected a boolean"),
     }
 }
 
@@ -233,6 +249,8 @@ pub(super) fn builder_from_config(config: &Config) -> anyhow::Result<AmazonS3Bui
             builder = builder.with_config(target, setting.value);
         }
     }
+    // Refused here so that a bad value is not reported as an egress refusal.
+    dualstack(&builder)?;
     if virtual_hosted(&builder)?
         && (builder
             .get_config_value(&AmazonS3ConfigKey::S3Endpoint)

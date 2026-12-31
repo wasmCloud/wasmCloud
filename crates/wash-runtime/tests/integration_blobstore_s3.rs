@@ -149,24 +149,24 @@ async fn multiplexed_blobstore_routes_to_s3() -> Result<()> {
         ),
         "an existing bucket is reported as such, so create-then-get works"
     );
-    // Whether the probe says "absent" or fails (object_store#851), the guest
-    // must read the guidance first and the probe's own error after it.
     let msg = be
         .create_container("nope")
         .await
         .expect_err("a missing bucket cannot be created here")
         .to_string();
-    assert!(
-        msg.starts_with("s3 blobstore cannot create buckets; create 'nope' outside wasmCloud"),
-        "{msg}"
+    assert_eq!(
+        msg,
+        "s3 blobstore cannot create buckets; create 'nope' outside wasmCloud"
     );
     assert!(be.delete_container("photos").await.is_err());
-    // A missing bucket is never reported as present. Whether it is `false`
-    // or an error depends on object_store (apache/arrow-rs-object-store#851).
-    assert!(!matches!(be.container_exists("nope").await, Ok(true)));
+    assert!(!be.container_exists("nope").await.map_err(err)?);
     assert!(matches!(
         be.get_container("nope").await,
-        Err(BlobBackendError::NoSuchContainer(_) | BlobBackendError::Other(_))
+        Err(BlobBackendError::NoSuchContainer(_))
+    ));
+    assert!(matches!(
+        be.list_objects("nope").await,
+        Err(BlobBackendError::NoSuchContainer(_))
     ));
 
     // --- object write / read round-trip, with the clamped inclusive range ---
@@ -464,15 +464,14 @@ async fn multiplexed_blobstore_signs_against_real_s3() -> Result<()> {
             ctx("missing bucket must be NoSuchContainer")
         );
         assert!(
-            !matches!(be.container_exists(&missing).await, Ok(true)),
+            !be.container_exists(&missing).await.map_err(err)?,
             "{}",
-            ctx("missing bucket must never be reported present")
+            ctx("missing bucket must be absent")
         );
         // A bucket that exists but belongs to someone else. S3 answers 403 from
         // its own region and 301 from any other (object_store does not follow
         // the redirect), so the exact error depends on `AWS_REGION`; what is
-        // pinned is that it is an error, never "absent", which is why
-        // `container_exists` does not round errors to `false` (object_store#851).
+        // pinned is that it is an error, never "absent".
         assert!(
             be.container_exists("aws").await.is_err(),
             "{}",

@@ -39,7 +39,8 @@
 //!
 //! Under a declared egress policy (`allowedHosts`), each bind checks the
 //! endpoint the client dials: `endpoint` when set, otherwise
-//! `https://s3.{region}.amazonaws.com`. Virtual-hosted requests are refused
+//! `https://s3.{region}.amazonaws.com` (`s3.dualstack.{region}` when the host
+//! sets `AWS_USE_DUALSTACK_ENDPOINT`). Virtual-hosted requests are refused
 //! there, since their host carries the bucket a guest names later. Combining
 //! virtual-hosted requests with an explicit endpoint is unsupported: the client
 //! would ignore the guest's bucket and route every container to that endpoint.
@@ -48,16 +49,16 @@
 //! and redirects the HTTP client follows.
 //!
 //! Each container is one bucket, provisioned outside wasmCloud:
-//! `create_container` and `delete_container` return an error until
-//! `object_store` grows a bucket API (apache/arrow-rs-object-store#868).
+//! `create_container` and `delete_container` return an error, since
+//! `object_store` has no bucket API.
 //!
 //! Where S3 or `object_store` show through the `wasi:blobstore` surface:
 //!
-//! - `container_exists` on a missing bucket is an error, not `false`, since
-//!   `object_store` reports a list 404 and 403 alike
-//!   (apache/arrow-rs-object-store#851). `get_container` costs one LIST.
+//! - `container_exists` is `false` when a LIST answers 404. A bucket the
+//!   credentials cannot list, or in another region, is an error.
+//!   `get_container` costs one LIST.
 //! - A 404 on a read is `NoSuchObject` even when it is the bucket that is
-//!   missing; only writes and deletes can tell the two apart.
+//!   missing; writes, deletes and listings can tell the two apart.
 //! - `copy_object` and `move_object` across buckets go through host memory;
 //!   `object_store` only copies within one bucket.
 //! - A read and a listing are buffered in host memory, so each is refused
@@ -89,7 +90,9 @@ use super::{
 mod config;
 
 pub(crate) use config::host_owned_spellings;
-use config::{builder_from_config, lookup, normalize_key, parses_a_secret, virtual_hosted};
+use config::{
+    builder_from_config, dualstack, lookup, normalize_key, parses_a_secret, virtual_hosted,
+};
 
 /// Ceiling on bucket clients kept per backend, and how long an unused one
 /// stays. Each client owns an HTTP connection pool, and a guest can name as
@@ -238,8 +241,6 @@ impl BlobBackend for S3BlobBackend {
         let store = self.store(name)?;
         match store.list(None).next().await {
             None | Some(Ok(_)) => Ok(true),
-            // Unreachable while object_store#851 turns a list 404 into
-            // `Generic`; kept so the fix lands without a code change here.
             Some(Err(object_store::Error::NotFound { .. })) => Ok(false),
             Some(Err(e)) => Err(self.container_err(e, name)),
         }
@@ -503,7 +504,7 @@ impl BackendProvider<BlobId> for S3BlobProvider {
         }
         withhold_if_secret(
             config,
-            policy.check_url(&dialed_endpoint(&builder), Protocol::Tcp, 443),
+            policy.check_url(&dialed_endpoint(&builder)?, Protocol::Tcp, 443),
         )
     }
 
@@ -516,7 +517,7 @@ impl BackendProvider<BlobId> for S3BlobProvider {
             return Ok(());
         };
         let checked = policy
-            .check_url_resolved(&dialed_endpoint(&builder), Protocol::Tcp, 443)
+            .check_url_resolved(&dialed_endpoint(&builder)?, Protocol::Tcp, 443)
             .await;
         withhold_if_secret(config, checked)
     }
@@ -524,14 +525,20 @@ impl BackendProvider<BlobId> for S3BlobProvider {
 
 /// The endpoint the client dials, derived as `AmazonS3Builder::build` derives
 /// it, without the bucket.
-fn dialed_endpoint(builder: &AmazonS3Builder) -> String {
+fn dialed_endpoint(builder: &AmazonS3Builder) -> anyhow::Result<String> {
     let get = |key| builder.get_config_value(&key);
-    get(AmazonS3ConfigKey::S3Endpoint)
-        .or_else(|| get(AmazonS3ConfigKey::Endpoint))
-        .unwrap_or_else(|| {
-            let region = get(AmazonS3ConfigKey::Region).unwrap_or_else(|| "us-east-1".into());
-            format!("https://s3.{region}.amazonaws.com")
-        })
+    if let Some(endpoint) =
+        get(AmazonS3ConfigKey::S3Endpoint).or_else(|| get(AmazonS3ConfigKey::Endpoint))
+    {
+        return Ok(endpoint);
+    }
+    let region = get(AmazonS3ConfigKey::Region).unwrap_or_else(|| "us-east-1".into());
+    let dualstack = if dualstack(builder)? {
+        ".dualstack"
+    } else {
+        ""
+    };
+    Ok(format!("https://s3{dualstack}.{region}.amazonaws.com"))
 }
 
 /// An egress refusal, without its reason when the config holds a secret the
@@ -821,6 +828,36 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("evil.example"), "{err:#}");
+    }
+
+    /// The host's `AWS_USE_DUALSTACK_ENDPOINT` reaches the builder through
+    /// `from_env`, so the endpoint is derived from the builder directly.
+    #[test]
+    fn the_dualstack_endpoint_is_the_one_checked() {
+        let builder = |value: &str| {
+            AmazonS3Builder::new()
+                .with_region("eu-central-1")
+                .with_config(AmazonS3ConfigKey::UseDualstackEndpoint, value)
+        };
+        for value in ["true", "1", "ON"] {
+            assert_eq!(
+                dialed_endpoint(&builder(value)).unwrap(),
+                "https://s3.dualstack.eu-central-1.amazonaws.com"
+            );
+        }
+        assert_eq!(
+            dialed_endpoint(&builder("false")).unwrap(),
+            "https://s3.eu-central-1.amazonaws.com"
+        );
+        assert_eq!(
+            dialed_endpoint(&builder("true").with_endpoint("https://minio:9000")).unwrap(),
+            "https://minio:9000"
+        );
+        let err = dialed_endpoint(&builder("maybe")).unwrap_err();
+        assert!(
+            err.to_string().contains("AWS_USE_DUALSTACK_ENDPOINT"),
+            "{err}"
+        );
     }
 
     #[test]

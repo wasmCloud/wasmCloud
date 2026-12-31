@@ -100,7 +100,7 @@ moka = { version = "0.12", default-features = false }
 # wash-runtime).
 mimalloc = { version = "0.1.52", default-features = false }
 tikv-jemallocator = { version = "0.7.0", default-features = false }
-object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+object_store = { version = "0.14.3", default-features = false, features = ["aws"] }
 oci-client = { version = "0.17.0", default-features = false, features = ["rustls-tls"] }
 oci-wasm = { version = "0.6.0", default-features = false, features = ["rustls-tls"] }
 opentelemetry = { version = "0.32", default-features = false }
