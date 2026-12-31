@@ -207,6 +207,28 @@ async fn ingress_accepts_only_the_peer_trust_domains_the_grant_lists() {
         .await
         .expect("a newly listed peer completes the handshake");
     assert_eq!(peer(&other, "w1", None).as_deref(), Some(OTHER_CALLER));
+
+    let mut narrowed = grant(vec![], &[])
+        .with_ingress_hosts(vec!["svc.test".into()])
+        .with_peer_trust_domains(domains(&["other.test"]));
+    narrowed.scheduling_lease = SchedulingLease::new(
+        b"narrowed".to_vec(),
+        SystemTime::now() + Duration::from_secs(1000),
+    );
+    credentials.renew_grant("w1", narrowed).unwrap();
+    assert_eq!(
+        peer(&listed, "w1", None),
+        None,
+        "a dropped peer is not passed on even over a connection it already holds"
+    );
+    assert!(
+        listener
+            .dial(&credentials, Some(svid(&peer_ca, PEER_CALLER)))
+            .await
+            .is_none(),
+        "a dropped peer fails its next handshake"
+    );
+    assert_eq!(peer(&other, "w1", None).as_deref(), Some(OTHER_CALLER));
     credentials.release_all();
 }
 
@@ -242,6 +264,52 @@ async fn a_grant_without_peer_trust_domains_accepts_every_held_bundle() {
     credentials.release_all();
 }
 
+#[tokio::test]
+async fn an_open_connection_carries_no_more_requests_for_a_dropped_ingress_host() {
+    let issuer = FakeIssuer::new(Duration::from_secs(3600));
+    let credentials = store(Arc::clone(&issuer));
+    let destination = || MtlsDestination::new("127.0.0.1", 8443).unwrap();
+    credentials
+        .trust_bundles()
+        .replace([bundle("acme.test", &issuer.ca_der, None)], later())
+        .unwrap();
+    for id in ["w1", "w2"] {
+        credentials
+            .bind(
+                id,
+                grant(vec![destination()], &[])
+                    .with_identity_ref("i1".into())
+                    .with_ingress_hosts(vec!["svc.test".into()]),
+            )
+            .unwrap();
+        credentials.admit(id, &app()).unwrap();
+        eventually(|| credentials.spiffe_id(id).is_some()).await;
+    }
+    let mut listener = listen(&credentials).await;
+    let open = listener.dial(&credentials, None).await.unwrap();
+    let request = |id: &str| admit(&open, id, &mut hyper::HeaderMap::new());
+    let renew = |id: &str, destinations| {
+        let mut renewed = grant(destinations, &[]).with_identity_ref("i1".into());
+        renewed.scheduling_lease = SchedulingLease::new(
+            b"renewed".to_vec(),
+            SystemTime::now() + Duration::from_secs(900),
+        );
+        credentials.renew_grant(id, renewed).unwrap();
+    };
+    assert_eq!(request("w1"), Ok(()));
+
+    renew("w1", vec![destination()]);
+    assert_eq!(request("w1"), Ok(()), "a replica still serves the name");
+    renew("w2", vec![destination()]);
+    assert!(credentials.spiffe_id("w1").is_some(), "kept for egress");
+    assert_eq!(request("w1"), Err(421));
+
+    // Without any use for an SVID, none is on its way to wait for.
+    renew("w1", vec![]);
+    assert_eq!(request("w1"), Err(421));
+    credentials.release_all();
+}
+
 #[test]
 fn accepted_peers_follow_the_grant() {
     let issuer = FakeIssuer::new(Duration::from_secs(60));
@@ -272,40 +340,6 @@ fn accepted_peers_follow_the_grant() {
             credentials.accepts_peer(workload, domain),
             accepted,
             "{workload} from {domain}"
-        );
-    }
-}
-
-#[test]
-fn a_renewal_may_widen_but_not_narrow_the_peer_trust_domains() {
-    let scoped = |names: Option<&[&str]>| {
-        let base = grant(vec![], &[]);
-        match names {
-            Some(names) => base.with_peer_trust_domains(domains(names)),
-            None => base,
-        }
-    };
-    for (from, to, allowed) in [
-        (None, None, true),
-        (None, Some(&["peer.test"][..]), false),
-        (Some(&["peer.test"][..]), None, false),
-        (Some(&[][..]), None, false),
-        (
-            Some(&["peer.test"][..]),
-            Some(&["peer.test", "b.test"][..]),
-            true,
-        ),
-        (
-            Some(&["peer.test", "b.test"][..]),
-            Some(&["peer.test"][..]),
-            false,
-        ),
-        (Some(&[][..]), Some(&["peer.test"][..]), true),
-    ] {
-        assert_eq!(
-            scoped(from).narrowed_by(&scoped(to)).is_ok(),
-            allowed,
-            "{from:?} to {to:?}"
         );
     }
 }

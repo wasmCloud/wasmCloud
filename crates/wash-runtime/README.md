@@ -211,10 +211,14 @@ Custom verifiers can construct this binding with `LeaseRequest::with_owner`.
 Renewals must match the owner stored at start, including its UID.
 Names and the digest policy must match the start's grant; `renew_lease` checks the stored binding, and every renewal requires a higher sequence.
 `WorkloadCredentials::renew_grant` renews the lease together with a new grant, whose lease is checked against the digests it carries.
-It applies added JWT-SVID audiences, mTLS destinations and ingress hosts at once,
-and closes connections already open to an added mTLS destination.
-Peer trust domains can be added to a list, but the list itself cannot be added or removed.
-It refuses a grant that drops or changes any of these, so the workload's lease lapses instead.
+The new grant applies at once, including what it leaves out:
+a dropped JWT-SVID audience is revoked together with the credentials derived from it
+(after granting it again, call `jwt_source` and rebuild them),
+connections open to an added, dropped or changed mTLS destination close,
+and dropped ingress hosts and peer trust domains stop being served or accepted, on open connections too.
+A dropped mTLS destination becomes an ordinary one, so remove it from `allowedHosts` too if the workload must no longer reach it.
+A grant that no longer approves a loaded component, that names another identity, or that leaves out a peer trust domain list the old one had is refused.
+It changes nothing, so the workload's lease lapses instead.
 Digest order is immaterial. Changing the approved set requires a new start or a `renew_grant` that still approves every loaded component.
 `renew_grant` may start pinning digests but never stop: replacing `DigestPolicy::Pinned` with `DigestPolicy::Unpinned` requires a new start.
 `WorkloadCredentials::active_identity` reports the namespace, `identity_ref` and lease expiry a workload holds now,
