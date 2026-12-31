@@ -102,9 +102,134 @@ async fn a_renewal_that_adds_a_destination_starts_presenting_the_x509_svid() {
 }
 
 #[tokio::test]
-async fn a_narrowed_renewal_is_refused_and_changes_nothing() {
-    let issuer = FakeIssuer::new(Duration::from_secs(600));
-    let credentials = store(issuer.clone());
+async fn a_renewal_that_unapproves_code_or_changes_identity_is_refused_and_changes_nothing() {
+    let credentials = store(FakeIssuer::new(Duration::from_secs(600)));
+    let destination = || MtlsDestination::new("127.0.0.1", 8443).unwrap();
+    credentials
+        .bind(
+            "w1",
+            grant(vec![destination()], &["sts"])
+                .with_ingress_hosts(vec!["svc.test".into()])
+                .with_peer_trust_domains(Vec::new()),
+        )
+        .unwrap();
+    credentials.admit("w1", &app()).unwrap();
+    eventually(|| credentials.spiffe_id("w1").is_some()).await;
+    let before = lease_expiry(&credentials);
+    let renewal = |destinations, audiences: &[&str]| {
+        renewal(destinations, audiences).with_peer_trust_domains(Vec::new())
+    };
+
+    // Each also drops everything the grant holds, which must not happen.
+    let wrong_identity = renewal(vec![], &[]).with_identity_ref("other".into());
+    let mut unapproved = renewal(vec![], &[]);
+    unapproved.digest_policy = DigestPolicy::Pinned(vec![digest(2)]);
+    let mut unpinned = renewal(vec![], &[]);
+    unpinned.digest_policy = DigestPolicy::Unpinned;
+    let mut earlier = renewal(vec![], &[]);
+    earlier.scheduling_lease = SchedulingLease::new(
+        b"earlier".to_vec(),
+        SystemTime::now() + Duration::from_secs(60),
+    );
+    let mut unlimited = renewal(vec![], &[]);
+    unlimited.peer_trust_domains = None;
+    for (why, refused) in [
+        ("names another identity", wrong_identity),
+        ("no longer approves the loaded component", unapproved),
+        ("stops pinning digests", unpinned),
+        ("moves the lease backward", earlier),
+        ("lifts the limit on peer trust domains", unlimited),
+    ] {
+        assert!(credentials.renew_grant("w1", refused).is_err(), "{why}");
+        assert_eq!(lease_expiry(&credentials), before, "{why}");
+    }
+    assert!(credentials.grants_mtls_destination("w1", "127.0.0.1", 8443));
+    assert!(credentials.jwt_source("w1", "sts").is_some());
+    assert!(credentials.ingress_svid("svc.test").is_some());
+    credentials.release_all();
+}
+
+fn renewing(credentials: &WorkloadCredentials) -> usize {
+    let entry = credentials.entry("w1").unwrap();
+    let renewal = entry.renewal.lock().unwrap();
+    renewal.as_ref().unwrap().len()
+}
+
+#[tokio::test]
+async fn a_dropped_audience_is_revoked_while_the_others_keep_renewing() {
+    let credentials = store(FakeIssuer::new(Duration::from_secs(600)));
+    credentials
+        .bind("w1", grant(vec![], &["sts", "vault"]))
+        .unwrap();
+    credentials.admit("w1", &app()).unwrap();
+    let sts = credentials.jwt_source("w1", "sts").unwrap();
+    let vault = credentials.jwt_source("w1", "vault").unwrap();
+    eventually(|| sts.current().is_ok() && vault.current().is_ok()).await;
+
+    credentials
+        .renew_grant("w1", renewal(vec![], &["sts"]))
+        .unwrap();
+    assert!(vault.current().is_err() && vault.is_revoked());
+    assert!(credentials.jwt_source("w1", "vault").is_none());
+    assert!(sts.current().is_ok() && !sts.is_revoked());
+    assert_eq!(renewing(&credentials), 1);
+
+    credentials
+        .renew_grant("w1", renewal(vec![], &["sts", "vault"]))
+        .unwrap();
+    let regranted = credentials.jwt_source("w1", "vault").unwrap();
+    eventually(|| regranted.current().is_ok()).await;
+    assert!(
+        vault.is_revoked(),
+        "a source handed out before stays revoked"
+    );
+    credentials.release_all();
+}
+
+/// A credential the issuer answers with after the grant dropped it is not
+/// installed, whether or not its task was aborted in time.
+#[tokio::test]
+async fn an_issuance_in_flight_does_not_restore_a_dropped_credential() {
+    let (issuer, gate) = FakeIssuer::gated(Duration::from_secs(600));
+    let credentials = store(issuer);
+    let destination = MtlsDestination::new("127.0.0.1", 8443).unwrap();
+    credentials
+        .bind("w1", grant(vec![destination], &["sts"]))
+        .unwrap();
+    let entry = credentials.entry("w1").unwrap();
+    let parts = entry.request_parts().unwrap();
+    let request = parts.request("w1");
+    for credential in [Credential::X509, Credential::Jwt("sts".into())] {
+        let mut issuing = Box::pin(renewal::issue(
+            &credentials.inner,
+            &entry,
+            &request,
+            &credential,
+        ));
+        assert!(futures::poll!(&mut issuing).is_pending());
+        credentials.renew_grant("w1", renewal(vec![], &[])).unwrap();
+        gate.add_permits(1);
+        let err = issuing.await.unwrap_err().to_string();
+        assert!(err.contains("no longer"), "{credential}: {err}");
+        let destination = MtlsDestination::new("127.0.0.1", 8443).unwrap();
+        credentials
+            .renew_grant("w1", renewal(vec![destination], &["sts"]))
+            .unwrap();
+    }
+    assert!(credentials.spiffe_id("w1").is_none());
+    assert!(
+        credentials
+            .jwt_source("w1", "sts")
+            .unwrap()
+            .current()
+            .is_err()
+    );
+    credentials.release_all();
+}
+
+#[tokio::test]
+async fn the_x509_svid_is_dropped_with_its_last_use() {
+    let credentials = store(FakeIssuer::new(Duration::from_secs(600)));
     let destination = || MtlsDestination::new("127.0.0.1", 8443).unwrap();
     credentials
         .bind(
@@ -114,51 +239,32 @@ async fn a_narrowed_renewal_is_refused_and_changes_nothing() {
         .unwrap();
     credentials.admit("w1", &app()).unwrap();
     eventually(|| credentials.spiffe_id("w1").is_some()).await;
-    let before = lease_expiry(&credentials);
+    let (_, key) = credentials.ingress_svid("svc.test").unwrap();
+    let schemes = [rustls::SignatureScheme::ECDSA_NISTP256_SHA256];
+    let signer = key.key.choose_scheme(&schemes).unwrap();
 
-    let pinned = destination()
-        .with_server(crate::host::trust_bundle::SpiffePeer::parse("spiffe://peer.test").unwrap());
-    let ingress = |g: IdentityGrant| g.with_ingress_hosts(vec!["svc.test".into()]);
-    let mut wrong_identity = ingress(renewal(vec![destination()], &["sts"]));
-    wrong_identity.identity_ref = Some("other".into());
-    let mut unapproved = ingress(renewal(vec![destination()], &["sts"]));
-    unapproved.digest_policy = DigestPolicy::Pinned(vec![digest(2)]);
-    let mut unpinned = ingress(renewal(vec![destination()], &["sts"]));
-    unpinned.digest_policy = DigestPolicy::Unpinned;
-    for (why, narrowed) in [
-        (
-            "drops an audience",
-            ingress(renewal(vec![destination()], &[])),
-        ),
-        ("drops a destination", ingress(renewal(vec![], &["sts"]))),
-        (
-            "pins a destination's server",
-            ingress(renewal(vec![pinned], &["sts"])),
-        ),
-        (
-            "drops an ingress host",
-            renewal(vec![destination()], &["sts"]),
-        ),
-        ("names another identity", wrong_identity),
-        ("no longer approves the loaded component", unapproved),
-        ("stops pinning digests", unpinned),
-    ] {
-        assert!(credentials.renew_grant("w1", narrowed).is_err(), "{why}");
-        assert_eq!(lease_expiry(&credentials), before, "{why}");
-    }
-    assert!(credentials.grants_mtls_destination("w1", "127.0.0.1", 8443));
-    assert!(credentials.jwt_source("w1", "sts").is_some());
-    assert!(credentials.ingress_svid("svc.test").is_some());
+    credentials
+        .renew_grant("w1", renewal(vec![destination()], &["sts"]))
+        .unwrap();
+    assert!(credentials.ingress_svid("svc.test").is_none());
+    assert!(credentials.spiffe_id("w1").is_some(), "still presented");
+    assert_eq!(renewing(&credentials), 2);
 
-    let mut earlier = ingress(renewal(vec![destination()], &["sts"]));
-    earlier.scheduling_lease = SchedulingLease::new(
-        b"earlier".to_vec(),
-        SystemTime::now() + Duration::from_secs(60),
-    );
+    credentials
+        .renew_grant("w1", renewal(vec![], &["sts"]))
+        .unwrap();
+    assert!(!credentials.grants_mtls_destination("w1", "127.0.0.1", 8443));
+    assert!(credentials.spiffe_id("w1").is_none());
     assert!(
-        credentials.renew_grant("w1", earlier).is_err(),
-        "a lease cannot move backward"
+        signer.sign(b"late handshake").is_err(),
+        "a key selected before the renewal no longer signs"
     );
+    assert_eq!(renewing(&credentials), 1);
+
+    credentials
+        .renew_grant("w1", renewal(vec![destination()], &["sts"]))
+        .unwrap();
+    eventually(|| credentials.spiffe_id("w1").is_some()).await;
     credentials.release_all();
 }
 
@@ -374,6 +480,53 @@ async fn an_added_destination_closes_connections_made_before_it_was_granted() {
 }
 
 #[tokio::test]
+async fn a_dropped_destination_closes_its_connections_and_is_shown_no_svid() {
+    let issuer = FakeIssuer::new(Duration::from_secs(600));
+    let credentials = store(issuer.clone());
+    let (port, mut presented) = optional_client_auth_server(&issuer).await;
+    let (kept_port, mut kept) = optional_client_auth_server(&issuer).await;
+    let destination = |port| MtlsDestination::new("127.0.0.1", port).unwrap();
+    credentials
+        .bind(
+            "w1",
+            grant(vec![destination(port), destination(kept_port)], &[]),
+        )
+        .unwrap();
+    credentials.admit("w1", &app()).unwrap();
+    eventually(|| credentials.spiffe_id("w1").is_some()).await;
+    let clients = crate::host::http_client::WorkloadClients::with_tls_config_resolver(
+        credentials.tls_resolver(Arc::new(issuer.host_tls())),
+        crate::host::quota::QuotaRegistry::new(Default::default(), None),
+    );
+    for (port, presented) in [(port, &mut presented), (kept_port, &mut kept)] {
+        assert!(get(&clients, port).await);
+        assert_eq!(presented.recv().await, Some(true));
+    }
+
+    credentials
+        .renew_grant("w1", renewal(vec![destination(kept_port)], &[]))
+        .unwrap();
+    assert!(get(&clients, port).await);
+    assert_eq!(
+        presented.recv().await,
+        Some(false),
+        "neither the pooled connection nor the SVID was used again"
+    );
+    assert!(get(&clients, kept_port).await);
+    assert_eq!(kept.recv().await, Some(true), "still granted");
+
+    // The same count of destinations, so only their contents tell.
+    credentials
+        .renew_grant("w1", renewal(vec![destination(port)], &[]))
+        .unwrap();
+    assert!(get(&clients, kept_port).await);
+    assert_eq!(kept.recv().await, Some(false));
+    assert!(get(&clients, port).await);
+    assert_eq!(presented.recv().await, Some(true));
+    credentials.release_all();
+}
+
+#[tokio::test]
 async fn a_pinned_destination_is_verified_despite_an_earlier_connection() {
     let issuer = FakeIssuer::new(Duration::from_secs(600));
     let credentials = store(issuer.clone());
@@ -386,6 +539,13 @@ async fn a_pinned_destination_is_verified_despite_an_earlier_connection() {
     );
     assert!(get(&clients, port).await);
     assert_eq!(presented.recv().await, Some(false));
+    let unpinned = MtlsDestination::new("127.0.0.1", port).unwrap();
+    credentials
+        .renew_grant("w1", renewal(vec![unpinned], &[]))
+        .unwrap();
+    eventually(|| credentials.spiffe_id("w1").is_some()).await;
+    assert!(get(&clients, port).await);
+    assert_eq!(presented.recv().await, Some(true));
 
     let (_, peer_ca) = super::federation::ca();
     credentials
