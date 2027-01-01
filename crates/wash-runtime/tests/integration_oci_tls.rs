@@ -25,7 +25,8 @@ use wash_runtime::oci::{OciConfig, OciPullPolicy, pull_component, set_extra_ca_c
 
 #[path = "common/oci_ca.rs"]
 mod ca;
-use crate::common::oci_registry as cache_registry;
+#[path = "common/oci_registry.rs"]
+mod cache_registry;
 use ca::Ca;
 
 /// A registry on loopback that counts the requests it read.
