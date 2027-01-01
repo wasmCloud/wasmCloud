@@ -1274,6 +1274,7 @@ impl WorkloadCredentials {
     ///
     /// Only for digests the host's own pull verified, under the start's
     /// reservation: an issuer may approve code by them.
+    #[cfg_attr(not(feature = "washlet"), allow(dead_code))]
     pub(crate) fn record_pulled_manifests(
         &self,
         workload_id: &str,
