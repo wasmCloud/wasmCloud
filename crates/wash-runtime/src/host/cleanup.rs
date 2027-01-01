@@ -111,7 +111,7 @@ impl WorkloadRecovery {
             }
         }
         tokio::time::timeout(
-            crate::timeouts::plugin_stop(),
+            crate::timeouts::workload_drain() + crate::timeouts::plugin_stop(),
             self.cleanup.release(workload_id),
         )
         .await

@@ -117,6 +117,14 @@ declare_timeouts! {
     /// caps every plugin's `stop()` at this budget plus a one-second grace so
     /// that abort path always gets to run before the host gives up.
     plugin_stop = ("WASH_PLUGIN_STOP_TIMEOUT_SECS", 5);
+    /// How long a stopping workload may go on handling the work its plugins
+    /// already took for it, such as NATS messages no other replica will see,
+    /// before it is torn down. Zero tears it down at once.
+    ///
+    /// Under `plugin_stop`, and under the 5 seconds each that the host gives
+    /// running commands at shutdown and the operator gives a stop that evicts
+    /// a workload, so that a stop that uses all of it still answers in time.
+    workload_drain = ("WASH_WORKLOAD_DRAIN_TIMEOUT_SECS", 3);
     /// Uptime a host component plugin's driver must reach before a later fault
     /// resets its restart budget.
     #[cfg(feature = "host-component-plugins")]

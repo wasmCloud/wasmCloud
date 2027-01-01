@@ -34,6 +34,11 @@ guest! {
     messaging_dual_handler
 }
 guest! {
+    /// Handles each message by requesting the subject `gate` with its body, and
+    /// returns once that is answered. Serves as a component or as a service.
+    messaging_gate
+}
+guest! {
     /// Prints a line to stderr on each `wasmcloud:example/cron` call.
     cron_component
 }

@@ -1898,9 +1898,41 @@ impl ResolvedWorkload {
         }
     }
 
+    /// Let every plugin finish the work it has already taken for this workload,
+    /// while there is still something running to handle it. Bounded, and does
+    /// nothing once teardown has begun.
+    pub(crate) async fn quiesce_plugins(&self) {
+        if self.released() {
+            return;
+        }
+
+        // A service that has not run by now never will, so nothing should wait
+        // for it to start.
+        if self.service.as_ref().is_some_and(|s| s.handle.is_none()) {
+            self.service_messaging.send_replace(ServiceMessaging::Ended);
+        }
+
+        // The grace lets a plugin that keeps to the limit report what it drops.
+        let limit = crate::timeouts::workload_drain() + std::time::Duration::from_secs(1);
+        let quiesced = self.plugin_bindings.iter().map(async |(plugin, _)| {
+            if tokio::time::timeout(limit, plugin.on_workload_quiesce(self.id()))
+                .await
+                .is_err()
+            {
+                warn!(
+                    plugin_id = plugin.id(),
+                    workload_id = self.id.as_ref(),
+                    "plugin did not quiesce in time; stopping the workload anyway"
+                );
+            }
+        });
+        futures::future::join_all(quiesced).await;
+    }
+
     /// Let go of everything this workload is running, as the first step of
-    /// tearing it down (see [`WorkloadResources::release`] and
-    /// [`Self::release_unjournaled`], the two teardown paths).
+    /// tearing it down once [`Self::quiesce_plugins`] is done (see
+    /// [`WorkloadResources::release`] and [`Self::release_unjournaled`], the
+    /// two teardown paths).
     ///
     /// Dispatch stops here rather than when the plugins are unbound: a plugin
     /// still holding a [`DispatchTarget`] must not build — or park — an
@@ -1930,6 +1962,7 @@ impl ResolvedWorkload {
     /// Unbind plugins and HTTP, then remove the scratch; a failed unbind is logged, not retried.
     /// Keep the workload id reserved over the call; see [`crate::host::HostApi::workload_stop`].
     pub(crate) async fn release_unjournaled(&self) {
+        self.quiesce_plugins().await;
         self.begin_teardown();
         self.close_published_ports_and_wait().await;
         if let Err(e) = self.unbind_all_plugins().await {
@@ -3549,6 +3582,7 @@ impl WorkloadResources {
         // Taken, so this copy is gone before the scratch removal below: a live
         // workload holds its volumes open, and Windows cannot remove them.
         if let Some(resolved) = state.resolved.take() {
+            resolved.quiesce_plugins().await;
             resolved.begin_teardown();
             resolved.close_published_ports_and_wait().await;
             for component in resolved.components.read().await.values() {
