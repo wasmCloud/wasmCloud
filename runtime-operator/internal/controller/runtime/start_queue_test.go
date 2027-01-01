@@ -7,6 +7,7 @@ import (
 	"time"
 
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
+	"go.wasmcloud.dev/runtime-operator/v2/pkg/wasmbus"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -116,6 +117,55 @@ func TestLivePassPersistsHostSelectionWithoutSendingStart(t *testing.T) {
 	}
 	if workload.Status.HostID != testHeartbeatHostID || len(bus.requests) != 0 {
 		t.Fatalf("live pass did not isolate start: status=%+v RPCs=%d", workload.Status, len(bus.requests))
+	}
+	if owner := workload.Status.Owner; owner == nil || owner.UID != workload.UID {
+		t.Fatalf("live pass must persist the owner with the host: owner=%+v", owner)
+	}
+	var durable *runtimev1alpha1.WorkloadOwner
+	reply := bus.reply
+	bus.respond = func(*wasmbus.Message) (*wasmbus.Message, error) {
+		stored := &runtimev1alpha1.Workload{}
+		if err := r.Get(t.Context(), req.NamespacedName, stored); err != nil {
+			return nil, err
+		}
+		durable = stored.Status.Owner
+		return reply, nil
+	}
+	if _, err := start.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if len(bus.requests) != 1 || bus.requests[0].Subject != startSubject {
+		t.Fatalf("the first start pass must send the start: sent %v", bus.requests)
+	}
+	if durable == nil || durable.UID != workload.UID {
+		t.Fatalf("the owner must be stored before the start is sent: owner=%+v", durable)
+	}
+}
+
+// A Workload that already had a host when its owner was not yet recorded,
+// as after an upgrade, is still given one before any start is sent.
+func TestStartPassRecordsAMissingOwnerBeforeSendingStart(t *testing.T) {
+	r, workload, bus := unplacedFixture(t)
+	workload.Spec.HostID = testHeartbeatHostID
+	if err := r.Create(t.Context(), workload); err != nil {
+		t.Fatal(err)
+	}
+	r.startWake = make(chan event.GenericEvent, 1)
+	pipeline := r.newReconciler()
+	live := r.routeStarts(r.withHostBudget(pipeline, false), false)
+	start := r.routeStarts(r.withHostBudget(pipeline, false), true)
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(workload)}
+	for range 4 {
+		if _, err := live.Reconcile(t.Context(), req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Get(t.Context(), req.NamespacedName, workload); err != nil {
+		t.Fatal(err)
+	}
+	workload.Status.Owner = nil
+	if err := r.Status().Update(t.Context(), workload); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := start.Reconcile(t.Context(), req); err != nil {
 		t.Fatal(err)
