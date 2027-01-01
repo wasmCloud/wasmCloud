@@ -25,6 +25,10 @@ export function helmTemplate(chartDir, releaseName, sets = [], { values } = {}) 
   return execFileSync('helm', args, options);
 }
 
+// Matches the schema's refusal of the unknown property `key`. Helm 3.17 and
+// older word this `Additional property X is not allowed`.
+export const UNKNOWN = (key) => new RegExp(`additional propert(y|ies) '?${key}'? (is )?not allowed`, 'i');
+
 // Parses a multi-doc YAML stream into objects.
 export function yamlToDocs(yamlText) {
   // yq -I 0 emits one compact JSON object per YAML doc, one per line.

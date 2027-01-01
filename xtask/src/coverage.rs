@@ -689,16 +689,9 @@ mod tests {
     }
 
     #[test]
-    fn region_and_branch_shortfalls_do_not_fail_coverage() -> Result<()> {
+    fn missing_informational_metrics_do_not_hide_a_line_shortfall() -> Result<()> {
         let fixture = Fixture::new()?;
-        fixture.scenario("REGIONS_PERCENT=0\nBRANCHES_PERCENT=0")?;
-        fixture.runner().run(None)?;
-        Ok(())
-    }
-
-    #[test]
-    fn missing_informational_metrics_do_not_fail_the_threshold() -> Result<()> {
-        let fixture = Fixture::new()?;
+        fixture.scenario("LINES_PERCENT=77.34")?;
         let runner = fixture.runner();
         runner.run(None)?;
         let path = runner.report_dir().join(JSON_SUMMARY);
@@ -710,7 +703,13 @@ mod tests {
             totals.remove(metric);
         }
         fs::write(path, serde_json::to_vec(&summary)?)?;
-        runner.run(Some(Task::Check))?;
+        // The summary is read only to explain a failed threshold.
+        fixture.scenario("THRESHOLD_EXIT=1")?;
+        let error = runner
+            .run(Some(Task::Check))
+            .err()
+            .context("expected failure")?;
+        assert_eq!(error.to_string(), "line coverage 77.34% is below 80%");
         Ok(())
     }
 

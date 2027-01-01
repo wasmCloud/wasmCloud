@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 
-import { helmTemplate } from './lib/helm.mjs';
+import { helmTemplate, UNKNOWN } from './lib/helm.mjs';
 
 const CHART_DIR = 'charts/runtime-operator';
 
@@ -46,17 +46,19 @@ describe('runtime-operator values schema', () => {
     it(`refuses a host group's misspelled \`${typo}\``, () => {
       const r = render({ [typo]: {} });
       assert.ok(r.error, `rendered with ${typo}`);
-      // Helm 3.17 and older word this `Additional property X is not allowed`.
-      assert.match(r.stderr, new RegExp(`additional propert(y|ies) '?${typo}'? (is )?not allowed`, 'i'));
+      assert.match(r.stderr, UNKNOWN(typo));
     });
   }
 
+  // A template `fail` reaches `helm lint` only as an INFO line; a schema
+  // violation fails it.
   it('fails helm lint on a misspelled block', () => {
     const r = spawnSync('helm', ['lint', CHART_DIR, '-f', '-'], {
       input: JSON.stringify({ runtime: { hostGroups: [{ name: 'default', pluginSecret: {} }] } }),
       encoding: 'utf8',
     });
     assert.notEqual(r.status, 0, r.stdout);
+    assert.match(r.stdout + r.stderr, UNKNOWN('pluginSecret'));
   });
 
   it('leaves the removed `wasmcloudNats` to its migration message', () => {

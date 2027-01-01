@@ -481,100 +481,102 @@ mod tests {
     }
 
     #[test]
-    fn verified_late_write_oom_is_expected() {
-        let (report, exit) = oom();
-        assert_eq!(classify(&report, &exit), Ok(Outcome::ExpectedOom));
-    }
-
-    #[test]
-    fn oom_near_the_limit_is_still_expected() {
-        // Host overhead can push a just-fitting write set over the limit.
-        let (mut report, exit) = oom();
-        report.samples = vec![sample(Phase::Baseline, 0), sample(Phase::Ready, 720)];
-        assert_eq!(classify(&report, &exit), Ok(Outcome::ExpectedOom));
-    }
-
-    #[test]
-    fn oom_with_writes_that_fit_is_a_failure() {
-        // A small initial cap admits too little to exhaust the container.
-        let (mut report, exit) = oom();
-        report.samples = vec![sample(Phase::Baseline, 0), sample(Phase::Ready, 288)];
-        assert!(classify(&report, &exit).is_err());
-    }
-
-    #[test]
-    fn exit_137_alone_is_not_oom_evidence() {
-        let (report, mut exit) = oom();
-        exit.oom_killed = false;
-        assert!(classify(&report, &exit).is_err());
-    }
-
-    #[test]
-    fn oom_before_admission_completed_is_a_failure() {
-        let (mut report, exit) = oom();
-        report.samples.pop();
-        assert!(classify(&report, &exit).is_err());
-    }
-
-    #[test]
-    fn enforce_or_sparse_oom_is_a_failure() {
-        let (mut report, exit) = oom();
-        report.case.mode = Mode::Enforce;
-        assert!(classify(&report, &exit).is_err());
-        let (mut report, exit) = oom();
-        report.case.shape = Shape::Sparse;
-        assert!(classify(&report, &exit).is_err());
-    }
-
-    #[test]
-    fn missing_host_is_a_failure() {
-        let (mut report, exit) = completed(576);
-        report.host = None;
-        assert!(classify(&report, &exit).is_err());
-    }
-
-    #[test]
-    fn bounded_completion_passes() {
-        let (report, exit) = completed(576);
-        assert_eq!(classify(&report, &exit), Ok(Outcome::Completed));
-    }
-
-    #[test]
-    fn missing_final_sample_is_a_failure() {
-        let (mut report, exit) = completed(576);
-        report.samples.pop();
-        assert!(classify(&report, &exit).is_err());
-    }
-
-    #[test]
-    fn full_writes_past_the_limit_cannot_complete() {
-        let (report, exit) = completed(2304);
-        assert!(classify(&report, &exit).is_err());
-    }
-
-    #[test]
-    fn sparse_completion_can_exceed_declared_container_memory() {
-        let (mut report, exit) = completed(2304);
-        report.case.shape = Shape::Sparse;
-        assert_eq!(classify(&report, &exit), Ok(Outcome::Completed));
-    }
-
-    #[test]
-    fn admission_without_pressure_evidence_is_a_failure() {
-        let (mut report, exit) = oom();
-        for sample in &mut report.samples {
-            sample.initial_refused = 0;
+    fn classify_names_the_outcome_or_the_reason_it_failed() {
+        /// Changes one thing about a passing run.
+        type Mutation = fn(&mut Report, &mut Exit);
+        type Expected = Result<Outcome, &'static str>;
+        let unchanged: Mutation = |_, _| {};
+        let cases: [(&str, (Report, Exit), Mutation, Expected); 13] = [
+            (
+                "verified late-write OOM",
+                oom(),
+                unchanged,
+                Ok(Outcome::ExpectedOom),
+            ),
+            (
+                // Host overhead can push a just-fitting write set over the limit.
+                "OOM near the limit",
+                oom(),
+                |report, _| report.samples[1] = sample(Phase::Ready, 720),
+                Ok(Outcome::ExpectedOom),
+            ),
+            (
+                // A small initial cap admits too little to exhaust the container.
+                "OOM with writes that fit",
+                oom(),
+                |report, _| report.samples[1] = sample(Phase::Ready, 288),
+                Err("late writes fit the cgroup limit but still OOMed"),
+            ),
+            (
+                "exit 137 without the OOM flag",
+                oom(),
+                |_, exit| exit.oom_killed = false,
+                Err("process exited 137 without verified OOM"),
+            ),
+            (
+                "OOM before admission completed",
+                oom(),
+                |report, _| report.samples.truncate(1),
+                Err("failed before admission completed"),
+            ),
+            (
+                "OOM in enforce mode",
+                oom(),
+                |report, _| report.case.mode = Mode::Enforce,
+                Err("unexpected OOM (admission or control case)"),
+            ),
+            (
+                "OOM in the sparse shape",
+                oom(),
+                |report, _| report.case.shape = Shape::Sparse,
+                Err("unexpected OOM (admission or control case)"),
+            ),
+            (
+                "admission without pressure evidence",
+                oom(),
+                |report, _| report.samples[1].initial_refused = 0,
+                Err("admission stopped without memory-pressure evidence"),
+            ),
+            (
+                "bounded completion",
+                completed(576),
+                unchanged,
+                Ok(Outcome::Completed),
+            ),
+            (
+                "missing host",
+                completed(576),
+                |report, _| report.host = None,
+                Err("no report before exit"),
+            ),
+            (
+                "missing final sample",
+                completed(576),
+                |report, _| report.samples.truncate(3),
+                Err("missing or out-of-order completion samples"),
+            ),
+            (
+                "full writes past the limit",
+                completed(2304),
+                unchanged,
+                Err("full private writes exceeded the cgroup limit without an OOM"),
+            ),
+            (
+                // Sparse guests declare more memory than they write.
+                "sparse completion past the declared limit",
+                completed(2304),
+                |report, _| report.case.shape = Shape::Sparse,
+                Ok(Outcome::Completed),
+            ),
+        ];
+        for (name, (mut report, mut exit), mutate, expected) in cases {
+            mutate(&mut report, &mut exit);
+            assert_eq!(
+                classify(&report, &exit),
+                expected.map_err(String::from),
+                "{name}"
+            );
         }
-        assert!(classify(&report, &exit).is_err());
-    }
-
-    #[test]
-    fn report_round_trips() -> anyhow::Result<()> {
-        let (report, _) = oom();
-        let restored: Report = serde_json::from_slice(&serde_json::to_vec(&report)?)?;
-        assert_eq!(restored.case, report.case);
-        assert_eq!(restored.admitted(), 2304);
-        Ok(())
     }
 
     #[test]

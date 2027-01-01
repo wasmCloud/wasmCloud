@@ -157,7 +157,9 @@ function validate(bundle) {
     if (!lstatSync(join(bundle, file)).isFile()) throw new Error(`invalid artifact file: ${file}`);
   }
   for (const file of [...ARCHIVES, 'run.log']) {
-    if (existsSync(join(bundle, file)) && !lstatSync(join(bundle, file)).isFile()) {
+    // Unlike existsSync, lstatSync also sees a link whose target is missing.
+    const stat = lstatSync(join(bundle, file), { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) {
       throw new Error(`invalid artifact file: ${file}`);
     }
   }

@@ -47,7 +47,7 @@ test('moves every statement to the next release', () => {
   assert.deepEqual(doc.statements[0].products, document('2.0.1').statements[0].products);
   assert.deepEqual(carried.map((c) => c.name), [ADVISORY]);
   assert.equal(doc.version, 2);
-  assert.equal(doc.last_updated, NOW, [ADVISORY]);
+  assert.equal(doc.last_updated, NOW);
 });
 
 test('a release candidate carries to its final release', () => {

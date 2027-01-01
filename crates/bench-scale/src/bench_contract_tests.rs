@@ -269,6 +269,13 @@ fn dynamic_cap_overshoots_and_never_undershoots() {
 fn stop_displays_leave_every_diagnostic_out() {
     for (stop, display) in [
         (
+            Stop::StartRefused {
+                class: RefusalClass::Other,
+                message: "password=hunter2".into(),
+            },
+            "start refused (Other)",
+        ),
+        (
             Stop::Requests {
                 stage: "warm-up",
                 failed: 1,

@@ -9,10 +9,9 @@
 // Invoked by .github/workflows/charts.yml. Needs `helm` and `yq` on PATH.
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 
-import { helmTemplate, yamlToDocs } from './lib/helm.mjs';
+import { helmTemplate, UNKNOWN, yamlToDocs } from './lib/helm.mjs';
 
 const CHART_DIR = 'charts/runtime-operator';
 
@@ -52,7 +51,6 @@ function assertRefused(group, path, why) {
 
 // Helm 4 (santhosh-tekuri/jsonschema) and Helm 3 (gojsonschema) word the same
 // failure differently; each pattern takes both.
-const UNKNOWN = (key) => new RegExp(`additional propert(y|ies) '?${key}'? (is )?not allowed`, 'i');
 const MISSING = (key) => new RegExp(`missing propert(y|ies) '?${key}'?|${key}:? is required`, 'i');
 const EMPTY = /minLength|length must be greater than or equal to 1/i;
 
@@ -178,12 +176,4 @@ describe('host plugin secrets the schema refuses', () => {
   for (const [what, group, path, why] of cases) {
     it(`refuses ${what}`, () => assertRefused(group, path, why));
   }
-
-  // A template `fail` reaches `helm lint` only as an INFO line; a schema
-  // violation fails it.
-  it('fails helm lint on a refused selector', () => {
-    const values = { runtime: { hostGroups: [{ name: 'default', plugins: [NATS], ...secret([{ name: 'api' }]) }] } };
-    const r = spawnSync('helm', ['lint', CHART_DIR, '-f', '-'], { input: JSON.stringify(values), encoding: 'utf8' });
-    assert.notEqual(r.status, 0, r.stdout);
-  });
 });

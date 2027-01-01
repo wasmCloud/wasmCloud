@@ -227,8 +227,10 @@ test('all four canary records come from manifest creation metadata and reach pro
     assert.ok(wash.includes(`name: release-image-${name}\n`));
     assert.ok(wash.includes(`IMAGE_METADATA: \${{ runner.temp }}/${name}-image.json`));
   }
-  assert.match(release, /GH_TOKEN: \$\{\{ github.token \}\}/);
-  assert.match(release, /GH_REPO: \$\{\{ github.repository \}\}/);
+  const resolve = release.split('      - name: Resolve release images\n')[1]?.split(/\n      - name:/)[0];
+  assert.ok(resolve, 'missing step Resolve release images');
+  assert.match(resolve, /^          GH_TOKEN: \$\{\{ github\.token \}\}$/m);
+  assert.match(resolve, /^          GH_REPO: \$\{\{ github\.repository \}\}$/m);
 });
 
 for (const missingRecord of [false, true]) {
