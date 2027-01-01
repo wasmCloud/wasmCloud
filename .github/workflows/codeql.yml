@@ -60,6 +60,11 @@ jobs:
 
       - name: Setup Rust
         uses: $/.github/actions/setup-rust
+        with:
+          # Nothing gates on this job, so it builds cold rather than keep a
+          # cache of its own that crowds the `check` caches out of the
+          # repository's 10 GB.
+          cache: "false"
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

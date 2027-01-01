@@ -130,13 +130,11 @@ jobs:
           version: ${{ env.WASM_TOOLS_VERSION }}
       - uses: $/.github/actions/setup-rust
         with:
-          # Threshold failures still leave reusable build dependencies.
-          cache-on-failure: "true"
-          # The coverage nightly is installed after cache restoration.
-          cache-key: coverage-${{ hashFiles('xtask/coverage-toolchain') }}
-          cache-workspaces: |
-            . -> target
-            crates/wash-runtime/tests/fixtures -> target
+          # Instrumented builds reuse nothing from the other jobs. Nothing
+          # gates on this job, so it builds cold rather than keep a cache of
+          # its own that crowds the `check` caches out of the repository's
+          # 10 GB.
+          cache: "false"
       - name: Install pinned coverage nightly and matching LLVM tools
         run: cargo xtask coverage setup
       - name: Install profiling test dependencies
