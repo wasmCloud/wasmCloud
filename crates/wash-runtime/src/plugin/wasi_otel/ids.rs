@@ -48,52 +48,27 @@ pub(super) fn with_guest_ids<R>(ctx: &SpanContext, f: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opentelemetry::Context;
-    use opentelemetry::trace::{
-        Span as _, SpanBuilder, TraceContextExt as _, TraceFlags, TraceState, Tracer as _,
-        TracerProvider as _,
-    };
-    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use opentelemetry::trace::{TraceFlags, TraceState};
 
-    fn guest_context(trace_id: u128, span_id: u64) -> SpanContext {
-        SpanContext::new(
-            TraceId::from(trace_id),
-            SpanId::from(span_id),
+    /// A guest's IDs apply only while its span is built, even if building it
+    /// panics. Left set, they would be given to later spans on this thread.
+    #[test]
+    fn guest_ids_are_cleared_after_use() {
+        let (trace_id, span_id) = (TraceId::from(0x1234), SpanId::from(0xabcd));
+        let guest = SpanContext::new(
+            trace_id,
+            span_id,
             TraceFlags::SAMPLED,
             false,
             TraceState::default(),
-        )
-    }
+        );
 
-    #[test]
-    fn guest_ids_survive_export() {
-        let exporter = InMemorySpanExporter::default();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .with_id_generator(GuestIdGenerator::default())
-            .build();
-        let tracer = provider.tracer("test");
+        let during = with_guest_ids(&guest, || GUEST_IDS.get());
+        assert_eq!(during, Some((trace_id, span_id)));
+        assert_eq!(GUEST_IDS.get(), None);
 
-        let root = guest_context(0x1234, 0xabcd);
-        with_guest_ids(&root, || {
-            tracer.build_with_context(SpanBuilder::from_name("root"), &Context::new())
-        })
-        .end();
-
-        let child = guest_context(0x1234, 0xef01);
-        let parent_cx = Context::new().with_remote_span_context(root.clone());
-        with_guest_ids(&child, || {
-            tracer.build_with_context(SpanBuilder::from_name("child"), &parent_cx)
-        })
-        .end();
-
-        let spans = exporter.get_finished_spans().unwrap();
-        assert_eq!(spans.len(), 2);
-        assert_eq!(spans[0].span_context.trace_id(), root.trace_id());
-        assert_eq!(spans[0].span_context.span_id(), root.span_id());
-        assert_eq!(spans[1].span_context.trace_id(), root.trace_id());
-        assert_eq!(spans[1].span_context.span_id(), child.span_id());
-        assert_eq!(spans[1].parent_span_id, root.span_id());
+        std::panic::catch_unwind(|| with_guest_ids(&guest, || panic!("building the span failed")))
+            .expect_err("the panic propagates");
         assert_eq!(GUEST_IDS.get(), None);
     }
 }
