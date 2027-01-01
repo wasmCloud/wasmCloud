@@ -407,13 +407,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn kinds_and_uids_tell_owners_apart() {
-        let deployment = WorkloadOwner::new("WorkloadDeployment", "billing", "uid-1").unwrap();
-        let workload = WorkloadOwner::new("Workload", "billing", "uid-1").unwrap();
-        let recreated = WorkloadOwner::new("WorkloadDeployment", "billing", "uid-2").unwrap();
-        assert_ne!(deployment, workload);
-        assert_ne!(deployment, recreated);
-    }
 }

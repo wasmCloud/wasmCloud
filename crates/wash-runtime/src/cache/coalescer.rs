@@ -79,8 +79,8 @@ where
             .len()
     }
 
-    /// Callers sharing the request in flight for `key`, for the OCI tests.
-    #[cfg(all(test, feature = "oci"))]
+    /// Callers sharing the request in flight for `key`, for tests.
+    #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn waiters(&self, key: &K) -> usize {
         self.in_flight
@@ -170,6 +170,95 @@ where
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use anyhow::{anyhow, bail};
+
+    /// Open `gate` once `joined` holds, so work held at the gate is provably
+    /// still in flight while every caller joins it.
+    async fn open_once(joined: impl Fn() -> bool, gate: &tokio::sync::watch::Sender<bool>) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !joined() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every caller joins the flight");
+        gate.send_replace(true);
+    }
+
+    /// Identical requests in flight together do the work once and all get its
+    /// answer; a different request does its own, and a later identical one
+    /// starts afresh rather than reading the completed result.
+    #[tokio::test]
+    async fn concurrent_identical_requests_run_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let coalescer: Coalescer<&str, u32> = Coalescer::flights(Duration::from_secs(60));
+        let runs = AtomicUsize::new(0);
+        let (open, gate) = tokio::sync::watch::channel(false);
+        let work = |value| {
+            let runs = &runs;
+            let mut gate = gate.clone();
+            move || async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                gate.wait_for(|open| *open).await.unwrap();
+                Ok(value)
+            }
+        };
+
+        let (a, b, c, ()) = tokio::join!(
+            coalescer.run("ref", work(1)),
+            coalescer.run("ref", work(2)),
+            coalescer.run("other", work(3)),
+            open_once(
+                || coalescer.waiters(&"ref") == 2 && coalescer.waiters(&"other") == 1,
+                &open,
+            ),
+        );
+        assert_eq!((a.unwrap(), b.unwrap(), c.unwrap()), (1, 1, 3));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        assert_eq!(coalescer.run("ref", work(4)).await.unwrap(), 4);
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        assert_eq!(coalescer.in_flight_count(), 0);
+    }
+
+    /// Every caller sharing a failure gets its whole chain, not just the top
+    /// message: the cause underneath is usually the part worth reading.
+    #[tokio::test]
+    async fn a_shared_failure_keeps_its_chain() {
+        let coalescer: Coalescer<&str, u32> = Coalescer::flights(Duration::from_secs(60));
+        let err = coalescer
+            .run("ref", || async {
+                Err(anyhow!("certificate not trusted").context("pulling ref"))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{err:#}"), "pulling ref: certificate not trusted");
+        assert_eq!(err.chain().count(), 2);
+    }
+
+    /// A failure answers the requests waiting on it rather than letting each
+    /// retry in turn, and releases its flight, so the next request after it
+    /// tries again at once.
+    #[tokio::test]
+    async fn a_failure_answers_only_its_waiters() {
+        let coalescer: Coalescer<&str, u32> = Coalescer::flights(Duration::from_secs(60));
+
+        let (open, gate) = tokio::sync::watch::channel(false);
+        let (a, b, ()) = tokio::join!(
+            coalescer.run("ref", || async {
+                gate.clone().wait_for(|open| *open).await.unwrap();
+                bail!("registry unreachable")
+            }),
+            coalescer.run("ref", || async { Ok(7) }),
+            open_once(|| coalescer.waiters(&"ref") == 2, &open),
+        );
+        assert!(a.unwrap_err().to_string().contains("registry unreachable"));
+        assert!(b.unwrap_err().to_string().contains("registry unreachable"));
+        assert_eq!(coalescer.in_flight_count(), 0);
+
+        assert_eq!(coalescer.run("ref", || async { Ok(7) }).await.unwrap(), 7);
+    }
 
     #[tokio::test]
     async fn cancelling_a_burst_releases_keys_without_another_request() {

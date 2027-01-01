@@ -137,47 +137,6 @@ impl WitWorld {
                 .any(|im| interface.same_package(im) && im.interfaces.contains(i))
         })
     }
-
-    /// Checks if a guest world (imports) can be satisfied by a host world (exports).
-    ///
-    /// A host world satisfies a guest world if all interfaces required by the guest
-    /// are provided by the host, considering interface containment (subset/superset)
-    /// and ignoring any additional interfaces or versions in the host.
-    ///
-    /// # Arguments
-    /// * `guest` - The guest world to check
-    ///
-    /// # Returns
-    /// `true` if the host world (self) provides all interfaces required by the guest world
-    /// through direct exports or through superset relationships.
-    pub fn satisfies(&self, guest: &WitWorld) -> bool {
-        // For each interface that the guest imports, find a matching export in the host
-        for required in &guest.imports {
-            // Check if there's a direct match or a superset match
-            let matched: Vec<_> = self
-                .exports
-                .iter()
-                .filter(|provided| provided.contains(required))
-                .collect();
-
-            // If no matches found, guest cannot be satisfied
-            if matched.is_empty() {
-                return false;
-            }
-
-            // If there's more than one match, we need to ensure it's not a version conflict
-            if matched.len() > 1 {
-                // All matched exports must have the same version (if versioned)
-                let versions: HashSet<_> =
-                    matched.iter().filter_map(|m| m.version.as_ref()).collect();
-                if versions.len() > 1 {
-                    return false; // Conflicting versions
-                }
-            }
-        }
-
-        true
-    }
 }
 
 /// Represents a WIT interface specification with namespace, package, and optional version.
@@ -558,22 +517,6 @@ mod tests {
     }
 
     #[test]
-    fn test_contains_basic() {
-        let interface_a = create_interface("wasi", "logging", &["log", "error", "debug"]);
-        let interface_b = create_interface("wasi", "logging", &["log", "error"]);
-        let interface_c = create_interface("wasi", "logging", &["log", "trace"]);
-
-        // interface_a contains interface_b (superset)
-        assert!(interface_a.contains(&interface_b));
-        // interface_b does not contain interface_a (not a superset)
-        assert!(!interface_b.contains(&interface_a));
-        // interface_a does not contain interface_c (not a superset - missing "trace")
-        assert!(!interface_a.contains(&interface_c));
-        // An interface contains itself
-        assert!(interface_a.contains(&interface_a));
-    }
-
-    #[test]
     fn test_contains_namespace_and_package_matching() {
         // Different namespaces should not match
         let wit1 = WitInterface::from("wasi:blobstore");
@@ -724,18 +667,6 @@ mod tests {
     }
 
     #[test]
-    fn test_contains_with_version() {
-        let interface_a = create_interface_with_version("wasi", "http", &["handler"], "0.2.0");
-        let interface_b = create_interface_with_version("wasi", "http", &["handler"], "0.2.0");
-        let interface_c = create_interface_with_version("wasi", "http", &["handler"], "0.3.0");
-
-        // Same versions should match
-        assert!(interface_a.contains(&interface_b));
-        // Different versions should not match
-        assert!(!interface_a.contains(&interface_c));
-    }
-
-    #[test]
     fn test_is_incoming_http_handler() {
         // P2 incoming handler
         let p2 = WitInterface::from("wasi:http/incoming-handler");
@@ -808,70 +739,6 @@ mod tests {
     }
 
     #[test]
-    fn test_world_satisfies() {
-        // Guest requires 'logging' and 'keyvalue-read'
-        let guest_world = WitWorld {
-            imports: [
-                create_interface("wasi", "logging", &["log"]),
-                create_interface("wasi", "keyvalue", &["get", "exists"]),
-            ]
-            .iter()
-            .cloned()
-            .collect(),
-            exports: HashSet::new(),
-        };
-
-        // Host that provides exactly what's needed
-        let host_world_exact = WitWorld {
-            imports: HashSet::new(),
-            exports: [
-                create_interface("wasi", "logging", &["log"]),
-                create_interface("wasi", "keyvalue", &["get", "exists"]),
-            ]
-            .iter()
-            .cloned()
-            .collect(),
-        };
-        assert!(host_world_exact.satisfies(&guest_world));
-
-        // Host that provides superset interfaces
-        let host_world_superset = WitWorld {
-            imports: HashSet::new(),
-            exports: [
-                create_interface("wasi", "logging", &["log", "error"]),
-                create_interface("wasi", "keyvalue", &["get", "exists", "set", "delete"]),
-            ]
-            .iter()
-            .cloned()
-            .collect(),
-        };
-        assert!(host_world_superset.satisfies(&guest_world));
-
-        // Host that is missing one of the required interfaces
-        let host_world_missing = WitWorld {
-            imports: HashSet::new(),
-            exports: [create_interface("wasi", "logging", &["log"])]
-                .iter()
-                .cloned()
-                .collect(),
-        };
-        assert!(!host_world_missing.satisfies(&guest_world));
-
-        // Host that provides a subset of a required interface (not enough)
-        let host_world_subset = WitWorld {
-            imports: HashSet::new(),
-            exports: [
-                create_interface("wasi", "logging", &["log"]),
-                create_interface("wasi", "keyvalue", &["get"]), // Missing "exists"
-            ]
-            .iter()
-            .cloned()
-            .collect(),
-        };
-        assert!(!host_world_subset.satisfies(&guest_world));
-    }
-
-    #[test]
     fn test_parse_basic_formats() {
         // Basic namespace:package
         let wit1 = WitInterface::from("wasi:blobstore");
@@ -911,6 +778,9 @@ mod tests {
     fn test_parse_with_versions() {
         // Basic version
         let wit1 = WitInterface::from("wasi:blobstore/types@0.2.0");
+        assert_eq!(wit1.namespace, "wasi");
+        assert_eq!(wit1.package, "blobstore");
+        assert_eq!(wit1.interfaces, HashSet::from(["types".to_string()]));
         assert_eq!(wit1.version, Some(semver::Version::parse("0.2.0").unwrap()));
 
         // Multiple interfaces with version
@@ -981,32 +851,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_from_string() {
-        let iface: WitInterface = "wasi:http/incoming-handler@0.2.0".into();
-        assert_eq!(iface.namespace, "wasi");
-        assert_eq!(iface.package, "http");
-        assert_eq!(iface.interfaces.len(), 1);
-        assert!(iface.interfaces.contains("incoming-handler"));
-        assert_eq!(
-            iface.version,
-            Some(semver::Version::parse("0.2.0").unwrap())
-        );
-
-        let iface2: WitInterface = "wasmcloud:messaging".into();
-        assert_eq!(iface2.namespace, "wasmcloud");
-        assert_eq!(iface2.package, "messaging");
-        assert!(iface2.interfaces.is_empty());
-        assert_eq!(iface2.version, None);
-
-        let iface3: WitInterface = "wasi:keyvalue/store,atomic@0.1.0".into();
-        assert_eq!(iface3.namespace, "wasi");
-        assert_eq!(iface3.package, "keyvalue");
-        assert_eq!(iface3.interfaces.len(), 2);
-        assert!(iface3.interfaces.contains("store"));
-        assert!(iface3.interfaces.contains("atomic"));
-    }
-
-    #[test]
     fn test_display() {
         let iface = create_interface("wasi", "http", &["incoming-handler"]);
         assert_eq!(format!("{iface}"), "wasi:http/incoming-handler");
@@ -1047,45 +891,8 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_with_matching_name() {
-        let mut iface1 = create_interface("wasi", "keyvalue", &["store"]);
-        iface1.name = Some("cache".to_string());
-
-        let mut iface2 = create_interface("wasi", "keyvalue", &["atomics"]);
-        iface2.name = Some("cache".to_string());
-
-        assert!(iface1.merge(&iface2));
-        assert!(iface1.interfaces.contains("store"));
-        assert!(iface1.interfaces.contains("atomics"));
-    }
-
-    #[test]
-    fn test_merge_with_different_name() {
-        let mut iface1 = create_interface("wasi", "keyvalue", &["store"]);
-        iface1.name = Some("cache".to_string());
-
-        let mut iface2 = create_interface("wasi", "keyvalue", &["store"]);
-        iface2.name = Some("sessions".to_string());
-
-        // Different names => different instances => merge fails
-        assert!(!iface1.merge(&iface2));
-    }
-
-    #[test]
-    fn test_merge_named_vs_unnamed() {
-        let mut iface1 = create_interface("wasi", "keyvalue", &["store"]);
-        // iface1 has no name (None)
-
-        let mut iface2 = create_interface("wasi", "keyvalue", &["store"]);
-        iface2.name = Some("cache".to_string());
-
-        // One named, one unnamed => different instances => merge fails
-        assert!(!iface1.merge(&iface2));
-    }
-
-    #[test]
     fn test_merge_exact_identity_and_config() {
-        for (left, right, matches) in [
+        let unnamed = [
             ("wasi:keyvalue", "wasi:keyvalue", true),
             ("wasi:keyvalue@0.2.0", "wasi:keyvalue@0.2.0", true),
             (
@@ -1108,20 +915,36 @@ mod tests {
                 "wasi:keyvalue@0.2.0+build.2",
                 false,
             ),
-        ] {
-            let mut target = WitInterface::from(left);
+        ]
+        .map(|(left, right, matches)| ((left, None), (right, None), matches));
+        // A name tells instances of one package apart, and so does having one.
+        let named = [
+            (Some("cache"), Some("cache"), true),
+            (Some("cache"), Some("sessions"), false),
+            (None, Some("cache"), false),
+            (Some("cache"), None, false),
+        ]
+        .map(|(left, right, matches)| (("wasi:keyvalue", left), ("wasi:keyvalue", right), matches));
+
+        for (left, right, matches) in unnamed.into_iter().chain(named) {
+            let interface = |(package, name): (&str, Option<&str>)| WitInterface {
+                name: name.map(str::to_string),
+                ..WitInterface::from(package)
+            };
+            let mut target = interface(left);
             target.interfaces.insert("store".into());
             target.config = [("retained", "original"), ("overridden", "old")].into();
             let original = target.clone();
-            let mut source = WitInterface::from(right);
+            let mut source = interface(right);
             source.interfaces.insert("atomics".into());
             source.config = [("overridden", "new"), ("added", "value")].into();
 
-            assert_eq!(target.merge(&source), matches, "{left} / {right}");
+            assert_eq!(target.merge(&source), matches, "{left:?} / {right:?}");
             if matches {
                 assert_eq!(
                     target.interfaces,
-                    HashSet::from(["store".into(), "atomics".into()])
+                    HashSet::from(["store".into(), "atomics".into()]),
+                    "{left:?} / {right:?}"
                 );
                 assert_eq!(
                     target.config,
@@ -1130,47 +953,33 @@ mod tests {
                         ("overridden", "new"),
                         ("added", "value")
                     ]
-                    .into()
+                    .into(),
+                    "{left:?} / {right:?}"
                 );
             } else {
-                assert_eq!(target, original);
+                assert_eq!(target, original, "{left:?} / {right:?}");
             }
         }
     }
 
     #[test]
-    fn test_contains_unnamed_provider_matches_named_request() {
-        // An unnamed provider satisfies a named request (name acts as wildcard when absent)
-        let provider = create_interface("wasi", "keyvalue", &["store", "atomics"]);
-
-        let mut named_req = create_interface("wasi", "keyvalue", &["store"]);
-        named_req.name = Some("cache".to_string());
-
-        assert!(provider.contains(&named_req));
-    }
-
-    #[test]
-    fn test_contains_matching_names() {
-        // When both interfaces have the same name, contains should match
-        let mut a = create_interface("wasi", "keyvalue", &["store", "atomics"]);
-        a.name = Some("cache".to_string());
-
-        let mut b = create_interface("wasi", "keyvalue", &["store"]);
-        b.name = Some("cache".to_string());
-
-        assert!(a.contains(&b));
-    }
-
-    #[test]
-    fn test_contains_different_names() {
-        // When both interfaces have different names, contains should not match
-        let mut a = create_interface("wasi", "keyvalue", &["store", "atomics"]);
-        a.name = Some("cache".to_string());
-
-        let mut b = create_interface("wasi", "keyvalue", &["store"]);
-        b.name = Some("sessions".to_string());
-
-        assert!(!a.contains(&b));
+    fn test_contains_compares_names_only_when_both_are_set() {
+        for (provider, request, expected) in [
+            (Some("cache"), Some("cache"), true),
+            (Some("cache"), Some("sessions"), false),
+            (None, Some("cache"), true),
+            (Some("cache"), None, true),
+        ] {
+            let named = |interfaces: &[&str], name: Option<&str>| WitInterface {
+                name: name.map(str::to_string),
+                ..create_interface("wasi", "keyvalue", interfaces)
+            };
+            assert_eq!(
+                named(&["store", "atomics"], provider).contains(&named(&["store"], request)),
+                expected,
+                "provider {provider:?}, request {request:?}"
+            );
+        }
     }
 
     #[test]

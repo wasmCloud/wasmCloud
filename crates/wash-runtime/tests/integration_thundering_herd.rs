@@ -10,7 +10,7 @@
 //! Driven through [`HostApi`] rather than the washlet, so the whole herd
 //! arrives at once: the washlet's `max_concurrent_starts` permit is what caps
 //! this in a deployed host, and it is covered by
-//! `integration_washlet_api::concurrent_workload_starts_are_bounded`. What is
+//! `integration_washlet_api::a_burst_of_starts_keeps_the_host_answering`. What is
 //! left to pin is what the host does when a herd is let through uncapped.
 //!
 //! Covers:
