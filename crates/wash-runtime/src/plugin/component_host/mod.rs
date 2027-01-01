@@ -2103,13 +2103,10 @@ fn add_capabilities_to_linker(
     for resource in &iface.resources {
         let state = Arc::clone(state);
         linker_instance
-            .resource_async(
+            .resource(
                 resource.as_ref(),
                 resource_bridge::proxy_resource_type(),
-                move |store, rep| {
-                    let state = Arc::clone(&state);
-                    Box::new(async move { drop_proxy_resource(store, &state, rep).await })
-                },
+                move |store, rep| drop_proxy_resource(store, &state, rep),
             )
             .map_err(|e| {
                 e.context(format!(
@@ -2158,48 +2155,57 @@ fn add_capabilities_to_linker(
 /// A caller dropped its proxy for a plugin resource: read the proxy's id out of
 /// the caller table, then route a drop of the real resource to the plugin store.
 ///
-/// Waiting for the plugin keeps the drop ordered before the caller's next call.
-/// A destructor holds the caller's store until it returns, so the wait is
-/// limited: a plugin destructor that needs that store would never finish. Past
-/// the limit the proxy is dropped armed, which releases the resource without
-/// anyone waiting.
-async fn drop_proxy_resource(
+/// A resource destructor has its caller's store to itself until it returns, so
+/// nothing else in that store runs in the meantime, and a plugin that is busy,
+/// restarting or stuck would stall every task in it. The drop is therefore
+/// handed over without waiting: see [`route_proxy_drop`].
+fn drop_proxy_resource(
     mut store: StoreContextMut<'_, SharedCtx>,
     state: &ComponentHostPluginState,
     rep: u32,
 ) -> wasmtime::Result<()> {
-    let mut proxy = store
+    let proxy = store
         .data_mut()
         .table
         .delete(Resource::<ProxyResource>::new_own(rep))?;
-
-    // Best-effort: if the plugin was stopped or restarted, the real resource is
-    // already gone, so a closed channel here is not an error.
-    if let Some(sender) = state.sender() {
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        let proxy_id = proxy.proxy_id;
-        let dropped = async {
-            sender
-                .send(CapabilityJob::DropResource {
-                    proxy_id,
-                    reply: reply_tx,
-                })
-                .await
-                .is_ok()
-                && matches!(reply_rx.await, Ok(Ok(())))
-        };
-        let limit = crate::timeouts::shared_store_call();
-        match tokio::time::timeout(limit, dropped).await {
-            Ok(true) => proxy.disarm(),
-            Ok(false) => {}
-            Err(_) => tracing::warn!(
-                proxy_id,
-                ?limit,
-                "plugin did not drop a resource in time; releasing it without waiting"
-            ),
-        }
-    }
+    route_proxy_drop(state.sender_arc().as_deref(), proxy);
     Ok(())
+}
+
+/// Hand the drop of `proxy`'s real resource to its plugin, without waiting for
+/// the plugin to act on it.
+///
+/// The job is put on the plugin's queue, which is all the ordering a drop
+/// needs: the plugin takes jobs in order and runs the destructor before it
+/// reads the next one, so the drop still lands before any call this caller
+/// makes afterwards.
+///
+/// A queue with no room is not waited on either. The proxy is dropped armed
+/// instead, and the store that owns the resource releases it from its own
+/// cleanup task. That destructor may then run ahead of calls still queued, none
+/// of which can be using the resource: a handle cannot be dropped while it is
+/// lent to a call.
+fn route_proxy_drop(sender: Option<&CapabilitySender>, mut proxy: ProxyResource) {
+    // The store that owned the resource is gone, and the resource with it. A
+    // restarted plugin has a queue again, but nothing behind this id to drop.
+    if proxy.owner_gone() {
+        return;
+    }
+    // A stopped plugin has no queue; dropping the proxy armed covers a store
+    // that is still shutting down.
+    let Some(sender) = sender else {
+        return;
+    };
+    // Nothing reads the reply: it reports that the drop was staged, which the
+    // queue's order already guarantees.
+    let (reply, _) = tokio::sync::oneshot::channel();
+    let job = CapabilityJob::DropResource {
+        proxy_id: proxy.proxy_id,
+        reply,
+    };
+    if sender.try_send(job).is_ok() {
+        proxy.disarm();
+    }
 }
 
 /// Route one capability call from a workload store to the persistent plugin
@@ -2778,11 +2784,76 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
+    use tokio::sync::mpsc;
 
     use super::*;
     use crate::host::allowed_loopback::AllowedLoopbackPort;
     use crate::sockets::{AddrDecision, DenyReason, Plane, SocketAddrUse};
     use crate::types::{HostPathVolume, VolumeType};
+
+    /// A proxy that owns its resource, and the channel its owner is released on.
+    fn owned_proxy(proxy_id: u64) -> (ProxyResource, mpsc::UnboundedReceiver<u64>) {
+        let (release, released) = mpsc::unbounded_channel();
+        (ProxyResource::owned(proxy_id, release), released)
+    }
+
+    fn queued_drop(jobs: &mut mpsc::Receiver<CapabilityJob>) -> Option<u64> {
+        match jobs.try_recv() {
+            Ok(CapabilityJob::DropResource { proxy_id, .. }) => Some(proxy_id),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_proxy_drop_is_queued_without_the_plugin_answering() {
+        let (sender, mut jobs) = mpsc::channel(1);
+        let (proxy, mut released) = owned_proxy(7);
+
+        // Nothing reads `jobs` or answers the drop, and this still returns.
+        route_proxy_drop(Some(&sender), proxy);
+
+        assert_eq!(queued_drop(&mut jobs), Some(7));
+        assert!(
+            released.try_recv().is_err(),
+            "a queued drop must not also be released by the owner"
+        );
+    }
+
+    #[test]
+    fn a_proxy_drop_on_a_full_queue_is_released_by_its_owner() {
+        let (sender, mut jobs) = mpsc::channel(1);
+        let (first, _first_released) = owned_proxy(1);
+        route_proxy_drop(Some(&sender), first);
+
+        let (second, mut released) = owned_proxy(2);
+        route_proxy_drop(Some(&sender), second);
+
+        assert_eq!(released.try_recv().ok(), Some(2));
+        assert_eq!(queued_drop(&mut jobs), Some(1));
+        assert_eq!(queued_drop(&mut jobs), None);
+    }
+
+    #[test]
+    fn a_proxy_drop_for_a_stopped_plugin_is_released_by_its_owner() {
+        let (proxy, mut released) = owned_proxy(3);
+
+        route_proxy_drop(None, proxy);
+
+        assert_eq!(released.try_recv().ok(), Some(3));
+    }
+
+    #[test]
+    fn a_proxy_from_a_dead_incarnation_is_not_queued_on_the_next() {
+        let (proxy, released) = owned_proxy(4);
+        // The store that owned the resource is gone, and a restart has
+        // published a new queue.
+        drop(released);
+        let (sender, mut jobs) = mpsc::channel(1);
+
+        route_proxy_drop(Some(&sender), proxy);
+
+        assert_eq!(queued_drop(&mut jobs), None);
+    }
 
     /// A registration that keeps no directory closed, for stores built by hand.
     fn no_volume_registration() -> Arc<crate::engine::volumes::PluginVolumeRegistration> {
