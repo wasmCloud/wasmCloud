@@ -856,6 +856,22 @@ pub struct HostCommand {
     #[arg(long = "oci-cache-dir")]
     pub oci_cache_dir: Option<PathBuf>,
 
+    /// How long the host keeps an entry of its OCI cache, counted from when
+    /// the entry was written (e.g. `24h` or `30d`).
+    ///
+    /// Every five minutes the host deletes entries older than this, even
+    /// while workloads use them. The next start that needs a deleted image
+    /// downloads it again (`IfNotPresent`, `Always`) or fails (`Never`).
+    /// Unset, the age is one hour. A longer age spares those downloads and
+    /// lets `Never` workloads keep starting offline, at the cost of keeping
+    /// images the host no longer runs until they reach the age.
+    #[arg(
+        long = "oci-cache-max-age",
+        env = "WASH_HOST_OCI_CACHE_MAX_AGE",
+        value_parser = parse_oci_cache_max_age
+    )]
+    pub oci_cache_max_age: Option<Duration>,
+
     /// How many workloads this host pulls and compiles at once.
     ///
     /// Each start it admits ends in a compile that spreads over every core the
@@ -1893,6 +1909,12 @@ impl CliCommand for HostCommand {
             cluster_host_builder = cluster_host_builder.with_max_concurrent_starts(starts);
         }
 
+        if let Some(max_age) = self.oci_cache_max_age {
+            // A zero interval keeps the default one.
+            cluster_host_builder =
+                cluster_host_builder.with_artifact_cleaner(Duration::ZERO, max_age);
+        }
+
         // Sized off the interval this host will actually heartbeat on, not off a
         // number restated here: the bound decides when a host is restarted, and
         // it has to move if the interval does.
@@ -2533,6 +2555,26 @@ mod nats_tests {
     }
 
     #[test]
+    fn the_oci_cache_max_age_is_unset_by_default_and_takes_long_spans() {
+        use std::time::Duration;
+
+        assert_eq!(parse(&[]).oci_cache_max_age, None);
+        let host = parse(&["--oci-cache-max-age=30d"]);
+        assert_eq!(
+            host.oci_cache_max_age,
+            Some(Duration::from_secs(30 * 24 * 3600))
+        );
+    }
+
+    #[test]
+    fn the_oci_cache_max_age_must_be_above_zero() {
+        for value in ["0", "0s", "-1h", "1month"] {
+            let flag = format!("--oci-cache-max-age={value}");
+            assert_refused(&[&flag], ErrorKind::ValueValidation);
+        }
+    }
+
+    #[test]
     fn host_duration_flags_reject_negative_and_calendar_values() {
         for value in ["-1s", "1month", "1y", "30m1h", "1h1h"] {
             let flag = format!("--registry-pull-timeout={value}");
@@ -3139,6 +3181,14 @@ fn parse_port_range(s: &str) -> Result<(u16, u16), String> {
 
 fn parse_publish_readiness_timeout(raw: &str) -> Result<Duration, String> {
     wash_runtime::duration::parse_duration(raw).map_err(|e| format!("{e:#}"))
+}
+
+fn parse_oci_cache_max_age(raw: &str) -> Result<Duration, String> {
+    match wash_runtime::duration::parse_duration(raw) {
+        Ok(age) if age.is_zero() => Err("must be greater than zero".to_string()),
+        Ok(age) => Ok(age),
+        Err(err) => Err(format!("{err:#}")),
+    }
 }
 
 fn parse_tls_reload_interval(raw: &str) -> Result<Duration, String> {
