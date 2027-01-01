@@ -430,23 +430,20 @@ pub fn udp_bind(sockfd: impl AsFd, addr: SocketAddr) -> Result<(), ErrorCode> {
 }
 
 pub fn udp_connect(sockfd: impl AsFd, addr: SocketAddr) -> Result<(), Errno> {
-    match connect(sockfd.as_fd(), &addr) {
-        // When connecting a UDP socket, the OS looks up the best route to the
-        // remote address and selects an appropriate outgoing interface.
-        // If the new destination routes through an interface different than the
-        // previously selected interface, most operating systems will
-        // automatically update the socket's local address to match that route.
-        //
-        // Linux however doesn't do that automatically and we manually
-        // dissolve the existing association and then connect again to the
-        // new destination.
-        #[cfg(target_os = "linux")]
-        Err(Errno::INVAL) => {
-            _ = udp_disconnect(sockfd.as_fd());
-            connect(sockfd.as_fd(), &addr)
-        }
-        r => r,
+    let sockfd = sockfd.as_fd();
+    // Connecting a UDP socket bound to the unspecified address picks the source
+    // address the new destination is reached from, and most operating systems
+    // pick again when the socket reconnects.
+    //
+    // Linux keeps the address the previous connect picked. It may refuse the
+    // new destination because of it, but usually connects with a source that
+    // the new peer cannot reply to. Dissolving the old association first makes
+    // it pick again.
+    #[cfg(target_os = "linux")]
+    if rustix::net::getpeername(sockfd).is_ok_and(|peer| peer.is_some()) {
+        udp_disconnect(sockfd)?;
     }
+    connect(sockfd, &addr)
 }
 
 /// Dissolves the socket's association, keeping its local port.
@@ -465,7 +462,10 @@ pub fn udp_disconnect(sockfd: impl AsFd) -> Result<(), Errno> {
     dissolve(sockfd)?;
     let after = local_address(sockfd)?;
     if after.port() == 0 && before.port() != 0 {
-        bind(sockfd, &SocketAddr::new(after.ip(), before.port()))?;
+        // Built from `before`, whose scope id a link-local address needs.
+        let mut rebind = before;
+        rebind.set_ip(after.ip());
+        bind(sockfd, &rebind)?;
     }
     Ok(())
 }
@@ -571,27 +571,118 @@ mod tests {
         }
     }
 
-    /// Connecting to loopback pins the socket's source address there, and Linux
-    /// refuses the next peer with `EINVAL` when that source cannot route to it.
+    /// Linux keeps the source address the first connect picked unless the
+    /// association is dissolved, and the second peer could not reply to it.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn reconnecting_off_loopback_picks_a_new_source_address() {
-        if crate::host::ports::tests::own_interface_address().is_none() {
-            eprintln!("no route off loopback; nothing to check");
-            return;
+    async fn reconnecting_picks_the_source_address_again() {
+        use crate::host::ports::tests::{expect_in_ci, own_interface_address};
+
+        let peer = |address: &str| address.parse::<SocketAddr>().unwrap();
+        let mut reconnects = Vec::new();
+        if let Some(own) = expect_in_ci(own_interface_address(), "IPv4 route") {
+            let own = SocketAddr::new(own, 9);
+            reconnects.extend([
+                (SocketAddressFamily::Ipv4, peer("127.0.0.1:9"), own),
+                (SocketAddressFamily::Ipv4, own, peer("127.0.0.1:9")),
+                // Refused with `EINVAL`, unless `route_localnet` is set.
+                (
+                    SocketAddressFamily::Ipv4,
+                    peer("127.0.0.1:9"),
+                    peer("192.0.2.1:9"),
+                ),
+            ]);
         }
-        let sock = udp_socket(SocketAddressFamily::Ipv4).unwrap();
-        udp_bind(&sock, "0.0.0.0:0".parse().unwrap()).unwrap();
+        if let Some(own) = expect_in_ci(own_ipv6_address(9), "IPv6 interface address") {
+            reconnects.extend([
+                (SocketAddressFamily::Ipv6, peer("[::1]:9"), own),
+                (SocketAddressFamily::Ipv6, own, peer("[::1]:9")),
+            ]);
+        }
+
+        for (family, first, second) in reconnects {
+            let bound_socket = || {
+                let sock = udp_socket(family).unwrap();
+                udp_bind(&sock, implicit_bind_addr(family)).unwrap();
+                sock
+            };
+            let fresh = bound_socket();
+            udp_connect(&fresh, second).unwrap();
+
+            let sock = bound_socket();
+            let port = sock.local_addr().unwrap().port();
+            udp_connect(&sock, first).unwrap();
+            assert_ne!(
+                sock.local_addr().unwrap().ip(),
+                fresh.local_addr().unwrap().ip(),
+                "{first} and {second} are reached from different addresses"
+            );
+            udp_connect(&sock, second).unwrap();
+            assert_eq!(sock.peer_addr().unwrap(), second);
+            let local = sock.local_addr().unwrap();
+            assert_eq!(
+                (local.ip(), local.port()),
+                (fresh.local_addr().unwrap().ip(), port),
+                "{first} then {second}"
+            );
+        }
+    }
+
+    /// A link-local address can only be bound again with its scope id.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reconnecting_keeps_a_concrete_ipv6_bind() {
+        use crate::host::ports::tests::expect_in_ci;
+
+        let Some(own) = expect_in_ci(own_ipv6_address(0), "IPv6 interface address") else {
+            return;
+        };
+        let sock = udp_socket(SocketAddressFamily::Ipv6).unwrap();
+        udp_bind(&sock, own).unwrap();
         let bound = sock.local_addr().unwrap();
+        let mut peer = own;
+        for port in [9, 10] {
+            peer.set_port(port);
+            udp_connect(&sock, peer).unwrap();
+            assert_eq!(sock.peer_addr().unwrap(), peer);
+            assert_eq!(sock.local_addr().unwrap(), bound);
+        }
+    }
 
+    /// Dissolving an association releases an ephemeral port. If it cannot be
+    /// bound again the reconnect fails, rather than moving the socket to
+    /// another port behind the guest's back.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reconnecting_fails_when_the_local_port_is_lost() {
+        let sock = udp_socket(SocketAddressFamily::Ipv4).unwrap();
+        udp_bind(&sock, implicit_bind_addr(SocketAddressFamily::Ipv4)).unwrap();
         udp_connect(&sock, "127.0.0.1:9".parse().unwrap()).unwrap();
-        assert!(sock.local_addr().unwrap().ip().is_loopback());
 
-        let peer: SocketAddr = "192.0.2.1:9".parse().unwrap();
-        udp_connect(&sock, peer).unwrap();
-        assert_eq!(sock.peer_addr().unwrap(), peer);
-        assert!(!sock.local_addr().unwrap().ip().is_loopback());
-        assert_eq!(sock.local_addr().unwrap().port(), bound.port());
+        // While connected, the socket holds its port on 127.0.0.1 only.
+        let port = sock.local_addr().unwrap().port();
+        let _holder = std::net::UdpSocket::bind(("127.0.0.2", port)).unwrap();
+
+        let reconnected = udp_connect(&sock, "127.0.0.1:10".parse().unwrap());
+        assert_eq!(reconnected, Err(Errno::ADDRINUSE));
+    }
+
+    /// An IPv6 address of one of this machine's interfaces other than loopback.
+    /// A link-local one will do, so this needs no IPv6 route.
+    #[cfg(target_os = "linux")]
+    fn own_ipv6_address(port: u16) -> Option<SocketAddr> {
+        // Address, interface index, prefix length, scope, flags, name; all but
+        // the name in hex.
+        let interfaces = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
+        interfaces.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let ip = Ipv6Addr::from(u128::from_str_radix(fields.next()?, 16).ok()?);
+            let index = u32::from_str_radix(fields.next()?, 16).ok()?;
+            let scope_id = if ip.is_unicast_link_local() { index } else { 0 };
+            let addr = SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, scope_id));
+            // Binding skips an address that is still tentative or is down.
+            (!ip.is_loopback() && std::net::UdpSocket::bind(addr).is_ok()).then_some(addr)
+        })
     }
 
     #[test]
