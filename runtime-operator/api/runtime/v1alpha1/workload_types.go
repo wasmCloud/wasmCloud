@@ -1,9 +1,6 @@
 package v1alpha1
 
 import (
-	"fmt"
-
-	"github.com/Masterminds/semver/v3"
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -350,14 +347,6 @@ func (h *HostInterface) HasInterface(iface string) bool {
 	return false
 }
 
-func (h *HostInterface) EnsureInterfaces(ifaces ...string) {
-	for _, iface := range ifaces {
-		if !h.HasInterface(iface) {
-			h.Interfaces = append(h.Interfaces, iface)
-		}
-	}
-}
-
 // KubernetesServiceRef references an existing Kubernetes Service that the
 // operator will manage an EndpointSlice for, pointing to the host pods that
 // are running this workload.
@@ -472,93 +461,6 @@ type WorkloadSpec struct {
 	// references and endpoint management.
 	// +kubebuilder:validation:Optional
 	Kubernetes *KubernetesSpec `json:"kubernetes,omitempty"`
-}
-
-func (s *WorkloadSpec) EnsureHostInterface(iface HostInterface) {
-	for i, existing := range s.HostInterfaces {
-		// Merge only entries that share a routing identity (namespace, package,
-		// name) AND a semver-compatible version. Following the component-model
-		// canonical-version rules (and wit-parser's merge-imports-by-semver),
-		// only compatible versions collapse: e.g. 0.2.1 and 0.2.6 (canonical
-		// "0.2") merge keeping the higher, while 0.2 and 0.3 stay distinct.
-		// Name is part of the identity, so differently-named interfaces of the
-		// same package never merge.
-		if existing.Namespace == iface.Namespace &&
-			existing.Package == iface.Package &&
-			existing.Name == iface.Name &&
-			canonVersion(existing.Version) == canonVersion(iface.Version) {
-			existing.EnsureInterfaces(iface.Interfaces...)
-			if iface.Config != nil && existing.Config == nil {
-				existing.Config = make(map[string]string)
-			}
-
-			for k, v := range iface.Config {
-				existing.Config[k] = v
-			}
-			// Settle a compatible merge on the newer version.
-			existing.Version = maxVersion(existing.Version, iface.Version)
-			s.HostInterfaces[i] = existing
-
-			return
-		}
-	}
-	s.HostInterfaces = append(s.HostInterfaces, iface)
-}
-
-// canonVersion returns the canonical version prefix that determines whether two
-// interface versions are compatible for deduplication, per the component-model
-// `canonversion` rules:
-//   - with a prerelease    -> the whole version         (0.2.6-rc.1 -> "0.2.6-rc.1")
-//   - major > 0            -> "<major>"                 (1.2.3      -> "1")
-//   - major == 0, minor>0  -> "<major>.<minor>"         (0.2.6      -> "0.2")
-//   - otherwise            -> "<major>.<minor>.<patch>" (0.0.1      -> "0.0.1")
-//
-// Compatible versions share a canonical prefix and so link by trivial string
-// equality. An empty version canonicalizes to "" (unversioned); a version that
-// does not parse as semver is returned verbatim, so it only matches an
-// identical string rather than silently merging.
-func canonVersion(v string) string {
-	if v == "" {
-		return ""
-	}
-	parsed, err := semver.NewVersion(v)
-	if err != nil {
-		return v
-	}
-	switch {
-	case parsed.Prerelease() != "":
-		return fmt.Sprintf("%d.%d.%d-%s", parsed.Major(), parsed.Minor(), parsed.Patch(), parsed.Prerelease())
-	case parsed.Major() > 0:
-		return fmt.Sprintf("%d", parsed.Major())
-	case parsed.Minor() > 0:
-		return fmt.Sprintf("%d.%d", parsed.Major(), parsed.Minor())
-	default:
-		return fmt.Sprintf("%d.%d.%d", parsed.Major(), parsed.Minor(), parsed.Patch())
-	}
-}
-
-// maxVersion returns the semver-greater of two compatible versions so a merge
-// settles on the newer one. Unparseable versions sort below parseable ones; if
-// both are unparseable the non-empty one (else a) is kept.
-func maxVersion(a, b string) string {
-	av, aerr := semver.NewVersion(a)
-	bv, berr := semver.NewVersion(b)
-	switch {
-	case aerr != nil && berr != nil:
-		if a == "" {
-			return b
-		}
-		return a
-	case aerr != nil:
-		return b
-	case berr != nil:
-		return a
-	default:
-		if av.LessThan(bv) {
-			return b
-		}
-		return a
-	}
 }
 
 // IdentityLeaseStatus records the last reserved signed lease and whether the
