@@ -259,6 +259,52 @@ pub(crate) async fn accept(
     Ok((tls, Some(Arc::new(connection))))
 }
 
+impl IngressConnection {
+    /// Whether a renewed grant still has this connection's SVID served under
+    /// its name, to callers from its peer's trust domain.
+    fn still_served(&self) -> bool {
+        let Some(served) = &self.served else {
+            return true;
+        };
+        let (name, id) = (&served.server_name, &served.spiffe_id);
+        if !self.credentials.serves_name(name, id) {
+            return false;
+        }
+        let verified = self.verified.lock().unwrap_or_else(|e| e.into_inner());
+        verified.as_ref().is_none_or(|peer| {
+            self.credentials
+                .ingress_accepts_peer(name, id, peer.id.trust_domain())
+        })
+    }
+}
+
+/// Resolves once renewed grants leave no replica serving `connection`'s SVID
+/// under its name, or none accepting the trust domain of the X.509 peer it
+/// passed to a workload, so the connection closes with its requests in flight
+/// rather than finishing them under a grant that is gone. Never resolves for
+/// a connection served without a workload's SVID.
+///
+/// [`admit`] refuses what this cannot see: a renewal that lands during the
+/// handshake, and a caller known only by a bearer JWT-SVID, which is checked
+/// on each request.
+pub(crate) async fn unserved(
+    identity: IdentitySlot,
+    connection: Arc<OnceLock<Arc<IngressConnection>>>,
+) {
+    let Some(changed) = identity.get().map(WorkloadCredentials::ingress_changed) else {
+        return std::future::pending().await;
+    };
+    loop {
+        let renewed = changed.notified();
+        tokio::pin!(renewed);
+        renewed.as_mut().enable();
+        if connection.get().is_some_and(|c| !c.still_served()) {
+            return;
+        }
+        renewed.await;
+    }
+}
+
 /// Remove the peer headers a client sent, so only the host ever sets them.
 pub(crate) fn strip(headers: &mut HeaderMap) {
     headers.remove(&PEER_ID_NAME);
@@ -286,7 +332,7 @@ pub(crate) fn admit(
                 },
             );
         }
-        if !credentials.serves_name(workload_id, &served.server_name, &served.spiffe_id) {
+        if !credentials.serves_name(&served.server_name, &served.spiffe_id) {
             return Err(421);
         }
     }

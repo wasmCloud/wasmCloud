@@ -2229,22 +2229,22 @@ async fn workload_start(
         }
     };
 
-    if let Some(identity) = identity
-        && let Err(message) = bind_identity(
+    if let Some(identity) = identity {
+        if let Err(message) = bind_identity(
             host,
             &workload_id,
             reservation,
             &request.workload.namespace,
             request.workload.owner.as_ref(),
             identity,
-        )
-    {
-        host.workload_release(&workload_id, reservation).await;
-        start_guard.disarm();
-        return Ok(workload_start_error(&workload_id, message));
-    }
-    if let Some(credentials) = host.workload_credentials() {
-        credentials.record_pulled_manifests(&workload_id, pulled_manifests(&request.workload));
+        ) {
+            host.workload_release(&workload_id, reservation).await;
+            start_guard.disarm();
+            return Ok(workload_start_error(&workload_id, message));
+        }
+        if let Some(credentials) = host.workload_credentials() {
+            credentials.record_pulled_manifests(&workload_id, pulled_manifests(&request.workload));
+        }
     }
 
     info!(
@@ -2261,21 +2261,21 @@ async fn workload_start(
         .into())
 }
 
-/// The manifest digest each image of `workload` was pulled by, components
-/// first. Only for a workload this module built, whose digests come from its
-/// own pulls.
+/// Each component of `workload`, and then its service under no name, with
+/// the manifest digest its image was pulled by. Only for a workload this
+/// module built, whose digests come from its own pulls.
 fn pulled_manifests(
     workload: &crate::types::Workload,
-) -> impl Iterator<Item = Option<String>> + '_ {
+) -> impl Iterator<Item = (Option<String>, Option<String>)> + '_ {
     workload
         .components
         .iter()
-        .map(|component| component.digest.clone())
+        .map(|component| (Some(component.name.clone()), component.digest.clone()))
         .chain(
             workload
                 .service
                 .iter()
-                .map(|service| service.digest.clone()),
+                .map(|service| (None, service.digest.clone())),
         )
 }
 
@@ -2947,7 +2947,6 @@ mod tests {
     #[derive(Debug, PartialEq)]
     struct ReportedDigests {
         content: Vec<String>,
-        manifests: Vec<String>,
         components: Vec<(Option<String>, Option<String>)>,
     }
 
@@ -2971,7 +2970,6 @@ mod tests {
         ) -> Result<JwtSvid, IssuerError> {
             let _ = self.0.send(ReportedDigests {
                 content: request.loaded_digests.to_vec(),
-                manifests: request.manifest_digests.to_vec(),
                 components: request
                     .loaded_components
                     .iter()
@@ -3062,7 +3060,6 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), reported.recv()).await?,
             Some(ReportedDigests {
                 content: vec![sha256_digest(&wasm)],
-                manifests: vec![manifest.clone()],
                 components: vec![(Some("app".into()), Some(manifest))],
             })
         );

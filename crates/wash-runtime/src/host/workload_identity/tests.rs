@@ -343,7 +343,12 @@ async fn a_native_start_reports_only_the_digests_the_host_hashed() {
     let parts = credentials.entry("w1").unwrap().request_parts().unwrap();
     let request = parts.request("w1");
     assert_eq!(request.loaded_digests, [sha256_digest(&bytes)]);
-    assert!(request.manifest_digests.is_empty());
+    assert!(
+        request
+            .loaded_components
+            .iter()
+            .all(|loaded| loaded.manifest_digest.is_none())
+    );
     host.stop().await.unwrap();
 }
 
@@ -358,10 +363,13 @@ async fn pulled_manifest_digests_stay_paired_with_their_components() {
     let mut unpinned = grant(vec![], &[]);
     unpinned.digest_policy = DigestPolicy::Unpinned;
     credentials.bind("w1", unpinned).unwrap();
-    credentials.record_pulled_manifests(
-        "w1",
-        [Some("not-a-digest".to_string()), Some(manifest.clone())],
-    );
+    let pulled = |service: Option<String>| {
+        [
+            (Some("app".to_string()), Some("not-a-digest".to_string())),
+            (service, Some(manifest.clone())),
+        ]
+    };
+    credentials.record_pulled_manifests("w1", pulled(None));
     credentials
         .admit("w1", &[loaded(1), service.clone()])
         .unwrap();
@@ -369,17 +377,28 @@ async fn pulled_manifest_digests_stay_paired_with_their_components() {
     let parts = credentials.entry("w1").unwrap().request_parts().unwrap();
     let request = parts.request("w1");
     assert_eq!(request.loaded_digests, [digest(1), digest(2)]);
-    assert_eq!(request.manifest_digests, std::slice::from_ref(&manifest));
     assert_eq!(
         request.loaded_components,
         [
             loaded(1),
             LoadedDigests {
-                manifest_digest: Some(manifest),
-                ..service
+                manifest_digest: Some(manifest.clone()),
+                ..service.clone()
             }
         ]
     );
+
+    // Digests recorded for other components than the ones loaded, or in
+    // another order, are reported for none of them.
+    let mut unpinned = grant(vec![], &[]);
+    unpinned.digest_policy = DigestPolicy::Unpinned;
+    credentials.bind("w2", unpinned).unwrap();
+    credentials.record_pulled_manifests("w2", pulled(Some("sidecar".into())));
+    credentials
+        .admit("w2", &[loaded(1), service.clone()])
+        .unwrap();
+    let parts = credentials.entry("w2").unwrap().request_parts().unwrap();
+    assert_eq!(parts.request("w2").loaded_components, [loaded(1), service]);
     credentials.release_all();
 }
 
@@ -1192,7 +1211,6 @@ fn an_issue_request_never_prints_its_lease() {
         namespace: None,
         identity_ref: None,
         loaded_digests: &digests,
-        manifest_digests: &[],
         loaded_components: &[],
         scheduling_lease: b"secret-lease",
     };
