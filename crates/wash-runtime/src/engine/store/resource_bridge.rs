@@ -60,6 +60,22 @@ impl ProxyResource {
     pub fn disarm(&mut self) {
         self.release = None;
     }
+
+    /// Whether the store that owns the real resource is gone, taking the
+    /// resource with it. The task reading `release` lives in that store, so its
+    /// end closes the channel.
+    pub fn owner_gone(&self) -> bool {
+        self.release.as_ref().is_some_and(|r| r.is_closed())
+    }
+
+    /// A proxy that owns its resource and releases it on `release`.
+    #[cfg(test)]
+    pub fn owned(proxy_id: u64, release: mpsc::UnboundedSender<u64>) -> Self {
+        Self {
+            proxy_id,
+            release: Some(release),
+        }
+    }
 }
 
 impl Drop for ProxyResource {
