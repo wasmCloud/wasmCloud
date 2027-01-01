@@ -154,7 +154,7 @@ jobs:
       - name: Setup Rust
         uses: $/.github/actions/setup-rust
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
@@ -281,7 +281,7 @@ jobs:
           # Nothing is compiled here beyond what the tests build themselves.
           cache: "false"
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
@@ -393,7 +393,7 @@ jobs:
           # here would only take room from the ones `check` needs.
           cache: "false"
       - name: Install cargo-machete
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         env:
           # Authenticate the action's GitHub API calls so they aren't throttled
           # by the 60/hr anonymous per-IP limit shared across hosted runners.
@@ -1293,7 +1293,7 @@ jobs:
           rust-targets: "${{ matrix.target }}"
 
       - name: Install cargo-auditable
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
