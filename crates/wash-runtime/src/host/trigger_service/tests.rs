@@ -372,3 +372,83 @@ async fn a_stopped_pooled_instance_answers_its_in_flight_call() -> anyhow::Resul
     );
     Ok(())
 }
+
+/// A body the guest is still streaming when the host's response bound fires is
+/// cut, and the call must count as abandoned, as when its client gives up.
+#[tokio::test(start_paused = true)]
+async fn a_response_cut_by_the_host_bound_counts_as_abandoned() -> anyhow::Result<()> {
+    use http_body_util::BodyExt as _;
+
+    let runtime = crate::engine::Engine::builder()
+        .with_pooling_allocator(false)
+        .build()?;
+    let wasm = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/wasm/http_sleeper.wasm"
+    ))
+    .context("the http-sleeper fixture must be built")?;
+    // The same WASI and wasi:http base a service store links.
+    let (component, linker) = runtime.prepare_host_component(&wasm).await?;
+    let pre = linker.instantiate_pre(&component)?;
+    let data = SharedCtx::new(crate::engine::ctx::Ctx::builder("service", "service").build());
+    let mut store = Store::new(runtime.inner(), data);
+    crate::engine::store_settings::configure_store(
+        &mut store,
+        Default::default(),
+        crate::engine::abandon::AbandonedCallPolicy::Trap,
+    );
+
+    // `/sse` sends its head at once and sleeps an hour before its first
+    // frame, so the body is still open when the bound fires.
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+    let call = crate::engine::abandon::DispatchedCall::new(
+        "streaming request",
+        crate::timeouts::http_response(),
+    );
+    let flag = call.flag();
+    tx.send(ServiceHttpJob {
+        req: hyper::Request::builder()
+            .uri("http://service.test/sse?frames=1&gap_ms=3600000")
+            .body(wasmtime_wasi_http::WasiBody::default())?,
+        resp_tx,
+        abandoned: call.flag(),
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("the channel must take the request"))?;
+
+    // Time is paused, so the default bound passes as soon as the runtime idles.
+    let started = tokio::time::Instant::now();
+    let read_to_end = async {
+        let (reply, watch) = call
+            .await_head(resp_rx)
+            .await
+            .context("the head must arrive")?;
+        let mut body = reply??.into_body();
+        while let Some(Ok(_)) = body.frame().await {}
+        // The server disarms after a clean end; this reader does so after any end.
+        watch.disarm();
+        anyhow::Ok(())
+    };
+    let driven = run_trigger_driver(
+        &mut store,
+        &pre,
+        vec![Ingress::Http(rx)],
+        CliRunError::Logged,
+    );
+    tokio::select! {
+        ended = driven => anyhow::bail!("the service ended before its response was cut: {ended:?}"),
+        read = read_to_end => read?,
+    }
+
+    assert!(
+        started.elapsed() >= crate::timeouts::http_response(),
+        "the host's response bound must be what ended the body"
+    );
+    assert!(
+        flag.is_armed(),
+        "a response the host cut short must count as abandoned"
+    );
+    drop(tx);
+    Ok(())
+}

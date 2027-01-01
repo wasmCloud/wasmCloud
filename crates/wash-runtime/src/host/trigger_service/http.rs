@@ -88,7 +88,8 @@ pub(crate) struct HttpTask {
     pub(crate) service: Arc<Service>,
     pub(crate) req: hyper::Request<WasiBody>,
     pub(crate) resp_tx: LentReply<anyhow::Result<hyper::Response<WasiBody>>>,
-    /// Armed by the dispatcher once it has stopped waiting for this response.
+    /// Armed by the dispatcher once it has stopped waiting for this response,
+    /// or by this task when its response bound passes.
     /// It is registered on the store for the life of the call so the epoch
     /// callback can see it — the only way to end a guest that never yields.
     pub(crate) abandoned: std::sync::Arc<crate::engine::abandon::AbandonFlag>,
@@ -215,16 +216,21 @@ impl HttpTask {
         // That bound is far longer than the abandonment grace, so keeping a
         // slow guest away from the epoch callback is `watch_until_abandoned`'s
         // job, not this one's.
-        match tokio::time::timeout(
+        let outcome = tokio::time::timeout(
             crate::timeouts::http_response(),
             crate::engine::abandon::watch_until_abandoned(
                 &calls,
-                abandoned,
+                Arc::clone(&abandoned),
                 futures::future::join(handler_fut, io_fut),
             ),
         )
-        .await
-        {
+        .await;
+        // Past the head this bound is the call's only deadline, so its expiry
+        // arms the flag, as the dispatcher's deadline does before the head.
+        if outcome.is_err() {
+            abandoned.arm();
+        }
+        match outcome {
             // The handler's error faults the store; see the type's docs.
             Ok((handler_result, ())) => handler_result?,
             // The guest work behind the timed-out exchange cannot be cancelled
