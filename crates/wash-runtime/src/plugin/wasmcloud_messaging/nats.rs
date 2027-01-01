@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_nats::Subscriber;
 use futures::stream::StreamExt;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 use tracing::{Instrument, debug, instrument, trace, warn};
 use wasmtime::error::Context as _;
 
@@ -56,7 +56,7 @@ super::messaging_handler_dispatch! {
 }
 
 use crate::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
-use crate::engine::workload::{ResolvedWorkload, WorkloadItem};
+use crate::engine::workload::{ResolvedWorkload, ServiceMessaging, WorkloadItem};
 use crate::observability::{MeterKind, Meters};
 use crate::plugin::wasmcloud_messaging::Admitted;
 use crate::plugin::{HostPlugin, WitInterfaces, WorkloadTracker};
@@ -640,6 +640,10 @@ impl HostPlugin for NatsMessaging {
             component_id = %component_id,
         );
         span.follows_from(tracing::Span::current());
+        // Only a service's own subscriptions wait on it; a component serves
+        // each message on an instance of its own.
+        let mut service = (workload.service_id() == Some(component_id.as_str()))
+            .then(|| workload.watch_service_messaging());
         let handle = tokio::spawn(async move {
             debug!(
                 parent: &span,
@@ -647,7 +651,43 @@ impl HostPlugin for NatsMessaging {
                 "NATS subscriber loop started"
             );
             loop {
+                // Take a message only while the service can handle it. The rest
+                // of the queue group never sees one taken here, so messages
+                // wait in the subscription while the service starts, and the
+                // subscription ends with the service.
+                if let Some(service) = &mut service {
+                    let ended = tokio::select! {
+                        state = service.wait_for(|state| *state != ServiceMessaging::Starting) => {
+                            !matches!(state.as_deref(), Ok(ServiceMessaging::Serving))
+                        }
+                        _ = cancel_token.cancelled() => break,
+                    };
+                    if ended {
+                        // Stopping a workload ends its service too.
+                        if !workload.released() {
+                            warn!(
+                                parent: &span,
+                                workload.id = %workload.id(),
+                                component_id = %component_id,
+                                "service is no longer running; ending its NATS subscriptions"
+                            );
+                        }
+                        break;
+                    }
+                }
                 tokio::select! {
+                    // Messages last, so that none is taken for a workload that
+                    // is stopping or a service already known to be gone.
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        debug!(
+                            parent: &span,
+                            component_id = %component_id,
+                            "NATS subscriber loop cancelled"
+                        );
+                        break;
+                    }
+                    _ = service_changed(&mut service) => {}
                     maybe_msg = messages.next() => {
                         let msg = match maybe_msg {
                             None => {
@@ -909,14 +949,6 @@ impl HostPlugin for NatsMessaging {
                             super::log_delivery(&result);
                         });
                     }
-                    _ = cancel_token.cancelled() => {
-                        debug!(
-                            parent: &span,
-                            component_id = %component_id,
-                            "NATS subscriber loop cancelled"
-                        );
-                        break;
-                    }
                 }
             }
         });
@@ -961,6 +993,16 @@ impl HostPlugin for NatsMessaging {
             .await;
 
         Ok(())
+    }
+}
+
+/// Resolves when the service's state changes, or never without a service.
+async fn service_changed(service: &mut Option<watch::Receiver<ServiceMessaging>>) {
+    match service {
+        // An error means the workload is gone, which the caller's next look at
+        // the state reports.
+        Some(service) => drop(service.changed().await),
+        None => std::future::pending().await,
     }
 }
 
