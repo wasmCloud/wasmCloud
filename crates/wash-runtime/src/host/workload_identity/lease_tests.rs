@@ -585,8 +585,14 @@ async fn heartbeat_reports_configured_lease_verification() -> anyhow::Result<()>
             .with_label(label, (!signed).to_string())
             .with_workload_credentials(credentials)
             .build()?;
-        let heartbeat: crate::washlet::types::v2::HostHeartbeat = host.heartbeat().await?.into();
+        let heartbeat = host.heartbeat().await?;
         assert_eq!(heartbeat.labels.get(label), Some(&signed.to_string()));
+        // The label has to survive the conversion to the washlet's wire type.
+        #[cfg(feature = "washlet")]
+        {
+            let heartbeat: crate::washlet::types::v2::HostHeartbeat = heartbeat.into();
+            assert_eq!(heartbeat.labels.get(label), Some(&signed.to_string()));
+        }
     }
     let host = crate::host::Host::builder()
         .with_label(label, "true")

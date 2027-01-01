@@ -85,9 +85,12 @@ pub(crate) struct CollectBudget {
 }
 
 impl CollectBudget {
-    #[cfg(all(
-        feature = "wasi-blobstore",
-        feature = "wasm_component_model_implements"
+    #[cfg(any(
+        test,
+        all(
+            feature = "wasi-blobstore",
+            feature = "wasm_component_model_implements"
+        )
     ))]
     pub(crate) fn new(ceiling: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -99,9 +102,12 @@ impl CollectBudget {
 
     /// A budget of `ceiling` bytes whose every charge also counts against
     /// `parent`.
-    #[cfg(all(
-        feature = "wasi-blobstore",
-        feature = "wasm_component_model_implements"
+    #[cfg(any(
+        test,
+        all(
+            feature = "wasi-blobstore",
+            feature = "wasm_component_model_implements"
+        )
     ))]
     pub(crate) fn with_parent(ceiling: usize, parent: Arc<CollectBudget>) -> Arc<Self> {
         Arc::new(Self {

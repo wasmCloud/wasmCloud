@@ -116,14 +116,6 @@ impl ConsumerGroup {
             }
         }
     }
-
-    #[cfg(test)]
-    fn name(&self) -> Option<&str> {
-        match self {
-            Self::Grouped(name) => Some(name),
-            Self::Broadcast => None,
-        }
-    }
 }
 
 fn admission_workload_name<'a>(
@@ -1090,7 +1082,9 @@ async fn sync_with_server(client: &async_nats::Client) -> anyhow::Result<()> {
     }
 }
 
-#[cfg(test)]
+// The tests borrow a fake NATS server from `nats_credentials`, so they need the
+// features that build it.
+#[cfg(all(test, any(feature = "washlet", feature = "wasmcloud-nats")))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     //! Locks in the plugin's state-machine invariants without Docker or a NATS
@@ -1103,6 +1097,15 @@ mod tests {
         K8S_APP_NAME_ANNOTATION, WORKLOAD_DAEMONSET_ANNOTATION, WORKLOAD_DEPLOYMENT_ANNOTATION,
         WORKLOAD_REPLICASET_ANNOTATION, WORKLOAD_REPLICASET_LEGACY_ANNOTATION,
     };
+
+    impl ConsumerGroup {
+        fn name(&self) -> Option<&str> {
+            match self {
+                Self::Grouped(name) => Some(name),
+                Self::Broadcast => None,
+            }
+        }
+    }
 
     /// A plugin on a client that finished its handshake and needs no server
     /// after it: binding only records the group.

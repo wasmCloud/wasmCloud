@@ -352,6 +352,9 @@ jobs:
         run: |
           cargo check --locked -p wash-runtime --no-default-features
           cargo check --locked -p wash-runtime --no-default-features --features washlet
+          # `--profile test` checks the unit tests too, which need no fixtures.
+          cargo check --locked -p wash-runtime --no-default-features --lib --profile test
+          cargo check --locked -p wash-runtime --no-default-features --features washlet --lib --profile test
           cargo check --locked -p wash --no-default-features
       # The private release campaign stages these harnesses against the
       # release; catch API drift here instead. The libFuzzer archive is only
