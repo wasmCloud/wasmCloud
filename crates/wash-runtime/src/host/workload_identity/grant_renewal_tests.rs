@@ -303,10 +303,14 @@ async fn the_active_identity_follows_renewals_and_ends_with_the_lease() {
             namespace: Some("tenant-a".into()),
             identity_ref: Some("i1".into()),
             expires_at,
+            admitted: false,
         }
     };
     assert_eq!(credentials.active_identity("w1"), None);
     let mut held = bind("w1");
+    assert_eq!(credentials.active_identity("w1"), Some(held.clone()));
+    credentials.admit("w1", &app()).unwrap();
+    held.admitted = true;
     assert_eq!(credentials.active_identity("w1"), Some(held.clone()));
 
     let lease = SchedulingLease::new(

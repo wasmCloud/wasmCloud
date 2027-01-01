@@ -614,7 +614,20 @@ async fn an_unpinned_grant_needs_a_lease_that_allows_any_digest() -> anyhow::Res
     nothing_approved["approved_digests"] = json!([]);
     let mut contradictory = claims(1, 600)?;
     contradictory["allow_any_digest"] = json!(true);
-    for bad in [claims(1, 600)?, nothing_approved.clone(), contradictory] {
+    // The list is a required claim, even when it must be empty.
+    let mut null_list = contradictory.clone();
+    null_list["approved_digests"] = Value::Null;
+    let mut no_list = contradictory.clone();
+    if let Some(claims) = no_list.as_object_mut() {
+        claims.remove("approved_digests");
+    }
+    for bad in [
+        claims(1, 600)?,
+        nothing_approved.clone(),
+        contradictory,
+        null_list,
+        no_list,
+    ] {
         assert!(credentials.bind("w1", unpinned(&bad)?).is_err());
         assert!(!credentials.is_bound("w1"));
     }
@@ -631,7 +644,7 @@ async fn an_unpinned_grant_needs_a_lease_that_allows_any_digest() -> anyhow::Res
             .is_err()
     );
     let mut renewed = claims(2, 900)?;
-    renewed["approved_digests"] = Value::Null;
+    renewed["approved_digests"] = json!([]);
     renewed["allow_any_digest"] = json!(true);
     credentials.renew_lease("w1", Some("payments"), sign_claims(&renewed)?)?;
     credentials.release_all();

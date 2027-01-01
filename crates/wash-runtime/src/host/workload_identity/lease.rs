@@ -89,9 +89,7 @@ pub struct LeaseClaims {
     workload_id: String,
     namespace: String,
     identity_ref: String,
-    /// Empty only with `allow_any_digest`, when a signer may also leave it out
-    /// or send null.
-    #[serde(default, deserialize_with = "null_as_empty")]
+    /// Always present, and empty only with `allow_any_digest`.
     approved_digests: Vec<String>,
     /// Left out of a pinned lease, which hosts that predate it still accept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -100,12 +98,6 @@ pub struct LeaseClaims {
     iat: u64,
     exp: u64,
     seq: u64,
-}
-
-fn null_as_empty<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<String>, D::Error> {
-    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]

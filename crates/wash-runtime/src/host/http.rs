@@ -4732,6 +4732,10 @@ async fn run_http_server<T: Router>(
                         let connection: Arc<OnceLock<Arc<crate::host::ingress_identity::IngressConnection>>> =
                             Arc::default();
                         let served_connection = Arc::clone(&connection);
+                        let unserved = crate::host::ingress_identity::unserved(
+                            Arc::clone(&identity),
+                            Arc::clone(&connection),
+                        );
                         // What a guest is told it was reached over: this
                         // listener's own scheme, not a header a client can set.
                         let client_scheme = if tls_connection.is_some() {
@@ -4837,6 +4841,7 @@ async fn run_http_server<T: Router>(
                             let mut serve = std::pin::pin!(serve);
                             let mut deadline = std::pin::pin!(tokio::time::sleep(FIRST_REQUEST_TIMEOUT));
                             let mut expired = false;
+                            let mut unserved = std::pin::pin!(unserved);
                             let result = loop {
                                 tokio::select! {
                                     // Biased, so the connection is always polled
@@ -4852,6 +4857,10 @@ async fn run_http_server<T: Router>(
                                     biased;
                                     () = trust_revoked.cancelled() => {
                                         debug!(addr = ?client_addr, "closing a connection after ingress client trust changed");
+                                        return;
+                                    }
+                                    () = &mut unserved => {
+                                        debug!(addr = ?client_addr, "closing a connection a renewed identity grant no longer serves");
                                         return;
                                     }
                                     result = &mut serve => break result,
