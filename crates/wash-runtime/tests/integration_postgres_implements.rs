@@ -3,8 +3,9 @@
 //! The `postgres-implements` fixture imports `wasmcloud:postgres/query` **twice**
 //! under the component-model labels `team-a` and `team-b` (the WIT named-import
 //! clause — `import team-a: wasmcloud:postgres/query@…;`). On each HTTP request
-//! it reads team A's table through both labels and answers `isolated` only when
-//! the `team-a` read returns a row and the `team-b` read is refused.
+//! it reads team A's table through both labels and answers `isolated`, with the
+//! error `team-b` got, only when the `team-a` read returns a row and the
+//! `team-b` read is refused.
 //!
 //! The host binds a single [`WasmcloudPostgres`] plugin and declares the two
 //! named interfaces, each carrying a different postgres role's credentials. The
@@ -67,7 +68,6 @@ fn named_pg(name: &str, url: &str) -> WitInterface {
     }
 }
 
-/// Build a single connection pool from one URL (used for admin DB setup).
 /// A workload's named `wasmcloud:postgres` import, with nothing of its own: its
 /// `url` is the operator's.
 fn pg_label(name: &str) -> WitInterface {
@@ -77,6 +77,7 @@ fn pg_label(name: &str) -> WitInterface {
     }
 }
 
+/// Build a single connection pool from one URL (used for admin DB setup).
 async fn connect(url: &str) -> Result<PgId> {
     let registry = WasmcloudPostgres::multiplexer()
         .build_registry(&HashSet::from([named_pg("admin", url)]))
@@ -131,6 +132,24 @@ async fn implements_imports_route_to_per_credential_connections() -> Result<()> 
             .await
             .map_err(|e| anyhow!("admin setup failed on `{stmt}`: {e:?}"))?;
     }
+
+    // The guest only reads, so check writes here, with both labels routed
+    // through one registry.
+    let teams = WasmcloudPostgres::multiplexer()
+        .build_registry(&HashSet::from([
+            named_pg("team-a", &team_a_url),
+            named_pg("team-b", &team_b_url),
+        ]))
+        .await?;
+    teams["team-a"]
+        .execute("INSERT INTO team_a_data (id, val) VALUES (2, 'hi')")
+        .await
+        .map_err(|e| anyhow!("team-a write failed: {e:?}"))?;
+    let write = teams["team-b"]
+        .execute("INSERT INTO team_a_data (id, val) VALUES (3, 'nope')")
+        .await;
+    let write_err = format!("{:?}", write.expect_err("team-b write should be denied"));
+    assert!(write_err.contains("permission denied"), "{write_err}");
 
     // Stand up a host with the postgres plugin (no shared bouncer URL: purely
     // implements-routed) plus an HTTP entrypoint to drive the guest.
@@ -224,10 +243,10 @@ async fn implements_imports_route_to_per_credential_connections() -> Result<()> 
     let status = response.status();
     let body = response.text().await?;
     assert!(status.is_success(), "expected 200, got {status}: {body}");
-    assert_eq!(
-        body, "isolated",
+    assert!(
+        body.starts_with("isolated: ") && body.contains("permission denied"),
         "each implements import must route to its own credentialed connection \
-         (team-a reads, team-b denied)"
+         (team-a reads, postgres denies team-b): {body}"
     );
 
     Ok(())

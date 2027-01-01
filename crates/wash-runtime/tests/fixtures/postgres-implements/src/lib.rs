@@ -38,15 +38,14 @@ impl Guest for Component {
 fn run() -> String {
     // Both labels point at the same postgres instance but with different
     // credentials: team-a owns `team_a_data`, team-b has no grant on it.
-    let a_ok = bindings::team_a::query(SELECT, &[])
-        .map(|rows| !rows.is_empty())
-        .unwrap_or(false);
-    let b_denied = bindings::team_b::query(SELECT, &[]).is_err();
+    let team_a = bindings::team_a::query(SELECT, &[]);
+    let team_b = bindings::team_b::query(SELECT, &[]);
 
-    if a_ok && b_denied {
-        "isolated".to_string()
-    } else {
-        format!("leak: team-a-ok={a_ok} team-b-denied={b_denied}")
+    // Report why team-b was refused, so the test can tell a denied read from a
+    // connection that failed.
+    match (team_a, team_b) {
+        (Ok(rows), Err(refusal)) if !rows.is_empty() => format!("isolated: {refusal:?}"),
+        (team_a, team_b) => format!("leak: team-a={team_a:?} team-b={team_b:?}"),
     }
 }
 

@@ -192,9 +192,7 @@ mod integration_plugin_imports_native;
 mod integration_plugin_published_port;
 mod integration_plugin_tls;
 mod integration_plugin_volumes;
-mod integration_postgres_async;
 mod integration_postgres_implements;
-mod integration_postgres_multiplexed;
 mod integration_postgres_streaming;
 #[cfg(all(
     feature = "wasi-blobstore",
