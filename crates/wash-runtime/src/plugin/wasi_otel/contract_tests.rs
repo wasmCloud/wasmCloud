@@ -355,6 +355,7 @@ async fn guest_telemetry_reaches_providers_with_its_shape_intact() {
     t::Host::on_end(&mut ctx, span()).await.unwrap();
     l::Host::on_emit(&mut ctx, record(Some(17))).await.unwrap();
     m::Host::export(&mut ctx, metrics()).await.unwrap().unwrap();
+    flush(&plugin).await;
 
     let exported = spans.get_finished_spans().unwrap();
     assert_eq!(exported.len(), 1);
@@ -506,21 +507,24 @@ async fn stop_drains_batched_spans() {
     assert_eq!(*names.0.lock().unwrap(), ["request"]);
 }
 
+/// Exports what `plugin` has recorded, as its scheduled flush would.
+async fn flush(plugin: &WasiOtel) {
+    let provider = plugin.meter_provider.read().await.clone().unwrap();
+    plugin.flush_metrics(provider).await.unwrap();
+}
+
 #[tokio::test]
-async fn export_reports_a_flush_failure() {
-    let plugin = Arc::new(WasiOtel::default());
+async fn a_failed_flush_is_reported_to_the_host() {
+    let plugin = WasiOtel::default();
     let provider = SdkMeterProvider::builder()
         .with_reader(PeriodicReader::builder(InMemoryMetricExporter::default()).build())
         .build();
     provider.shutdown().unwrap();
-    *plugin.meter_provider.write().await = Some(provider);
-    let mut shared = context(Some(plugin));
-    let mut ctx = extract_active_ctx(&mut shared);
-    let error = m::Host::export(&mut ctx, metrics())
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert!(error.starts_with("Failed to flush metrics"), "{error}");
+    let error = plugin.flush_metrics(provider).await.unwrap_err();
+    assert!(
+        error.to_string().starts_with("the exporter failed"),
+        "{error}"
+    );
 }
 
 /// An exporter whose transport, like OTLP's, only progresses while the runtime
@@ -622,20 +626,12 @@ fn on_one_worker(test: impl Future<Output = ()> + Send + 'static) {
     outcome.expect("the runtime deadlocked");
 }
 
-#[test]
-fn a_metrics_flush_leaves_the_runtime_running() {
-    on_one_worker(async {
-        let (plugin, exporter) = runtime_bound_plugin().await;
-        let export = tokio::spawn(export_metrics(plugin.clone()));
-
-        exporter.started.acquire().await.unwrap().forget();
-        tokio::spawn(async {}).await.unwrap();
-        assert!(!export.is_finished());
-        assert!(plugin.meter_provider.try_write().is_ok());
-
-        exporter.release.add_permits(1);
-        export.await.unwrap().unwrap();
-    });
+/// `plugin`, flushing `interval` after an export and waiting at most `budget`.
+fn flushing_after(plugin: Arc<WasiOtel>, interval: Duration, budget: Duration) -> Arc<WasiOtel> {
+    let mut plugin = Arc::into_inner(plugin).unwrap();
+    plugin.flush_interval = interval;
+    plugin.flush_budget = budget;
+    Arc::new(plugin)
 }
 
 async fn export_metrics(plugin: Arc<WasiOtel>) -> Result<(), String> {
@@ -645,30 +641,43 @@ async fn export_metrics(plugin: Arc<WasiOtel>) -> Result<(), String> {
 }
 
 #[test]
-fn queued_exports_share_one_flush_and_its_outcome() {
+fn a_metrics_flush_leaves_the_runtime_running() {
     on_one_worker(async {
-        for failing in [false, true] {
-            let (plugin, exporter) = runtime_bound_plugin().await;
-            let first = tokio::spawn(export_metrics(plugin.clone()));
-            exporter.started.acquire().await.unwrap().forget();
+        let (plugin, exporter) = runtime_bound_plugin().await;
+        let plugin = flushing_after(plugin, Duration::ZERO, METRICS_FLUSH_BUDGET);
+        export_metrics(plugin.clone()).await.unwrap();
 
-            let queued = [(); 3].map(|()| tokio::spawn(export_metrics(plugin.clone())));
-            while plugin.flush_requests.load(Ordering::SeqCst) < 4 {
-                tokio::task::yield_now().await;
-            }
+        exporter.started.acquire().await.unwrap().forget();
+        tokio::spawn(async {}).await.unwrap();
+        assert!(plugin.flushing.try_lock().is_err());
+        assert!(plugin.meter_provider.try_write().is_ok());
 
-            exporter.release.add_permits(1);
-            first.await.unwrap().unwrap();
+        exporter.release.add_permits(1);
+        drop(plugin.flushing.lock().await);
+    });
+}
 
-            // The queued exports need only this one further flush.
-            exporter.started.acquire().await.unwrap().forget();
-            exporter.failing.store(failing, Ordering::SeqCst);
-            exporter.release.add_permits(1);
-            for export in queued {
-                assert_eq!(export.await.unwrap().is_err(), failing);
-            }
-            assert_eq!(exporter.started.available_permits(), 0);
+#[test]
+fn exports_return_at_once_and_share_one_flush() {
+    on_one_worker(async {
+        let interval = Duration::from_millis(200);
+        let (plugin, exporter) = runtime_bound_plugin().await;
+        let plugin = flushing_after(plugin, interval, METRICS_FLUSH_BUDGET);
+        // Each export returns while the exporter would block it.
+        for _ in 0..3 {
+            export_metrics(plugin.clone()).await.unwrap();
         }
+        assert_eq!(exporter.started.available_permits(), 0);
+
+        exporter.started.acquire().await.unwrap().forget();
+        exporter.release.add_permits(1);
+        drop(plugin.flushing.lock().await);
+        tokio::time::sleep(interval * 2).await;
+        assert_eq!(exporter.started.available_permits(), 0);
+
+        export_metrics(plugin.clone()).await.unwrap();
+        exporter.started.acquire().await.unwrap().forget();
+        exporter.release.add_permits(1);
     });
 }
 
@@ -676,20 +685,24 @@ fn queued_exports_share_one_flush_and_its_outcome() {
 fn stuck_flushes_time_out_without_stacking_up() {
     on_one_worker(async {
         let (plugin, exporter) = runtime_bound_plugin().await;
-        let mut plugin = Arc::into_inner(plugin).unwrap();
-        plugin.flush_budget = Duration::from_millis(500);
-        let plugin = Arc::new(plugin);
+        let plugin = flushing_after(
+            plugin,
+            Duration::from_secs(3600),
+            Duration::from_millis(200),
+        );
+        export_metrics(plugin.clone()).await.unwrap();
+        let provider = plugin.meter_provider.read().await.clone().unwrap();
 
-        let stuck = [(); 3].map(|()| tokio::spawn(export_metrics(plugin.clone())));
-        for export in stuck {
-            let error = export.await.unwrap().unwrap_err();
-            assert!(error.starts_with("Failed to flush metrics"), "{error}");
-        }
+        let error = plugin.flush_metrics(provider.clone()).await.unwrap_err();
+        assert!(error.to_string().starts_with("timed out"), "{error}");
+        let error = plugin.flush_metrics(provider.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("still running"), "{error}");
 
-        // Only the first of those reached the exporter, so once it is released
-        // the next export is the second one the exporter sees.
+        // Only the first flush reached the exporter. Once it is released, the
+        // next flush does too.
         exporter.release.add_permits(10);
-        export_metrics(plugin).await.unwrap();
+        drop(plugin.flushing.lock().await);
+        plugin.flush_metrics(provider).await.unwrap();
         assert_eq!(exporter.started.available_permits(), 2);
     });
 }
@@ -873,11 +886,12 @@ fn latest_totals(exporter: &InMemoryMetricExporter) -> (f64, f64) {
 /// one guest instance.
 async fn totals_after(exports: Vec<m::ResourceMetrics>) -> Vec<(f64, f64)> {
     let (plugin, exporter) = metering_plugin().await;
-    let mut shared = context(Some(plugin));
+    let mut shared = context(Some(plugin.clone()));
     let mut ctx = extract_active_ctx(&mut shared);
     let mut totals = Vec::new();
     for export in exports {
         m::Host::export(&mut ctx, export).await.unwrap().unwrap();
+        flush(&plugin).await;
         totals.push(latest_totals(&exporter));
     }
     totals
@@ -899,7 +913,7 @@ async fn repeated_cumulative_exports_add_only_their_growth() {
 async fn instances_sharing_a_start_time_count_separately() {
     use m::Temporality::Cumulative;
     let (plugin, exporter) = metering_plugin().await;
-    let mut instances = [context(Some(plugin.clone())), context(Some(plugin))];
+    let mut instances = [context(Some(plugin.clone())), context(Some(plugin.clone()))];
     let mut totals = Vec::new();
     for (instance, requests) in [(0, 3), (1, 2), (0, 4)] {
         let mut ctx = extract_active_ctx(&mut instances[instance]);
@@ -907,6 +921,7 @@ async fn instances_sharing_a_start_time_count_separately() {
             .await
             .unwrap()
             .unwrap();
+        flush(&plugin).await;
         totals.push(latest_totals(&exporter));
     }
     assert_eq!(totals, [(3.0, 1.0), (5.0, 2.0), (6.0, 2.0)]);
@@ -960,7 +975,11 @@ fn encodings_of_one_attribute_value_share_a_total() {
         name: "requests".into(),
         value,
         is_monotonic: true,
-        attributes: vec![value::AttributeDecoder::default().attribute("ratio".into(), encoded)],
+        attributes: vec![
+            value::AttributeDecoder::default()
+                .attribute("ratio", encoded)
+                .unwrap(),
+        ],
         series_start: Some((1, 0)),
     };
     let mut totals = CumulativeTotals::default();
@@ -972,7 +991,7 @@ fn encodings_of_one_attribute_value_share_a_total() {
 #[tokio::test]
 async fn metric_attributes_are_exported_with_their_types() {
     let (plugin, exporter) = metering_plugin().await;
-    let mut shared = context(Some(plugin));
+    let mut shared = context(Some(plugin.clone()));
     let mut ctx = extract_active_ctx(&mut shared);
 
     let mut export = metrics();
@@ -987,6 +1006,7 @@ async fn metric_attributes_are_exported_with_their_types() {
         attributes[0].value = "200".into();
     }
     m::Host::export(&mut ctx, export).await.unwrap().unwrap();
+    flush(&plugin).await;
 
     let points = f64_points(&exporter.get_finished_metrics().unwrap());
     let expected = vec![KeyValue::new("route", 200_i64)];
@@ -1052,6 +1072,128 @@ fn non_finite_values_are_dropped_and_leave_the_total_intact() {
     assert_eq!(totals.increment(&counter(5.0)), Some(3.0));
 }
 
+#[tokio::test]
+async fn spans_keep_what_their_limits_allow_and_count_the_rest() {
+    let spans = InMemorySpanExporter::default();
+    let plugin = plugin_tracing_to(spans.clone()).await;
+    let limits = plugin.span_limits;
+    let mut shared = context(Some(plugin));
+    let mut ctx = extract_active_ctx(&mut shared);
+
+    let numbered = |count: u32| {
+        (0..count)
+            .map(|index| types::KeyValue {
+                key: format!("k{index}"),
+                value: index.to_string(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut span = span();
+    span.attributes = numbered(limits.max_attributes_per_span + 2);
+    let event = t::Event {
+        name: "ready".into(),
+        time: time(),
+        attributes: numbered(limits.max_attributes_per_event + 1),
+    };
+    span.events = vec![event; limits.max_events_per_span as usize + 3];
+    let mut link = span.links[0].clone();
+    link.attributes = numbered(limits.max_attributes_per_link + 1);
+    let mut invalid = link.clone();
+    invalid.span_context.span_id = "0000000000000000".into();
+    span.links = vec![link; limits.max_links_per_span as usize + 4];
+    // The SDK discards a link to an invalid span context without counting it.
+    span.links.insert(0, invalid);
+    t::Host::on_end(&mut ctx, span).await.unwrap();
+
+    let exported = &spans.get_finished_spans().unwrap()[0];
+    assert_eq!(
+        exported.attributes,
+        numbered_values(limits.max_attributes_per_span)
+    );
+    assert_eq!(exported.dropped_attributes_count, 2);
+
+    assert_eq!(
+        exported.events.events.len(),
+        limits.max_events_per_span as usize
+    );
+    assert_eq!(exported.events.dropped_count, 3);
+    let event = &exported.events.events[0];
+    assert_eq!(
+        event.attributes,
+        numbered_values(limits.max_attributes_per_event)
+    );
+    assert_eq!(event.dropped_attributes_count, 1);
+
+    assert_eq!(
+        exported.links.links.len(),
+        limits.max_links_per_span as usize
+    );
+    assert_eq!(exported.links.dropped_count, 4);
+    let link = &exported.links.links[0];
+    assert_eq!(link.span_context.span_id().to_string(), LINK_SPAN_ID);
+    assert_eq!(
+        link.attributes,
+        numbered_values(limits.max_attributes_per_link)
+    );
+    assert_eq!(link.dropped_attributes_count, 1);
+}
+
+#[tokio::test]
+async fn a_spans_text_shares_one_budget_led_by_its_name_and_status() {
+    let spans = InMemorySpanExporter::default();
+    let plugin = plugin_tracing_to(spans.clone()).await;
+    let mut shared = context(Some(plugin));
+    let mut ctx = extract_active_ctx(&mut shared);
+
+    let huge = "x".repeat(1 << 20);
+    let mut span = span();
+    span.name = huge.clone();
+    span.status = t::Status::Error(huge.clone());
+    span.events[0].name = huge.clone();
+    span.attributes[0].value = format!("\"{huge}\"");
+    t::Host::on_end(&mut ctx, span).await.unwrap();
+
+    let exported = &spans.get_finished_spans().unwrap()[0];
+    let name = exported.name.len();
+    assert!(0 < name && name < huge.len(), "{name}");
+    let Status::Error { description } = &exported.status else {
+        panic!("{:?}", exported.status);
+    };
+    // The name took the whole budget, leaving nothing for the rest.
+    assert!(description.is_empty());
+    assert!(exported.events.events[0].name.is_empty());
+    assert!(exported.attributes.is_empty());
+}
+
+/// The first `count` of the attributes `k0 = 0`, `k1 = 1`, ...
+fn numbered_values(count: u32) -> Vec<KeyValue> {
+    (0..count)
+        .map(|index| KeyValue::new(format!("k{index}"), i64::from(index)))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_workload_records_no_more_series_than_its_limit() {
+    let (plugin, exporter) = metering_plugin().await;
+    let mut shared = context(Some(plugin.clone()));
+    let mut ctx = extract_active_ctx(&mut shared);
+
+    let mut export = metrics();
+    let template = export.scope_metrics[0].metrics[0].clone();
+    export.scope_metrics[0].metrics = (0..=series::MAX_WORKLOAD_SERIES)
+        .map(|index| m::Metric {
+            name: format!("gauge{index}"),
+            ..template.clone()
+        })
+        .collect();
+    m::Host::export(&mut ctx, export).await.unwrap().unwrap();
+    flush(&plugin).await;
+
+    let points = f64_points(&exporter.get_finished_metrics().unwrap());
+    assert_eq!(points.len(), series::MAX_WORKLOAD_SERIES);
+    assert!(!points.contains_key(&format!("gauge{}", series::MAX_WORKLOAD_SERIES)));
+}
+
 /// Keeps the resource its provider hands it.
 #[derive(Clone, Debug, Default)]
 struct SpanResource(Arc<Mutex<Option<Resource>>>);
@@ -1108,6 +1250,7 @@ fn exported_resources(plugin: Arc<WasiOtel>, vars: [(&str, Option<&str>); 2]) ->
         }]);
         l::Host::on_emit(&mut ctx, log).await.unwrap();
         m::Host::export(&mut ctx, metrics()).await.unwrap().unwrap();
+        flush(&plugin).await;
     });
     let tracer = runtime.block_on(plugin.tracer_provider.read()).clone();
     tracer.unwrap().force_flush().unwrap();

@@ -5,6 +5,7 @@ use opentelemetry::trace::{
     Link, SpanContext, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId, TraceState,
 };
 use opentelemetry::{Context, Key, KeyValue};
+use opentelemetry_sdk::trace::SpanLimits;
 use opentelemetry_semantic_conventions::resource::SERVICE_NAME;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,6 +15,7 @@ use super::bindings::wasi::otel::tracing as wasi_tracing;
 use super::bindings::wasi::otel::tracing::{
     SpanContext as WitSpanContext, TraceFlags as WitTraceFlags,
 };
+use super::bindings::wasi::otel::types::KeyValue as WitKeyValue;
 use super::value::{AttributeDecoder, LogDecoder};
 
 /// The severity texts the host forwards. The SDK takes only `&'static str`, so
@@ -362,24 +364,64 @@ fn time_since_epoch(seconds: u64, nanoseconds: u32) -> Option<SystemTime> {
         .and_then(|duration| UNIX_EPOCH.checked_add(duration))
 }
 
-/// Convert WASI key-value pairs to OpenTelemetry KeyValue attributes.
+/// Convert WASI key-value pairs to OpenTelemetry KeyValue attributes. Those
+/// past the decoder's budget are dropped.
 ///
-/// Attributes are decoded in key order, so which arrays fit the budget does not
+/// Attributes are decoded in key order, so which ones fit the budget does not
 /// depend on the order the guest wrote them in. Otherwise one metric series
 /// could decode differently between exports and split its total.
-fn convert_key_values(
-    decoder: &mut AttributeDecoder,
-    attrs: &[super::bindings::wasi::otel::types::KeyValue],
-) -> Vec<KeyValue> {
+fn convert_key_values(decoder: &mut AttributeDecoder, attrs: &[WitKeyValue]) -> Vec<KeyValue> {
     let mut by_key: Vec<_> = attrs.iter().enumerate().collect();
     by_key.sort_by(|(_, a), (_, b)| a.key.cmp(&b.key));
 
     let mut decoded: Vec<_> = by_key
         .into_iter()
-        .map(|(index, kv)| (index, decoder.attribute(kv.key.clone(), &kv.value)))
+        .filter_map(|(index, kv)| Some((index, decoder.attribute(&kv.key, &kv.value)?)))
         .collect();
     decoded.sort_by_key(|(index, _)| *index);
     decoded.into_iter().map(|(_, kv)| kv).collect()
+}
+
+/// [`convert_key_values`] for the first `limit` attributes, the most the SDK
+/// keeps. The rest become placeholders, never decoded, that the SDK drops and
+/// counts as dropped. If the budget dropped any of the first `limit`, the SDK
+/// would keep and export a placeholder, so the rest are then left out instead.
+fn convert_key_values_within(
+    decoder: &mut AttributeDecoder,
+    attrs: &[WitKeyValue],
+    limit: u32,
+) -> Vec<KeyValue> {
+    let limit = usize::try_from(limit)
+        .unwrap_or(usize::MAX)
+        .min(attrs.len());
+    let mut kept = convert_key_values(decoder, &attrs[..limit]);
+    if kept.len() == limit {
+        kept.resize(attrs.len(), KeyValue::new("", false));
+    }
+    kept
+}
+
+/// Converts items until `limit` of them are kept, skipping any that `convert`
+/// rejects, then adds a cheap `placeholder` for each item left over, so that
+/// the SDK, which keeps the first `limit`, counts those as dropped.
+fn within_limit<'item, Item: 'item, Converted>(
+    items: impl IntoIterator<Item = &'item Item>,
+    limit: u32,
+    mut convert: impl FnMut(&Item) -> Option<Converted>,
+    placeholder: impl FnMut() -> Converted,
+) -> Vec<Converted> {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut kept = Vec::new();
+    let mut rest = items.into_iter();
+    while kept.len() < limit {
+        let Some(item) = rest.next() else {
+            break;
+        };
+        kept.extend(convert(item));
+    }
+
+    kept.resize_with(kept.len() + rest.count(), placeholder);
+    kept
 }
 
 /// Convert WASI trace flags to OTel `TraceFlags`, preserving the sampled bit.
@@ -499,46 +541,91 @@ pub fn summarize_span_data(span: &wasi_tracing::SpanData) -> SpanSummary {
     }
 }
 
-/// A span's attributes, events and links, decoded with one shared budget.
+/// A span's guest-written text, decoded with one shared budget.
 pub struct SpanParts {
+    pub name: String,
+    pub status: Status,
     pub attributes: Vec<KeyValue>,
     pub events: Vec<(String, SystemTime, Vec<KeyValue>)>,
     pub links: Vec<Link>,
 }
 
-/// Extract a span's attributes, events and links for recording. Links keep
-/// their span context.
-pub fn extract_span_parts(span: &wasi_tracing::SpanData) -> SpanParts {
+/// Extract a span's name, status, attributes, events and links for recording.
+/// Links keep their span context. Only what the SDK keeps under `limits` is
+/// decoded, and the name and status come first, so attributes cannot crowd
+/// them out of the budget.
+pub fn extract_span_parts(span: &wasi_tracing::SpanData, limits: &SpanLimits) -> SpanParts {
     let mut decoder = AttributeDecoder::default();
-    let attributes = convert_key_values(&mut decoder, &span.attributes);
-    let events = span
-        .events
-        .iter()
-        .map(|e| {
-            (
-                e.name.clone(),
-                convert_datetime(&e.time),
-                convert_key_values(&mut decoder, &e.attributes),
-            )
-        })
-        .collect();
-    let links = span
-        .links
-        .iter()
-        .map(|link| {
-            Link::new(
+    let name = decoder.text(&span.name);
+    let status = match &span.status {
+        wasi_tracing::Status::Error(message) => Status::error(decoder.text(message)),
+        status => convert_status(status),
+    };
+    let attributes = convert_key_values_within(
+        &mut decoder,
+        &span.attributes,
+        limits.max_attributes_per_span,
+    );
+    let events = within_limit(
+        &span.events,
+        limits.max_events_per_span,
+        |event| {
+            Some((
+                decoder.text(&event.name),
+                convert_datetime(&event.time),
+                convert_key_values_within(
+                    &mut decoder,
+                    &event.attributes,
+                    limits.max_attributes_per_event,
+                ),
+            ))
+        },
+        || (String::new(), UNIX_EPOCH, Vec::new()),
+    );
+    // The SDK discards links to invalid span contexts, uncounted, before it
+    // applies its limit, so they are left out here and the placeholders'
+    // context is valid.
+    let links = within_limit(
+        span.links
+            .iter()
+            .filter(|link| has_valid_ids(&link.span_context)),
+        limits.max_links_per_span,
+        |link| {
+            Some(Link::new(
                 wit_span_context_to_otel(&link.span_context),
-                convert_key_values(&mut decoder, &link.attributes),
+                convert_key_values_within(
+                    &mut decoder,
+                    &link.attributes,
+                    limits.max_attributes_per_link,
+                ),
                 0,
-            )
-        })
-        .collect();
+            ))
+        },
+        || {
+            let span_context = SpanContext::new(
+                TraceId::from(1),
+                SpanId::from(1),
+                TraceFlags::default(),
+                false,
+                TraceState::NONE,
+            );
+            Link::new(span_context, Vec::new(), 0)
+        },
+    );
 
     SpanParts {
+        name,
+        status,
         attributes,
         events,
         links,
     }
+}
+
+/// Whether [`wit_span_context_to_otel`] makes a valid span context of `ctx`.
+fn has_valid_ids(ctx: &WitSpanContext) -> bool {
+    TraceId::from_hex(&ctx.trace_id).is_ok_and(|id| id != TraceId::INVALID)
+        && SpanId::from_hex(&ctx.span_id).is_ok_and(|id| id != SpanId::INVALID)
 }
 
 #[cfg(test)]
@@ -644,7 +731,8 @@ mod tests {
             attributes,
             events,
             links,
-        } = extract_span_parts(&span);
+            ..
+        } = extract_span_parts(&span, &SpanLimits::default());
         assert!(attributes.iter().all(is_array));
         assert!(events.iter().flat_map(|(_, _, kvs)| kvs).all(is_array));
         assert!(!links.iter().flat_map(|l| &l.attributes).any(is_array));
@@ -708,7 +796,8 @@ mod tests {
             attributes,
             events,
             links,
-        } = extract_span_parts(&span);
+            ..
+        } = extract_span_parts(&span, &SpanLimits::default());
         assert_eq!(attributes, vec![KeyValue::new("route", "/hello")]);
         assert_eq!(
             events,
