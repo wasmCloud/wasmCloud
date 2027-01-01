@@ -2,10 +2,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_nats::Subscriber;
-use futures::stream::StreamExt;
 use tokio::sync::{RwLock, watch};
 use tracing::{Instrument, debug, instrument, trace, warn};
 use wasmtime::error::Context as _;
+
+mod drain;
+
+use drain::{Drain, Intake};
 
 mod bindings {
     crate::wasmtime::component::bindgen!({
@@ -72,6 +75,7 @@ pub struct ComponentData {
     subscriptions: Vec<String>,
     consumer_group: ConsumerGroup,
     cancel_token: tokio_util::sync::CancellationToken,
+    drain: Drain,
     task_handle: Option<tokio::task::JoinHandle<()>>,
     /// Bounds how many messages this component processes at once, and so how
     /// many instances the subscription may create. See [`super::Admission`].
@@ -504,10 +508,12 @@ impl HostPlugin for NatsMessaging {
                 max_in_flight = admission.limit(),
                 "tracking handler component for NATS messaging"
             );
+            let cancel_token = tokio_util::sync::CancellationToken::new();
             self.tracker.write().await.add_component(
                 component_handle,
                 ComponentData {
-                    cancel_token: tokio_util::sync::CancellationToken::new(),
+                    drain: Drain::new(cancel_token.clone()),
+                    cancel_token,
                     subscriptions: raw_subscriptions,
                     consumer_group,
                     task_handle: None,
@@ -527,11 +533,12 @@ impl HostPlugin for NatsMessaging {
     ) -> anyhow::Result<()> {
         debug!("on_workload_resolved entered for NATS messaging");
 
-        let (cancel_token, subjects, consumer_group, admission) = {
+        let (cancel_token, drain, subjects, consumer_group, admission) = {
             let lock = self.tracker.read().await;
             match lock.get_component_data(component_id) {
                 Some(data) => (
                     data.cancel_token.clone(),
+                    data.drain.clone(),
                     data.subscriptions.clone(),
                     data.consumer_group.clone(),
                     data.admission.clone(),
@@ -620,7 +627,8 @@ impl HostPlugin for NatsMessaging {
             warn!(error = ?e, "failed to sync subscriptions with NATS server");
         }
 
-        let mut messages = futures::stream::select_all(subscriptions);
+        let mut intake = Intake::new(subscriptions, drain.stop.clone());
+        let deliveries = drain.deliveries;
         let guest_meter = self.meters.read().await.guest();
         // The identity every message on this component is measured under,
         // resolved once here rather than per delivery.
@@ -644,13 +652,14 @@ impl HostPlugin for NatsMessaging {
         // each message on an instance of its own.
         let mut service = (workload.service_id() == Some(component_id.as_str()))
             .then(|| workload.watch_service_messaging());
-        let handle = tokio::spawn(async move {
+        let handle = drain.subscriber.spawn(async move {
             debug!(
                 parent: &span,
                 subjects = ?subjects,
                 "NATS subscriber loop started"
             );
             loop {
+                intake.settle();
                 // Take a message only while the service can handle it. The rest
                 // of the queue group never sees one taken here, so messages
                 // wait in the subscription while the service starts, and the
@@ -660,11 +669,12 @@ impl HostPlugin for NatsMessaging {
                         state = service.wait_for(|state| *state != ServiceMessaging::Starting) => {
                             !matches!(state.as_deref(), Ok(ServiceMessaging::Serving))
                         }
+                        _ = intake.drained() => break,
                         _ = cancel_token.cancelled() => break,
                     };
                     if ended {
                         // Stopping a workload ends its service too.
-                        if !workload.released() {
+                        if !intake.stopping() && !workload.released() {
                             warn!(
                                 parent: &span,
                                 workload.id = %workload.id(),
@@ -688,8 +698,16 @@ impl HostPlugin for NatsMessaging {
                         break;
                     }
                     _ = service_changed(&mut service) => {}
-                    maybe_msg = messages.next() => {
+                    maybe_msg = intake.next() => {
                         let msg = match maybe_msg {
+                            None if intake.stopping() => {
+                                debug!(
+                                    parent: &span,
+                                    component_id = %component_id,
+                                    "NATS subscriber loop drained"
+                                );
+                                break;
+                            }
                             None => {
                                 warn!(
                                     parent: &span,
@@ -745,14 +763,16 @@ impl HostPlugin for NatsMessaging {
                                 body,
                                 reply_to,
                             };
-                            match http_handler
-                                .deliver_trigger_service_message(
-                                    workload.id(),
-                                    broker,
-                                    attributes.clone(),
-                                )
-                                .await
-                            {
+                            let delivery = http_handler.deliver_trigger_service_message(
+                                workload.id(),
+                                broker,
+                                attributes.clone(),
+                            );
+                            let delivered = tokio::select! {
+                                delivered = intake.during(delivery) => delivered,
+                                _ = cancel_token.cancelled() => break,
+                            };
+                            match delivered {
                                 Ok(Ok(())) => debug!(%subject, "trigger service handled message"),
                                 Ok(Err(e)) => {
                                     warn!(workload.id = %workload.id(), %subject, error = %e, "trigger service message handler returned error")
@@ -809,7 +829,7 @@ impl HostPlugin for NatsMessaging {
                             super::PoolCharge::Reserve
                         };
                         let permit = tokio::select! {
-                            admitted = admission.acquire_before_deadline(&component_id, &subject, charge) => {
+                            admitted = intake.during(admission.acquire_before_deadline(&component_id, &subject, charge)) => {
                                 match admitted {
                                     Admitted::Slot(permit) => permit,
                                     // Already logged and counted; drop this
@@ -868,7 +888,7 @@ impl HostPlugin for NatsMessaging {
                             let component_id = component_id.clone();
                             let instance_pre = pre.instance_pre().clone();
                             let admission = admission.clone();
-                            tokio::spawn(async move {
+                            deliveries.spawn(async move {
                                 // The permit goes along: released on
                                 // completion, trap or not — which is what
                                 // frees the slot this message holds — and
@@ -890,17 +910,22 @@ impl HostPlugin for NatsMessaging {
                             continue;
                         }
 
-                        let mut store = match workload
-                            .new_store_as(&component_id, Some(&identity))
-                            .await
-                        {
+                        let store = tokio::select! {
+                            store = intake.during(workload.new_store_as(&component_id, Some(&identity))) => store,
+                            _ = cancel_token.cancelled() => break,
+                        };
+                        let mut store = match store {
                             Err(e) => {
                                 warn!(workload.id = %workload.id(), "failed to create store for component {component_id}: {e}");
                                 continue;
                             }
                             Ok(s) => s,
                         };
-                        let proxy = match pre.instantiate(&mut store).await {
+                        let proxy = tokio::select! {
+                            proxy = intake.during(pre.instantiate(&mut store)) => proxy,
+                            _ = cancel_token.cancelled() => break,
+                        };
+                        let proxy = match proxy {
                             Err(e) => {
                                 warn!(workload.id = %workload.id(), "failed to instantiate component {component_id}: {e}");
                                 continue;
@@ -927,7 +952,7 @@ impl HostPlugin for NatsMessaging {
                         let deadline = call.arm_on_timer();
 
                         let attributes = std::sync::Arc::clone(&attributes);
-                        tokio::spawn(async move {
+                        deliveries.spawn(async move {
                             // Released on completion, trap or not — which is
                             // what frees the instance slot this message holds.
                             let _permit = permit;
@@ -951,6 +976,17 @@ impl HostPlugin for NatsMessaging {
                     }
                 }
             }
+
+            let dropped = intake.unhandled().await;
+            if dropped > 0 {
+                warn!(
+                    parent: &span,
+                    workload.id = %workload.id(),
+                    component_id = %component_id,
+                    dropped,
+                    "NATS subscriber loop ended with messages it did not handle; dropping them"
+                );
+            }
         });
 
         {
@@ -966,6 +1002,27 @@ impl HostPlugin for NatsMessaging {
         }
 
         Ok(())
+    }
+
+    async fn on_workload_quiesce(&self, workload_id: &str) {
+        let drains: Vec<(String, Drain)> = self
+            .tracker
+            .read()
+            .await
+            .workloads
+            .get(workload_id)
+            .into_iter()
+            .flat_map(|workload| &workload.components)
+            .map(|(component_id, data)| (component_id.clone(), data.drain.clone()))
+            .collect();
+        let limit = crate::timeouts::workload_drain();
+
+        futures::future::join_all(
+            drains
+                .iter()
+                .map(|(component_id, drain)| drain.run(component_id, limit)),
+        )
+        .await;
     }
 
     async fn on_workload_unbind(

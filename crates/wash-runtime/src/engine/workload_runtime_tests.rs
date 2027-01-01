@@ -288,6 +288,8 @@ struct RecordingPlugin {
     interface: &'static str,
     events: Arc<Mutex<Vec<String>>>,
     fail: Option<Callback>,
+    /// Whether quiescing is among the recorded events.
+    records_quiesce: bool,
     unbind_failures: AtomicUsize,
     unbind_gate: Option<Arc<tokio::sync::Semaphore>>,
     entered: tokio::sync::Notify,
@@ -306,6 +308,7 @@ impl RecordingPlugin {
             interface,
             events: Arc::clone(events),
             fail: None,
+            records_quiesce: false,
             unbind_failures: AtomicUsize::new(0),
             unbind_gate: None,
             entered: tokio::sync::Notify::new(),
@@ -377,6 +380,14 @@ impl HostPlugin for RecordingPlugin {
         }
         *self.kept.lock().unwrap() = Some(workload.clone());
         self.callback(Callback::Resolved)
+    }
+    async fn on_workload_quiesce(&self, _: &str) {
+        if let Some(workload) = &*self.kept.lock().unwrap() {
+            assert!(!workload.released(), "quiesced after teardown began");
+        }
+        if self.records_quiesce {
+            self.event("Quiesce");
+        }
     }
     async fn on_workload_unbind(&self, _: &str, _: WitInterfaces<'_>) -> anyhow::Result<()> {
         if let Some(scratch) = &self.scratch {
@@ -465,6 +476,41 @@ async fn every_failed_plugin_callback_releases_component_and_service_bindings() 
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// Both teardown paths quiesce a plugin before they unbind it, and while the
+/// workload can still run.
+#[tokio::test]
+async fn teardown_quiesces_plugins_before_it_unbinds_them() -> anyhow::Result<()> {
+    for journaled in [false, true] {
+        let events = Arc::default();
+        let mut plugin = RecordingPlugin::new("recording", API, &events);
+        plugin.records_quiesce = true;
+        let plugins = HashMap::from([("recording", Arc::new(plugin) as Arc<dyn HostPlugin>)]);
+        let resources = WorkloadResources::default();
+        let resolved = requesting(&[API], false)
+            .resolve_for_start(
+                Some(&plugins),
+                &Default::default(),
+                &crate::host::HostRef::detached(),
+                &Default::default(),
+                journaled.then_some(&resources),
+            )
+            .await?;
+
+        events.lock().unwrap().clear();
+        if journaled {
+            resources.release("contracts").await?;
+        } else {
+            resolved.release_unjournaled().await;
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["recording:Quiesce", "recording:Unbind"],
+            "journaled={journaled}"
+        );
     }
     Ok(())
 }

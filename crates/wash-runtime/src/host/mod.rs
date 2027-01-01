@@ -821,6 +821,22 @@ impl Host {
             }
         }
 
+        // Workloads still running are not torn down one by one, so their
+        // plugins finish what they have taken for them here, before the HTTP
+        // handler, which delivers messages to services, and the plugins stop.
+        let running: Vec<ResolvedWorkload> = self
+            .workloads
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter_map(|workload| match workload {
+                HostWorkload::Running(resolved) => Some(ResolvedWorkload::clone(resolved)),
+                _ => None,
+            })
+            .collect();
+        futures::future::join_all(running.iter().map(ResolvedWorkload::quiesce_plugins)).await;
+        drop(running);
+
         self.http_handler
             .stop()
             .await
@@ -831,7 +847,9 @@ impl Host {
         // retried for as long as the host runs: past the budget the plugins
         // are stopped anyway, and clearing the recoveries below ends the
         // retries.
-        let cleanup_timeout = crate::timeouts::plugin_stop() + std::time::Duration::from_secs(1);
+        let cleanup_timeout = crate::timeouts::workload_drain()
+            + crate::timeouts::plugin_stop()
+            + std::time::Duration::from_secs(1);
         match tokio::time::timeout(cleanup_timeout, self.wait_for_workload_cleanup()).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {

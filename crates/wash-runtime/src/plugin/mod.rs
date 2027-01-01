@@ -743,6 +743,24 @@ pub trait HostPlugin: std::any::Any + Send + Sync + 'static {
         Ok(())
     }
 
+    /// Called when a workload is about to stop, while it can still run: its
+    /// service and components go on until this returns.
+    ///
+    /// A plugin that delivers work to the workload stops taking more of it
+    /// here, and waits for what it has already taken to be handled. Return at
+    /// once when there is none, and otherwise bound the wait: the workload
+    /// stops shortly after `WASH_WORKLOAD_DRAIN_TIMEOUT_SECS` either way.
+    ///
+    /// May be called for a workload that never finished starting, and again
+    /// for one whose stop was interrupted. [`Self::on_workload_unbind`]
+    /// follows, except when the whole host is stopping.
+    ///
+    /// The default implementation does nothing.
+    ///
+    /// # Arguments
+    /// * `workload_id` - The ID of the workload about to stop
+    async fn on_workload_quiesce(&self, _workload_id: &str) {}
+
     /// Called when a workload is being stopped or unbound from this plugin.
     ///
     /// This method allows plugins to clean up any resources associated with

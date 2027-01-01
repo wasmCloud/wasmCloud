@@ -31,15 +31,15 @@ const MAX_PENDING_QUERIES: usize = 64;
 const MAX_PENDING_REPLIES: usize = MAX_PENDING_STARTS + MAX_PENDING_QUERIES;
 
 fn attachment_shutdown_timeout() -> Duration {
-    attachment_shutdown_budget(crate::timeouts::plugin_stop())
+    attachment_shutdown_budget(crate::timeouts::workload_drain() + crate::timeouts::plugin_stop())
 }
 
 /// Covers every bounded shutdown step, including cleanup grace and scheduling slack.
-fn attachment_shutdown_budget(plugin_stop: Duration) -> Duration {
+fn attachment_shutdown_budget(workload_cleanup: Duration) -> Duration {
     CONTROL_IO_TIMEOUT * 2
         + COMMAND_DRAIN_TIMEOUT
         + COMMAND_ABORT_TIMEOUT
-        + plugin_stop
+        + workload_cleanup
         + Duration::from_secs(2)
 }
 
@@ -1240,7 +1240,9 @@ fn spawn_control_loop(
 
         // Wait for resource cleanup spawned by cancelled native starts and stops.
         let recovered = tokio::time::timeout(
-            crate::timeouts::plugin_stop() + Duration::from_secs(1),
+            crate::timeouts::workload_drain()
+                + crate::timeouts::plugin_stop()
+                + Duration::from_secs(1),
             host.wait_for_workload_cleanup(),
         )
         .await
