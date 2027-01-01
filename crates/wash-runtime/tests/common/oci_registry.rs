@@ -1,4 +1,6 @@
 //! Loopback OCI registry shared by cache, TLS policy and plugin loader tests.
+//!
+//! `integration_oci_tls` is its own test binary and includes this file by path.
 #![allow(dead_code)]
 
 use std::convert::Infallible;
