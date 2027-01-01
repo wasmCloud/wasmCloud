@@ -341,8 +341,8 @@ impl WorkloadMetadata {
         stable_name(&self.annotations, &self.workload_name)
     }
 
-    /// The name shared by exactly the replicas of this workload, for splitting
-    /// work between them: its controller's kind and name, such as
+    /// The name shared by the replicas of this workload, for splitting work
+    /// between them: its controller's kind and name, such as
     /// `deployment/orders`, or `workload_name` when it has no controller.
     ///
     /// Unlike [`Self::stable_workload_name`] it never falls back to the
@@ -350,6 +350,10 @@ impl WorkloadMetadata {
     /// apart. Unrelated workloads may carry the same application name, or have
     /// controllers of different kinds with the same name; grouped together, each
     /// would miss the work handed to the other.
+    ///
+    /// It is unique only within one namespace of one cluster. A workload that
+    /// did not come from the operator can also carry any name, `deployment/orders`
+    /// included, or any annotation.
     pub(crate) fn replica_set_name(&self) -> Cow<'_, str> {
         match replica_controller(&self.annotations) {
             Some((kind, name)) => Cow::Owned(format!("{kind}/{name}")),
@@ -1104,6 +1108,28 @@ impl Drop for ClosePublishedPortsOnExit {
     }
 }
 
+/// Whether a workload's service can take a broker message, for a messaging
+/// backend that must not consume messages the service would never see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServiceMessaging {
+    /// Not yet, or not again yet: the service is starting or restarting.
+    Starting,
+    /// The running service has registered its messaging handler.
+    Serving,
+    /// The service is gone for good, or never serves messages.
+    Ended,
+}
+
+/// Marks a service's messaging as ended when its supervisor does, however it
+/// does.
+struct EndServiceMessagingOnExit(Arc<tokio::sync::watch::Sender<ServiceMessaging>>);
+
+impl Drop for EndServiceMessagingOnExit {
+    fn drop(&mut self) {
+        self.0.send_replace(ServiceMessaging::Ended);
+    }
+}
+
 /// A fully resolved workload ready for execution.
 ///
 /// A `ResolvedWorkload` contains all components that have been validated,
@@ -1143,6 +1169,9 @@ pub struct ResolvedWorkload {
     /// claimed it as a [`DispatchTarget`]. Present whether or not the workload
     /// has a service — an unclaimed one costs a lock and an empty option.
     service_calls: Arc<ServiceCalls>,
+    /// Whether the service can take broker messages now. Shared by every clone,
+    /// so a messaging plugin's clone, taken before the service runs, sees it.
+    service_messaging: Arc<tokio::sync::watch::Sender<ServiceMessaging>>,
     /// Set when the workload is being torn down. A [`DispatchTarget`] outlives
     /// the workload it names — a plugin holds one until it is unbound, and is
     /// unbound only after teardown has begun — so a dispatch already on its way
@@ -1415,9 +1444,12 @@ impl ResolvedWorkload {
             {
                 return self.execute_trigger_service().await;
             }
+            self.service_messaging.send_replace(ServiceMessaging::Ended);
             return self.execute_service_p3().await;
         }
 
+        // Only a trigger service takes broker messages.
+        self.service_messaging.send_replace(ServiceMessaging::Ended);
         let Some(service) = self.service.as_ref() else {
             return Ok(None);
         };
@@ -1663,6 +1695,8 @@ impl ResolvedWorkload {
                 .map_err(|e| {
                     anyhow::anyhow!("failed to register trigger service messaging handler: {e:#}")
                 })?;
+            self.service_messaging
+                .send_replace(ServiceMessaging::Serving);
         }
 
         // Each restart gets a fresh store and replaces the ingress senders.
@@ -1670,8 +1704,11 @@ impl ResolvedWorkload {
         // Closes the published ports when the service is done for good,
         // so a client is refused rather than accepted and then reset.
         let close_ports = ClosePublishedPortsOnExit(Arc::clone(&self.published_ports));
+        let service_messaging = Arc::clone(&self.service_messaging);
+        let end_messaging = EndServiceMessagingOnExit(Arc::clone(&self.service_messaging));
         let handle = tokio::spawn(async move {
             let _close_ports = close_ports;
+            let _end_messaging = end_messaging;
             let mut first = Some(first);
             let mut restarts = max_restarts;
             // Consecutive restarts the host refused to re-register, which
@@ -1714,7 +1751,12 @@ impl ResolvedWorkload {
                             )
                             .await;
                             match reregistered {
-                                Ok(Reregistration::Registered) => refusals = 0,
+                                Ok(Reregistration::Registered) => {
+                                    refusals = 0;
+                                    if serves_messaging {
+                                        service_messaging.send_replace(ServiceMessaging::Serving);
+                                    }
+                                }
                                 // A refused ingress would leave the service
                                 // running without it, or, when it was the
                                 // only one, end the service as if it had
@@ -1788,6 +1830,7 @@ impl ResolvedWorkload {
                             retries = restarts,
                             "trigger service faulted; restarting"
                         );
+                        service_messaging.send_replace(ServiceMessaging::Starting);
                         restarts = restarts.saturating_sub(1);
                         // The faulted store cannot re-enter any component
                         // instance; the next incarnation needs a fresh one.
@@ -1811,6 +1854,11 @@ impl ResolvedWorkload {
             s.handle = Some(Arc::clone(&handle));
         }
         Ok(Some(handle))
+    }
+
+    /// Follow whether the service can take broker messages.
+    pub(crate) fn watch_service_messaging(&self) -> tokio::sync::watch::Receiver<ServiceMessaging> {
+        self.service_messaging.subscribe()
     }
 
     /// The workload's virtual network, if it has a service to own one.
@@ -4892,6 +4940,9 @@ impl UnresolvedWorkload {
             components: Arc::new(RwLock::new(self.components)),
             service: self.service.map(Arc::new),
             service_calls: Arc::default(),
+            service_messaging: Arc::new(tokio::sync::watch::Sender::new(
+                ServiceMessaging::Starting,
+            )),
             released,
             host_interfaces: Arc::new(self.host_interfaces),
             teardown_bindings: Arc::default(),

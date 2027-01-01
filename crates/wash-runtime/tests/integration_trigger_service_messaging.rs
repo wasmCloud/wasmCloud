@@ -33,18 +33,19 @@ use testcontainers::{
 use tokio::time::timeout;
 
 use wash_runtime::engine::Engine;
+use wash_runtime::engine::workload::{ResolvedWorkload, WorkloadItem};
 use wash_runtime::host::http::{DevRouter, HostHandler, Ingress};
 use wash_runtime::host::trigger_service::BrokerMessage;
 use wash_runtime::host::{HostApi, HostBuilder};
 use wash_runtime::plugin::wasmcloud_messaging::{InMemoryMessaging, NatsMessaging};
 use wash_runtime::plugin::{
-    wasi_blobstore::InMemoryBlobstore, wasi_config::DynamicConfig, wasi_keyvalue::InMemoryKeyValue,
-    wasi_logging::TracingLogger,
+    HostPlugin, WitInterfaces, wasi_blobstore::InMemoryBlobstore, wasi_config::DynamicConfig,
+    wasi_keyvalue::InMemoryKeyValue, wasi_logging::TracingLogger,
 };
 use wash_runtime::types::{
     LocalResources, Service, Workload, WorkloadStartRequest, WorkloadStopRequest,
 };
-use wash_runtime::wit::WitInterface;
+use wash_runtime::wit::{WitInterface, WitWorld};
 
 use crate::common;
 use common::{
@@ -521,5 +522,210 @@ async fn test_trigger_service_messaging_via_nats_backend() -> Result<()> {
         "the second message hit the same long-lived instance (count persists)"
     );
 
+    Ok(())
+}
+
+/// A NATS server, a host whose messaging plugin uses it, and a client for the
+/// test to publish on.
+struct NatsHost {
+    _container: testcontainers::ContainerAsync<GenericImage>,
+    host: Arc<wash_runtime::host::Host>,
+    addr: std::net::SocketAddr,
+    publisher: async_nats::Client,
+}
+
+async fn start_nats_host<P: HostPlugin>(
+    messaging: impl FnOnce(async_nats::Client) -> P,
+) -> Result<NatsHost> {
+    let container = GenericImage::new("nats", "2.12.15-alpine")
+        .with_exposed_port(4222.tcp())
+        .with_wait_for(WaitFor::message_on_stderr("Server is ready"))
+        .start()
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to start NATS container: {e}"))?;
+    let port = container
+        .get_host_port_ipv4(4222)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to get NATS host port: {e}"))?;
+    let nats_url = format!("nats://127.0.0.1:{port}");
+    let messaging = messaging(async_nats::connect(&nats_url).await?);
+    let publisher = async_nats::connect(&nats_url).await?;
+
+    let ingress = Arc::new(Ingress::new(DevRouter::default(), "127.0.0.1:0".parse()?).await?);
+    let addr = ingress.addr();
+    let host = HostBuilder::new()
+        .with_engine(Engine::builder().build()?)
+        .with_http_handler(ingress)
+        .with_plugin(Arc::new(InMemoryBlobstore::new(None)))?
+        .with_plugin(Arc::new(InMemoryKeyValue::new()))?
+        .with_plugin(Arc::new(TracingLogger::default()))?
+        .with_plugin(Arc::new(DynamicConfig::default()))?
+        .with_plugin(Arc::new(messaging))?
+        .build()?;
+    let host = host.start().await.context("failed to start host")?;
+    Ok(NatsHost {
+        _container: container,
+        host,
+        addr,
+        publisher,
+    })
+}
+
+/// [`NatsMessaging`], except that messages arrive on `subject` once it has
+/// subscribed, well before the start goes on to run the service.
+struct EarlyMessages {
+    inner: NatsMessaging,
+    client: async_nats::Client,
+    subject: &'static str,
+    count: u64,
+}
+
+#[async_trait::async_trait]
+impl HostPlugin for EarlyMessages {
+    fn id(&self) -> &'static str {
+        self.inner.id()
+    }
+
+    fn world(&self) -> WitWorld {
+        self.inner.world()
+    }
+
+    async fn on_workload_item_bind<'a>(
+        &self,
+        item: &mut WorkloadItem<'a>,
+        interfaces: WitInterfaces<'_>,
+    ) -> Result<()> {
+        self.inner.on_workload_item_bind(item, interfaces).await
+    }
+
+    async fn on_workload_resolved(
+        &self,
+        workload: &ResolvedWorkload,
+        component_id: &str,
+    ) -> Result<()> {
+        self.inner
+            .on_workload_resolved(workload, component_id)
+            .await?;
+        for _ in 0..self.count {
+            self.client.publish(self.subject, "early".into()).await?;
+        }
+        self.client.flush().await?;
+        // Long enough for the messages to reach the subscription.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok(())
+    }
+
+    async fn on_workload_unbind(
+        &self,
+        workload_id: &str,
+        interfaces: WitInterfaces<'_>,
+    ) -> Result<()> {
+        self.inner.on_workload_unbind(workload_id, interfaces).await
+    }
+}
+
+/// A service that has died for good gives up its subscriptions. Left in the
+/// queue group, it would go on winning its share of the messages and dropping
+/// them, while healthy replicas never saw them.
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn a_dead_service_leaves_the_queue_group() -> Result<()> {
+    let nats = start_nats_host(|client| NatsMessaging::new(Arc::new(client))).await?;
+    let workload_id = uuid::Uuid::new_v4().to_string();
+    nats.host
+        .workload_start(msg_counter_e2e_request(
+            &workload_id,
+            "dead-service",
+            Some("dead.subject,boom"),
+        ))
+        .await?;
+
+    // `boom` traps the service, which has no restarts to spend.
+    nats.publisher.publish("boom", "".into()).await?;
+
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let request = async_nats::Request::new()
+                .payload("hi".into())
+                .timeout(Some(Duration::from_millis(200)));
+            if let Err(e) = nats.publisher.send_request("dead.subject", request).await
+                && e.kind() == async_nats::RequestErrorKind::NoResponders
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .context("the dead service still holds its NATS subscription")
+}
+
+/// Messages that arrive after a starting service subscribes, and before its
+/// handler is registered, wait for it.
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn a_starting_service_keeps_the_messages_it_is_handed() -> Result<()> {
+    const HOST: &str = "starting-service";
+    const SUBJECT: &str = "starting.subject";
+    const EARLY: u64 = 20;
+    let nats = start_nats_host(|client| EarlyMessages {
+        inner: NatsMessaging::new(Arc::new(client.clone())),
+        client,
+        subject: SUBJECT,
+        count: EARLY,
+    })
+    .await?;
+
+    let workload_id = uuid::Uuid::new_v4().to_string();
+    nats.host
+        .workload_start(msg_counter_e2e_request(&workload_id, HOST, Some(SUBJECT)))
+        .await?;
+
+    let client = reqwest::Client::new();
+    assert_eq!(
+        await_count(&client, nats.addr, HOST, EARLY).await?,
+        EARLY,
+        "messages handed to the service while it started were lost"
+    );
+    Ok(())
+}
+
+/// A service that restarts keeps its subscription, and messages that arrive
+/// meanwhile wait for the new instance.
+#[tokio::test]
+#[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+async fn a_restarting_service_keeps_the_messages_it_is_handed() -> Result<()> {
+    const HOST: &str = "restarting-service";
+    let nats = start_nats_host(|client| NatsMessaging::new(Arc::new(client))).await?;
+    let workload_id = uuid::Uuid::new_v4().to_string();
+    let mut request = msg_counter_e2e_request(&workload_id, HOST, Some("restarting.subject,boom"));
+    request
+        .workload
+        .service
+        .as_mut()
+        .context("the request has a service")?
+        .max_restarts = 1;
+    nats.host.workload_start(request).await?;
+
+    // The trap ends the first instance, so the count starts again from zero
+    // and covers only what came after it.
+    nats.publisher.publish("boom", "".into()).await?;
+    for _ in 0..50 {
+        nats.publisher
+            .publish("restarting.subject", "hi".into())
+            .await?;
+    }
+    nats.publisher.flush().await?;
+
+    let client = reqwest::Client::new();
+    let mut count = 0;
+    for _ in 0..100 {
+        // HTTP is refused while the service is down.
+        count = get_count(&client, nats.addr, HOST).await.unwrap_or(0);
+        if count >= 50 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(count, 50, "messages were lost while the service restarted");
     Ok(())
 }
