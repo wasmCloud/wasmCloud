@@ -1222,8 +1222,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(bound.len(), 2, "{bound:?}");
-        assert!(bound.contains(&pg), "changed the postgres entry: {bound:?}");
+        // The failure messages leave `bound` out: it holds the resolved secret.
+        assert_eq!(bound.len(), 2);
+        assert!(bound.contains(&pg), "changed the postgres entry");
         let store = bound
             .iter()
             .find(|interface| is_wasmcloud_secrets(interface))
