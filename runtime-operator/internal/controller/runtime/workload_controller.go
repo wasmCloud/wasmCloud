@@ -280,6 +280,7 @@ func (r *WorkloadReconciler) reconcileHostSelection(ctx context.Context, workloa
 		if err == nil && host != nil {
 			workload.Status.Environment = host.Environment
 		}
+		r.recordOwnerWithHost(ctx, workload, host)
 		return condition.ErrSkipReconciliation()
 	}
 
@@ -291,7 +292,25 @@ func (r *WorkloadReconciler) reconcileHostSelection(ctx context.Context, workloa
 
 	workload.Status.HostID = selectedHost.HostID
 	workload.Status.Environment = selectedHost.Environment
+	r.recordOwnerWithHost(ctx, workload, selectedHost)
 	return condition.ErrSkipReconciliation()
+}
+
+// recordOwnerWithHost records the owner in the write that records the host,
+// so the start pass finds it durable and spends its start slot on the start
+// instead of on recording it. Placement verifies the owner again before any
+// start, and records it itself when this could not.
+func (r *WorkloadReconciler) recordOwnerWithHost(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) {
+	owner, _, err := r.workloadOwner(ctx, workload, host)
+	if err != nil {
+		return
+	}
+	// Placement refuses an owner of another kind or name; overwriting the
+	// record here would hide that.
+	if placed := workload.Status.Owner; placed != nil && (placed.Kind != owner.Kind || placed.Name != owner.Name) {
+		return
+	}
+	workload.Status.Owner = owner
 }
 
 func (r *WorkloadReconciler) findFreeHost(ctx context.Context, workload *runtimev1alpha1.Workload) (*runtimev1alpha1.Host, error) {
@@ -869,6 +888,8 @@ func (r *WorkloadReconciler) placementOwnerForHost(ctx context.Context, workload
 	}
 	// Recorded before any host is asked, so what the host consults during
 	// the start, such as an identity issuer, reads the owner it was sent.
+	// Host selection usually recorded it already; this is for when it could
+	// not, or the owner has since been replaced.
 	if placed := workload.Status.Owner; placed == nil || *placed != *owner {
 		workload.Status.Owner = owner
 		condition.ForceStatusUpdate(ctx)
