@@ -25,6 +25,9 @@ pub(crate) struct DeliveredBody {
     /// `None` once a cut took effect.
     body: Option<WasiBody>,
     completion: ResponseBodyCompletion,
+    /// The response carries no content, so it is delivered whole once its
+    /// head is, though the host cannot see whether the head was written.
+    no_content: bool,
     cut: Arc<Cut>,
     /// `None` once the outcome was reported.
     done: Option<tokio::sync::oneshot::Sender<Result<(), Error>>>,
@@ -62,19 +65,25 @@ impl DeliveredBody {
     pub(crate) fn empty() -> Self {
         Self {
             body: Some(WasiBody::default()),
-            completion: ResponseBodyCompletion::Stream,
+            completion: ResponseBodyCompletion::STREAM,
+            no_content: false,
             cut: Arc::default(),
             done: None,
             task: None,
         }
     }
 
-    pub(crate) fn new(body: WasiBody, completion: ResponseBodyCompletion) -> (Self, Delivery) {
+    pub(crate) fn new(
+        body: WasiBody,
+        completion: ResponseBodyCompletion,
+        status: hyper::StatusCode,
+    ) -> (Self, Delivery) {
         let cut = Arc::new(Cut::default());
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let delivered = Self {
             body: Some(body),
             completion,
+            no_content: completion.carries_no_content(status),
             cut: Arc::clone(&cut),
             done: Some(done_tx),
             task: None,
@@ -157,6 +166,7 @@ impl hyper::body::Body for DeliveredBody {
 impl Drop for DeliveredBody {
     fn drop(&mut self) {
         let delivered = self.done.is_none()
+            || self.no_content
             || self
                 .body
                 .as_ref()
@@ -348,7 +358,8 @@ pub(crate) async fn handle_component_request_p3(
                             }
                         };
                         let (head, body) = http_response.into_parts();
-                        let (body, mut delivery) = DeliveredBody::new(body, completion);
+                        let (body, mut delivery) =
+                            DeliveredBody::new(body, completion, head.status);
                         // Wait for the body only once it is the server's: a
                         // caller that dropped the receiver dropped the body too.
                         if let Some(tx) = parts_tx.take() {
@@ -430,8 +441,11 @@ mod tests {
     /// Reading the body whole reports a delivered response.
     #[tokio::test]
     async fn delivered_body_reports_a_whole_read() {
-        let (mut body, mut delivery) =
-            DeliveredBody::new(full(b"data"), ResponseBodyCompletion::Stream);
+        let (mut body, mut delivery) = DeliveredBody::new(
+            full(b"data"),
+            ResponseBodyCompletion::STREAM,
+            hyper::StatusCode::OK,
+        );
         let frame = body.frame().await.expect("a frame").expect("ok frame");
         assert_eq!(frame.into_data().expect("data").as_ref(), b"data");
         assert!(body.is_end_stream());
@@ -444,17 +458,41 @@ mod tests {
     async fn delivered_body_counts_a_spent_length_as_delivered() {
         let (body, mut delivery) = DeliveredBody::new(
             Stalled { remaining: 0 }.boxed_unsync(),
-            ResponseBodyCompletion::Http1,
+            ResponseBodyCompletion::HTTP1,
+            hyper::StatusCode::OK,
         );
         drop(body);
         assert!(delivery.ended().await.is_ok());
     }
 
     #[tokio::test]
+    async fn a_response_without_content_dropped_unpolled_is_delivered() {
+        for (method, status) in [
+            (hyper::Method::HEAD, hyper::StatusCode::OK),
+            (hyper::Method::GET, hyper::StatusCode::NO_CONTENT),
+            (hyper::Method::GET, hyper::StatusCode::NOT_MODIFIED),
+        ] {
+            let request = hyper::Request::builder().method(method).body(()).unwrap();
+            let (body, mut delivery) = DeliveredBody::new(
+                Stalled { remaining: 10 }.boxed_unsync(),
+                ResponseBodyCompletion::for_request(&request),
+                status,
+            );
+            drop(body);
+            assert!(
+                delivery.ended().await.is_ok(),
+                "{} {status}",
+                request.method()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn pending_trailers_dropped_on_a_stream_report_termination() {
         let (body, mut delivery) = DeliveredBody::new(
             Stalled { remaining: 0 }.boxed_unsync(),
-            ResponseBodyCompletion::Stream,
+            ResponseBodyCompletion::STREAM,
+            hyper::StatusCode::OK,
         );
         drop(body);
         assert!(matches!(
@@ -468,7 +506,8 @@ mod tests {
         let inner = full(b"data")
             .with_trailers(std::future::ready(Some(Ok(hyper::HeaderMap::new()))))
             .boxed_unsync();
-        let (mut body, mut delivery) = DeliveredBody::new(inner, ResponseBodyCompletion::Stream);
+        let (mut body, mut delivery) =
+            DeliveredBody::new(inner, ResponseBodyCompletion::STREAM, hyper::StatusCode::OK);
         assert!(body.frame().await.expect("data frame").is_ok());
         assert!(matches!(
             delivery.done.try_recv(),
@@ -485,7 +524,8 @@ mod tests {
         let inner = full(b"data")
             .with_trailers(std::future::ready(Some(Err(Error::ConnectionTerminated))))
             .boxed_unsync();
-        let (mut body, mut delivery) = DeliveredBody::new(inner, ResponseBodyCompletion::Stream);
+        let (mut body, mut delivery) =
+            DeliveredBody::new(inner, ResponseBodyCompletion::STREAM, hyper::StatusCode::OK);
         assert!(body.frame().await.expect("data frame").is_ok());
         assert!(body.frame().await.expect("error frame").is_err());
         drop(body);
@@ -500,7 +540,8 @@ mod tests {
     async fn delivered_body_dropped_early_reports_termination() {
         let (body, mut delivery) = DeliveredBody::new(
             Stalled { remaining: 4 }.boxed_unsync(),
-            ResponseBodyCompletion::Stream,
+            ResponseBodyCompletion::STREAM,
+            hyper::StatusCode::OK,
         );
         drop(body);
         assert!(matches!(
@@ -515,7 +556,8 @@ mod tests {
     async fn dropping_the_delivery_cuts_the_body() {
         let (mut body, delivery) = DeliveredBody::new(
             Stalled { remaining: 4 }.boxed_unsync(),
-            ResponseBodyCompletion::Stream,
+            ResponseBodyCompletion::STREAM,
+            hyper::StatusCode::OK,
         );
         drop(delivery);
         assert!(body.frame().await.is_none());
@@ -535,7 +577,8 @@ mod tests {
 
         let (mut body, delivery) = DeliveredBody::new(
             Stalled { remaining: 4 }.boxed_unsync(),
-            ResponseBodyCompletion::Stream,
+            ResponseBodyCompletion::STREAM,
+            hyper::StatusCode::OK,
         );
         let woken = Arc::new(Woken::default());
         let waker = std::task::Waker::from(Arc::clone(&woken));
@@ -562,8 +605,11 @@ mod tests {
             let _ = finished_tx.send(());
         });
 
-        let (mut body, _delivery) =
-            DeliveredBody::new(full(b"data"), ResponseBodyCompletion::Stream);
+        let (mut body, _delivery) = DeliveredBody::new(
+            full(b"data"),
+            ResponseBodyCompletion::STREAM,
+            hyper::StatusCode::OK,
+        );
         body.task = Some(tokio_util::task::AbortOnDropHandle::new(task));
         let _ = body.frame().await;
         drop(body);
@@ -618,7 +664,8 @@ mod tests {
 
         let (mut body, _delivery) = DeliveredBody::new(
             Stalled { remaining: 4 }.boxed_unsync(),
-            ResponseBodyCompletion::Stream,
+            ResponseBodyCompletion::STREAM,
+            hyper::StatusCode::OK,
         );
         body.task = Some(tokio_util::task::AbortOnDropHandle::new(task));
         started_rx.await.expect("task started");

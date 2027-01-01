@@ -192,7 +192,7 @@ impl HttpTask {
                 }
             };
             let (head, body) = http_response.into_parts();
-            let (body, mut delivery) = DeliveredBody::new(body, completion);
+            let (body, mut delivery) = DeliveredBody::new(body, completion, head.status);
 
             // Deliver the head + streaming body to the HTTP server now. Wait for
             // the body only once it is the server's: a caller that dropped the
