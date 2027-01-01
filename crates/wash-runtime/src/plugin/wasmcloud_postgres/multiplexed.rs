@@ -387,26 +387,26 @@ mod url_option_tests {
         }
     }
 
+    /// The plugin's own url tests cover each bad value; this covers that a named
+    /// url is held to the same rules.
     #[test]
-    fn a_named_interface_url_with_invalid_pool_or_duplicate_options_is_refused() {
-        for url in [
-            "postgres://u:p@db.internal/app?pool_size=0",
-            "postgres://u:p@db.internal/app?pool_size=18446744073709551615",
-            "postgres://u:p@db.internal/app?pool_size",
+    fn a_named_interface_url_with_a_bad_option_is_refused() {
+        for (url, reason) in [
+            (
+                "postgres://u:p@db.internal/app?pool_size=0",
+                "pool_size must be a positive integer",
+            ),
+            (
+                "postgres://u:p@db.internal/app?sslmode=verify-full&sslmode=prefer",
+                "duplicate sslmode",
+            ),
+            (
+                "postgres://u:p@db.internal/app?max_result_bytes=0",
+                "max_result_bytes must be a positive integer",
+            ),
         ] {
             let err = pg_id_from_url(url).err().unwrap();
-            assert!(
-                format!("{err:#}").contains("must be a positive integer"),
-                "{url}: {err:#}"
-            );
-        }
-
-        for url in [
-            "postgres://u:p@db.internal/app?pool_size=5&pool_size=10",
-            "postgres://u:p@db.internal/app?sslmode=verify-full&sslmode=prefer",
-            "postgres://u:p@db.internal/app?max_result_bytes=10&max_result_bytes=20",
-        ] {
-            assert!(pg_id_from_url(url).is_err(), "{url}");
+            assert!(format!("{err:#}").contains(reason), "{reason}: {err:#}");
         }
     }
 
@@ -443,18 +443,6 @@ mod url_option_tests {
             &policy,
         )
         .unwrap();
-
-        for url in [
-            "postgres://u:p@db.internal/app?max_result_bytes=0",
-            "postgres://u:p@db.internal/app?max_result_bytes=1MiB",
-            "postgres://u:p@db.internal/app?max_result_bytes",
-        ] {
-            let err = pg_id_from_url(url).err().unwrap();
-            assert!(
-                format!("{err:#}").contains("max_result_bytes must be a positive integer"),
-                "{url}: {err:#}"
-            );
-        }
     }
 
     /// The egress checks and the pool read the host from the same parse, so a
@@ -606,9 +594,13 @@ mod secret_url_tests {
         let policy = PluginEgressPolicy::allowing(&["postgres://localhost:5432"]);
         let config: crate::wit::Config =
             [("url", "postgres://localhost/app")].into_iter().collect();
-        PostgresProvider
+        let err = PostgresProvider
             .check_resolved_egress(&config, &policy)
             .await
             .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("reaches host loopback"),
+            "{err:#}"
+        );
     }
 }

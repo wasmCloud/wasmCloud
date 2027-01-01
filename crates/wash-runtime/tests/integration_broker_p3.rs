@@ -1015,5 +1015,10 @@ async fn crypto_bindings_only_resolve_their_declared_imports() -> Result<()> {
         "an HTTP credential was requested while binding crypto"
     );
     assert_ne!(running.state, WorkloadState::Running);
+    assert!(
+        running.message.contains("github"),
+        "the refusal names the label of the undeclared import: {}",
+        running.message
+    );
     Ok(())
 }

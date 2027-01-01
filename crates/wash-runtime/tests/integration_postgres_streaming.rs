@@ -2,13 +2,15 @@
 //! `query`, whose result is a `stream<row>` + completion `future`.
 //!
 //! The `postgres-stream-p3` fixture picks its query by request path (see that
-//! fixture); these tests drive two:
+//! fixture), through the unnamed (default) import; these tests drive:
 //!
-//! - `async_query_streams_a_huge_result_set` (`/huge`): a 50k-row
-//!   `generate_series`. The guest reduces it to a count/sum without holding the
-//!   rows, so the whole set flows through the host's bounded (16-row) channel a
-//!   handful of rows at a time. An exact count+sum proves every row arrived,
-//!   in order and once, at a scale far beyond any buffer.
+//! - `async_query_streams_every_row_in_order_and_at_scale` (`/`, then `/huge`):
+//!   `/` forwards a small seeded table to the response body, which shows the
+//!   rows' order. `/huge` is a 50k-row `generate_series`. The guest reduces it
+//!   to a count/sum without holding the rows, so the whole set flows through the
+//!   host's bounded (16-row) channel a handful of rows at a time. An exact
+//!   count+sum proves every row arrived exactly once, at a scale far beyond any
+//!   buffer.
 //!
 //! - `async_query_streams_rows_incrementally` (`/paced`, after a `/warmup` call
 //!   that keeps setup out of the timed window): eight ~9KB rows emitted ~120ms
@@ -32,19 +34,49 @@ use anyhow::{Context, Result, bail};
 use tokio::time::timeout;
 
 use crate::common;
-use common::postgres::{start_postgres, start_postgres_workload};
+use common::postgres::{admin_client, start_postgres, start_postgres_workload};
 use common::streaming::time_arrivals;
 
 #[tokio::test]
 #[ignore = "requires Docker (postgres); run with `cargo test --include-ignored`"]
-async fn async_query_streams_a_huge_result_set() -> Result<()> {
+async fn async_query_streams_every_row_in_order_and_at_scale() -> Result<()> {
     let (_container, host_addr) = start_postgres().await?;
+    let admin = admin_client(&format!(
+        "postgres://postgres:postgres@{host_addr}/postgres"
+    ))
+    .await?;
+    admin
+        .batch_execute(
+            "CREATE TABLE items (id INT PRIMARY KEY, val TEXT);
+             INSERT INTO items (id, val) VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');",
+        )
+        .await
+        .context("failed to seed items table")?;
+
     let (addr, _host) = start_postgres_workload(&host_addr, "pg-huge").await?;
+    let client = reqwest::Client::new();
+
+    // Distinct rows, so that this one shows their order; a sum cannot.
+    let response = timeout(
+        Duration::from_secs(15),
+        client
+            .get(format!("http://{addr}/"))
+            .header("HOST", "pg-huge")
+            .send(),
+    )
+    .await
+    .context("request timed out")?
+    .context("request failed")?;
+    let status = response.status();
+    let body = response.text().await?;
+    assert!(status.is_success(), "expected 200, got {status}: {body}");
+    assert_eq!(
+        body, "alpha\nbeta\ngamma\n",
+        "every row of the query result should stream back in order"
+    );
 
     // `/huge` streams 50_000 rows through the host's 16-row channel; the guest
-    // keeps only a running count/sum. `generate_series(1, 50_000)` needs no
-    // table, so there is nothing to seed.
-    let client = reqwest::Client::new();
+    // keeps only a running count/sum.
     let response = timeout(
         Duration::from_secs(60),
         client
