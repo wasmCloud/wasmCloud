@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -14,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -1067,5 +1070,124 @@ func TestReadyRequeueIntervalOnlyChangesStableHealthyObjects(t *testing.T) {
 				t.Fatalf("requeue = %s, want %s", result.RequeueAfter, tc.want)
 			}
 		})
+	}
+}
+
+func TestRepeatedHardErrorBacksOff(t *testing.T) {
+	start := time.Now()
+	failed := func(msg string, age time.Duration) Condition {
+		c := ErrorCondition(testCondition, "Reconcile", errors.New(msg))
+		c.LastTransitionTime = metav1.NewTime(time.Now().Add(-age))
+		return c
+	}
+	waiting := UnknownCondition(testCondition, "Reconcile", ErrStatusUnknown(errors.New("boom")).Error())
+	waiting.LastTransitionTime = metav1.NewTime(time.Now().Add(-4 * time.Second))
+
+	for _, tc := range []struct {
+		name     string
+		current  Condition
+		err      error
+		age      time.Duration
+		min, max time.Duration
+	}{
+		{name: "new error", err: errors.New("boom"), min: time.Second, max: time.Second},
+		{name: "repeated at once", current: failed("boom", 0), err: errors.New("boom"), min: time.Second},
+		{name: "repeated for a while", current: failed("boom", 8*time.Second), err: errors.New("boom"), age: 8 * time.Second, min: 8 * time.Second},
+		{name: "capped at the interval", current: failed("boom", time.Hour), err: errors.New("boom"), min: time.Minute, max: time.Minute},
+		{name: "changed message", current: failed("boom", time.Hour), err: errors.New("bang"), min: time.Second, max: time.Second},
+		{name: "unknown status", current: waiting, err: ErrStatusUnknown(errors.New("boom")), min: time.Minute, max: time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+			obj := &conditionedResource{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testName}}
+			if tc.current.Type != "" {
+				obj.Status.SetConditions(tc.current)
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(obj).WithStatusSubresource(obj).Build()
+			r := NewConditionedReconciler(c, scheme, obj, time.Minute)
+			r.SetCondition(testCondition, func(context.Context, *conditionedResource) error { return tc.err })
+			result, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			upper := tc.max
+			if upper == 0 {
+				// The stored transition time is cut to the second, and the
+				// error ages while the test runs.
+				upper = min((tc.age+time.Second+time.Since(start))*12/10, time.Minute)
+			}
+			if result.RequeueAfter < tc.min || result.RequeueAfter > upper {
+				t.Fatalf("requeue = %s, want %s to %s", result.RequeueAfter, tc.min, upper)
+			}
+		})
+	}
+}
+
+func TestNewestRepeatedHardErrorSetsTheRetry(t *testing.T) {
+	const otherCondition ConditionType = "TestOther"
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+	obj := &conditionedResource{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testName}}
+	for condType, age := range map[ConditionType]time.Duration{testCondition: time.Hour, otherCondition: 0} {
+		c := ErrorCondition(condType, "Reconcile", errors.New("boom"))
+		c.LastTransitionTime = metav1.NewTime(time.Now().Add(-age))
+		obj.Status.SetConditions(c)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(obj).WithStatusSubresource(obj).Build()
+	r := NewConditionedReconciler(c, scheme, obj, time.Minute)
+	for _, condType := range []ConditionType{testCondition, otherCondition} {
+		r.SetCondition(condType, func(context.Context, *conditionedResource) error { return errors.New("boom") })
+	}
+	result, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RequeueAfter < time.Second || result.RequeueAfter >= time.Minute {
+		t.Fatalf("requeue = %s, want the newer error's retry, under the interval", result.RequeueAfter)
+	}
+}
+
+func TestHardErrorIsLoggedWhenItStartsAndPeriodically(t *testing.T) {
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypes(corev1.SchemeGroupVersion, &conditionedResource{})
+	obj := &conditionedResource{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testName}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(obj).WithStatusSubresource(obj).Build()
+	r := NewConditionedReconciler(c, scheme, obj, time.Minute)
+	message := "boom"
+	r.SetCondition(testCondition, func(context.Context, *conditionedResource) error { return errors.New(message) })
+
+	var lines []string
+	ctx := log.IntoContext(t.Context(), funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{}))
+	reconcileOnce := func() []string {
+		t.Helper()
+		lines = nil
+		if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj)}); err != nil {
+			t.Fatal(err)
+		}
+		return lines
+	}
+
+	if got := reconcileOnce(); len(got) != 1 || !strings.Contains(got[0], "boom") || !strings.Contains(got[0], string(testCondition)) {
+		t.Fatalf("first failure logged %q, want the condition and its error", got)
+	}
+	if got := reconcileOnce(); len(got) != 0 {
+		t.Fatalf("immediate repeat logged %q, want nothing", got)
+	}
+
+	if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+		t.Fatal(err)
+	}
+	obj.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-2*repeatedErrorLogInterval + 30*time.Second))
+	if err := c.Status().Update(ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	if got := reconcileOnce(); len(got) != 1 || !strings.Contains(got[0], "boom") {
+		t.Fatalf("persisting failure logged %q, want the error once", got)
+	}
+
+	message = "bang"
+	if got := reconcileOnce(); len(got) != 0 {
+		t.Fatalf("changed message of a failing condition logged %q, want nothing", got)
 	}
 }

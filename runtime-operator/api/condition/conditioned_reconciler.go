@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -20,6 +21,8 @@ import (
 var errStatusUnknown = errors.New("status unknown")
 var errNoop = errors.New("no-op")
 var errStatusSkip = errors.New("skipping reconciliation")
+
+const repeatedErrorLogInterval = 10 * time.Minute
 
 // ErrSkipReconciliation is an error that indicates the reconciliation should be skipped.
 // Used to indicate that the object is not ready for reconciliation or not owned by the controller.
@@ -415,6 +418,7 @@ func (r *ConditionedReconciler[T]) reconcileConditions(ctx context.Context, obj 
 	}
 
 	conditions := obj.ConditionedStatus()
+	var failures []conditionFailure
 	for _, condEntry := range r.conditions {
 		currentCondition := conditions.GetCondition(condEntry.condition)
 		reconcilerCtx.generation = 0
@@ -449,6 +453,7 @@ func (r *ConditionedReconciler[T]) reconcileConditions(ctx context.Context, obj 
 			} else {
 				conditions.SetConditions(stamp(ErrorConditionFor(condEntry.condition, condErr)))
 				batch = false
+				failures = append(failures, conditionFailure{currentCondition, conditions.GetCondition(condEntry.condition)})
 			}
 		} else {
 			conditions.SetConditions(stamp(ReadyCondition(condEntry.condition)))
@@ -487,6 +492,7 @@ func (r *ConditionedReconciler[T]) reconcileConditions(ctx context.Context, obj 
 			return reconcile.Result{}, err
 		}
 	}
+	logNewFailures(ctx, failures)
 
 	for _, hook := range r.afterHooks {
 		if err := hook(condCtx, obj); err != nil {
@@ -503,7 +509,59 @@ func (r *ConditionedReconciler[T]) reconcileConditions(ctx context.Context, obj 
 		return reconcile.Result{RequeueAfter: time.Second}, nil
 	}
 
-	return reconcile.Result{RequeueAfter: r.periodicInterval(obj, reconcilerCtx.ReconcileInterval)}, nil
+	interval := r.periodicInterval(obj, reconcilerCtx.ReconcileInterval)
+	return reconcile.Result{RequeueAfter: retryRepeatedFailures(ctx, failures, interval)}, nil
+}
+
+// conditionFailure is a hard error of one pass: the condition it found and
+// the one it left.
+type conditionFailure struct {
+	previous, current Condition
+}
+
+func (f conditionFailure) repeated() bool {
+	return f.previous.Equal(f.current) || restampOnly(f.previous, f.current)
+}
+
+// logNewFailures logs the conditions that changed to an error. An error that
+// replaces another with the same reason is logged at V(1): a message that
+// differs on every attempt would otherwise log on every pass.
+func logNewFailures(ctx context.Context, failures []conditionFailure) {
+	for _, f := range failures {
+		if f.repeated() {
+			continue
+		}
+		logger := log.FromContext(ctx)
+		if f.previous.Status == f.current.Status && f.previous.Reason == f.current.Reason {
+			logger = logger.V(1)
+		}
+		logger.Info("condition failed", "condition", f.current.Type, "error", f.current.Message)
+	}
+}
+
+// retryRepeatedFailures returns when to retry conditions that failed with the
+// error they already hold, or interval when there are none. A transition time
+// is kept while the error stays the same, so waiting for the age of the newest
+// one doubles the delay on every retry without remembering anything between
+// passes, up to interval.
+func retryRepeatedFailures(ctx context.Context, failures []conditionFailure, interval time.Duration) time.Duration {
+	retryAfter := interval
+	for _, f := range failures {
+		if !f.repeated() {
+			continue
+		}
+		age := time.Since(f.current.LastTransitionTime.Time)
+		delay := min(wait.Jitter(min(max(age, time.Second), interval), 0.2), interval)
+		retryAfter = min(retryAfter, delay)
+
+		logger := log.FromContext(ctx)
+		if age%repeatedErrorLogInterval+delay < repeatedErrorLogInterval {
+			logger = logger.V(1)
+		}
+		logger.Info("condition still failing", "condition", f.current.Type, "error", f.current.Message,
+			"since", f.current.LastTransitionTime.Time, "retryAfter", delay)
+	}
+	return retryAfter
 }
 
 func (r *ConditionedReconciler[T]) periodicInterval(obj T, fallback time.Duration) time.Duration {
