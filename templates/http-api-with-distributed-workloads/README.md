@@ -251,5 +251,13 @@ Replicas join a per-component consumer group by default.
 Add `consumer_group: broadcast` to a component's `localResources.config` when
 each replica should receive its own copy (i.e. N components, N copies delivered).
 
+- The replicas of a `WorkloadDaemonSet` share a group too,
+  so one node handles each message unless you set `broadcast`.
+- The default group does not name the cluster.
+  If clusters that share a NATS account run a workload
+  of the same kind, name and namespace, they split its messages.
+  Set a different `consumer_group` in each cluster
+  when every cluster must handle every message.
+
 For Kubernetes deployment, see the
 [runtime-operator documentation](https://github.com/wasmCloud/wasmCloud/tree/main/runtime-operator).
