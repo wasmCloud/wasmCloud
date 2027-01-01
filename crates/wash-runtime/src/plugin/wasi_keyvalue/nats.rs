@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 
 pub(crate) const PLUGIN_KEYVALUE_ID: &str = "wasi-keyvalue";
 use crate::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
@@ -21,8 +21,16 @@ use wasmtime::component::Resource;
 
 const LIST_KEYS_BATCH_SIZE: usize = 1000;
 
-/// Upper bound on compare-and-set attempts for a contended `increment`.
+/// Upper bound on compare-and-set attempts for a contended `increment`. With
+/// the backoff below, a caller that exhausts every attempt waits at most about
+/// 3 seconds of sleep (plus two NATS round trips, a read and a write, per
+/// attempt) before the error.
 const INCREMENT_MAX_ATTEMPTS: usize = 64;
+/// First backoff between contended `increment` attempts; it doubles per
+/// conflict up to `INCREMENT_MAX_BACKOFF`, and each sleep is a random fraction
+/// of it.
+const INCREMENT_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+const INCREMENT_MAX_BACKOFF: Duration = Duration::from_millis(50);
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -81,77 +89,120 @@ pub struct BucketHandle {
 
 impl BucketHandle {
     /// Atomic increment: read the value and its revision, then write with a
-    /// compare-and-set (`update` with the revision we read, or `create` for a
-    /// new key). A conflict means a concurrent writer won the race, so re-read
-    /// and retry after a short capped exponential backoff with jitter (1 ms,
-    /// doubling to 50 ms) so racing writers spread out instead of retrying in
-    /// lockstep. After `INCREMENT_MAX_ATTEMPTS` attempts — reachable only
-    /// under very heavy contention — this returns an error instead of
-    /// silently losing an update.
+    /// compare-and-set `update` on that revision. A missing key is written
+    /// with revision 0, which JetStream accepts only if the key still does
+    /// not exist, and a deleted or purged key restarts from 0 on its delete
+    /// marker's revision.
+    ///
+    /// A `WrongLastRevision` conflict means a concurrent writer won the race,
+    /// so this re-reads and retries after a capped exponential backoff with
+    /// jitter, so racing writers spread out instead of retrying in lockstep.
+    /// After `INCREMENT_MAX_ATTEMPTS` attempts, which only very heavy
+    /// contention can reach, this returns an error instead of silently losing
+    /// an update.
+    ///
+    /// The write is a single `update` rather than `create`, because `create`
+    /// turns any failed write on a now-existing key into `AlreadyExists`.
+    /// That includes a write that timed out after it landed, which a retry
+    /// would then apply twice.
+    ///
+    /// Errors without writing:
+    /// - the stored value is not an 8-byte big-endian counter, so it is never
+    ///   silently overwritten;
+    /// - the increment would overflow `u64` (matching the multiplexed NATS
+    ///   backend).
+    ///
+    /// Errors whose write may have landed: the write timed out, or the
+    /// connection dropped before the server acknowledged it. The server may
+    /// still have applied it, so the error says the outcome is unknown and
+    /// that a blind retry can count the increment twice.
     async fn increment(&self, key: &str, delta: u64) -> Result<u64, StoreError> {
-        use async_nats::jetstream::kv::{CreateErrorKind, UpdateErrorKind};
+        use async_nats::jetstream::kv::{Operation, UpdateErrorKind};
 
-        let mut backoff = Duration::from_millis(1);
-        for _ in 0..INCREMENT_MAX_ATTEMPTS {
+        let mut backoff = INCREMENT_INITIAL_BACKOFF;
+        for attempt in 1..=INCREMENT_MAX_ATTEMPTS {
             let (revision, current) = match self.kv.entry(key).await {
-                Ok(Some(mut e)) => {
-                    // Tolerate a malformed (non-8-byte) value as 0 rather than
-                    // panicking: `Buf::get_u64` traps the guest if the value
-                    // has fewer than 8 bytes.
-                    let value = if e.value.len() >= 8 {
-                        e.value.get_u64()
-                    } else {
-                        0
-                    };
-                    (Some(e.revision), value)
+                Ok(Some(e)) if e.operation == Operation::Put => {
+                    (e.revision, decode_counter(key, &e.value)?)
                 }
-                Ok(None) => (None, 0),
+                // A delete or purge marker: the key has no value, so count from
+                // 0 and compare-and-set against the marker's revision.
+                Ok(Some(e)) => (e.revision, 0),
+                // Revision 0 tells `update` the key must not exist yet.
+                Ok(None) => (0, 0),
                 Err(e) => {
                     tracing::error!("JetStream error getting key entry: {e}");
                     return Err(StoreError::Other(format!("JetStream error: {e}")));
                 }
             };
 
-            // saturating, so an overflowing increment can't panic-trap the guest.
-            let new_value = current.saturating_add(delta);
-            let bytes = Bytes::from(new_value.to_be_bytes().to_vec());
+            let new_value = current
+                .checked_add(delta)
+                .ok_or_else(|| StoreError::Other("counter overflow".to_string()))?;
+            let bytes = Bytes::copy_from_slice(&new_value.to_be_bytes());
 
-            match revision {
-                Some(rev) => match self.kv.update(key, bytes, rev).await {
-                    Ok(_) => return Ok(new_value),
-                    Err(e) if e.kind() == UpdateErrorKind::WrongLastRevision => {
-                        let jitter = rand::random::<u64>() % (backoff.as_millis() as u64 + 1);
-                        tokio::time::sleep(Duration::from_millis(jitter)).await;
-                        backoff = (backoff * 2).min(Duration::from_millis(50));
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::error!("JetStream error updating key: {e}");
-                        return Err(StoreError::Other(format!("JetStream error: {e}")));
-                    }
-                },
-                // `create` (not `put`) so a concurrent create is detected and
-                // retried instead of clobbered.
-                None => match self.kv.create(key.to_string(), bytes).await {
-                    Ok(_) => return Ok(new_value),
-                    Err(e) if e.kind() == CreateErrorKind::AlreadyExists => {
-                        let jitter = rand::random::<u64>() % (backoff.as_millis() as u64 + 1);
-                        tokio::time::sleep(Duration::from_millis(jitter)).await;
-                        backoff = (backoff * 2).min(Duration::from_millis(50));
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::error!("JetStream error creating key: {e}");
-                        return Err(StoreError::Other(format!("JetStream error: {e}")));
-                    }
-                },
+            match self.kv.update(key, bytes, revision).await {
+                Ok(_) => return Ok(new_value),
+                Err(e) if e.kind() == UpdateErrorKind::WrongLastRevision => {}
+                Err(e) if write_outcome_unknown(&e) => {
+                    tracing::error!(key, "JetStream did not acknowledge incremented key: {e}");
+                    return Err(StoreError::Other(format!(
+                        "increment on key {key:?} was not acknowledged and may or may not \
+                         have been applied, so retrying it can count it twice: {e}"
+                    )));
+                }
+                Err(e) => {
+                    tracing::error!("JetStream error updating key: {e}");
+                    return Err(StoreError::Other(format!("JetStream error: {e}")));
+                }
+            }
+
+            // Lost the race to a concurrent writer. Back off before the next
+            // attempt, but not after the last one: nothing follows it.
+            if attempt < INCREMENT_MAX_ATTEMPTS {
+                tokio::time::sleep(backoff.mul_f64(fastrand::f64())).await;
+                backoff = (backoff * 2).min(INCREMENT_MAX_BACKOFF);
             }
         }
 
+        tracing::error!(
+            key,
+            attempts = INCREMENT_MAX_ATTEMPTS,
+            "increment gave up after repeated compare-and-set conflicts"
+        );
         Err(StoreError::Other(format!(
             "increment on key {key:?} failed after {INCREMENT_MAX_ATTEMPTS} attempts: too much contention"
         )))
     }
+}
+
+/// Whether a failed `update` may still have been applied by the server: the
+/// acknowledgement timed out, or the connection dropped after the publish was
+/// sent (`BrokenPipe`, which `async-nats` reports as `UpdateErrorKind::Other`).
+fn write_outcome_unknown(e: &async_nats::jetstream::kv::UpdateError) -> bool {
+    use async_nats::jetstream::context::{PublishError, PublishErrorKind};
+    use async_nats::jetstream::kv::UpdateErrorKind;
+
+    match e.kind() {
+        UpdateErrorKind::TimedOut => true,
+        UpdateErrorKind::Other => std::error::Error::source(e)
+            .and_then(|s| s.downcast_ref::<PublishError>())
+            .is_some_and(|p| p.kind() == PublishErrorKind::BrokenPipe),
+        _ => false,
+    }
+}
+
+/// Decode a stored counter: exactly 8 bytes, big-endian. Anything else is a
+/// value the guest wrote with `store.set`, which `increment` must not
+/// overwrite.
+fn decode_counter(key: &str, value: &[u8]) -> Result<u64, StoreError> {
+    let bytes: [u8; 8] = value.try_into().map_err(|_| {
+        StoreError::Other(format!(
+            "value of key {key:?} is not a counter: expected 8 bytes, found {}",
+            value.len()
+        ))
+    })?;
+    Ok(u64::from_be_bytes(bytes))
 }
 
 /// Memory-based keyvalue plugin
@@ -769,65 +820,190 @@ mod tests {
         Ok(())
     }
 
-    /// `atomics.increment` must not lose updates under concurrency: 20
-    /// concurrent increments give exactly 20 on a new key and 120 from 100,
-    /// with no errors. Before the fix the new key ended at 1 (via `put`) and
-    /// the existing one at 102 with 18 calls failing on `WrongLastRevision`.
-    #[tokio::test]
-    #[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
-    async fn increment_is_atomic_under_concurrency() -> anyhow::Result<()> {
-        let (_container, client) = start_nats_jetstream().await?;
-        let kv = NatsKeyValue::new(&client);
+    async fn open_test_bucket(
+        client: &async_nats::Client,
+    ) -> anyhow::Result<std::sync::Arc<BucketHandle>> {
+        let kv = NatsKeyValue::new(client);
         let name = format!("kv-{}", uuid::Uuid::new_v4());
-        let bucket = std::sync::Arc::new(BucketHandle {
+        Ok(std::sync::Arc::new(BucketHandle {
             kv: kv
                 .get_or_create_bucket(&name)
                 .await
                 .map_err(|e| anyhow::anyhow!("open failed: {e}"))?,
-        });
+        }))
+    }
 
-        // 20 concurrent increments on a new key must total exactly 20.
-        let mut handles = Vec::new();
-        for _ in 0..20 {
-            let b = bucket.clone();
-            handles.push(tokio::spawn(async move { b.increment("new_key", 1).await }));
-        }
-        for h in handles {
-            h.await.unwrap().expect("increment must not fail");
-        }
+    async fn stored_counter(bucket: &BucketHandle, key: &str) -> anyhow::Result<u64> {
         let bytes = bucket
             .kv
-            .get("new_key")
+            .get(key)
             .await
             .map_err(|e| anyhow::anyhow!("get failed: {e}"))?
-            .expect("key must exist");
-        assert_eq!(u64::from_be_bytes(bytes[..8].try_into().unwrap()), 20);
+            .ok_or_else(|| anyhow::anyhow!("key {key:?} must exist"))?;
+        Ok(u64::from_be_bytes(bytes[..].try_into()?))
+    }
 
-        // Same on an existing key starting at 100: must end at 120.
+    /// Run 20 concurrent `increment(key, 1)` calls and return their results,
+    /// sorted.
+    async fn increment_concurrently(
+        bucket: &std::sync::Arc<BucketHandle>,
+        key: &'static str,
+    ) -> Vec<u64> {
+        let handles: Vec<_> = (0..20)
+            .map(|_| {
+                let b = bucket.clone();
+                tokio::spawn(async move { b.increment(key, 1).await })
+            })
+            .collect();
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.await.unwrap().expect("increment must not fail"));
+        }
+        results.sort_unstable();
+        results
+    }
+
+    /// `atomics.increment` must not lose updates under concurrency: 20
+    /// concurrent increments give exactly 20 on a new key and 120 from 100,
+    /// with no errors. Each call must also return a distinct value, as a
+    /// fetch-and-add would, so a stale result can't hide behind a correct
+    /// total. Before the atomic increment fix the new key ended at 1 (via
+    /// `put`) and the existing one at 102 with 18 calls failing on
+    /// `WrongLastRevision`.
+    #[tokio::test]
+    #[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+    async fn increment_is_atomic_under_concurrency() -> anyhow::Result<()> {
+        let (_container, client) = start_nats_jetstream().await?;
+        let bucket = open_test_bucket(&client).await?;
+
+        let results = increment_concurrently(&bucket, "new_key").await;
+        assert_eq!(results, (1..=20).collect::<Vec<u64>>());
+        assert_eq!(stored_counter(&bucket, "new_key").await?, 20);
+
         bucket
             .kv
-            .put("existing_key", Bytes::from(100u64.to_be_bytes().to_vec()))
+            .put(
+                "existing_key",
+                Bytes::copy_from_slice(&100u64.to_be_bytes()),
+            )
             .await
             .map_err(|e| anyhow::anyhow!("put failed: {e}"))?;
-
-        let mut handles = Vec::new();
-        for _ in 0..20 {
-            let b = bucket.clone();
-            handles.push(tokio::spawn(
-                async move { b.increment("existing_key", 1).await },
-            ));
-        }
-        for h in handles {
-            h.await.unwrap().expect("increment must not fail");
-        }
-        let bytes = bucket
-            .kv
-            .get("existing_key")
-            .await
-            .map_err(|e| anyhow::anyhow!("get failed: {e}"))?
-            .expect("key must exist");
-        assert_eq!(u64::from_be_bytes(bytes[..8].try_into().unwrap()), 120);
+        let results = increment_concurrently(&bucket, "existing_key").await;
+        assert_eq!(results, (101..=120).collect::<Vec<u64>>());
+        assert_eq!(stored_counter(&bucket, "existing_key").await?, 120);
 
         Ok(())
+    }
+
+    /// An increment past `u64::MAX` is an error that leaves the counter
+    /// unchanged, instead of saturating and reporting success.
+    #[tokio::test]
+    #[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+    async fn increment_overflow_is_an_error() -> anyhow::Result<()> {
+        let (_container, client) = start_nats_jetstream().await?;
+        let bucket = open_test_bucket(&client).await?;
+
+        bucket
+            .kv
+            .put("k", Bytes::copy_from_slice(&(u64::MAX - 1).to_be_bytes()))
+            .await
+            .map_err(|e| anyhow::anyhow!("put failed: {e}"))?;
+        assert_eq!(bucket.increment("k", 1).await.ok(), Some(u64::MAX));
+        assert!(matches!(
+            bucket.increment("k", 1).await,
+            Err(StoreError::Other(msg)) if msg == "counter overflow"
+        ));
+        assert_eq!(stored_counter(&bucket, "k").await?, u64::MAX);
+
+        Ok(())
+    }
+
+    /// A value that is not an 8-byte counter is an error and is left as is,
+    /// rather than read as 0 (shorter) or truncated (longer) and overwritten.
+    #[tokio::test]
+    #[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+    async fn increment_rejects_non_counter_values() -> anyhow::Result<()> {
+        let (_container, client) = start_nats_jetstream().await?;
+        let bucket = open_test_bucket(&client).await?;
+
+        for value in [&b"hello"[..], &[0u8; 16][..], &b""[..]] {
+            bucket
+                .kv
+                .put("k", Bytes::copy_from_slice(value))
+                .await
+                .map_err(|e| anyhow::anyhow!("put failed: {e}"))?;
+            assert!(
+                bucket.increment("k", 1).await.is_err(),
+                "a {}-byte value must be rejected",
+                value.len()
+            );
+            let stored = bucket
+                .kv
+                .get("k")
+                .await
+                .map_err(|e| anyhow::anyhow!("get failed: {e}"))?;
+            assert_eq!(stored.as_deref(), Some(value), "value must be unchanged");
+        }
+
+        Ok(())
+    }
+
+    /// A deleted key counts again from 0, so its delete marker (an empty
+    /// value) is not mistaken for a malformed counter.
+    #[tokio::test]
+    #[ignore = "requires Docker (NATS); run with `cargo test --include-ignored`"]
+    async fn increment_restarts_deleted_key_from_zero() -> anyhow::Result<()> {
+        let (_container, client) = start_nats_jetstream().await?;
+        let bucket = open_test_bucket(&client).await?;
+
+        assert_eq!(bucket.increment("k", 7).await.ok(), Some(7));
+        bucket
+            .kv
+            .delete("k")
+            .await
+            .map_err(|e| anyhow::anyhow!("delete failed: {e}"))?;
+        assert_eq!(bucket.increment("k", 2).await.ok(), Some(2));
+
+        bucket
+            .kv
+            .purge("k")
+            .await
+            .map_err(|e| anyhow::anyhow!("purge failed: {e}"))?;
+        assert_eq!(bucket.increment("k", 3).await.ok(), Some(3));
+        assert_eq!(stored_counter(&bucket, "k").await?, 3);
+
+        Ok(())
+    }
+
+    /// A timed-out ack or a connection dropped after the publish leaves the
+    /// write's outcome unknown; a revision conflict or other failure does not.
+    #[test]
+    fn write_outcome_unknown_covers_timeout_and_broken_pipe() {
+        use async_nats::jetstream::context::{PublishError, PublishErrorKind};
+        use async_nats::jetstream::kv::{UpdateError, UpdateErrorKind};
+
+        assert!(write_outcome_unknown(&UpdateError::new(
+            UpdateErrorKind::TimedOut
+        )));
+        assert!(write_outcome_unknown(&UpdateError::with_source(
+            UpdateErrorKind::Other,
+            PublishError::new(PublishErrorKind::BrokenPipe),
+        )));
+        assert!(!write_outcome_unknown(&UpdateError::with_source(
+            UpdateErrorKind::Other,
+            PublishError::new(PublishErrorKind::StreamNotFound),
+        )));
+        assert!(!write_outcome_unknown(&UpdateError::new(
+            UpdateErrorKind::WrongLastRevision
+        )));
+    }
+
+    /// `decode_counter` accepts exactly 8 big-endian bytes.
+    #[test]
+    fn decode_counter_requires_exactly_eight_bytes() {
+        assert_eq!(decode_counter("k", &42u64.to_be_bytes()).ok(), Some(42));
+        assert!(decode_counter("k", b"").is_err());
+        assert!(decode_counter("k", b"hello").is_err());
+        assert!(decode_counter("k", &[0u8; 9]).is_err());
     }
 }
