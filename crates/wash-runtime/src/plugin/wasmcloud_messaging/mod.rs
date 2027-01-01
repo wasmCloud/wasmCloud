@@ -23,6 +23,11 @@
 //!     admission_wait: "5m"     # this handler is slow on purpose
 //! ```
 //!
+//! The default `consumer_group` hands each message to one replica, which for a
+//! daemonset means one node. It does not name the cluster, so clusters that
+//! share a NATS account and run a workload of the same kind, name and namespace
+//! split its messages; give each its own `consumer_group` to avoid that.
+//!
 //! # Instance limits
 //!
 //! A component exporting the async `wasmcloud:messaging/handler@0.3.0` serves
