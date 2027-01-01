@@ -161,7 +161,6 @@ async fn test_secret_survives_other_workload_stop() -> Result<()> {
     Ok(())
 }
 
-/// A workload that declares the same secret key across two separate
 /// Two entries of one binding that *agree* are one binding, and deploy.
 ///
 /// Resolution stamps the folded config onto every entry of a binding, so a
@@ -171,7 +170,7 @@ async fn test_secret_survives_other_workload_stop() -> Result<()> {
 #[tokio::test]
 async fn test_split_secret_config_across_entries_binds() -> Result<()> {
     let host = "secrets-split";
-    let (_addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
+    let (addr, h) = start_host_with_dev_router("127.0.0.1:0").await?;
 
     let request = component_workload_request(
         "secrets-caller",
@@ -200,9 +199,23 @@ async fn test_split_secret_config_across_entries_binds() -> Result<()> {
         "disjoint keys across two entries of one binding must deploy, got: {:?}",
         response.workload_status
     );
+
+    let client = reqwest::Client::new();
+    for (key, secret) in [
+        ("registry-username", "alice"),
+        ("registry-password", "s3cr3t"),
+    ] {
+        let (status, body) = req(&client, &addr, host, &format!("/get?key={key}")).await?;
+        assert_eq!(
+            (status.as_u16(), body.as_str()),
+            (200, secret),
+            "`{key}` comes from one of the two entries"
+        );
+    }
     Ok(())
 }
 
+/// A workload that declares the same secret key across two separate
 /// `wasmcloud:secrets` bindings is rejected at bind time: `store.get` takes
 /// only a key, with no way to say which binding it's asking on behalf of, so
 /// one binding's value must never silently shadow the other's.

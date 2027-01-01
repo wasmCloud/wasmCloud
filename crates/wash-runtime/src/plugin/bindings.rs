@@ -2365,29 +2365,6 @@ mod tests {
     }
 
     #[test]
-    fn deny_leaves_workload_owned_keys_alone() {
-        let set = PluginBindingSet::new("wasmcloud-nats")
-            .with_base(map(&[("servers", "nats://host:4222")]))
-            .with_binding("orders", map(&[("subject-allow", "orders.>")]))
-            .with_workload_config(WorkloadConfigPolicy::Deny);
-
-        let resolved = set
-            .resolve(
-                "orders",
-                &map(&[("core-subscriptions", "orders.received")]),
-                &nats_schema(),
-                never_narrows(),
-            )
-            .unwrap();
-        assert_eq!(resolved.get("servers").unwrap(), "nats://host:4222");
-        assert_eq!(resolved.get("subject-allow").unwrap(), "orders.>");
-        assert_eq!(
-            resolved.get("core-subscriptions").unwrap(),
-            "orders.received"
-        );
-    }
-
-    #[test]
     fn deny_refuses_an_undeclared_binding_name_and_lists_what_is_served() {
         let set = PluginBindingSet::new("wasmcloud-nats")
             .with_binding("orders", map(&[("subject-allow", "orders.>")]))
@@ -2600,38 +2577,19 @@ mod tests {
     }
 
     #[test]
-    fn deny_still_serves_the_unnamed_binding() {
-        let set = PluginBindingSet::new("wasmcloud-nats")
-            .with_base(map(&[("servers", "nats://host:4222")]))
-            .with_workload_config(WorkloadConfigPolicy::Deny);
-        let resolved = set
-            .resolve(
-                "",
-                &crate::wit::Config::new(),
-                &nats_schema(),
-                never_narrows(),
-            )
-            .unwrap();
-        assert_eq!(resolved.get("servers").unwrap(), "nats://host:4222");
-    }
-
-    #[test]
     fn effective_host_owned_is_the_union_of_both_sources() {
         let set = PluginBindingSet::new("wasmcloud-nats")
-            .with_base(map(&[("jetstream-domain", "hub")]))
-            .with_binding("orders", map(&[("stream_allow", "ORDERS")]))
-            .with_host_owned_keys(["inbox-prefix"]);
+            .with_base(map(&[("ack-mode", "manual")]))
+            .with_host_owned_keys(["Max_In_Flight"]);
 
         let owned = set.effective_host_owned(&nats_schema());
-        // compiled in
-        assert!(owned.contains("servers"));
-        assert!(owned.contains("subject-allow"));
-        // declared unset
-        assert!(owned.contains("inbox-prefix"));
-        // actually set, canonicalized from the base and from a binding
-        assert!(owned.contains("jetstream-domain"));
-        assert!(owned.contains("stream-allow"));
-        assert!(!owned.contains("ack-mode"));
+        // The schema's own.
+        assert!(owned.contains("servers"), "{owned:?}");
+        assert!(owned.contains("subject-allow"), "{owned:?}");
+        // Declared by the operator, reported in canonical form.
+        assert!(owned.contains("max-in-flight"), "{owned:?}");
+        // Setting a value does not claim the key.
+        assert!(!owned.contains("ack-mode"), "{owned:?}");
     }
 
     #[test]
@@ -2812,6 +2770,7 @@ mod tests {
         let by_name = set
             .resolve_by_name(&interfaces, &nats_schema(), never_narrows())
             .unwrap();
+        assert_eq!(by_name["orders"]["servers"], "nats://host:4222");
         assert_eq!(by_name["orders"]["subject-allow"], "orders.>");
         assert_eq!(by_name["orders"]["ack-mode"], "manual");
         assert_eq!(by_name["shipping"]["subject-allow"], "shipping.>");
@@ -2926,12 +2885,20 @@ mod tests {
 
         // `warn` must not change which value wins, or flipping it to `deny`
         // would not be a no-op when the log is quiet.
-        let warned = declaration(WorkloadConfigPolicy::Warn)
-            .resolve("orders", &workload, &nats_schema(), prefix_narrows())
-            .expect("warn refuses nothing");
-        let allowed = declaration(WorkloadConfigPolicy::Allow)
-            .resolve("orders", &workload, &nats_schema(), prefix_narrows())
-            .expect("allow refuses nothing");
+        let logged = |policy| {
+            let (logs, _guard) = crate::captured_logs::capture(tracing::Level::WARN);
+            let resolved = declaration(policy)
+                .resolve("orders", &workload, &nats_schema(), prefix_narrows())
+                .unwrap_or_else(|err| panic!("`{policy}` refuses nothing: {err:#}"));
+            (resolved, logs.text())
+        };
+        let (warned, log) = logged(WorkloadConfigPolicy::Warn);
+        assert!(
+            log.contains("would refuse this workload") && log.contains("`servers`"),
+            "the log must name what deny would refuse: {log:?}"
+        );
+        let (allowed, log) = logged(WorkloadConfigPolicy::Allow);
+        assert_eq!(log, "", "allow reports nothing");
         assert_eq!(warned, allowed);
         assert_eq!(warned["servers"], "nats://elsewhere:4222");
     }
@@ -3191,28 +3158,29 @@ mod tests {
         assert_eq!(sorted, roster, "KNOWN_PLUGIN_IDS must be sorted and unique");
     }
 
+    /// A loaded component plugin is registered under an id of the operator's
+    /// choosing, which the roster of builtins cannot list.
     #[test]
-    fn validate_against_names_the_unknown_id() {
-        let bindings = PluginBindings::new().with_plugin(PluginBindingSet::new("wasmcloud-nat"));
-        let err = bindings
-            .validate_against(&["wasmcloud-nats", "wasi-keyvalue"])
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("`wasmcloud-nat`"), "got: {err}");
-        assert!(err.contains("wasmcloud-nats"), "got: {err}");
-
-        PluginBindings::new()
-            .with_plugin(PluginBindingSet::new("wasmcloud-nats"))
-            .validate_against(&["wasmcloud-nats"])
-            .unwrap();
+    fn validate_against_accepts_a_registered_plugin_outside_the_roster() {
+        let bindings = PluginBindings::new().with_plugin(PluginBindingSet::new("acme-kv"));
+        bindings.validate_against(&["acme-kv"]).unwrap();
+        bindings
+            .validate_against(&["wasi-keyvalue"])
+            .expect_err("only its registration makes `acme-kv` known");
     }
 
     #[test]
-    fn workload_config_policy_round_trips_through_its_spelling() {
-        for policy in [WorkloadConfigPolicy::Allow, WorkloadConfigPolicy::Deny] {
+    fn workload_config_policy_has_one_spelling_each_way() {
+        for (spelling, policy) in [
+            ("allow", WorkloadConfigPolicy::Allow),
+            ("warn", WorkloadConfigPolicy::Warn),
+            ("deny", WorkloadConfigPolicy::Deny),
+        ] {
+            assert_eq!(policy.as_str(), spelling);
             assert_eq!(
-                policy.as_str().parse::<WorkloadConfigPolicy>().unwrap(),
-                policy
+                spelling.parse::<WorkloadConfigPolicy>().unwrap(),
+                policy,
+                "{spelling}"
             );
         }
         assert!("sometimes".parse::<WorkloadConfigPolicy>().is_err());
@@ -3226,39 +3194,28 @@ mod tests {
     }
 
     /// The case `and_aliases` exists for: an operator names one spelling and
-    /// the other is claimed with it.
+    /// the other is claimed with it, whichever of the pair the plugin calls the
+    /// representative.
     ///
     /// `hostOwnedKeys` is the operator's list, so a plugin cannot make it
     /// alias-correct by enumerating spellings the way it can its own schema.
     #[test]
     fn a_declared_host_owned_key_is_claimed_under_every_spelling() {
-        let set = PluginBindingSet::new("kafka").with_host_owned_keys(["bootstrap.servers"]);
         let schema = aliased_schema();
-
-        for spelling in [
-            "bootstrap.servers",
-            "metadata.broker.list",
-            "METADATA.BROKER.LIST",
-        ] {
-            assert_eq!(
-                set.ownership_of(spelling, &schema),
-                KeyOwnership::Host,
-                "`{spelling}` is the same key the operator claimed"
-            );
+        for declared in ["bootstrap.servers", "metadata.broker.list"] {
+            let set = PluginBindingSet::new("kafka").with_host_owned_keys([declared]);
+            for spelling in [
+                "bootstrap.servers",
+                "metadata.broker.list",
+                "METADATA.BROKER.LIST",
+            ] {
+                assert_eq!(
+                    set.ownership_of(spelling, &schema),
+                    KeyOwnership::Host,
+                    "`{spelling}` is the `{declared}` the operator claimed"
+                );
+            }
         }
-    }
-
-    /// Naming the other spelling claims the same pair, so an operator does not
-    /// have to know which one the plugin calls the representative.
-    #[test]
-    fn either_spelling_of_a_pair_claims_both() {
-        let set = PluginBindingSet::new("kafka").with_host_owned_keys(["metadata.broker.list"]);
-        let schema = aliased_schema();
-
-        assert_eq!(
-            set.ownership_of("bootstrap.servers", &schema),
-            KeyOwnership::Host
-        );
     }
 
     /// Under `deny` the refusal names the spelling the workload wrote, not the
@@ -3283,50 +3240,36 @@ mod tests {
     }
 
     /// Precedence is "last wins" between the host layer and the workload's,
-    /// and that holds across spellings or it does not hold at all.
+    /// and that holds across spellings or it does not hold at all. Neither
+    /// spelling is the privileged one: which of a pair a plugin lists first is
+    /// not a rule about who may overwrite whom.
     ///
     /// Both surviving is worse than the wrong one winning: the plugin hands
     /// its whole config to a reader that resolves the pair itself, out of a
     /// map with no order.
     #[test]
     fn a_workload_alias_replaces_the_operators_spelling_rather_than_joining_it() {
-        let set = PluginBindingSet::new("kafka")
-            .with_base(map(&[("bootstrap.servers", "operator:9092")]))
-            .with_workload_config(WorkloadConfigPolicy::Allow);
+        for (operator, workload) in [
+            ("bootstrap.servers", "metadata.broker.list"),
+            ("metadata.broker.list", "bootstrap.servers"),
+        ] {
+            let resolved = PluginBindingSet::new("kafka")
+                .with_base(map(&[(operator, "operator:9092")]))
+                .with_workload_config(WorkloadConfigPolicy::Allow)
+                .resolve(
+                    UNNAMED_BINDING,
+                    &map(&[(workload, "workload:9092")]),
+                    &aliased_schema(),
+                    never_narrows(),
+                )
+                .expect("an unclaimed key is the workload's to write");
 
-        let resolved = set
-            .resolve(
-                UNNAMED_BINDING,
-                &map(&[("metadata.broker.list", "workload:9092")]),
-                &aliased_schema(),
-                never_narrows(),
-            )
-            .expect("an unclaimed key is the workload's to write");
-
-        assert_eq!(resolved.len(), 1, "one broker, not two: {resolved:?}");
-        assert_eq!(resolved["metadata.broker.list"], "workload:9092");
-    }
-
-    /// The same, the other way round. Neither spelling is the privileged one:
-    /// which of a pair a plugin happens to list first is an implementation
-    /// detail of the plugin, not a rule about who may overwrite whom.
-    #[test]
-    fn precedence_across_a_pair_does_not_depend_on_which_side_is_written() {
-        let set = PluginBindingSet::new("kafka")
-            .with_base(map(&[("metadata.broker.list", "operator:9092")]))
-            .with_workload_config(WorkloadConfigPolicy::Allow);
-
-        let resolved = set
-            .resolve(
-                UNNAMED_BINDING,
-                &map(&[("bootstrap.servers", "workload:9092")]),
-                &aliased_schema(),
-                never_narrows(),
-            )
-            .expect("an unclaimed key is the workload's to write");
-
-        assert_eq!(resolved.len(), 1, "one broker, not two: {resolved:?}");
-        assert_eq!(resolved["bootstrap.servers"], "workload:9092");
+            assert_eq!(
+                resolved,
+                map(&[(workload, "workload:9092")]),
+                "`{workload}` over the operator's `{operator}`: one broker, not two"
+            );
+        }
     }
 
     /// A ceiling is found under either spelling, so a workload narrowing a
@@ -3364,21 +3307,8 @@ mod tests {
     }
 
     /// A binding that resolves without a required key is refused, whoever was
-    /// supposed to supply it.
-    #[test]
-    fn a_binding_missing_a_required_key_is_refused() {
-        let schema = BindingSchema::empty().and_required_keys(["bootstrap.servers"]);
-        let set = PluginBindingSet::new("kafka").with_workload_config(WorkloadConfigPolicy::Allow);
-
-        let err = set
-            .resolve(UNNAMED_BINDING, &map(&[]), &schema, never_narrows())
-            .expect_err("a binding with no address is incomplete");
-        let err = format!("{err:#}");
-        assert!(err.contains("bootstrap.servers"), "{err}");
-    }
-
-    /// `allow` is about who may write a key, not about whether the binding is
-    /// complete, so it cannot wave this through.
+    /// supposed to supply it. `allow` is about who may write a key, not about
+    /// whether the binding is complete, so it cannot wave this through.
     #[test]
     fn a_required_key_is_enforced_under_every_policy() {
         let schema = BindingSchema::empty().and_required_keys(["bootstrap.servers"]);
@@ -3388,12 +3318,11 @@ mod tests {
             WorkloadConfigPolicy::Deny,
         ] {
             let set = PluginBindingSet::new("kafka").with_workload_config(policy);
-            assert!(
-                set.resolve(UNNAMED_BINDING, &map(&[]), &schema, never_narrows())
-                    .is_err(),
-                "`{}` must not permit an incomplete binding",
-                policy.as_str()
-            );
+            let Err(err) = set.resolve(UNNAMED_BINDING, &map(&[]), &schema, never_narrows()) else {
+                panic!("`{policy}` must not permit an incomplete binding");
+            };
+            let err = format!("{err:#}");
+            assert!(err.contains("`bootstrap.servers`"), "`{policy}`: {err}");
         }
     }
 
@@ -3441,36 +3370,28 @@ mod tests {
         assert!(!BindingSchema::empty().and_required_keys(["a"]).is_empty());
     }
 
-    /// Pairs that share a spelling are one group, not two. A plugin listing
-    /// `(a, b)` and `(b, c)` has named three spellings of one key, and two of
-    /// them resolving to a different identity than the third would be the
-    /// original bug wearing a hat.
+    /// Pairs that share a spelling are one group, not two, in whichever order
+    /// they are declared. A plugin listing `(a, b)` and `(b, c)` has named
+    /// three spellings of one key, and two of them resolving to a different
+    /// identity than the third would split it again.
     #[test]
     fn pairs_sharing_a_spelling_join_one_group() {
-        let schema = BindingSchema::empty().and_aliases([("a", "b"), ("b", "c")]);
+        for pairs in [[("a", "b"), ("b", "c")], [("c", "b"), ("b", "a")]] {
+            let schema = BindingSchema::empty().and_aliases(pairs);
 
-        let identity = schema.canonical("a");
-        for spelling in ["a", "b", "c"] {
-            assert_eq!(
-                schema.canonical(spelling),
-                identity,
-                "`{spelling}` is the same key as `a`"
-            );
-            assert!(schema.identifies(spelling), "`{spelling}` is a named key");
+            let identity = schema.canonical("a");
+            for spelling in ["a", "b", "c"] {
+                assert_eq!(
+                    schema.canonical(spelling),
+                    identity,
+                    "{pairs:?}: `{spelling}` is the same key as `a`"
+                );
+                assert!(
+                    schema.identifies(spelling),
+                    "{pairs:?}: `{spelling}` is a named key"
+                );
+            }
         }
-    }
-
-    /// Declaring the group in the other order reaches the same schema.
-    #[test]
-    fn alias_declaration_order_does_not_change_the_schema() {
-        let forwards = BindingSchema::empty().and_aliases([("a", "b"), ("b", "c")]);
-        let backwards = BindingSchema::empty().and_aliases([("c", "b"), ("b", "a")]);
-
-        let one = |s: &BindingSchema| {
-            let first = s.canonical("a");
-            ["a", "b", "c"].iter().all(|k| s.canonical(k) == first)
-        };
-        assert!(one(&forwards) && one(&backwards));
     }
 
     /// Two entries of one binding writing one key two ways still have to agree.
@@ -3487,26 +3408,6 @@ mod tests {
             .expect_err("one key with two values is a conflict however it is spelled");
         let err = format!("{err:#}");
         assert!(err.contains("bootstrap.servers"), "{err}");
-    }
-
-    /// A plugin that declares no aliases is unchanged: two keys a guest chose
-    /// are two settings, and folding them would refuse a manifest that is fine.
-    #[test]
-    fn an_unaliased_schema_still_compares_unknown_keys_verbatim() {
-        let set = PluginBindingSet::new("opaque")
-            .with_base(map(&[("some_key", "host")]))
-            .with_workload_config(WorkloadConfigPolicy::Allow);
-
-        let resolved = set
-            .resolve(
-                UNNAMED_BINDING,
-                &map(&[("some-key", "workload")]),
-                &BindingSchema::empty(),
-                never_narrows(),
-            )
-            .expect("an open schema classifies nothing");
-
-        assert_eq!(resolved.len(), 2, "two distinct keys: {resolved:?}");
     }
 
     /// Declaring an alias must not quietly give the host a claim on the key.

@@ -435,68 +435,37 @@ async fn test_concurrent_dispatches_share_the_service_instance() -> Result<()> {
 }
 
 /// A service reached only by dispatched calls is still supervised as the plain
-/// p3 service it would otherwise be: its `cli/run` failing spends the workload's
-/// restart budget and, at zero, ends the service. Binding a plugin that pushes
-/// into it must not quietly turn `maxRestarts` into "run forever with dead
-/// `cli/run` work".
+/// p3 service it would otherwise be: its `cli/run` failing, by answering with an
+/// error or by trapping, spends the workload's restart budget and, at zero, ends
+/// the service. Binding a plugin that pushes into it must not quietly turn
+/// `maxRestarts` into "run forever with dead `cli/run` work".
 #[tokio::test]
 async fn test_a_dispatch_only_service_still_spends_its_restart_budget() -> Result<()> {
     let (plugin, host) = start_host().await?;
-    host.workload_start(service_workload_with(
-        "svc-run-fails",
-        HashMap::from([("RUN_EXIT".to_string(), "error".to_string())]),
-        0,
-    ))
-    .await?;
+    for run_exit in ["error", "trap"] {
+        let name = format!("svc-run-{run_exit}");
+        host.workload_start(service_workload_with(
+            &name,
+            HashMap::from([("RUN_EXIT".to_string(), run_exit.to_string())]),
+            0,
+        ))
+        .await?;
 
-    // The first dispatch may still land — `cli/run` and the ingress start
-    // together — so wait for the incarnation to end rather than asserting on a
-    // single call.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match plugin.run("svc-run-fails", "x").await {
-            Err(_) => break,
-            Ok(_) if std::time::Instant::now() >= deadline => {
-                panic!(
-                    "service kept serving dispatched calls after cli/run failed with no restarts left"
-                )
-            }
-            Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        // The first dispatch may still land — `cli/run` and the ingress start
+        // together — so wait for the incarnation to end rather than asserting
+        // on a single call.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while plugin.run(&name, "x").await.is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "RUN_EXIT={run_exit}: service kept serving dispatched calls after cli/run \
+                 ended with no restarts left"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+
+        stop(&host, &name).await;
     }
-
-    stop(&host, "svc-run-fails").await;
-    Ok(())
-}
-
-/// The same, for a `cli/run` that *traps* rather than answering with an error.
-/// A plain p3 service spends a restart on either, so a dispatch-only one — which
-/// reaches the trigger driver only because a plugin claimed it — has to as well.
-#[tokio::test]
-async fn test_a_dispatch_only_service_spends_its_budget_on_a_cli_run_trap() -> Result<()> {
-    let (plugin, host) = start_host().await?;
-    host.workload_start(service_workload_with(
-        "svc-run-traps",
-        HashMap::from([("RUN_EXIT".to_string(), "trap".to_string())]),
-        0,
-    ))
-    .await?;
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match plugin.run("svc-run-traps", "x").await {
-            Err(_) => break,
-            Ok(_) if std::time::Instant::now() >= deadline => {
-                panic!(
-                    "service kept serving dispatched calls after cli/run trapped with no \
-                     restarts left"
-                )
-            }
-            Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
-        }
-    }
-
-    stop(&host, "svc-run-traps").await;
     Ok(())
 }
 

@@ -1205,26 +1205,31 @@ mod tests {
         .await
     }
 
-    /// Non-`wasmcloud-secrets` plugins and non-`wasmcloud:secrets` interfaces
-    /// are left untouched, without asking any secret source.
+    /// A reference resolves into the workload's `wasmcloud:secrets` interfaces
+    /// only: another interface bound beside them never carries the secret. It is
+    /// unlabeled, as a label naming no key would keep every key out by itself.
     #[tokio::test]
     async fn non_secrets_interfaces_are_left_untouched() {
-        let source = fixed();
-        let plugins = plugins(source.clone());
-        let pg = postgres("app-db");
-        let bound = resolve_workload_secrets(
-            &plugins,
-            &workload_bindings(),
-            "wasmcloud-postgres",
+        let pg = WitInterface {
+            name: None,
+            ..postgres("app-db")
+        };
+        let bound = resolve_references(
             &requesting(),
             &[reference("app", &[])],
-            HashSet::from([pg.clone()]),
+            HashSet::from([secrets_store(), pg.clone()]),
             &BindingSchema::empty(),
         )
         .await
         .unwrap();
-        assert_eq!(bound, HashSet::from([pg]));
-        assert!(source.1.lock().unwrap().is_empty());
+        // The failure messages leave `bound` out: it holds the resolved secret.
+        assert_eq!(bound.len(), 2);
+        assert!(bound.contains(&pg), "changed the postgres entry");
+        let store = bound
+            .iter()
+            .find(|interface| is_wasmcloud_secrets(interface))
+            .expect("the secrets interface");
+        assert_eq!(store.config["url"], "postgres://app:pw@db/app");
     }
 
     /// A catalog entry bound by a non-secrets host plugin (e.g.
@@ -1360,33 +1365,6 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("not UTF-8 text"));
         assert!(!format!("{err:#}").contains("255"));
-    }
-
-    /// Only the built-in `wasmcloud-secrets` plugin resolves workload
-    /// references; any other plugin leaves interfaces untouched and never
-    /// reads the source.
-    #[tokio::test]
-    async fn a_reference_to_a_non_secrets_plugin_never_reads_the_source() {
-        let source = fixed();
-        let mut plugins = plugins(source.clone());
-        plugins.insert(
-            "unsupported",
-            Arc::new(Stub("unsupported", None, WitWorld::default())),
-        );
-        let store = secrets_store();
-        let bound = resolve_workload_secrets(
-            &plugins,
-            &workload_bindings(),
-            "unsupported",
-            &requesting(),
-            &[reference("app", &[])],
-            HashSet::from([store.clone()]),
-            &BindingSchema::empty(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(bound, HashSet::from([store]));
-        assert!(source.1.lock().unwrap().is_empty());
     }
 
     /// An entry that does not exist and one granted elsewhere are refused in

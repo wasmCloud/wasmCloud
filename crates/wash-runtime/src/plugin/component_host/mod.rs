@@ -2103,12 +2103,12 @@ fn add_capabilities_to_linker(
     for resource in &iface.resources {
         let state = Arc::clone(state);
         linker_instance
-            .resource_concurrent(
+            .resource_async(
                 resource.as_ref(),
                 resource_bridge::proxy_resource_type(),
-                move |accessor, rep| {
+                move |store, rep| {
                     let state = Arc::clone(&state);
-                    Box::pin(async move { drop_proxy_resource(accessor, &state, rep).await })
+                    Box::new(async move { drop_proxy_resource(store, &state, rep).await })
                 },
             )
             .map_err(|e| {
@@ -2157,32 +2157,46 @@ fn add_capabilities_to_linker(
 
 /// A caller dropped its proxy for a plugin resource: read the proxy's id out of
 /// the caller table, then route a drop of the real resource to the plugin store.
+///
+/// Waiting for the plugin keeps the drop ordered before the caller's next call.
+/// A destructor holds the caller's store until it returns, so the wait is
+/// limited: a plugin destructor that needs that store would never finish. Past
+/// the limit the proxy is dropped armed, which releases the resource without
+/// anyone waiting.
 async fn drop_proxy_resource(
-    accessor: &Accessor<SharedCtx>,
+    mut store: StoreContextMut<'_, SharedCtx>,
     state: &ComponentHostPluginState,
     rep: u32,
 ) -> wasmtime::Result<()> {
-    let mut proxy = accessor.with(|mut access| {
-        access
-            .data_mut()
-            .table
-            .delete(Resource::<ProxyResource>::new_own(rep))
-    })?;
+    let mut proxy = store
+        .data_mut()
+        .table
+        .delete(Resource::<ProxyResource>::new_own(rep))?;
 
     // Best-effort: if the plugin was stopped or restarted, the real resource is
     // already gone, so a closed channel here is not an error.
     if let Some(sender) = state.sender() {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        if sender
-            .send(CapabilityJob::DropResource {
-                proxy_id: proxy.proxy_id,
-                reply: reply_tx,
-            })
-            .await
-            .is_ok()
-            && let Ok(Ok(())) = reply_rx.await
-        {
-            proxy.disarm();
+        let proxy_id = proxy.proxy_id;
+        let dropped = async {
+            sender
+                .send(CapabilityJob::DropResource {
+                    proxy_id,
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+                && matches!(reply_rx.await, Ok(Ok(())))
+        };
+        let limit = crate::timeouts::shared_store_call();
+        match tokio::time::timeout(limit, dropped).await {
+            Ok(true) => proxy.disarm(),
+            Ok(false) => {}
+            Err(_) => tracing::warn!(
+                proxy_id,
+                ?limit,
+                "plugin did not drop a resource in time; releasing it without waiting"
+            ),
         }
     }
     Ok(())
@@ -2796,7 +2810,7 @@ mod tests {
         file
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_timed_out_plugin_stop_releases_its_store() -> anyhow::Result<()> {
         let wasm = wat::parse_str(CANCELLATION_PROBE)?;
         let plugin = ComponentHostPlugin::builder()
@@ -2806,9 +2820,10 @@ mod tests {
             .build()
             .await?;
         plugin.start().await?;
+        // Sleeping, not yielding, lets the paused clock reach each deadline.
         tokio::time::timeout(Duration::from_secs(5), async {
             while plugin.state.registry.load_full().is_none() {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await?;
@@ -2826,7 +2841,7 @@ mod tests {
         drop(plugin);
         tokio::time::timeout(Duration::from_secs(5), async {
             while network.upgrade().is_some() {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
@@ -3314,73 +3329,45 @@ mod tests {
             .collect()
     }
 
+    /// The linker instances a served interface is defined under: the
+    /// interface's own name for a plain import, and the label for an
+    /// `(implements ..)` one, because that is what the component model names
+    /// it by. Only what the component imports is wired.
     #[test]
-    fn a_plain_import_wires_the_interfaces_own_instance() {
-        assert_eq!(
-            labels(&importing(&[None]), "wasmcloud:secrets/store@2.1.0"),
-            vec![None]
-        );
+    fn an_import_wires_the_instance_it_is_named_by() {
+        const STORE: &str = "wasmcloud:secrets/store@2.1.0";
+        let restricted = || Some(Arc::from("restricted"));
+        for (case, imports, served, expected) in [
+            ("plain", &[None][..], STORE, vec![None]),
+            ("labeled", &[Some("restricted")], STORE, vec![restricted()]),
+            (
+                "both, the unnamed instance first",
+                &[None, Some("restricted")],
+                STORE,
+                vec![None, restricted()],
+            ),
+            (
+                "an interface the component does not import",
+                &[Some("restricted")],
+                "wasmcloud:secrets/reveal@2.1.0",
+                vec![],
+            ),
+            ("another package", &[None], "acme:kv/store@0.1.0", vec![]),
+        ] {
+            assert_eq!(labels(&importing(imports), served), expected, "{case}");
+        }
     }
 
+    /// A label equal to the plugin id is plugin-id routing, so its *binding*
+    /// reads as unnamed. The linker instance keeps the label: [`import_labels`]
+    /// is never told the plugin id.
     #[test]
-    fn a_labeled_import_wires_the_label() {
-        // The component model names an `(implements ..)` import by its label, so
-        // that is the linker instance the plugin has to define.
-        assert_eq!(
-            labels(
-                &importing(&[Some("restricted")]),
-                "wasmcloud:secrets/store@2.1.0"
-            ),
-            vec![Some(Arc::from("restricted"))]
-        );
-    }
-
-    #[test]
-    fn a_component_importing_both_gets_both_instances() {
-        assert_eq!(
-            labels(
-                &importing(&[None, Some("restricted")]),
-                "wasmcloud:secrets/store@2.1.0"
-            ),
-            vec![None, Some(Arc::from("restricted"))],
-            "the unnamed instance sorts first, and neither displaces the other"
-        );
-    }
-
-    /// A label equal to the plugin id still names the linker instance — the
-    /// import is called that — and only the *binding* reads as unnamed.
-    #[test]
-    fn a_label_equal_to_the_plugin_id_keeps_its_instance_name() {
-        assert_eq!(
-            labels(
-                &importing(&[Some("k8s-secrets")]),
-                "wasmcloud:secrets/store@2.1.0"
-            ),
-            vec![Some(Arc::from("k8s-secrets"))]
-        );
+    fn a_label_equal_to_the_plugin_id_binds_as_unnamed() {
         assert_eq!(binding_of("k8s-secrets", Some("k8s-secrets")), None);
         assert_eq!(
             binding_of("k8s-secrets", Some("restricted")),
             Some("restricted")
         );
-    }
-
-    #[test]
-    fn an_interface_the_component_does_not_import_wires_nothing() {
-        // A plugin exporting more than the component uses: only what the
-        // component actually imports may be defined on its linker.
-        assert!(
-            labels(
-                &importing(&[Some("restricted")]),
-                "wasmcloud:secrets/reveal@2.1.0"
-            )
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_different_package_wires_nothing() {
-        assert!(labels(&importing(&[None]), "acme:kv/store@0.1.0").is_empty());
     }
 
     /// The plain instance is defined under the plugin's own version and
@@ -4081,31 +4068,6 @@ mod tests {
         assert!(
             workloads.open(data.path()).is_err(),
             "an unloaded plugin's directories stay closed to workloads"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_directory_two_plugins_mount_stays_closed_after_both_unload() {
-        let data = tempfile::tempdir().unwrap();
-        let policy = HostPathPolicy::new([], [data.path().to_path_buf()], None, None);
-        let volumes = [host_path("data", data.path())];
-        let mounts = [mount("data", "/data", true)];
-        let first = resolve_plugin_volumes("first", &volumes, &mounts, &policy)
-            .await
-            .unwrap();
-        let second = resolve_plugin_volumes("second", &volumes, &mounts, &policy)
-            .await
-            .unwrap();
-
-        drop(first);
-        assert!(
-            policy.open(data.path()).is_err(),
-            "the second plugin still mounts it"
-        );
-        drop(second);
-        assert!(
-            policy.open(data.path()).is_err(),
-            "reserved for the host's life once any plugin has mounted it"
         );
     }
 

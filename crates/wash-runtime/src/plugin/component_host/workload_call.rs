@@ -1220,10 +1220,6 @@ pub(super) fn install_host_workload(
 mod tests {
     use super::*;
 
-    /// Handles nest: the innermost names the target, dropping it restores the
-    /// one it shadowed, and dropping the last leaves no target at all. Dropped
-    /// out of order, each still removes its own entry rather than whichever is
-    /// on top — a guest is free to drop them in any order.
     /// A frame for `IFACE`, which is what every handle in these tests routes.
     fn test_frame(rep: u32, id: &str, job: Option<u64>) -> TargetFrame {
         TargetFrame {
@@ -1242,6 +1238,10 @@ mod tests {
 
     const IFACE: &str = "acme:events/handler@0.1.0";
 
+    /// Handles nest: the innermost names the target, dropping it restores the
+    /// one it shadowed, and dropping the last leaves no target at all. Dropped
+    /// out of order, each still removes its own entry rather than whichever is
+    /// on top — a guest is free to drop them in any order.
     #[test]
     fn target_handles_nest_and_unwind() {
         let calls = WorkloadCalls::new("test-plugin", Vec::new());
@@ -1510,73 +1510,140 @@ mod tests {
             .expect("an async workload-facing import should install");
     }
 
-    /// The two error shapes the host accepts, and the ones it does not. A
-    /// function that cannot carry a failure has no place to put the answer when
-    /// the callee traps, which is the whole reason load refuses it.
+    /// How the host can fail each result a workload-facing function may
+    /// declare, and the results it cannot: a function with no place to put the
+    /// answer when the callee traps is what load refuses.
     #[test]
-    fn error_shape_accepts_a_string_or_the_call_error_variant() {
+    fn error_shape_covers_every_result_the_host_can_fail() {
         use super::super::tests::introspected_interface;
 
-        let shape_of = |result: &str| {
+        // `types` declares `$err`, exported so a function may name it.
+        let shape_of = |types: &str, result: &str| {
             let iface = introspected_interface(&format!(
                 r#"
                 (component
                     (import "acme:events/handler@0.1.0" (instance
+                        {types}
                         (export "notify" (func async (param "m" string) {result}))
                     ))
                 )
             "#
             ));
-            error_shape(&iface.funcs[0].result_tys)
+            match error_shape(&iface.funcs[0].result_tys) {
+                None => "refused".to_string(),
+                Some(ErrorShape::Message) => "message".to_string(),
+                Some(ErrorShape::Structured) => "structured".to_string(),
+                Some(ErrorShape::Empty) => "empty".to_string(),
+                Some(ErrorShape::Borrowed(BorrowedCase { case, build })) => {
+                    let build = match build {
+                        CaseBuild::Enum => "enum",
+                        CaseBuild::Unit => "unit",
+                        CaseBuild::Str => "string",
+                        CaseBuild::OptStr => "option<string>",
+                    };
+                    format!("borrowed {case}: {build}")
+                }
+            }
         };
 
-        assert!(
-            matches!(
-                shape_of("(result (result string (error string)))"),
-                Some(ErrorShape::Message)
+        for (case, result, expected) in [
+            (
+                "result<T, string>",
+                "(result (result string (error string)))",
+                "message",
             ),
-            "result<_, string> is the flattened form"
-        );
-        assert!(
-            shape_of("(result string)").is_none(),
-            "a bare value has nowhere to report a failure"
-        );
-        assert!(
-            shape_of("").is_none(),
-            "nor has a function returning nothing"
-        );
-        assert!(
-            shape_of("(result (result string (error u32)))").is_none(),
-            "the host cannot synthesise an error type it does not know how to build"
-        );
+            (
+                "result<_, string>",
+                "(result (result (error string)))",
+                "message",
+            ),
+            ("result<T>", "(result (result string))", "empty"),
+            (
+                "a bare result, as `wasi:cli/run` returns",
+                "(result (result))",
+                "empty",
+            ),
+            ("a bare value", "(result string)", "refused"),
+            ("no result", "", "refused"),
+            (
+                "an error type with no cases",
+                "(result (result string (error u32)))",
+                "refused",
+            ),
+        ] {
+            assert_eq!(shape_of("", result), expected, "{case}");
+        }
 
-        // All four `result` forms the component model spells, each carrying an
-        // error arm the host can build — the payload-less two through `Empty`.
-        assert!(
-            matches!(
-                shape_of("(result (result string (error string)))"),
-                Some(ErrorShape::Message)
+        for (case, error, expected) in [
+            (
+                "call-error",
+                r#"(variant
+                    (case "no-target" (option string))
+                    (case "not-running" (option string))
+                    (case "not-exported" (option string))
+                    (case "failed" (option string))
+                    (case "other" (option string)))"#,
+                "structured",
             ),
-            "result<T, E>"
-        );
-        assert!(
-            matches!(
-                shape_of("(result (result (error string)))"),
-                Some(ErrorShape::Message)
+            (
+                "call-error short of a case",
+                r#"(variant
+                    (case "no-target" (option string))
+                    (case "not-running" (option string))
+                    (case "not-exported" (option string))
+                    (case "other" (option string)))"#,
+                "borrowed other: option<string>",
             ),
-            "result<_, E>"
-        );
-        assert!(
-            matches!(
-                shape_of("(result (result string))"),
-                Some(ErrorShape::Empty)
+            (
+                "call-error's names over bare strings",
+                r#"(variant
+                    (case "no-target" string)
+                    (case "not-running" string)
+                    (case "not-exported" string)
+                    (case "failed" string)
+                    (case "other" string))"#,
+                "borrowed other: string",
             ),
-            "result<T> — the error arm is there, it just carries nothing"
-        );
-        assert!(
-            matches!(shape_of("(result (result))"), Some(ErrorShape::Empty)),
-            "a bare result — what `wasi:cli/run` returns"
-        );
+            (
+                "an own variant with a preferred case after another",
+                r#"(variant (case "rejected") (case "internal-error" string))"#,
+                "borrowed internal-error: string",
+            ),
+            (
+                "an own variant with no preferred case",
+                r#"(variant (case "detailed" $detail) (case "busy") (case "rejected" string))"#,
+                "borrowed busy: unit",
+            ),
+            (
+                "a preferred case the host cannot build",
+                r#"(variant (case "rejected") (case "internal-error" $detail))"#,
+                "borrowed rejected: unit",
+            ),
+            (
+                "an enum holding every preferred case, the first one last",
+                r#"(enum "busy" "other" "unknown" "internal" "internal-error")"#,
+                "borrowed internal-error: enum",
+            ),
+            (
+                "a variant carrying only records",
+                r#"(variant (case "internal-error" $detail) (case "other" $detail))"#,
+                "refused",
+            ),
+        ] {
+            let types = format!(
+                r#"
+                (type $detail-def (record (field "code" u32)))
+                (export "detail" (type $detail (eq $detail-def)))
+                (type $err-def {error})
+                (export "err" (type $err (eq $err-def)))
+            "#
+            );
+            assert_eq!(
+                shape_of(&types, "(result (result string (error $err)))"),
+                expected,
+                "{case}"
+            );
+        }
     }
 
     /// A plugin with no workload-facing imports never routes a call this way,

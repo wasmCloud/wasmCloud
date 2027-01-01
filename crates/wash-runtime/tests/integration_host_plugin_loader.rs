@@ -1,8 +1,7 @@
 //! Tests for [`wash_runtime::plugin::component_host::load_component_plugin`] —
 //! the production loader that resolves a [`ComponentPluginSpec`] (from a
 //! `wash host --host-plugin` flag or a `wash dev` config entry) to a
-//! ready-to-register plugin. The file source is exercised unconditionally; the
-//! OCI source runs opt-in against a live registry via `HOST_PLUGIN_OCI_REF`.
+//! ready-to-register plugin, from a file and from an in-process OCI registry.
 #![cfg(feature = "host-component-plugins")]
 
 use std::collections::HashMap;
@@ -15,6 +14,8 @@ use wash_runtime::oci::{OciConfig, OciPullPolicy};
 use wash_runtime::plugin::component_host::load_component_plugin;
 use wash_runtime::plugin::wasmcloud_secrets::WasmcloudSecrets;
 use wash_runtime::plugin::{ComponentPluginSpec, HostPlugin};
+
+use crate::common::oci_registry::{Image, Registry};
 
 /// A plugin that exports `acme:kv/store` and imports a `wasmcloud:secrets`
 /// resource, so it loads only when given [`natives`].
@@ -34,7 +35,7 @@ fn plugin_file() -> Result<tempfile::NamedTempFile> {
     Ok(file)
 }
 
-/// The natives that both [`PLUGIN_WAT`] and the `kv-plugin` fixture link.
+/// The natives that [`PLUGIN_WAT`] links.
 fn natives() -> HashMap<&'static str, Arc<dyn HostPlugin>> {
     let secrets: Arc<dyn HostPlugin> = Arc::new(WasmcloudSecrets::new());
     HashMap::from([(secrets.id(), secrets)])
@@ -102,35 +103,28 @@ async fn a_plugin_missing_its_native_fails_to_load() -> Result<()> {
     Ok(())
 }
 
-/// Opt-in OCI-source loading against a live registry. Set `HOST_PLUGIN_OCI_REF`
-/// to a pushed plugin (skips when unset, so CI is unaffected). To run locally:
-///
-/// ```text
-/// docker run -d -p 5001:5000 registry:2
-/// wash oci push --insecure localhost:5001/kv-plugin:test \
-///     crates/wash-runtime/tests/wasm/kv_plugin.wasm
-/// HOST_PLUGIN_OCI_REF=localhost:5001/kv-plugin:test \
-///     cargo test -p wash-runtime --features host-component-plugins \
-///     --test integration integration_host_plugin_loader::loads_component_plugin_from_oci
-/// ```
+/// An image reference is pulled, with the loader's own [`OciConfig`], and the
+/// component inside it is what loads.
 #[tokio::test]
 async fn loads_component_plugin_from_oci() -> Result<()> {
-    let Ok(reference) = std::env::var("HOST_PLUGIN_OCI_REF") else {
-        eprintln!("HOST_PLUGIN_OCI_REF unset; skipping OCI loader test");
-        return Ok(());
-    };
+    wash_runtime::init_crypto();
+    let registry = Registry::start().await;
+    *registry.image.write().unwrap() = Image::new(PLUGIN_WAT);
 
     let engine = Engine::builder().build()?;
     let spec = ComponentPluginSpec::from_plugin_source(
         "acme-kv-plugin",
         ComponentSource::Oci {
-            image: reference.clone(),
+            image: registry.reference(),
             pull_policy: OciPullPolicy::Always,
         },
     );
-    // Local registries speak plain HTTP.
+    let cache = tempfile::tempdir()?;
     let oci_config = OciConfig {
+        // The registry speaks plain HTTP and refuses anonymous pulls.
         insecure: true,
+        credentials: Some(("user".into(), "secret".into())),
+        cache_dir: Some(cache.path().to_owned()),
         ..OciConfig::default()
     };
 
@@ -138,13 +132,13 @@ async fn loads_component_plugin_from_oci() -> Result<()> {
         load_component_plugin(&spec, &engine, oci_config, &natives(), None, None, None).await?;
 
     assert_eq!(plugin.id(), "acme-kv-plugin");
+    let world = plugin.world();
     assert!(
-        plugin
-            .world()
+        world
             .imports
             .iter()
             .any(|i| i.namespace == "acme" && i.package == "kv"),
-        "expected acme:kv in the OCI-pulled plugin's world"
+        "expected acme:kv in the OCI-pulled plugin's world, got {world:?}"
     );
     Ok(())
 }
