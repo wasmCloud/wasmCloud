@@ -3,7 +3,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::federation::{CALLER, bundle, ca, later, svid};
 use super::*;
-use crate::host::ingress_identity::{IngressConnection, PEER_ID_HEADER, accept, admit};
+use crate::host::ingress_identity::{IngressConnection, PEER_ID_HEADER, accept, admit, unserved};
 use crate::host::trust_bundle::{SpiffePeer, TrustDomain};
 
 const PEER_CALLER: &str = "spiffe://peer.test/wi/caller";
@@ -288,6 +288,11 @@ async fn an_open_connection_carries_no_more_requests_for_a_dropped_ingress_host(
     let mut listener = listen(&credentials).await;
     let open = listener.dial(&credentials, None).await.unwrap();
     let request = |id: &str| admit(&open, id, &mut hyper::HeaderMap::new());
+    let mut closes = Box::pin(unserved(
+        Arc::new(std::sync::OnceLock::from(credentials.clone())),
+        Arc::new(std::sync::OnceLock::from(Arc::clone(&open))),
+    ));
+    let stays_open = Duration::from_millis(50);
     let renew = |id: &str, destinations| {
         let mut renewed = grant(destinations, &[]).with_identity_ref("i1".into());
         renewed.scheduling_lease = SchedulingLease::new(
@@ -297,12 +302,18 @@ async fn an_open_connection_carries_no_more_requests_for_a_dropped_ingress_host(
         credentials.renew_grant(id, renewed).unwrap();
     };
     assert_eq!(request("w1"), Ok(()));
+    assert!(tokio::time::timeout(stays_open, &mut closes).await.is_err());
 
     renew("w1", vec![destination()]);
     assert_eq!(request("w1"), Ok(()), "a replica still serves the name");
+    assert!(tokio::time::timeout(stays_open, &mut closes).await.is_err());
     renew("w2", vec![destination()]);
     assert!(credentials.spiffe_id("w1").is_some(), "kept for egress");
     assert_eq!(request("w1"), Err(421));
+    // The connection closes too, rather than finish what it is carrying.
+    tokio::time::timeout(Duration::from_secs(5), &mut closes)
+        .await
+        .unwrap();
 
     // Without any use for an SVID, none is on its way to wait for.
     renew("w1", vec![]);

@@ -281,11 +281,6 @@ impl IdentityGrant {
     pub fn digest_policy(&self) -> &DigestPolicy {
         &self.digest_policy
     }
-    /// The digests [`DigestPolicy::Pinned`] lists. Also empty for an unpinned
-    /// grant, which [`Self::digest_policy`] tells apart.
-    pub fn approved_digests(&self) -> &[String] {
-        self.digest_policy.approved()
-    }
     pub fn scheduling_lease(&self) -> &SchedulingLease {
         &self.scheduling_lease
     }
@@ -321,6 +316,24 @@ impl IdentityGrant {
 
     fn wants_x509(&self) -> bool {
         !self.mtls_destinations.is_empty() || !self.ingress_hosts.is_empty()
+    }
+}
+
+/// What a signed lease must bind for `grant` to be held by `workload_id`.
+fn lease_request<'a>(
+    host_id: &'a str,
+    workload_id: &'a str,
+    owner: Option<&'a crate::types::WorkloadOwner>,
+    grant: &'a IdentityGrant,
+) -> LeaseRequest<'a> {
+    LeaseRequest {
+        host_id,
+        workload_id,
+        owner,
+        namespace: grant.namespace.as_deref(),
+        identity_ref: grant.identity_ref.as_deref(),
+        approved_digests: grant.digest_policy.approved(),
+        allow_any_digest: grant.digest_policy == DigestPolicy::Unpinned,
     }
 }
 
@@ -421,11 +434,9 @@ pub struct IssueRequest<'a> {
     pub identity_ref: Option<&'a str>,
     /// Digests of the components the host loaded, as `sha256:<hex>`.
     pub loaded_digests: &'a [String],
-    /// The OCI manifest digests known for those components. A component
-    /// without one is left out, so an issuer that approves by either kind of
-    /// digest must match per component, with [`Self::loaded_components`].
-    pub manifest_digests: &'a [String],
-    /// The same components, each with its name and both of its digests.
+    /// The same components, each with its name, the digest of its bytes and,
+    /// where the host pulled it, its OCI manifest digest. An issuer that
+    /// approves by manifest digest must find one it approves on every entry.
     pub loaded_components: &'a [LoadedDigests],
     pub scheduling_lease: &'a [u8],
 }
@@ -437,7 +448,6 @@ impl std::fmt::Debug for IssueRequest<'_> {
             .field("namespace", &self.namespace)
             .field("identity_ref", &self.identity_ref)
             .field("loaded_digests", &self.loaded_digests)
-            .field("manifest_digests", &self.manifest_digests)
             .field("loaded_components", &self.loaded_components)
             .finish_non_exhaustive()
     }
@@ -727,6 +737,16 @@ impl rustls::sign::Signer for SvidSigner {
 
 type RenewalTasks = HashMap<Credential, tokio::task::JoinHandle<()>>;
 
+/// What a renewed grant changed, to act on once it is stored.
+struct GrantChange {
+    added: Vec<Credential>,
+    dropped: Vec<Credential>,
+    /// Whether connections to mTLS destinations must check theirs again.
+    destinations: bool,
+    /// Whether ingress connections must check what they were served as.
+    ingress: bool,
+}
+
 /// One workload's identity material.
 struct Entry {
     host_id: String,
@@ -737,9 +757,9 @@ struct Entry {
     identity: Option<(Option<String>, String)>,
     grant: Mutex<IdentityGrant>,
     loaded: Mutex<Vec<LoadedDigests>>,
-    /// The manifest digest the host pulled each component by, in the order
-    /// [`WorkloadCredentials::admit`] is given them.
-    pulled_manifests: Mutex<Vec<Option<String>>>,
+    /// Each component's name and the manifest digest the host pulled it by,
+    /// which [`WorkloadCredentials::admit`] pairs with what it is given.
+    pulled_manifests: Mutex<Vec<(Option<String>, Option<String>)>>,
     /// The identity, key and expiry of the same issuance.
     presenting: ArcSwapOption<Presenting>,
     /// The stamp of the latest SVID installed, from `presenting_stamps`, so
@@ -824,6 +844,49 @@ impl Entry {
             .cancel();
     }
 
+    /// Replace `current` with `grant`, which the caller has checked, revoking
+    /// what it drops. Cannot fail, so a refused grant changes nothing.
+    fn apply_grant(&self, current: &mut IdentityGrant, grant: IdentityGrant) -> GrantChange {
+        let (mut added, mut dropped) = (Vec::new(), Vec::new());
+        match (current.wants_x509(), grant.wants_x509()) {
+            (false, true) => added.push(Credential::X509),
+            (true, false) => {
+                self.drop_x509();
+                dropped.push(Credential::X509);
+            }
+            _ => {}
+        }
+        let mut jwts = self.jwts.lock().unwrap_or_else(|e| e.into_inner());
+        jwts.retain(|audience, source| {
+            let kept = grant.jwt_audiences.contains(audience);
+            if !kept {
+                source.revoke();
+                dropped.push(Credential::Jwt(audience.clone()));
+            }
+            kept
+        });
+        for audience in &grant.jwt_audiences {
+            if !jwts.contains_key(audience) {
+                let source = JwtSvidSource::new(Arc::clone(&self.lease_expiry));
+                jwts.insert(audience.clone(), Arc::new(source));
+                added.push(Credential::Jwt(audience.clone()));
+            }
+        }
+        self.ingress_hosts
+            .store(Arc::new(grant.ingress_hosts.clone()));
+        *self.lease_expiry.lock().unwrap_or_else(|e| e.into_inner()) =
+            grant.scheduling_lease.expires_at;
+        let change = GrantChange {
+            added,
+            dropped,
+            destinations: grant.mtls_destinations != current.mtls_destinations,
+            ingress: grant.ingress_hosts != current.ingress_hosts
+                || grant.peer_trust_domains != current.peer_trust_domains,
+        };
+        *current = grant;
+        change
+    }
+
     fn admitted(&self) -> bool {
         self.renewal
             .lock()
@@ -869,10 +932,6 @@ impl Entry {
             namespace: grant.namespace.clone(),
             identity_ref: grant.identity_ref.clone(),
             digests: loaded.iter().map(|l| l.content_digest.clone()).collect(),
-            manifests: loaded
-                .iter()
-                .filter_map(|l| l.manifest_digest.clone())
-                .collect(),
             loaded,
             lease: grant.scheduling_lease.token.clone(),
         })
@@ -896,7 +955,6 @@ struct RequestParts {
     namespace: Option<String>,
     identity_ref: Option<String>,
     digests: Vec<String>,
-    manifests: Vec<String>,
     loaded: Vec<LoadedDigests>,
     lease: Zeroizing<Vec<u8>>,
 }
@@ -908,7 +966,6 @@ impl RequestParts {
             namespace: self.namespace.as_deref(),
             identity_ref: self.identity_ref.as_deref(),
             loaded_digests: &self.digests,
-            manifest_digests: &self.manifests,
             loaded_components: &self.loaded,
             scheduling_lease: &self.lease,
         }
@@ -931,6 +988,9 @@ struct Inner {
     x509_trust: ArcSwapOption<X509Trust>,
     /// Wakes X.509 renewals waiting out a failure when the bundle is replaced.
     x509_trust_changed: Arc<tokio::sync::Notify>,
+    /// Wakes ingress connections when a renewed grant changes any workload's
+    /// ingress hosts or peer trust domains.
+    ingress_changed: Arc<tokio::sync::Notify>,
     released_sequences: moka::sync::Cache<String, u64>,
     lease_verifier: Option<Arc<dyn LeaseVerifier>>,
     allow_legacy_leases: bool,
@@ -963,6 +1023,10 @@ pub struct ActiveIdentity {
     pub identity_ref: Option<String>,
     /// When the scheduling lease expires, unless it is renewed first.
     pub expires_at: SystemTime,
+    /// Whether the workload's components have passed the grant's
+    /// [`DigestPolicy`]. `false` while its start is still under way, before
+    /// the host has hashed what it loads.
+    pub admitted: bool,
 }
 
 /// The identity material for every workload on this host.
@@ -990,6 +1054,7 @@ impl WorkloadCredentials {
                 retry: RETRY,
                 x509_trust: ArcSwapOption::empty(),
                 x509_trust_changed: Arc::default(),
+                ingress_changed: Arc::default(),
                 // No capacity eviction: a stopped workload's replay protection
                 // must last the full lease lifetime, regardless of churn.
                 released_sequences: moka::sync::Cache::builder()
@@ -1048,8 +1113,8 @@ impl WorkloadCredentials {
     fn authenticate_lease(
         &self,
         request: &LeaseRequest<'_>,
-        lease: &mut SchedulingLease,
-    ) -> anyhow::Result<()> {
+        lease: &SchedulingLease,
+    ) -> anyhow::Result<Option<u64>> {
         let now = SystemTime::now();
         anyhow::ensure!(
             lease.is_current(now),
@@ -1061,7 +1126,7 @@ impl WorkloadCredentials {
                 self.inner.lease_verifier.is_none() || self.inner.allow_legacy_leases,
                 "a signed scheduling lease is required"
             );
-            return Ok(());
+            return Ok(lease.sequence);
         }
         let verifier = self
             .inner
@@ -1069,8 +1134,7 @@ impl WorkloadCredentials {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("this host has no lease verifier"))?;
         let claims = verifier.verify(&lease.token)?;
-        lease.sequence = Some(claims.validate(request, lease.expires_at, now)?);
-        Ok(())
+        Ok(Some(claims.validate(request, lease.expires_at, now)?))
     }
 
     /// Verify issued X.509-SVIDs against this trust domain and CA bundle.
@@ -1167,17 +1231,9 @@ impl WorkloadCredentials {
             grant.scheduling_lease.is_current(SystemTime::now()),
             "the identity grant's scheduling lease has expired"
         );
-        self.authenticate_lease(
-            &LeaseRequest {
-                host_id,
-                workload_id,
-                owner,
-                namespace: grant.namespace.as_deref(),
-                identity_ref: grant.identity_ref.as_deref(),
-                approved_digests: grant.digest_policy.approved(),
-                allow_any_digest: grant.digest_policy == DigestPolicy::Unpinned,
-            },
-            &mut grant.scheduling_lease,
+        grant.scheduling_lease.sequence = self.authenticate_lease(
+            &lease_request(host_id, workload_id, owner, &grant),
+            &grant.scheduling_lease,
         )?;
         validate_grant(&mut grant)?;
         let identity = grant
@@ -1269,8 +1325,10 @@ impl WorkloadCredentials {
         self.bind_for_host("host-1", workload_id, None, grant)
     }
 
-    /// Record the manifest digests `workload_id`'s images were pulled by, one
-    /// for each component and then its service, to report once it is admitted.
+    /// Record the manifest digest each of `workload_id`'s images was pulled
+    /// by, as the component's name (`None` for the service) and its digest, to
+    /// report once it is admitted. [`Self::admit`] reports none of them unless
+    /// they name the components it is given, in the same order.
     ///
     /// Only for digests the host's own pull verified, under the start's
     /// reservation: an issuer may approve code by them.
@@ -1278,7 +1336,7 @@ impl WorkloadCredentials {
     pub(crate) fn record_pulled_manifests(
         &self,
         workload_id: &str,
-        manifests: impl IntoIterator<Item = Option<String>>,
+        manifests: impl IntoIterator<Item = (Option<String>, Option<String>)>,
     ) {
         if let Some(entry) = self.entry(workload_id) {
             *entry
@@ -1286,7 +1344,9 @@ impl WorkloadCredentials {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = manifests
                 .into_iter()
-                .map(|digest| digest.filter(|digest| is_sha256_digest(digest)))
+                .map(|(component, digest)| {
+                    (component, digest.filter(|digest| is_sha256_digest(digest)))
+                })
                 .collect();
         }
     }
@@ -1298,7 +1358,8 @@ impl WorkloadCredentials {
 
     /// The identity `workload_id` holds now: bound, not revoked, and with a
     /// current scheduling lease. An identity bound for a start still under way
-    /// counts, whether or not an SVID has been issued for it yet.
+    /// counts, whether or not an SVID has been issued for it yet; its
+    /// [`ActiveIdentity::admitted`] is `false` until its components are checked.
     pub fn active_identity(&self, workload_id: &str) -> Option<ActiveIdentity> {
         let entry = self.entry(workload_id)?;
         let expires_at = entry.lease_expires_at();
@@ -1310,6 +1371,7 @@ impl WorkloadCredentials {
             namespace: grant.namespace.clone(),
             identity_ref: grant.identity_ref.clone(),
             expires_at,
+            admitted: entry.admitted(),
         })
     }
 
@@ -1351,17 +1413,9 @@ impl WorkloadCredentials {
                 grant.identity_ref.as_deref() == identity_ref,
                 "the renewal names a different identity than workload {workload_id} runs as"
             );
-            self.authenticate_lease(
-                &LeaseRequest {
-                    host_id: &entry.host_id,
-                    workload_id,
-                    owner: entry.owner.as_ref(),
-                    namespace: grant.namespace.as_deref(),
-                    identity_ref: grant.identity_ref.as_deref(),
-                    approved_digests: grant.digest_policy.approved(),
-                    allow_any_digest: grant.digest_policy == DigestPolicy::Unpinned,
-                },
-                &mut lease,
+            lease.sequence = self.authenticate_lease(
+                &lease_request(&entry.host_id, workload_id, entry.owner.as_ref(), &grant),
+                &lease,
             )?;
             if let Some(previous) = grant.scheduling_lease.sequence {
                 anyhow::ensure!(
@@ -1395,7 +1449,10 @@ impl WorkloadCredentials {
     ///   ordinary one: the SVID is not presented to it, and its server is
     ///   verified as any other the workload may reach.
     /// - Ingress hosts and peer trust domains apply to the next handshake and
-    ///   to the next request on a connection already open.
+    ///   to the next request on a connection already open. A connection served
+    ///   under a dropped host, or whose X.509 caller's trust domain was
+    ///   dropped, closes, requests in flight included, unless another replica
+    ///   of the identity still serves that host to that trust domain.
     /// - The X.509-SVID is dropped once neither a destination nor an ingress
     ///   host needs it.
     ///
@@ -1427,17 +1484,9 @@ impl WorkloadCredentials {
             anyhow::anyhow!("workload {workload_id} has no identity on this host")
         })?;
         // Verified before taking the store's lock, which every workload shares.
-        self.authenticate_lease(
-            &LeaseRequest {
-                host_id: &entry.host_id,
-                workload_id,
-                owner: entry.owner.as_ref(),
-                namespace: grant.namespace.as_deref(),
-                identity_ref: grant.identity_ref.as_deref(),
-                approved_digests: grant.digest_policy.approved(),
-                allow_any_digest: grant.digest_policy == DigestPolicy::Unpinned,
-            },
-            &mut grant.scheduling_lease,
+        grant.scheduling_lease.sequence = self.authenticate_lease(
+            &lease_request(&entry.host_id, workload_id, entry.owner.as_ref(), &grant),
+            &grant.scheduling_lease,
         )?;
         // Held from here, so no bind or admit interleaves and new ingress
         // hosts are checked against every other workload's.
@@ -1448,7 +1497,7 @@ impl WorkloadCredentials {
                 .is_some_and(|bound| Arc::ptr_eq(bound, &entry)),
             "workload {workload_id} was replaced during the renewal"
         );
-        let (added, dropped, destinations_changed) = entry.store(|| {
+        let change = entry.store(|| {
             let mut current = entry.grant.lock().unwrap_or_else(|e| e.into_inner());
             anyhow::ensure!(
                 current.namespace == grant.namespace && current.identity_ref == grant.identity_ref,
@@ -1495,44 +1544,14 @@ impl WorkloadCredentials {
                 "the renewed grant drops the limit on peer trust domains"
             );
 
-            // Nothing below fails, so a refused grant changes nothing.
-            let (mut added, mut dropped) = (Vec::new(), Vec::new());
-            match (current.wants_x509(), grant.wants_x509()) {
-                (false, true) => added.push(Credential::X509),
-                (true, false) => {
-                    entry.drop_x509();
-                    dropped.push(Credential::X509);
-                }
-                _ => {}
-            }
-            let mut jwts = entry.jwts.lock().unwrap_or_else(|e| e.into_inner());
-            jwts.retain(|audience, source| {
-                let kept = grant.jwt_audiences.contains(audience);
-                if !kept {
-                    source.revoke();
-                    dropped.push(Credential::Jwt(audience.clone()));
-                }
-                kept
-            });
-            for audience in &grant.jwt_audiences {
-                if !jwts.contains_key(audience) {
-                    let source = JwtSvidSource::new(Arc::clone(&entry.lease_expiry));
-                    jwts.insert(audience.clone(), Arc::new(source));
-                    added.push(Credential::Jwt(audience.clone()));
-                }
-            }
-            entry
-                .ingress_hosts
-                .store(Arc::new(grant.ingress_hosts.clone()));
-            *entry.lease_expiry.lock().unwrap_or_else(|e| e.into_inner()) =
-                grant.scheduling_lease.expires_at;
-            let destinations_changed = grant.mtls_destinations != current.mtls_destinations;
-            *current = grant;
-            Ok((added, dropped, destinations_changed))
+            Ok(entry.apply_grant(&mut current, grant))
         })?;
         entry.lease_changed.notify_waiters();
-        if destinations_changed {
+        if change.destinations {
             entry.destinations_changed.notify_waiters();
+        }
+        if change.ingress {
+            self.inner.ingress_changed.notify_waiters();
         }
 
         // A workload not yet admitted starts every credential at admit.
@@ -1540,13 +1559,13 @@ impl WorkloadCredentials {
         if let Some(tasks) = renewal.as_mut()
             && !entry.released()
         {
-            for credential in dropped {
+            for credential in change.dropped {
                 debug!(workload_id, %credential, "renewed grant drops a credential");
                 if let Some(task) = tasks.remove(&credential) {
                     task.abort();
                 }
             }
-            for credential in added {
+            for credential in change.added {
                 debug!(workload_id, %credential, "renewed grant adds a credential");
                 let task = self.spawn_renewal(&runtime, &entry, workload_id, credential.clone());
                 tasks.insert(credential, task);
@@ -1622,10 +1641,20 @@ impl WorkloadCredentials {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         );
-        if manifests.len() == loaded.len() {
-            for (component, manifest) in loaded.iter_mut().zip(manifests) {
+        if manifests.len() == loaded.len()
+            && manifests
+                .iter()
+                .zip(&loaded)
+                .all(|((name, _), loaded)| *name == loaded.component)
+        {
+            for (component, (_, manifest)) in loaded.iter_mut().zip(manifests) {
                 component.manifest_digest = manifest;
             }
+        } else if !manifests.is_empty() {
+            warn!(
+                workload_id,
+                "the pulled manifest digests do not name the loaded components; reporting none"
+            );
         }
         *entry.loaded.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
         let runtime =
@@ -1748,27 +1777,25 @@ impl WorkloadCredentials {
     }
 
     /// Whether a new connection to `server_name` could still be served as
-    /// `spiffe_id`, so one already open may carry another request. Like the
-    /// handshake, this counts any replica that lists the name, which during a
-    /// rollout need not be `workload_id`, the one the request routes to.
-    pub(crate) fn serves_name(
-        &self,
-        workload_id: &str,
-        server_name: &str,
-        spiffe_id: &str,
-    ) -> bool {
+    /// `spiffe_id`, so one already open may stay open. Like the handshake,
+    /// this counts any replica that lists the name, which during a rollout
+    /// need not be the one a request routes to.
+    pub(crate) fn serves_name(&self, server_name: &str, spiffe_id: &str) -> bool {
         let Some(name) = ingress_dns_name(server_name) else {
             return false;
         };
-        let serves = |entry: &Entry| {
+        self.entries().values().any(|entry| {
             entry.ingress_hosts.load().contains(&name)
                 && entry
                     .presentable()
                     .is_some_and(|svid| svid.spiffe_id == spiffe_id)
-        };
-        let entries = self.entries();
-        entries.get(workload_id).is_some_and(|entry| serves(entry))
-            || entries.values().any(|entry| serves(entry))
+        })
+    }
+
+    /// Notified when a renewed grant changes any workload's ingress hosts or
+    /// peer trust domains.
+    pub(crate) fn ingress_changed(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.inner.ingress_changed)
     }
 
     /// Whether `workload_id` has no SVID of its own yet while a replica of

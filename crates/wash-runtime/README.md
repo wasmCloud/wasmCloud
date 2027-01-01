@@ -215,7 +215,9 @@ The new grant applies at once, including what it leaves out:
 a dropped JWT-SVID audience is revoked together with the credentials derived from it
 (after granting it again, call `jwt_source` and rebuild them),
 connections open to an added, dropped or changed mTLS destination close,
-and dropped ingress hosts and peer trust domains stop being served or accepted, on open connections too.
+and dropped ingress hosts and peer trust domains stop being served or accepted.
+An ingress connection served under a dropped host, or whose X.509 caller's trust domain was dropped, closes with its requests in flight,
+unless another replica of the identity still serves that host to that trust domain; each later request is checked against the grant of the workload it routes to.
 A dropped mTLS destination becomes an ordinary one, so remove it from `allowedHosts` too if the workload must no longer reach it.
 A grant that no longer approves a loaded component, that names another identity, or that leaves out a peer trust domain list the old one had is refused.
 It changes nothing, so the workload's lease lapses instead.
@@ -223,6 +225,7 @@ Digest order is immaterial. Changing the approved set requires a new start or a 
 `renew_grant` may start pinning digests but never stop: replacing `DigestPolicy::Pinned` with `DigestPolicy::Unpinned` requires a new start.
 `WorkloadCredentials::active_identity` reports the namespace, `identity_ref` and lease expiry a workload holds now,
 and `None` once it is revoked, released or its lease lapses, so an embedder can gate other capabilities on it.
+Its `admitted` is `false` while the start is under way and the components have not yet been checked against the digest policy.
 After release, the highest accepted sequence remains reserved for one hour plus 60 seconds.
 This replay-protection state is in memory and is lost when the credentials store is recreated or the host restarts.
 A new start with the same workload ID must use a higher sequence, including after failed startup cleanup and `release_all`.
@@ -305,10 +308,10 @@ A signed lease for an unpinned grant is built with `LeaseRequest::allowing_any_d
 Under either policy the host hashes the bytes it loads, compiles exactly those bytes,
 and passes their digests to the issuer in `IssueRequest::loaded_digests`.
 
-For images the host pulled for a control-plane start, `IssueRequest::manifest_digests` carries their OCI image manifest digests.
-A control plane that uses unpinned grants can therefore approve in its issuer by either digest.
-Match each entry of `IssueRequest::loaded_components`, which pairs a component's name (`None` for the service) with both digests:
-the flat lists do not show which component has no manifest digest.
+`IssueRequest::loaded_components` pairs each component's name (`None` for the service) with the digest of its bytes and,
+for an image the host pulled for a control-plane start, its OCI image manifest digest.
+A control plane that uses unpinned grants can therefore approve in its issuer by either digest,
+and must find one it approves on every entry: a component can have no manifest digest.
 Native starts report no manifest digest, since the host did not pull their bytes.
 A reference to an image index, by tag or by digest, reports the manifest selected from the index, not the index itself.
 A pinned grant always compares the digest of the bytes, never the manifest digest.
