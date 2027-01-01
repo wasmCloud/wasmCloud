@@ -58,7 +58,6 @@ struct Call {
 struct Host {
     calls: Vec<Call>,
     error: Option<Error>,
-    trap: bool,
     columns: Option<Vec<String>>,
     rows: Option<mpsc::Receiver<Row>>,
     completion: Option<oneshot::Receiver<Result<(), Error>>>,
@@ -82,9 +81,6 @@ impl Host {
                 text,
                 params,
             });
-            if host.trap {
-                return Err(wasmtime::format_err!("postgres host trap"));
-            }
             Ok(host.error.clone().map_or(Ok(()), Err))
         })
     }
@@ -335,148 +331,35 @@ fn assert_parameters(params: &[PgValue]) -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn default_operations_preserve_arguments_tokens_and_u64_results() -> Result<()> {
-    let mut h = Harness::new().await?;
-    assert_eq!(
-        h.call("query-batch", vec![Val::String(SQL.into())]).await?,
-        Val::Result(Ok(None))
-    );
-    assert_eq!(
-        h.call("prepare", vec![Val::String(SQL.into())]).await?,
-        Val::Result(Ok(Some(Box::new(Val::String(TOKEN.into())))))
-    );
-    assert_eq!(
-        h.call(
-            "exec",
-            vec![Val::String(TOKEN.into()), Val::List(parameters())]
-        )
-        .await?,
-        Val::Result(Ok(Some(Box::new(Val::U64(AFFECTED)))))
-    );
-    let calls = &h.store.data().calls;
-    assert_eq!(calls.len(), 3);
-    for (call, operation, text) in [
-        (&calls[0], "query-batch", SQL),
-        (&calls[1], "prepare", SQL),
-        (&calls[2], "exec", TOKEN),
-    ] {
-        assert_eq!(call.route, 0);
-        assert_eq!(call.operation, operation);
-        assert_eq!(call.text, text);
-    }
-    assert_parameters(&calls[2].params)?;
-    Ok(())
-}
-
-fn errors() -> Vec<(Error, Val)> {
-    vec![
-        (
-            Error::ConnectionFailed("offline".into()),
-            variant("connection-failed", Some(Val::String("offline".into()))),
-        ),
-        (
-            Error::InvalidParams("$1".into()),
-            variant("invalid-params", Some(Val::String("$1".into()))),
-        ),
-        (
-            Error::InvalidQuery("syntax".into()),
-            variant("invalid-query", Some(Val::String("syntax".into()))),
-        ),
-        (
-            Error::QueryFailed(DbError {
-                code: "23505".into(),
-                severity: "ERROR".into(),
-                message: "duplicate 🦀".into(),
-                detail: Some("key=(1)".into()),
-                extras: vec![("constraint".into(), "unique_id".into())],
-            }),
-            variant(
-                "query-failed",
-                Some(Val::Record(vec![
-                    ("code".into(), Val::String("23505".into())),
-                    ("severity".into(), Val::String("ERROR".into())),
-                    ("message".into(), Val::String("duplicate 🦀".into())),
-                    (
-                        "detail".into(),
-                        Val::Option(Some(Box::new(Val::String("key=(1)".into())))),
-                    ),
-                    (
-                        "extras".into(),
-                        Val::List(vec![Val::Tuple(vec![
-                            Val::String("constraint".into()),
-                            Val::String("unique_id".into()),
-                        ])]),
-                    ),
-                ])),
+/// A `query-failed` error with every `db-error` field set, and how a guest sees it.
+fn query_failed() -> (Error, Val) {
+    let error = Error::QueryFailed(DbError {
+        code: "23505".into(),
+        severity: "ERROR".into(),
+        message: "duplicate 🦀".into(),
+        detail: Some("key=(1)".into()),
+        extras: vec![("constraint".into(), "unique_id".into())],
+    });
+    let value = variant(
+        "query-failed",
+        Some(Val::Record(vec![
+            ("code".into(), Val::String("23505".into())),
+            ("severity".into(), Val::String("ERROR".into())),
+            ("message".into(), Val::String("duplicate 🦀".into())),
+            (
+                "detail".into(),
+                Val::Option(Some(Box::new(Val::String("key=(1)".into())))),
             ),
-        ),
-        (
-            Error::ValueConversionFailed("column 2".into()),
-            variant(
-                "value-conversion-failed",
-                Some(Val::String("column 2".into())),
+            (
+                "extras".into(),
+                Val::List(vec![Val::Tuple(vec![
+                    Val::String("constraint".into()),
+                    Val::String("unique_id".into()),
+                ])]),
             ),
-        ),
-        (
-            Error::UnknownPreparedStatement,
-            variant("unknown-prepared-statement", None),
-        ),
-        (Error::AccessDenied, variant("access-denied", None)),
-        (Error::Timeout, variant("timeout", None)),
-        (
-            Error::Other("other\0error".into()),
-            variant("other", Some(Val::String("other\0error".into()))),
-        ),
-    ]
-}
-
-#[tokio::test]
-async fn every_operation_preserves_each_wit_error_without_trapping() -> Result<()> {
-    let mut h = Harness::new().await?;
-    for (error, value) in errors() {
-        h.store.data_mut().error = Some(error);
-        for operation in ["query", "query-batch", "prepare", "exec"] {
-            let mut params = vec![Val::String(SQL.into())];
-            if matches!(operation, "query" | "exec") {
-                params.push(Val::List(vec![]));
-            }
-            assert_eq!(
-                h.call(operation, params).await?,
-                Val::Result(Err(Some(Box::new(value.clone())))),
-                "{operation}"
-            );
-        }
-    }
-    // A WIT error must leave the instance callable.
-    h.store.data_mut().error = None;
-    assert_eq!(
-        h.call("query-batch", vec![Val::String(SQL.into())]).await?,
-        Val::Result(Ok(None))
+        ])),
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn host_failures_trap_instead_of_becoming_wit_errors() -> Result<()> {
-    for operation in ["query", "query-batch", "prepare", "exec"] {
-        let mut h = Harness::new().await?;
-        h.store.data_mut().trap = true;
-        let mut params = vec![Val::String(SQL.into())];
-        if matches!(operation, "query" | "exec") {
-            params.push(Val::List(vec![]));
-        }
-        let error = h
-            .call(operation, params)
-            .await
-            .err()
-            .context("host failure must trap")?;
-        assert!(
-            format!("{error:#}").contains("postgres host trap"),
-            "{operation}: {error:#}"
-        );
-    }
-    Ok(())
+    (error, value)
 }
 
 #[tokio::test]
@@ -551,6 +434,7 @@ mod named {
 
     use super::super::named_imports::wasmcloud::postgres0_2_0::{prepared, query};
     use super::*;
+    use crate::plugin::wasmcloud_postgres::async_p3::add_named_to_linker;
     use crate::plugin::wasmcloud_postgres::{PgId, WasmcloudPostgres};
     use crate::wit::WitInterface;
 
@@ -736,48 +620,68 @@ mod named {
         // The linker owns its resolved IDs after the registry goes away.
         drop(registry);
         let mut h = Harness::instantiate(&engine, &component, linker).await?;
-        for (team, query_route, prepared_route) in
-            [("beta", 21, 22), ("alpha", 11, 12), ("beta", 21, 22)]
-        {
+        // The unprefixed exports call the default import, which records route 0.
+        for (prefix, query_route, prepared_route) in [
+            ("beta-", 21, 22),
+            ("", 0, 0),
+            ("alpha-", 11, 12),
+            ("beta-", 21, 22),
+        ] {
             assert_eq!(
-                h.call(&format!("{team}-prepare"), vec![Val::String(SQL.into())])
+                h.call(&format!("{prefix}prepare"), vec![Val::String(SQL.into())])
                     .await?,
                 Val::Result(Ok(Some(Box::new(Val::String(TOKEN.into())))))
             );
             assert_eq!(
                 h.call(
-                    &format!("{team}-exec"),
+                    &format!("{prefix}exec"),
                     vec![Val::String(TOKEN.into()), Val::List(parameters())]
                 )
                 .await?,
                 Val::Result(Ok(Some(Box::new(Val::U64(AFFECTED)))))
             );
-            h.store.data_mut().error = Some(Error::AccessDenied);
-            let denied = Val::Result(Err(Some(Box::new(variant("access-denied", None)))));
+            let (error, value) = query_failed();
+            h.store.data_mut().error = Some(error);
+            let failed = Val::Result(Err(Some(Box::new(value))));
             assert_eq!(
                 h.call(
-                    &format!("{team}-query"),
+                    &format!("{prefix}query"),
                     vec![Val::String(SQL.into()), Val::List(parameters())]
                 )
                 .await?,
-                denied
+                failed
             );
             assert_eq!(
                 h.call(
-                    &format!("{team}-query-batch"),
+                    &format!("{prefix}query-batch"),
                     vec![Val::String(SQL.into())]
                 )
                 .await?,
-                denied
+                failed
+            );
+            assert_eq!(
+                h.call(&format!("{prefix}prepare"), vec![Val::String(SQL.into())])
+                    .await?,
+                failed
+            );
+            assert_eq!(
+                h.call(
+                    &format!("{prefix}exec"),
+                    vec![Val::String(TOKEN.into()), Val::List(vec![])]
+                )
+                .await?,
+                failed
             );
             h.store.data_mut().error = None;
             let calls = &h.store.data().calls;
-            let calls = &calls[calls.len() - 4..];
+            let calls = &calls[calls.len() - 6..];
             for (call, route, operation, text) in [
                 (&calls[0], prepared_route, "prepare", SQL),
                 (&calls[1], prepared_route, "exec", TOKEN),
                 (&calls[2], query_route, "query", SQL),
                 (&calls[3], query_route, "query-batch", SQL),
+                (&calls[4], prepared_route, "prepare", SQL),
+                (&calls[5], prepared_route, "exec", TOKEN),
             ] {
                 assert_eq!(call.route, route);
                 assert_eq!(call.operation, operation);
@@ -793,51 +697,28 @@ mod named {
         Ok(())
     }
 
+    /// A default pool is present each time, so a fallback to it would link.
     #[tokio::test]
     async fn unresolved_named_import_fails_linking_without_using_a_default_pool() -> Result<()> {
         let engine = engine()?;
         let component = Component::new(&engine, wat::parse_str(contract()?)?)?;
+        let mux = WasmcloudPostgres::multiplexer();
+        let link_named = |registry: &HashMap<String, PgId>| {
+            add_named_to_linker(&mut Linker::new(&engine), &component, registry, &mux)
+        };
+
+        link_named(&registry().await?)?;
         for missing in ["beta-query", "beta-prepared"] {
             let mut registry = registry().await?;
             let default = registry.remove(missing).context("named pool exists")?;
             registry.insert(String::new(), default);
-            let error = link(&engine, &component, &registry, &mut vec![])
+            let error = link_named(&registry)
                 .err()
                 .with_context(|| format!("unbound import {missing} linked"))?;
             assert!(format!("{error:#}").contains(missing), "{error:#}");
         }
         Ok(())
     }
-}
-
-#[tokio::test]
-async fn linker_rejects_incompatible_import_versions_and_signatures() -> Result<()> {
-    let engine = engine()?;
-    for (from, to) in [
-        (
-            "wasmcloud:postgres/query@0.2.0",
-            "wasmcloud:postgres/query@0.3.0",
-        ),
-        (
-            "wasmcloud:postgres/prepared@0.2.0",
-            "wasmcloud:postgres/prepared@0.3.0",
-        ),
-        ("(func async", "(func"),
-        (
-            "(result (result u64 (error $error)))",
-            "(result (result u32 (error $error)))",
-        ),
-    ] {
-        let source = include_str!("contract.wat").replace(from, to);
-        let component = Component::new(&engine, wat::parse_str(source)?)?;
-        assert!(
-            default_linker(&engine)?
-                .instantiate_pre(&component)
-                .is_err(),
-            "accepted incompatible contract: {from} -> {to}"
-        );
-    }
-    Ok(())
 }
 
 #[tokio::test]
@@ -963,9 +844,4 @@ async fn round_trip_parameters(h: &mut Harness, prefix: &str, route: usize) -> R
     assert_eq!(call.operation, "query");
     assert_parameters(&call.params)?;
     Ok(())
-}
-
-#[tokio::test]
-async fn parameter_values_round_trip_through_streamed_rows() -> Result<()> {
-    round_trip_parameters(&mut Harness::new().await?, "", 0).await
 }

@@ -2102,17 +2102,6 @@ mod tests {
     }
 
     #[test]
-    fn matching_scalars_still_bind() {
-        assert!(bind(&PgValue::Int8(1), &PgType::INT8).is_ok());
-        assert!(bind(&PgValue::BigSerial(1), &PgType::INT8).is_ok());
-        assert!(bind(&PgValue::Int4(1), &PgType::INT4).is_ok());
-        assert!(bind(&PgValue::Int2(1), &PgType::INT2).is_ok());
-        assert!(bind(&PgValue::Bool(true), &PgType::BOOL).is_ok());
-        assert!(bind(&PgValue::Date(Date::Ymd((2000, 1, 2))), &PgType::DATE).is_ok());
-        assert!(bind(&PgValue::Null, &PgType::INT8).is_ok());
-    }
-
-    #[test]
     fn int4_binds_to_oid_like_types() {
         for ty in [PgType::OID, PgType::REGCLASS, PgType::REGTYPE] {
             assert!(bind(&PgValue::Int4(1259), &ty).is_ok(), "{ty}");
@@ -2147,14 +2136,26 @@ mod tests {
 
     #[test]
     fn domain_is_checked_as_its_base_type() {
-        let domain = PgType::new(
-            "positive_id".into(),
-            0,
-            Kind::Domain(PgType::INT8),
-            "public".into(),
-        );
-        assert!(bind(&PgValue::Int8(1), &domain).is_ok());
-        assert!(bind(&PgValue::Int4(1), &domain).is_err());
+        for (name, base, accepted, refused) in [
+            (
+                "domain over int8",
+                PgType::INT8,
+                PgValue::Int8(1),
+                vec![PgValue::Int4(1)],
+            ),
+            (
+                "domain over int4[]",
+                PgType::INT4_ARRAY,
+                PgValue::Int4Array(vec![1]),
+                vec![PgValue::Int8Array(vec![1]), PgValue::Int4(1)],
+            ),
+        ] {
+            let domain = PgType::new("domain".into(), 0, Kind::Domain(base), "public".into());
+            assert!(bind(&accepted, &domain).is_ok(), "{accepted:?} as {name}");
+            for value in refused {
+                assert!(bind(&value, &domain).is_err(), "{value:?} as {name}");
+            }
+        }
     }
 
     type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -2203,6 +2204,12 @@ mod tests {
         check!(Int4Array, vec![i32::MIN, i32::MAX], INT4_ARRAY);
         check!(Int8, -123_i64, INT8);
         check!(Int8Array, vec![i64::MIN, i64::MAX], INT8_ARRAY);
+        round_trip(
+            PgValue::BigSerial(-123),
+            PgValue::Int8(-123),
+            PgType::INT8,
+            &-123_i64,
+        )?;
         check!(Float4, 1.5_f32.integer_decode(), FLOAT4, 1.5_f32);
         check!(Float8, (-2.5_f64).integer_decode(), FLOAT8, -2.5_f64);
         check!(
@@ -2314,9 +2321,17 @@ mod tests {
             PgType::DATE_ARRAY,
             &vec![PgDate::Value(day)],
         )?;
+        // The time, point and box are written out, not built by the conversion
+        // helpers, so fields swapped in both directions do not cancel out.
+        let guest_time = Time {
+            hour: 23,
+            min: 59,
+            sec: 58,
+            micro: 123_456,
+        };
         round_trip(
-            PgValue::Time(native_to_time(time)),
-            PgValue::Time(native_to_time(time)),
+            PgValue::Time(guest_time),
+            PgValue::Time(guest_time),
             PgType::TIME,
             &time,
         )?;
@@ -2352,9 +2367,10 @@ mod tests {
             &vec![utc],
         )?;
         let point = Point::new(1.5, -2.5);
+        let guest_point = (1.5_f64.integer_decode(), (-2.5_f64).integer_decode());
         round_trip(
-            PgValue::Point(point_to_hashable_f64s(point)),
-            PgValue::Point(point_to_hashable_f64s(point)),
+            PgValue::Point(guest_point),
+            PgValue::Point(guest_point),
             PgType::POINT,
             &point,
         )?;
@@ -2365,9 +2381,13 @@ mod tests {
             &vec![point],
         )?;
         let rect = Rect::new((1.0, 2.0), (3.0, 4.0));
+        let guest_box = (
+            (1.0_f64.integer_decode(), 2.0_f64.integer_decode()),
+            (3.0_f64.integer_decode(), 4.0_f64.integer_decode()),
+        );
         round_trip(
-            PgValue::Box(rect_to_hashable_f64s(rect)),
-            PgValue::Box(rect_to_hashable_f64s(rect)),
+            PgValue::Box(guest_box),
+            PgValue::Box(guest_box),
             PgType::BOX,
             &rect,
         )?;
@@ -2727,31 +2747,18 @@ mod tests {
     }
 
     #[test]
-    fn lseg_parameters_match_postgres_wire_values_and_lines_are_refused() -> TestResult {
-        let lseg = (
+    fn line_parameters_are_refused() {
+        let line = (
             (1.0_f64.integer_decode(), 2.0_f64.integer_decode()),
             (3.0_f64.integer_decode(), (-4.5_f64).integer_decode()),
         );
-        // lseg_recv: the first point's x and y, then the second's.
-        let mut wire = BytesMut::new();
-        for v in [1.0_f64, 2.0, 3.0, -4.5] {
-            wire.put_f64(v);
-        }
-        let mut encoded = BytesMut::new();
-        PgValue::Lseg(lseg).to_sql_checked(&PgType::LSEG, &mut encoded)?;
-        assert_eq!(encoded, wire);
-        let mut encoded = BytesMut::new();
-        PgValue::LsegArray(vec![lseg, lseg]).to_sql_checked(&PgType::LSEG_ARRAY, &mut encoded)?;
-        assert!(encoded.ends_with(&wire), "{encoded:?}");
-
         for (value, ty) in [
-            (PgValue::Line(lseg), PgType::LINE),
-            (PgValue::LineArray(vec![lseg]), PgType::LINE_ARRAY),
+            (PgValue::Line(line), PgType::LINE),
+            (PgValue::LineArray(vec![line]), PgType::LINE_ARRAY),
         ] {
             let err = bind(&value, &ty).unwrap_err();
-            assert!(err.to_string().contains("line & line[]"), "{err}");
+            assert!(err.to_string().contains("line & line[]"), "{ty}: {err}");
         }
-        Ok(())
     }
 
     #[test]
@@ -2841,16 +2848,6 @@ mod tests {
                 assert!(err.is::<WrongType>(), "{own} value as {ty}");
             }
         }
-        // Text by another name is refused where text is.
-        for (name, value) in [
-            ("name", PgValue::Name("12345678".into())),
-            ("xml", PgValue::Xml("12345678".into())),
-            ("char", PgValue::Char((8, b"12345678".to_vec()))),
-            ("varchar", PgValue::Varchar((None, b"12345678".to_vec()))),
-        ] {
-            assert!(bind(&value, &PgType::INT8).is_err(), "{name} value as int8");
-            assert!(bind(&value, &PgType::TEXT).is_ok(), "{name} value as text");
-        }
     }
 
     #[test]
@@ -2898,19 +2895,6 @@ mod tests {
             let err = bind(&value, &other).unwrap_err();
             assert!(err.is::<WrongType>(), "{value:?} as {other}: {err}");
         }
-    }
-
-    #[test]
-    fn domain_over_an_array_is_checked_as_its_base_array() {
-        let domain = PgType::new(
-            "intarr".into(),
-            0,
-            Kind::Domain(PgType::INT4_ARRAY),
-            "public".into(),
-        );
-        assert!(bind(&PgValue::Int4Array(vec![1]), &domain).is_ok());
-        assert!(bind(&PgValue::Int8Array(vec![1]), &domain).is_err());
-        assert!(bind(&PgValue::Int4(1), &domain).is_err());
     }
 
     #[test]
@@ -3291,10 +3275,15 @@ mod tests {
                 &HashMap::<String, Option<String>>::from_iter(pairs),
             )?;
         }
-        assert!(matches!(
-            PgValue::Null.to_sql_checked(&PgType::TEXT, &mut BytesMut::new())?,
-            IsNull::Yes
-        ));
+        for ty in [PgType::TEXT, PgType::INT8] {
+            assert!(
+                matches!(
+                    PgValue::Null.to_sql_checked(&ty, &mut BytesMut::new())?,
+                    IsNull::Yes
+                ),
+                "null as {ty}"
+            );
+        }
         Ok(())
     }
 

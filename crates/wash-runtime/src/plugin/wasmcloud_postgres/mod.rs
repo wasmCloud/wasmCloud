@@ -1439,7 +1439,13 @@ mod tests {
                 "{value:?}: {err:#}"
             );
         }
-        assert!(plugin("postgres://u:p@bouncer/?max_result_bytes").is_err());
+        let err = plugin("postgres://u:p@bouncer/?max_result_bytes")
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("max_result_bytes must be a positive integer"),
+            "{err:#}"
+        );
         assert!(plugin("postgres://u:p@bouncer/?max_result_bytes=10&max_result_bytes=20").is_err());
     }
 

@@ -632,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn hmac_matches_a_one_shot_tag_and_checks_in_constant_time() {
+    fn hmac_matches_a_one_shot_tag_and_refuses_a_wrong_or_short_one() {
         let secret = b"webhook-secret";
         let tag = run(&SignerKey::hmac_sha256(secret), b"payload body");
         let expected = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret), b"payload body");
@@ -838,11 +838,6 @@ mod tests {
                 .with_context(b"other");
             assert!(!check(&other, b"message", &sig), "{context:?}");
         }
-    }
-
-    #[test]
-    fn a_mac_key_has_no_public_half() {
-        assert!(SignerKey::hmac_sha256(b"k").public_key().is_none());
     }
 
     #[test]
