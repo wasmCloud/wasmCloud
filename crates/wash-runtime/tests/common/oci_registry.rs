@@ -1,4 +1,4 @@
-//! Loopback OCI registry shared by cache and TLS policy tests.
+//! Loopback OCI registry shared by cache, TLS policy and plugin loader tests.
 #![allow(dead_code)]
 
 use std::convert::Infallible;
