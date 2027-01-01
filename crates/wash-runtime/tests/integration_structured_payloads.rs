@@ -245,15 +245,24 @@ async fn exercise(registration: Registration) -> Result<()> {
         )?;
 
         let native: Arc<dyn HostPlugin> = Arc::new(Native);
-        let plugin = Arc::new(
-            ComponentHostPlugin::builder()
-                .id("structured-plugin")
-                .wasm(&wasm)
-                .engine(engine.clone())
-                .native_plugins(HashMap::from([(native.id(), native.clone())]))
-                .build()
-                .await?,
-        );
+        let built = ComponentHostPlugin::builder()
+            .id("structured-plugin")
+            .wasm(&wasm)
+            .engine(engine.clone())
+            .native_plugins(HashMap::from([(native.id(), native.clone())]))
+            .build()
+            .await;
+        if matches!(registration, Registration::Missing) {
+            let Err(error) = built else {
+                anyhow::bail!("a plugin exporting an unregistered stream payload loaded");
+            };
+            assert!(
+                format!("{error:#}").contains("stream_payloads().register"),
+                "{error:#}"
+            );
+            return Ok(());
+        }
+        let plugin = Arc::new(built?);
         plugin.start().await?;
         let plugin_trait: Arc<dyn HostPlugin> = plugin.clone();
         let resolved = engine
