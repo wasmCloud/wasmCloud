@@ -8,8 +8,8 @@
 //! cancelled from the host:
 //!
 //!  * A **pooled instance** is retired: it stops admitting, drains, is reaped,
-//!    and its store's teardown is what finally ends the stalled work. The next
-//!    call gets a fresh instance.
+//!    and its store's teardown is what finally ends the stalled work. Calls
+//!    after that get a fresh instance.
 //!  * A **service** has no such remedy — its singleton instance keeps serving,
 //!    stalled task and all. The timeout only bounds how long the client waits.
 //!
@@ -49,8 +49,8 @@ fn short_http_timeout() {
 }
 
 /// A `/wedge` request must come back as a failure — error or 5xx, depending on
-/// where the drop surfaces — well inside the fixture's one-hour park, and in
-/// the neighbourhood of the 1s timeout.
+/// where the drop surfaces — well inside the fixture's one-hour park, and no
+/// sooner than the 1s timeout, so a guest that failed at once does not pass.
 async fn assert_wedge_bounded(
     client: &reqwest::Client,
     addr: std::net::SocketAddr,
@@ -63,6 +63,10 @@ async fn assert_wedge_bounded(
         .send()
         .await;
     let elapsed = started.elapsed();
+    anyhow::ensure!(
+        elapsed >= Duration::from_millis(900),
+        "the exchange timeout must be what ends the wedged call, but it failed after {elapsed:?}"
+    );
     anyhow::ensure!(
         elapsed < Duration::from_secs(10),
         "the wedged call must be bounded by the exchange timeout, took {elapsed:?}"
@@ -101,9 +105,9 @@ fn client() -> Result<reqwest::Client> {
         .build()?)
 }
 
-/// A pooled instance wedged past the timeout is retired and replaced: the
-/// request after the wedge is served by a *fresh* instance, whose own count
-/// restarts at one. A surviving instance would have answered `served: 2`.
+/// A pooled instance wedged past the timeout is retired and replaced: requests
+/// after the wedge come to be served by a *fresh* warm instance, whose own
+/// count starts over. A surviving instance would only ever count on from 3.
 #[tokio::test]
 async fn a_wedged_pooled_instance_is_retired_and_replaced() -> Result<()> {
     short_http_timeout();
@@ -140,14 +144,28 @@ async fn a_wedged_pooled_instance_is_retired_and_replaced() -> Result<()> {
 
     assert_wedge_bounded(&client, addr, "wedge-pooled").await?;
 
-    // The wedged instance had served 2 requests; had it survived, this would
-    // read 3. A fresh instance reading 1 is the retirement, observed.
-    assert_eq!(
-        served(&client, addr, "wedge-pooled").await?,
-        1,
-        "the request after the wedge must land on a fresh instance"
-    );
-    Ok(())
+    // The client's error does not mean the instance is retired yet. The
+    // dispatcher and the task on the instance each run their own timer for the
+    // same timeout, and the dispatcher's, which answers the client, starts
+    // first. A request in between is served by the old instance as it drains,
+    // so ask until the replacement shows itself.
+    //
+    // Only a warm replacement reads 2: the old instance counts on from 3, and
+    // a store built for one request, which serves while the pool is full,
+    // always reads 1.
+    let started = Instant::now();
+    loop {
+        let count = served(&client, addr, "wedge-pooled").await?;
+        if count == 2 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            started.elapsed() < Duration::from_secs(5),
+            "the wedged instance must be retired and replaced by a warm one, \
+             but the last reply read served: {count}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// A service wedged the same way is *not* replaced — there is exactly one
