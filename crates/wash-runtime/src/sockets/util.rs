@@ -412,7 +412,14 @@ pub fn udp_socket(family: SocketAddressFamily) -> std::io::Result<tokio::net::Ud
 }
 
 pub fn udp_bind(sockfd: impl AsFd, addr: SocketAddr) -> Result<(), ErrorCode> {
-    bind(sockfd, &addr).map_err(|err| match err {
+    let sockfd = sockfd.as_fd();
+    let bound = bind(sockfd, &addr);
+    #[cfg(target_os = "linux")]
+    let bound = bound.and_then(|()| match addr.port() {
+        0 => hold_ephemeral_port(sockfd, addr),
+        _ => Ok(()),
+    });
+    bound.map_err(|err| match err {
         // See: https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-bind#:~:text=WSAENOBUFS
         // Windows returns WSAENOBUFS when the ephemeral ports have been exhausted.
         #[cfg(windows)]
@@ -427,6 +434,29 @@ pub fn udp_bind(sockfd: impl AsFd, addr: SocketAddr) -> Result<(), ErrorCode> {
         Errno::AFNOSUPPORT => ErrorCode::InvalidArgument,
         _ => err.into(),
     })
+}
+
+/// Binds a socket that asked for any port to the port it was given, by number.
+///
+/// Linux releases a port it chose itself whenever the socket's association is
+/// dissolved, and keeps one the socket asked for by number. A port released
+/// later could not always be bound back: another socket may hold it on a
+/// different address by then, and the guest has already been told the port.
+/// Here nobody has seen it yet, so if another socket takes it while it is
+/// released, the socket takes whichever port comes next.
+#[cfg(target_os = "linux")]
+fn hold_ephemeral_port(sockfd: rustix::fd::BorrowedFd<'_>, addr: SocketAddr) -> Result<(), Errno> {
+    const ATTEMPTS: usize = 8;
+    for _ in 0..ATTEMPTS {
+        // Carries the scope id a link-local address is bound with.
+        let chosen = local_address(sockfd)?;
+        dissolve(sockfd)?;
+        match bind(sockfd, &chosen) {
+            Err(Errno::ADDRINUSE) => bind(sockfd, &addr)?,
+            bound => return bound,
+        }
+    }
+    Err(Errno::ADDRINUSE)
 }
 
 pub fn udp_connect(sockfd: impl AsFd, addr: SocketAddr) -> Result<(), Errno> {
@@ -448,11 +478,11 @@ pub fn udp_connect(sockfd: impl AsFd, addr: SocketAddr) -> Result<(), Errno> {
 
 /// Dissolves the socket's association, keeping its local port.
 ///
-/// Linux releases the port of a socket bound with port 0 when it
-/// disconnects, so the next send would pick a fresh one and a peer that
-/// already has the address would lose the socket. Binding the port back
-/// keeps the address stable, which an unspecified socket relies on: its
-/// loopback half is registered under this same port.
+/// A socket that loses its port here would pick a fresh one on its next send,
+/// and a peer that already has the address would lose the socket. An
+/// unspecified socket relies on the port staying too: its loopback half is
+/// registered under it. On Linux [`udp_bind`] has already seen to it that the
+/// port is kept. Binding it back covers a platform that releases it anyway.
 ///
 /// macOS clears the local IP instead and refuses a second bind, so a socket
 /// bound to one address accepts datagrams for any local address afterwards.
@@ -649,22 +679,26 @@ mod tests {
         }
     }
 
-    /// Dissolving an association releases an ephemeral port. If it cannot be
-    /// bound again the reconnect fails, rather than moving the socket to
-    /// another port behind the guest's back.
+    /// A port Linux chose would be released while the socket reconnects or
+    /// disconnects, and could not be bound back once another socket holds it
+    /// on a different address. The socket would then be left with no port.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn reconnecting_fails_when_the_local_port_is_lost() {
+    async fn an_ephemeral_port_survives_another_socket_holding_it_elsewhere() {
         let sock = udp_socket(SocketAddressFamily::Ipv4).unwrap();
         udp_bind(&sock, implicit_bind_addr(SocketAddressFamily::Ipv4)).unwrap();
+        let bound = sock.local_addr().unwrap();
         udp_connect(&sock, "127.0.0.1:9".parse().unwrap()).unwrap();
 
         // While connected, the socket holds its port on 127.0.0.1 only.
-        let port = sock.local_addr().unwrap().port();
-        let _holder = std::net::UdpSocket::bind(("127.0.0.2", port)).unwrap();
+        let _holder = std::net::UdpSocket::bind(("127.0.0.2", bound.port())).unwrap();
 
-        let reconnected = udp_connect(&sock, "127.0.0.1:10".parse().unwrap());
-        assert_eq!(reconnected, Err(Errno::ADDRINUSE));
+        let peer: SocketAddr = "127.0.0.1:10".parse().unwrap();
+        udp_connect(&sock, peer).unwrap();
+        assert_eq!(sock.peer_addr().unwrap(), peer);
+        assert_eq!(sock.local_addr().unwrap().port(), bound.port());
+        udp_disconnect(&sock).unwrap();
+        assert_eq!(sock.local_addr().unwrap(), bound);
     }
 
     /// An IPv6 address of one of this machine's interfaces other than loopback.
