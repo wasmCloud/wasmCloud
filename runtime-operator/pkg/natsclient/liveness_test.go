@@ -73,9 +73,10 @@ func TestNatsLivenessZeroGraceIsTheDefault(t *testing.T) {
 	}
 }
 
-// The server can rotate a token the mounted Secret has not caught up with.
-// Liveness tolerates the refusals for the grace period, fails after it, and
-// recovers once the rotated token arrives.
+// The server can rotate a token before the kubelet refreshes the mounted
+// Secret. The client keeps reconnecting through the refusals in between.
+// Liveness tolerates them for the grace period, fails after it, and recovers
+// once the rotated token arrives.
 func TestNatsRefusedCredentialFailsLivenessAfterGrace(t *testing.T) {
 	configure := func(token string) func(*server.Options) {
 		return func(o *server.Options) { o.Authorization = token }

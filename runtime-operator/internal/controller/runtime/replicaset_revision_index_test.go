@@ -18,9 +18,6 @@ func BenchmarkReplicaSetRevisionLookup(b *testing.B) {
 	gvk := runtimev1alpha1.GroupVersion.WithKind("WorkloadReplicaSet")
 	revisionIndex := replicaSetRevisionIndexValue(gvk)
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
-		"template": func(object any) ([]string, error) {
-			return []string{object.(client.Object).GetAnnotations()[workloadReplicaSetGenerationAnnotation]}, nil
-		},
 		"revision": func(object any) ([]string, error) {
 			return revisionIndex(object.(client.Object)), nil
 		},
@@ -40,35 +37,15 @@ func BenchmarkReplicaSetRevisionLookup(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	b.Run("shared-template-first", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			candidates, err := indexer.ByIndex("template", template)
-			if err != nil {
-				b.Fatal(err)
-			}
-			matches := 0
-			for _, candidate := range candidates {
-				if uid, owned := controllerUID(candidate.(client.Object), gvk); owned && uid == target {
-					matches++
-				}
-			}
-			if matches != 1 {
-				b.Fatalf("matched %d workloads, want one", matches)
-			}
+	key := replicaSetRevisionKey(target, template)
+	b.ReportAllocs()
+	for b.Loop() {
+		candidates, err := indexer.ByIndex("revision", key)
+		if err != nil {
+			b.Fatal(err)
 		}
-	})
-	b.Run("owner-and-revision", func(b *testing.B) {
-		key := replicaSetRevisionKey(target, template)
-		b.ReportAllocs()
-		for b.Loop() {
-			candidates, err := indexer.ByIndex("revision", key)
-			if err != nil {
-				b.Fatal(err)
-			}
-			if len(candidates) != 1 {
-				b.Fatalf("matched %d workloads, want one", len(candidates))
-			}
+		if len(candidates) != 1 {
+			b.Fatalf("matched %d workloads, want one", len(candidates))
 		}
-	})
+	}
 }

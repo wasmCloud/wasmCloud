@@ -83,15 +83,11 @@ var _ = Describe("Host Component Plugin Volumes", Ordered, func() {
 		callerImage = registryRef(workloadName)
 
 		By("creating the ConfigMap the plugin serves from")
-		cmd := exec.Command("kubectl", "create", "configmap", configMapName,
+		manifest, err := utils.Run(exec.Command("kubectl", "create", "configmap", configMapName,
 			"-n", namespace, "--from-literal=hello.txt="+fileContents,
-			"--dry-run=client", "-o", "yaml")
-		manifest, err := utils.Run(cmd)
+			"--dry-run=client", "-o", "yaml"))
 		Expect(err).NotTo(HaveOccurred())
-		cmd = exec.Command("kubectl", "apply", "-f", "-")
-		cmd.Stdin = strings.NewReader(manifest)
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "failed to create the plugin's ConfigMap")
+		applyManifest(namespace, manifest)
 
 		By("configuring the default hostGroup with a plugin that mounts volumes")
 		// The plugin is pulled at host startup with the registry credentials
@@ -114,12 +110,8 @@ var _ = Describe("Host Component Plugin Volumes", Ordered, func() {
 			"--set-json", "runtime.hostGroups[0].plugins[0].volumeMounts="+mounts,
 		)).To(Succeed(), "failed to load the volume plugin onto the default hostGroup")
 
-		By("waiting for the hostgroup to roll out with the plugin")
-		_, err = utils.Run(exec.Command("kubectl", "rollout", "status",
-			"-n", namespace, "deployment/hostgroup-default", "--timeout=3m"))
-		Expect(err).NotTo(HaveOccurred(),
-			"hostgroup did not become ready: a host whose plugin volume cannot be "+
-				"opened fails to start")
+		// A host whose plugin volume cannot be opened fails to start.
+		waitForDefaultHost()
 
 		By("deploying a workload that imports acme:volume/files")
 		manifest = fmt.Sprintf(`apiVersion: runtime.wasmcloud.dev/v1alpha1
@@ -150,32 +142,13 @@ spec:
         - name: %s
           image: %s
 `, workloadName, namespace, workloadHost, workloadName, callerImage)
-		cmd = exec.Command("kubectl", "apply", "-f", "-")
-		cmd.Stdin = strings.NewReader(manifest)
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "failed to apply the caller WorkloadDeployment")
-
-		By("waiting for the WorkloadDeployment to become Ready")
-		Eventually(func(g Gomega) {
-			output, err := utils.Run(exec.Command("kubectl", "get", "workloaddeployment",
-				workloadName, "-n", namespace,
-				"-o", "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}"))
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(output).To(Equal("True"))
-		}).WithTimeout(3 * time.Minute).Should(Succeed())
+		applyManifest(namespace, manifest)
+		waitForWorkloadDeploymentReady(namespace, workloadName)
 	})
 
 	AfterEach(func() {
 		if !CurrentSpecReport().Failed() {
 			return
-		}
-		dump := func(label string, args ...string) {
-			out, err := utils.Run(exec.Command("kubectl", args...))
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "=== %s ===\n%s\n", label, out)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "=== %s (FAILED: %s) ===\n", label, err)
-			}
 		}
 		dump("Pods", "get", "pods", "-n", namespace, "-o", "wide")
 		dump("Events", "get", "events", "-n", namespace, "--sort-by=.lastTimestamp")

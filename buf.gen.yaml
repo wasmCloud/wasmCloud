@@ -13,11 +13,6 @@ plugins:
     out: proto/docs
 
   # Go: All packages go to 'rpc'
-  # We generate vanilla proto & ConnectRPC bindings
   - remote: buf.build/protocolbuffers/go:v1.36.4
-    out: runtime-operator/pkg/rpc
-    opt: paths=source_relative
-
-  - remote: buf.build/connectrpc/go:v1.18.1
     out: runtime-operator/pkg/rpc
     opt: paths=source_relative

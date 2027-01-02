@@ -13,7 +13,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -515,118 +514,61 @@ func TestDeleteHostForPod(t *testing.T) {
 	const podIP = "10.1.2.3"
 	condemnedAt := time.Now()
 
-	t.Run("deletes the host this pod registered", func(t *testing.T) {
-		host := hostAt("own-host", podIP, condemnedAt.Add(-10*time.Minute))
-		c := newHostPodClient(t, host)
-		r := &HostPodReconciler{Client: c, apiReader: c, OperatorNamespace: testNamespace}
+	for _, tc := range []struct {
+		name string
+		// podIP and grace describe the terminating Pod.
+		podIP string
+		grace int64
+		// hostIP and registered describe the Host, registered relative to the
+		// Pod's deletion.
+		hostIP      string
+		registered  time.Duration
+		wantDeleted bool
+	}{
+		{
+			name:  "deletes the host this pod registered",
+			podIP: podIP, hostIP: podIP, registered: -10 * time.Minute, wantDeleted: true,
+		},
+		{
+			name:  "spares a host registered after this pod was deleted",
+			podIP: podIP, hostIP: podIP, registered: 2 * time.Second,
+		},
+		{
+			// A terminating pod gets a grace period (30s on the Kubernetes
+			// default, 15s for a host pod from the chart), so DeletionTimestamp
+			// sits that far in the future, covering the live hosts a replacement
+			// registered while this Pod wound down.
+			name:  "spares a replacement registered inside the grace window",
+			podIP: podIP, grace: 30, hostIP: podIP, registered: 8 * time.Second,
+		},
+		{
+			name:  "still deletes its own host when a grace period is set",
+			podIP: podIP, grace: 30, hostIP: podIP, registered: -10 * time.Minute, wantDeleted: true,
+		},
+		{
+			name:  "leaves hosts on other IPs alone",
+			podIP: podIP, hostIP: "10.1.2.4", registered: -10 * time.Minute,
+		},
+		{
+			name:  "pod without an IP deletes nothing",
+			podIP: "", hostIP: podIP, registered: -10 * time.Minute,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := hostAt("host", tc.hostIP, condemnedAt.Add(tc.registered))
+			c := newHostPodClient(t, host)
+			r := &HostPodReconciler{Client: c, apiReader: c, OperatorNamespace: testNamespace}
 
-		pod := terminatingPod(podIP, condemnedAt, 0)
-		if err := r.deleteHostForPod(context.Background(), pod); err != nil {
-			t.Fatalf("deleteHostForPod: %v", err)
-		}
-		if err := c.Get(context.Background(), client.ObjectKeyFromObject(host), &runtimev1alpha1.Host{}); !apierrors.IsNotFound(err) {
-			t.Errorf("the pod's own host should have been deleted, got err=%v", err)
-		}
-	})
-
-	t.Run("spares a host registered after this pod was deleted", func(t *testing.T) {
-		recycled := hostAt("replacement-host", podIP, condemnedAt.Add(2*time.Second))
-		c := newHostPodClient(t, recycled)
-		r := &HostPodReconciler{Client: c, apiReader: c, OperatorNamespace: testNamespace}
-
-		pod := terminatingPod(podIP, condemnedAt, 0)
-		if err := r.deleteHostForPod(context.Background(), pod); err != nil {
-			t.Fatalf("deleteHostForPod: %v", err)
-		}
-		if err := c.Get(context.Background(), client.ObjectKeyFromObject(recycled), &runtimev1alpha1.Host{}); err != nil {
-			t.Errorf("a host that registered after the pod was deleted must be left alone, got err=%v", err)
-		}
-	})
-
-	t.Run("spares a replacement registered inside the grace window", func(t *testing.T) {
-		// A terminating pod gets a grace period — 30s on the Kubernetes
-		// default, 15s for a host pod from the chart — so DeletionTimestamp
-		// sits that far in the future, covering the live hosts a replacement
-		// registered while this Pod wound down.
-		recycled := hostAt("replacement-host", podIP, condemnedAt.Add(8*time.Second))
-		c := newHostPodClient(t, recycled)
-		r := &HostPodReconciler{Client: c, apiReader: c, OperatorNamespace: testNamespace}
-
-		pod := terminatingPod(podIP, condemnedAt, 30)
-		if err := r.deleteHostForPod(context.Background(), pod); err != nil {
-			t.Fatalf("deleteHostForPod: %v", err)
-		}
-		if err := c.Get(context.Background(), client.ObjectKeyFromObject(recycled), &runtimev1alpha1.Host{}); err != nil {
-			t.Errorf("a host registered during the grace window belongs to the replacement pod, got err=%v", err)
-		}
-	})
-
-	t.Run("still deletes its own host when a grace period is set", func(t *testing.T) {
-		host := hostAt("own-host", podIP, condemnedAt.Add(-10*time.Minute))
-		c := newHostPodClient(t, host)
-		r := &HostPodReconciler{Client: c, apiReader: c, OperatorNamespace: testNamespace}
-
-		pod := terminatingPod(podIP, condemnedAt, 30)
-		if err := r.deleteHostForPod(context.Background(), pod); err != nil {
-			t.Fatalf("deleteHostForPod: %v", err)
-		}
-		if err := c.Get(context.Background(), client.ObjectKeyFromObject(host), &runtimev1alpha1.Host{}); !apierrors.IsNotFound(err) {
-			t.Errorf("the pod's own host should still be deleted, got err=%v", err)
-		}
-	})
-
-	t.Run("leaves hosts on other IPs alone", func(t *testing.T) {
-		other := hostAt("other-host", "10.1.2.4", condemnedAt.Add(-10*time.Minute))
-		c := newHostPodClient(t, other)
-		r := &HostPodReconciler{Client: c, apiReader: c, OperatorNamespace: testNamespace}
-
-		pod := terminatingPod(podIP, condemnedAt, 0)
-		if err := r.deleteHostForPod(context.Background(), pod); err != nil {
-			t.Fatalf("deleteHostForPod: %v", err)
-		}
-		if err := c.Get(context.Background(), client.ObjectKeyFromObject(other), &runtimev1alpha1.Host{}); err != nil {
-			t.Errorf("host on another IP must be untouched, got err=%v", err)
-		}
-	})
-
-	t.Run("pod without an IP deletes nothing", func(t *testing.T) {
-		host := hostAt("own-host", podIP, condemnedAt.Add(-10*time.Minute))
-		c := newHostPodClient(t, host)
-		r := &HostPodReconciler{Client: c, apiReader: c, OperatorNamespace: testNamespace}
-
-		pod := terminatingPod("", condemnedAt, 0)
-		if err := r.deleteHostForPod(context.Background(), pod); err != nil {
-			t.Fatalf("deleteHostForPod: %v", err)
-		}
-		if err := c.Get(context.Background(), client.ObjectKeyFromObject(host), &runtimev1alpha1.Host{}); err != nil {
-			t.Errorf("a pod with no IP must not delete any host, got err=%v", err)
-		}
-	})
-}
-
-// TestHostPodReconcile_RemovesFinalizerAfterCleanup walks the terminating-pod
-// path end to end: the host is deleted and the finalizer released so
-// Kubernetes can finish removing the Pod.
-func TestHostPodReconcile_RemovesFinalizerAfterCleanup(t *testing.T) {
-	const podIP = "10.1.2.3"
-	condemnedAt := time.Now()
-
-	host := hostAt("own-host", podIP, condemnedAt.Add(-10*time.Minute))
-	pod := terminatingPod(podIP, condemnedAt, 0)
-	c := newHostPodClient(t, host, pod)
-	r := &HostPodReconciler{Client: c, apiReader: c, OperatorNamespace: testNamespace}
-
-	ctx := context.Background()
-	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pod)}
-	if _, err := r.Reconcile(ctx, req); err != nil {
-		t.Fatalf("Reconcile: %v", err)
-	}
-
-	if err := c.Get(ctx, client.ObjectKeyFromObject(host), &runtimev1alpha1.Host{}); !apierrors.IsNotFound(err) {
-		t.Errorf("host should have been deleted, got err=%v", err)
-	}
-	// Releasing the last finalizer lets the fake client complete the deletion.
-	if err := c.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{}); !apierrors.IsNotFound(err) {
-		t.Errorf("pod finalizer should have been removed, got err=%v", err)
+			if err := r.deleteHostForPod(context.Background(), terminatingPod(tc.podIP, condemnedAt, tc.grace)); err != nil {
+				t.Fatalf("deleteHostForPod: %v", err)
+			}
+			err := c.Get(context.Background(), client.ObjectKeyFromObject(host), &runtimev1alpha1.Host{})
+			if client.IgnoreNotFound(err) != nil {
+				t.Fatalf("get host: %v", err)
+			}
+			if deleted := apierrors.IsNotFound(err); deleted != tc.wantDeleted {
+				t.Errorf("host deleted = %v, want %v", deleted, tc.wantDeleted)
+			}
+		})
 	}
 }

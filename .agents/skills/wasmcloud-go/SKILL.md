@@ -14,8 +14,9 @@ if a command here differs from the workflow, follow the workflow.
 - For `runtime-operator`, run `GOWORK=off make -C runtime-operator test` from the repository root.
   This generates manifests and code, formats and vets Go, and sets up envtest before testing.
   Run its `lint` target as well.
-- `make test` regenerates files under `runtime-operator/config/`.
-  Commit them with the source change: the workflow's `manifests` job fails if `make manifests` leaves a diff.
+- `make test` regenerates files under `runtime-operator/config/` and the `zz_generated.deepcopy.go` files.
+  Commit them with the source change:
+  the workflow's `manifests` job fails if `make manifests generate` leaves a diff.
 - After changing `+kubebuilder:rbac` markers, update the Helm chart to match,
   then run the RBAC parity script from the same `manifests` job.
 - For `runtime-gateway`, run `go test -v ./...` from `runtime-gateway/`.

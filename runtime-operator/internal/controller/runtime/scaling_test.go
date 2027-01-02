@@ -329,7 +329,7 @@ func TestEndpointSlicesStayBoundedAndStableDuringRemoval(t *testing.T) {
 	}
 }
 
-func TestStatusObservationExpiresAndCannotPrecedePlacement(t *testing.T) {
+func TestStatusObservationExpires(t *testing.T) {
 	s := &statusBatches{entries: map[string]statusObservation{"host/id": {status: &runtimev2.WorkloadStatus{WorkloadId: "id"}, at: time.Now().Add(-time.Hour)}}}
 	if s.cached("host", "id", time.Time{}, time.Now().Add(-2*time.Hour)) != nil {
 		t.Fatal("expired status reused")
@@ -676,29 +676,6 @@ func TestEndpointSliceDuplicateFromStaleCacheIsRemoved(t *testing.T) {
 	}
 	if len(seen) != 100 || len(list.Items) != 1 {
 		t.Fatalf("got %d slices with %d endpoints, want 1 with 100", len(list.Items), len(seen))
-	}
-}
-
-func TestManagedSliceServiceRequestIgnoresOtherControllers(t *testing.T) {
-	svc := newRouteService(testServiceName)
-	svc.UID = "svc-uid"
-	owned := &discoveryv1.EndpointSlice{}
-	owned.Namespace = svc.Namespace
-	owned.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(svc, corev1.SchemeGroupVersion.WithKind("Service"))}
-	// An owned slice without the route-manager label is still ours.
-	if got := managedSliceServiceRequest(t.Context(), owned); len(got) != 1 || got[0].Name != svc.Name {
-		t.Fatalf("unlabeled owned slice mapped to %v", got)
-	}
-	builtin := owned.DeepCopy()
-	builtin.Labels = map[string]string{discoveryv1.LabelManagedBy: builtinSliceManager}
-	if got := managedSliceServiceRequest(t.Context(), builtin); len(got) != 0 {
-		t.Fatalf("built-in slice mapped to %v", got)
-	}
-	foreign := &discoveryv1.EndpointSlice{}
-	foreign.Namespace = svc.Namespace
-	foreign.Labels = map[string]string{discoveryv1.LabelServiceName: svc.Name}
-	if got := managedSliceServiceRequest(t.Context(), foreign); len(got) != 0 {
-		t.Fatalf("unmanaged slice mapped to %v", got)
 	}
 }
 

@@ -54,20 +54,17 @@ func FuzzSetConditions(f *testing.F) {
 	})
 }
 
-// FuzzAllTrue verifies AllTrue and ErrAllTrue never panic and stay consistent
-// with each other across arbitrary condition types, statuses, and
-// ObservedGenerations.
-//
-// The generation seeds specifically exercise the mismatch branch in ErrAllTrue:
-// two True conditions with different non-zero ObservedGenerations must not be
-// considered all-true, even though both statuses are True.
+// FuzzAllTrue verifies AllTrue holds exactly when every queried condition is
+// True and no two of them were observed at different generations, across
+// arbitrary condition types, statuses, and ObservedGenerations. AllTrue reports
+// ErrAllTrue's verdict, so checking one checks both.
 func FuzzAllTrue(f *testing.F) {
 	f.Add("Ready", "True", int64(0), "Sync", "True", int64(0))
 	f.Add("Ready", "False", int64(0), "Sync", "Unknown", int64(0))
 	f.Add("", "", int64(0), "", "", int64(0))
-	// Matching non-zero generations — should be AllTrue.
+	// Matching non-zero generations must be AllTrue.
 	f.Add("Ready", "True", int64(5), "Sync", "True", int64(5))
-	// Mismatched non-zero generations — ErrAllTrue must return an error even
+	// With mismatched non-zero generations AllTrue must be false, even
 	// though both statuses are True.
 	f.Add("Ready", "True", int64(1), "Sync", "True", int64(2))
 	// One condition tracks generation, the other does not (0 means untracked).
@@ -88,36 +85,29 @@ func FuzzAllTrue(f *testing.F) {
 			},
 		)
 
-		all := s.AllTrue(ConditionType(ct1), ConditionType(ct2))
-		err := s.ErrAllTrue(ConditionType(ct1), ConditionType(ct2))
+		// Reading the conditions back covers equal types, where the second
+		// condition replaced the first.
+		c1 := s.GetCondition(ConditionType(ct1))
+		c2 := s.GetCondition(ConditionType(ct2))
+		bothTrue := c1.Status == ConditionTrue && c2.Status == ConditionTrue
+		sameGeneration := c1.ObservedGeneration == 0 || c2.ObservedGeneration == 0 ||
+			c1.ObservedGeneration == c2.ObservedGeneration
 
-		// AllTrue and ErrAllTrue must agree.
-		if all && err != nil {
-			t.Errorf("AllTrue=true but ErrAllTrue=%v", err)
-		}
-		if !all && err == nil {
-			t.Error("AllTrue=false but ErrAllTrue=nil")
-		}
-
-		// Two True conditions with distinct non-zero generations must not pass.
-		if ct1 != ct2 &&
-			corev1.ConditionStatus(st1) == ConditionTrue && gen1 > 0 &&
-			corev1.ConditionStatus(st2) == ConditionTrue && gen2 > 0 &&
-			gen1 != gen2 {
-			if all {
-				t.Errorf("AllTrue=true for mismatched generations %d vs %d", gen1, gen2)
-			}
+		if got, want := s.AllTrue(c1.Type, c2.Type), bothTrue && sameGeneration; got != want {
+			t.Errorf("AllTrue=%v, want %v for %+v and %+v", got, want, c1, c2)
 		}
 	})
 }
 
-// FuzzAnyUnknown verifies AnyUnknown never panics and is consistent with
-// GetCondition: if AnyUnknown returns true, at least one of the queried
-// conditions must have Unknown status.
+// FuzzAnyUnknown verifies AnyUnknown is true exactly when at least one of the
+// queried conditions has Unknown status.
 func FuzzAnyUnknown(f *testing.F) {
 	f.Add("Ready", "Unknown", "Sync", "True")
 	f.Add("", "", "", "")
 	f.Add("X", "False", "Y", "Unknown")
+	f.Add("X", "False", "Y", "True")
+	// Equal types: the second condition replaces the first.
+	f.Add("X", "Unknown", "X", "True")
 
 	f.Fuzz(func(t *testing.T, ct1, st1, ct2, st2 string) {
 		s := &ConditionedStatus{}
@@ -126,12 +116,13 @@ func FuzzAnyUnknown(f *testing.F) {
 			Condition{Type: ConditionType(ct2), Status: corev1.ConditionStatus(st2)},
 		)
 
-		if s.AnyUnknown(ConditionType(ct1), ConditionType(ct2)) {
-			c1 := s.GetCondition(ConditionType(ct1))
-			c2 := s.GetCondition(ConditionType(ct2))
-			if c1.Status != ConditionUnknown && c2.Status != ConditionUnknown {
-				t.Error("AnyUnknown=true but neither condition has Unknown status")
-			}
+		// Reading the conditions back covers equal types, where the second
+		// condition replaced the first.
+		c1 := s.GetCondition(ConditionType(ct1))
+		c2 := s.GetCondition(ConditionType(ct2))
+		want := c1.Status == ConditionUnknown || c2.Status == ConditionUnknown
+		if got := s.AnyUnknown(c1.Type, c2.Type); got != want {
+			t.Errorf("AnyUnknown=%v, want %v for %+v and %+v", got, want, c1, c2)
 		}
 	})
 }
@@ -170,11 +161,8 @@ func FuzzConditionedStatusEqual(f *testing.F) {
 		if s1.Equal(s2) != s2.Equal(s1) {
 			t.Error("Equal is not symmetric")
 		}
-		if c1.Equal(c2) && !s1.Equal(s2) {
-			t.Error("conditions are Equal but ConditionedStatus.Equal returned false")
-		}
-		if ct1 != ct2 && s1.Equal(s2) {
-			t.Errorf("statuses with different condition types %q vs %q reported Equal", ct1, ct2)
+		if got, want := s1.Equal(s2), c1.Equal(c2); got != want {
+			t.Errorf("ConditionedStatus.Equal=%v but Condition.Equal=%v for %+v and %+v", got, want, c1, c2)
 		}
 	})
 }

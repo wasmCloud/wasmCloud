@@ -90,7 +90,11 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - 'rustfmt.toml'
+              # What the e2e legs run, besides the operator itself.
+              - 'runtime-operator/Makefile'
+              - 'runtime-operator/config/samples/**'
               - 'runtime-operator/test/e2e/**'
+              - 'runtime-operator/test/utils/**'
               - 'charts/runtime-operator/**'
               - 'deploy/kind/kind-config.yaml'
             workflow:
@@ -791,8 +795,8 @@ jobs:
     # pinned all-features `registry` hostgroup and serve every fixture from it;
     # the legs differ only in the image the DEFAULT (fixture) hostgroup runs:
     #   release      — the shipped DEFAULT-features build. Validates that the
-    #                  shipped host pulls the fixtures from the registry (insecure
-    #                  HTTP) and runs them. `implements` is a default feature, so
+    #                  shipped host pulls the fixtures from the registry (over
+    #                  HTTPS) and runs them. `implements` is a default feature, so
     #                  it runs here too, alongside http + messaging; the host
     #                  component plugin specs self-skip (they need a feature host).
     #   all-features — every optional host feature on; runs the full set incl.
@@ -890,7 +894,8 @@ jobs:
           SKIP_GATEWAY_BUILD: "true"
           # Both legs run the in-cluster registry. The default (fixture) hostgroup
           # runs default_tag; the registry hostgroup runs registry_tag (always
-          # all-features). implements self-skips when they differ (release leg).
+          # all-features). The host plugin specs self-skip when they differ
+          # (release leg).
           E2E_IN_CLUSTER_REGISTRY: "true"
           E2E_RUNTIME_IMAGE_TAG: ${{ matrix.default_tag }}
           E2E_REGISTRY_HOST_IMAGE_TAG: ${{ matrix.registry_tag }}
@@ -898,8 +903,6 @@ jobs:
           # above): `make e2e-images` pushes them rather than rebuilding.
           E2E_IMAGES_MODE: push
           E2E_FIXTURES_DIR: ${{ runner.temp }}/e2e-fixtures
-          PROMETHEUS_INSTALL_SKIP: "true"
-          CERT_MANAGER_INSTALL_SKIP: "true"
           # The runner takes the cluster with it, so the suite's teardown has
           # nothing to leave clean for. It also empties the namespace before the
           # diagnostics below can read it.

@@ -22,7 +22,6 @@ import (
 	"maps"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -37,51 +36,17 @@ import (
 // namespace where the project is deployed in
 const namespace = "wasmcloud-system"
 
-// serviceAccountName created for the project
-const serviceAccountName = "operator-controller-manager"
-
-// metricsServiceName is the name of the metrics service of the project
-const metricsServiceName = "operator-controller-manager-metrics-service"
-
-// metricsRoleBindingName is the name of the RBAC that will be created to allow get the metrics data
-const metricsRoleBindingName = "operator-metrics-binding"
-
 var _ = Describe("Manager", Ordered, func() {
-	var controllerPodName string
-
 	// After each test, check for failures and collect logs, events,
 	// and pod descriptions for debugging.
 	AfterEach(func() {
-		specReport := CurrentSpecReport()
-		if specReport.Failed() {
-			By("Fetching controller manager pod logs")
-			cmd := exec.Command("kubectl", "logs", "-n", namespace,
-				"-l", "wasmcloud.com/name=runtime-operator", "--tail=200")
-			controllerLogs, err := utils.Run(cmd)
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Controller logs:\n %s", controllerLogs)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Controller logs: %s", err)
-			}
-
-			By("Fetching Kubernetes events")
-			cmd = exec.Command("kubectl", "get", "events", "-n", namespace, "--sort-by=.lastTimestamp")
-			eventsOutput, err := utils.Run(cmd)
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Kubernetes events:\n%s", eventsOutput)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Kubernetes events: %s", err)
-			}
-
-			By("Fetching all pod status")
-			cmd = exec.Command("kubectl", "get", "pods", "-n", namespace, "-o", "wide")
-			podOutput, err := utils.Run(cmd)
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Pod status:\n%s", podOutput)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get pod status: %s", err)
-			}
+		if !CurrentSpecReport().Failed() {
+			return
 		}
+		dump("Controller logs", "logs", "-n", namespace,
+			"-l", "wasmcloud.com/name=runtime-operator", "--tail=200")
+		dump("Kubernetes events", "get", "events", "-n", namespace, "--sort-by=.lastTimestamp")
+		dump("Pod status", "get", "pods", "-n", namespace, "-o", "wide")
 	})
 
 	SetDefaultEventuallyTimeout(2 * time.Minute)
@@ -104,11 +69,10 @@ var _ = Describe("Manager", Ordered, func() {
 				g.Expect(err).NotTo(HaveOccurred(), "Failed to retrieve controller-manager pod information")
 				podNames := utils.GetNonEmptyLines(podOutput)
 				g.Expect(podNames).To(HaveLen(1), "expected 1 controller pod running")
-				controllerPodName = podNames[0]
 
 				// Validate the pod's status
 				cmd = exec.Command("kubectl", "get",
-					"pods", controllerPodName, "-o", "jsonpath={.status.phase}",
+					"pods", podNames[0], "-o", "jsonpath={.status.phase}",
 					"-n", namespace,
 				)
 				output, err := utils.Run(cmd)
@@ -116,81 +80,6 @@ var _ = Describe("Manager", Ordered, func() {
 				g.Expect(output).To(Equal("Running"), "Incorrect controller-manager pod status")
 			}
 			Eventually(verifyControllerUp).Should(Succeed())
-		})
-
-		It("should ensure the metrics endpoint is serving metrics", func() {
-			if skipPrometheusInstall {
-				Skip("Prometheus not installed, skipping metrics test")
-			}
-
-			By("creating a ClusterRoleBinding for the service account to allow access to metrics")
-			cmd := exec.Command("kubectl", "create", "clusterrolebinding", metricsRoleBindingName,
-				"--clusterrole=operator-metrics-reader",
-				fmt.Sprintf("--serviceaccount=%s:%s", namespace, serviceAccountName),
-			)
-			_, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Failed to create ClusterRoleBinding")
-
-			By("validating that the metrics service is available")
-			cmd = exec.Command("kubectl", "get", "service", metricsServiceName, "-n", namespace)
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Metrics service should exist")
-
-			By("validating that the ServiceMonitor for Prometheus is applied in the namespace")
-			cmd = exec.Command("kubectl", "get", "ServiceMonitor", "-n", namespace)
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "ServiceMonitor should exist")
-
-			By("getting the service account token")
-			token, err := serviceAccountToken()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(token).NotTo(BeEmpty())
-
-			By("waiting for the metrics endpoint to be ready")
-			verifyMetricsEndpointReady := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "endpoints", metricsServiceName, "-n", namespace)
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(ContainSubstring("8443"), "Metrics endpoint is not ready")
-			}
-			Eventually(verifyMetricsEndpointReady).Should(Succeed())
-
-			By("verifying that the controller manager is serving the metrics server")
-			verifyMetricsServerStarted := func(g Gomega) {
-				cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", namespace)
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(ContainSubstring("controller-runtime.metrics\tServing metrics server"),
-					"Metrics server not yet started")
-			}
-			Eventually(verifyMetricsServerStarted).Should(Succeed())
-
-			By("creating the curl-metrics pod to access the metrics endpoint")
-			cmd = exec.Command("kubectl", "run", "curl-metrics", "--restart=Never",
-				"--namespace", namespace,
-				"--image=curlimages/curl:7.78.0",
-				"--", "/bin/sh", "-c", fmt.Sprintf(
-					"curl -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics",
-					token, metricsServiceName, namespace))
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Failed to create curl-metrics pod")
-
-			By("waiting for the curl-metrics pod to complete.")
-			verifyCurlUp := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "pods", "curl-metrics",
-					"-o", "jsonpath={.status.phase}",
-					"-n", namespace)
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("Succeeded"), "curl pod in wrong status")
-			}
-			Eventually(verifyCurlUp, 5*time.Minute).Should(Succeed())
-
-			By("getting the metrics by checking curl-metrics logs")
-			metricsOutput := getMetricsOutput()
-			Expect(metricsOutput).To(ContainSubstring(
-				"controller_runtime_reconcile_total",
-			))
 		})
 
 		// +kubebuilder:scaffold:e2e-webhooks-checks
@@ -212,15 +101,8 @@ var _ = Describe("Manager", Ordered, func() {
 	})
 
 	Context("Host Registration", func() {
-		It("should register at least one host", func() {
-			verifyHostRegistered := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "hosts.runtime.wasmcloud.dev",
-					"-n", namespace, "-o", "jsonpath={.items}")
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).NotTo(Equal("[]"), "no hosts registered yet")
-			}
-			Eventually(verifyHostRegistered).WithTimeout(2 * time.Minute).Should(Succeed())
+		It("should register the default host group's host", func() {
+			waitForDefaultHost()
 		})
 	})
 
@@ -339,11 +221,10 @@ var _ = Describe("Manager", Ordered, func() {
 
 		// The route controller stamps an EndpointSlice with a Service
 		// ownerRef + blockOwnerDeletion=true once a referencing Workload is
-		// Ready. EndpointSlice creation is independent of whether the wash
-		// runtime supports HostAliases, and missing RBAC on
-		// services/finalizers (under OwnerReferencesPermissionEnforcement)
-		// surfaces only via this assertion. Workload readiness reports
-		// success even when the route controller's Create is denied.
+		// Ready. Missing RBAC on services/finalizers (under
+		// OwnerReferencesPermissionEnforcement) surfaces only via this
+		// assertion. Workload readiness reports success even when the route
+		// controller's Create is denied.
 		It("should create an EndpointSlice for the workload service", func() {
 			verifyEndpointSlice := func(g Gomega) {
 				cmd := exec.Command("kubectl", "get", "endpointslices",
@@ -357,30 +238,15 @@ var _ = Describe("Manager", Ordered, func() {
 			Eventually(verifyEndpointSlice).WithTimeout(30 * time.Second).Should(Succeed())
 		})
 
-		// Catch admission denials the operator has tried-and-logged but that
-		// don't surface via a specific resource assertion. The Kubernetes API
-		// formats all RBAC rejections as `<resource>.<group> "<name>" is
-		// forbidden: <reason>`, so a substring grep on the operator log is a
-		// reliable generic signal.
-		It("should not have logged any forbidden errors", func() {
-			cmd := exec.Command("kubectl", "logs",
-				"-n", namespace,
-				"-l", "wasmcloud.com/name=runtime-operator",
-				"--tail=500")
-			output, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).NotTo(ContainSubstring("is forbidden"),
-				"operator log contains an admission-denied error — likely a missing RBAC rule")
-		})
-
-		It("should serve HTTP traffic through the gateway", func() {
-			if !runtimeSupportsHostAliases {
-				Skip("runtime does not support HostAliases, skipping HTTP traffic test")
-			}
+		// The gateway is gone, so the NodePort now belongs to the workload's own
+		// Service. The request reaches the host through the operator's
+		// EndpointSlice, and the host accepts the Service's DNS name because the
+		// operator adds it to the workload's host aliases.
+		It("should serve HTTP traffic through the workload's Service", func() {
 			verifyHTTP := func(g Gomega) {
 				cmd := exec.Command("curl", "-s", "-o", "/dev/null",
 					"-w", "%{http_code}",
-					"-H", "Host: hello-workload.default",
+					"-H", fmt.Sprintf("Host: %s.%s", deploymentName, namespace),
 					gatewayURL(""))
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -687,6 +553,12 @@ var _ = Describe("Manager", Ordered, func() {
 			}
 			Eventually(verifyNoPods).WithTimeout(2 * time.Minute).Should(Succeed())
 		})
+
+		// Last before the tenant upgrade replaces the operator pod, so this
+		// covers every context above.
+		It("should not have logged any forbidden errors", func() {
+			expectNoForbiddenErrors()
+		})
 	})
 
 	// Tenant-namespace scenario: exercises `helm upgrade` on top of the
@@ -707,8 +579,8 @@ var _ = Describe("Manager", Ordered, func() {
 	//
 	// Cleanup: AfterAll deletes the WorkloadDeployment created here;
 	// AfterSuite's `helm delete` removes the helm-managed resources in
-	// the tenant namespace. The tenant namespace itself is left behind
-	// for inspection — it is removed when the kind cluster is destroyed.
+	// the tenant namespace, and then the namespace itself, unless
+	// E2E_SKIP_TEARDOWN leaves both for inspection.
 	Context("Tenant Namespace via Helm Upgrade", Ordered, func() {
 		const (
 			tenantNamespace    = "namespace-a"
@@ -919,6 +791,11 @@ spec:
 					tenantNamespace, output)
 			}
 			Eventually(verifyWorkloadEnv).WithTimeout(2 * time.Minute).Should(Succeed())
+		})
+
+		// Before the scoped upgrade replaces the operator pod.
+		It("should not have logged any forbidden errors", func() {
+			expectNoForbiddenErrors()
 		})
 	})
 
@@ -1212,21 +1089,6 @@ spec:
 			Consistently(verifyUnreconciled).WithTimeout(30 * time.Second).Should(Succeed())
 		})
 
-		// The Kubernetes apiserver formats every RBAC rejection as
-		// `<resource>.<group> "<name>" is forbidden: <reason>`, so a
-		// substring scan of the operator's log catches any controller path
-		// that hit a permission the per-namespace Role didn't grant.
-		It("should not have logged any forbidden errors", func() {
-			cmd := exec.Command("kubectl", "logs",
-				"-n", namespace,
-				"-l", "wasmcloud.com/name=runtime-operator",
-				"--tail=500")
-			output, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).NotTo(ContainSubstring("is forbidden"),
-				"operator log contains an admission-denied error in scoped mode — likely a missing per-namespace RBAC rule")
-		})
-
 		It("cleans up the scoped WorkloadDeployment on delete", func() {
 			// Run this before the hostgroup scale-to-zero below: with the
 			// host still up, the operator can clear its finalizer cleanly,
@@ -1287,6 +1149,12 @@ spec:
 				g.Expect(output).To(Equal("[]"))
 			}
 			Eventually(verifyNoPods).WithTimeout(2 * time.Minute).Should(Succeed())
+		})
+
+		// Last, so that it covers the deletes as well, and before AfterAll's
+		// upgrade replaces the operator pod.
+		It("should not have logged any forbidden errors", func() {
+			expectNoForbiddenErrors()
 		})
 	})
 })
@@ -1372,104 +1240,18 @@ func expectNoTestWorkloads(g Gomega, ns string) {
 }
 
 // verifyWorkloadDeploy applies a WorkloadDeployment manifest and verifies the
-// deployment becomes ready, along with its ReplicaSet and Workload CRs.
+// deployment becomes ready.
 // deploymentName is the metadata.name of the WorkloadDeployment in the sample
-// manifest — needed so the Ready check targets the right CR. ns is the
-// namespace to apply into and to query for child CRs; the manifest is applied
-// with `-n ns` regardless of any metadata.namespace it carries.
+// manifest, needed so the Ready check targets the right CR. ns is the
+// namespace to apply into. kubectl refuses a manifest that names another one.
 func verifyWorkloadDeploy(sampleDeployment, deploymentName, ns string) {
+	GinkgoHelper()
 	By("applying the sample WorkloadDeployment")
 	// Rewrite any published workload image to its in-cluster registry
-	// equivalent so the (insecure) hostgroups pull from the registry rather
-	// than ghcr. No-op for manifests already built with registryRef.
+	// equivalent so the hostgroups pull from the registry rather than ghcr.
+	// No-op for manifests already built with registryRef.
 	manifest, err := os.ReadFile(sampleDeployment)
 	Expect(err).NotTo(HaveOccurred())
-	cmd := exec.Command("kubectl", "apply", "-n", ns, "-f", "-")
-	cmd.Stdin = strings.NewReader(rewriteWorkloadImages(string(manifest)))
-	_, err = utils.Run(cmd)
-	Expect(err).NotTo(HaveOccurred())
-
-	By("waiting for WorkloadDeployment to become Ready")
-	verifyWorkloadReady := func(g Gomega) {
-		cmd := exec.Command("kubectl", "get", "workloaddeployment", deploymentName,
-			"-n", ns,
-			"-o", "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}")
-		output, err := utils.Run(cmd)
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(output).To(Equal("True"))
-	}
-	Eventually(verifyWorkloadReady).WithTimeout(3 * time.Minute).Should(Succeed())
-
-	By("verifying WorkloadReplicaSet was created")
-	cmd = exec.Command("kubectl", "get", "workloadreplicasets.runtime.wasmcloud.dev",
-		"-n", ns, "-o", "jsonpath={.items}")
-	output, err := utils.Run(cmd)
-	Expect(err).NotTo(HaveOccurred())
-	Expect(output).NotTo(Equal("[]"))
-
-	By("verifying Workload CR was created")
-	cmd = exec.Command("kubectl", "get", "workloads.runtime.wasmcloud.dev",
-		"-n", ns, "-o", "jsonpath={.items}")
-	output, err = utils.Run(cmd)
-	Expect(err).NotTo(HaveOccurred())
-	Expect(output).NotTo(Equal("[]"))
-}
-
-// serviceAccountToken returns a token for the specified service account in the given namespace.
-// It uses the Kubernetes TokenRequest API to generate a token by directly sending a request
-// and parsing the resulting token from the API response.
-func serviceAccountToken() (string, error) {
-	const tokenRequestRawString = `{
-		"apiVersion": "authentication.k8s.io/v1",
-		"kind": "TokenRequest"
-	}`
-
-	// Temporary file to store the token request
-	secretName := fmt.Sprintf("%s-token-request", serviceAccountName)
-	tokenRequestFile := filepath.Join("/tmp", secretName)
-	err := os.WriteFile(tokenRequestFile, []byte(tokenRequestRawString), os.FileMode(0o644))
-	if err != nil {
-		return "", err
-	}
-
-	var out string
-	verifyTokenCreation := func(g Gomega) {
-		// Execute kubectl command to create the token
-		cmd := exec.Command("kubectl", "create", "--raw", fmt.Sprintf(
-			"/api/v1/namespaces/%s/serviceaccounts/%s/token",
-			namespace,
-			serviceAccountName,
-		), "-f", tokenRequestFile)
-
-		output, err := cmd.CombinedOutput()
-		g.Expect(err).NotTo(HaveOccurred())
-
-		// Parse the JSON output to extract the token
-		var token tokenRequest
-		err = json.Unmarshal(output, &token)
-		g.Expect(err).NotTo(HaveOccurred())
-
-		out = token.Status.Token
-	}
-	Eventually(verifyTokenCreation).Should(Succeed())
-
-	return out, err
-}
-
-// getMetricsOutput retrieves and returns the logs from the curl pod used to access the metrics endpoint.
-func getMetricsOutput() string {
-	By("getting the curl-metrics logs")
-	cmd := exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
-	metricsOutput, err := utils.Run(cmd)
-	Expect(err).NotTo(HaveOccurred(), "Failed to retrieve logs from curl pod")
-	Expect(metricsOutput).To(ContainSubstring("< HTTP/1.1 200 OK"))
-	return metricsOutput
-}
-
-// tokenRequest is a simplified representation of the Kubernetes TokenRequest API response,
-// containing only the token field that we need to extract.
-type tokenRequest struct {
-	Status struct {
-		Token string `json:"token"`
-	} `json:"status"`
+	applyManifest(ns, rewriteWorkloadImages(string(manifest)))
+	waitForWorkloadDeploymentReady(ns, deploymentName)
 }

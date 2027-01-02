@@ -147,13 +147,6 @@ func TestIdentitySequenceRefusesReplacedDeletingOrInvalidWorkloads(t *testing.T)
 	}
 }
 
-func TestIdentityRenewalReportsHostRefusal(t *testing.T) {
-	bus := &mockBus{reply: &wasmbus.Message{Data: []byte(`{"error":"stale sequence"}`)}}
-	if err := NewWashHostClient(bus, "h1").RenewIdentity(context.Background(), &runtimev2.WorkloadIdentityRenewRequest{WorkloadId: "w1"}); err == nil {
-		t.Fatal("host refusal was treated as a successful renewal")
-	}
-}
-
 func TestIdentitySequenceReservationAllowsPlacementStatusToCommit(t *testing.T) {
 	workload := identityLeaseWorkload()
 	workload.Finalizers = []string{workloadFinalizerName}

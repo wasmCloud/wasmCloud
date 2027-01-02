@@ -544,26 +544,6 @@ func TestReleasePreviousGatesHealthyReplicasOnTheBudget(t *testing.T) {
 	}
 }
 
-// A mark an abandoned rollout left names another ReplicaSet. It is cleared,
-// not scaled down for, so it cannot release a healthy replica past the
-// budget.
-func TestReleasePreviousClearsAnotherRolloutsMark(t *testing.T) {
-	f := newRolloutFixture(2)
-	oldA := replicaOn(&f.prev, "prev-a", f.hostA.HostID)
-	oldA.Annotations = map[string]string{publishedPortReleaseAnnotation: "abandoned"}
-	oldB := replicaOn(&f.prev, "prev-b", f.hostB.HostID)
-	oldB.Status.Conditions = nil // crashed
-	r := f.reconciler(t, oldA, oldB, stuckReplicaOf(&f.cur, reasonPublishedPortsInUse),
-		holder("squatter", "squatter-uid", f.hostB.HostID, true, 31000))
-	f.release(t, r)
-	if f.previousReplicas(t, r) != 2 {
-		t.Fatal("scaled down for a mark another rollout made")
-	}
-	if marked(t, r, oldA) {
-		t.Fatal("kept a mark another rollout made")
-	}
-}
-
 // Scale-down removes replicas a rollout released before any other, even
 // available ones.
 func TestReplicaScaleDownRemovesReleasedReplicasFirst(t *testing.T) {

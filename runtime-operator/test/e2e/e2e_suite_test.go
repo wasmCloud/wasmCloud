@@ -32,16 +32,6 @@ import (
 const envBoolTrue = "true"
 
 var (
-	// Optional Environment Variables:
-	// - PROMETHEUS_INSTALL_SKIP=true: Skips Prometheus Operator installation during test setup (default: true).
-	// - CERT_MANAGER_INSTALL_SKIP=true: Skips CertManager installation during test setup (default: true).
-	skipPrometheusInstall  = os.Getenv("PROMETHEUS_INSTALL_SKIP") != "false"
-	skipCertManagerInstall = os.Getenv("CERT_MANAGER_INSTALL_SKIP") != "false"
-	// isPrometheusOperatorAlreadyInstalled will be set true when prometheus CRDs be found on the cluster
-	isPrometheusOperatorAlreadyInstalled = false
-	// isCertManagerAlreadyInstalled will be set true when CertManager CRDs be found on the cluster
-	isCertManagerAlreadyInstalled = false
-
 	// skipImageBuild skips the docker build step (set SKIP_IMAGE_BUILD=true when image is pre-built)
 	skipImageBuild = os.Getenv("SKIP_IMAGE_BUILD") == envBoolTrue
 
@@ -84,7 +74,7 @@ var (
 	// leg use a single (feature) image for both hostgroups.
 	registryHostImageTag = envOrDefault("E2E_REGISTRY_HOST_IMAGE_TAG", defaultHostImageTag)
 	// defaultHostAllFeatures reports whether the fixture host can run feature-only
-	// components (the implements spec) — true when it shares the all-features
+	// components (the host plugin specs) — true when it shares the all-features
 	// image the registry host uses (local + the all-features leg; not the release
 	// leg, whose default host is the shipped build).
 	defaultHostAllFeatures = defaultHostImageTag == registryHostImageTag
@@ -115,11 +105,6 @@ var (
 
 	// canary is published on every merge to main
 	runtimeImageTag = "canary"
-	// runtimeSupportsHostAliases gates the HTTP traffic assertion in the
-	// EndpointSlice context. That test relies on the wash runtime
-	// resolving the Service hostname via /etc/hosts. EndpointSlice
-	// creation itself is exercised regardless of this flag.
-	runtimeSupportsHostAliases = false
 )
 
 // TestE2E runs the end-to-end (e2e) test suite for the project. These tests execute in an isolated,
@@ -242,28 +227,6 @@ var _ = BeforeSuite(func() {
 		_, err = utils.Run(cmd)
 		ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build/push e2e fixture images")
 	}
-
-	// Setup Prometheus and CertManager before the suite if not skipped and if not already installed
-	if !skipPrometheusInstall {
-		By("checking if prometheus is installed already")
-		isPrometheusOperatorAlreadyInstalled = utils.IsPrometheusCRDsInstalled()
-		if !isPrometheusOperatorAlreadyInstalled {
-			_, _ = fmt.Fprintf(GinkgoWriter, "Installing Prometheus Operator...\n")
-			Expect(utils.InstallPrometheusOperator()).To(Succeed(), "Failed to install Prometheus Operator")
-		} else {
-			_, _ = fmt.Fprintf(GinkgoWriter, "WARNING: Prometheus Operator is already installed. Skipping installation...\n")
-		}
-	}
-	if !skipCertManagerInstall {
-		By("checking if cert manager is installed already")
-		isCertManagerAlreadyInstalled = utils.IsCertManagerCRDsInstalled()
-		if !isCertManagerAlreadyInstalled {
-			_, _ = fmt.Fprintf(GinkgoWriter, "Installing CertManager...\n")
-			Expect(utils.InstallCertManager()).To(Succeed(), "Failed to install CertManager")
-		} else {
-			_, _ = fmt.Fprintf(GinkgoWriter, "WARNING: CertManager is already installed. Skipping installation...\n")
-		}
-	}
 })
 
 // registryImageTag is the tag the `e2e-images` xtask pushes every fixture
@@ -321,9 +284,9 @@ var (
 )
 
 // registryRef returns the in-cluster pull ref for a fixture that
-// `make e2e-images` built and pushed. The insecure hostgroups resolve it over
-// plain HTTP via the oci-registry Service DNS, so specs never depend on an
-// image published out of band.
+// `make e2e-images` built and pushed. The hostgroups pull it over HTTPS from
+// the oci-registry Service DNS name, trusting the chart's CA, so specs never
+// depend on an image published out of band.
 func registryRef(name string) string {
 	return fmt.Sprintf("oci-registry.%s.svc/fixtures/%s:%s", namespace, name, registryImageTag)
 }
@@ -376,10 +339,10 @@ func extraHostGroupIndex() int {
 // buildBaseHelmSets returns the `--set` values used to install the
 // runtime-operator chart for the e2e suite. It always configures `hostGroups[0]`
 // (the `default` group the fixture specs exercise); when inClusterRegistry is
-// on it also makes that group insecure and adds a secure `hostGroups[1]`
-// (`registry`) that runs the in-cluster oci-registry. It is shared by the
-// initial install in BeforeSuite and the helm upgrade scenarios that append a
-// further hostGroup (at extraHostGroupIndex()).
+// on it also has every host trust the chart's CA for image pulls and adds
+// `hostGroups[1]` (`registry`), which serves the in-cluster oci-registry over
+// TLS. It is shared by the initial install in BeforeSuite and the helm upgrade
+// scenarios that append a further hostGroup (at extraHostGroupIndex()).
 func buildBaseHelmSets() []string {
 	sets := []string{
 		"operator.image.registry=",
@@ -601,15 +564,5 @@ var _ = AfterSuite(func() {
 	for _, ns := range suiteNamespaces {
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "namespace", ns,
 			"--ignore-not-found=true", "--timeout=120s"))
-	}
-
-	// Teardown Prometheus and CertManager after the suite if not skipped and if they were not already installed
-	if !skipPrometheusInstall && !isPrometheusOperatorAlreadyInstalled {
-		_, _ = fmt.Fprintf(GinkgoWriter, "Uninstalling Prometheus Operator...\n")
-		utils.UninstallPrometheusOperator()
-	}
-	if !skipCertManagerInstall && !isCertManagerAlreadyInstalled {
-		_, _ = fmt.Fprintf(GinkgoWriter, "Uninstalling CertManager...\n")
-		utils.UninstallCertManager()
 	}
 })

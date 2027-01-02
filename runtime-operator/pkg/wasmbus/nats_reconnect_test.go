@@ -1,6 +1,7 @@
 package wasmbus
 
 import (
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -117,6 +118,20 @@ func TestNatsRecoversFromServerRestart(t *testing.T) {
 	expect("after")
 }
 
+// refusalSignalDialer dials for real and reports each dial that fails.
+type refusalSignalDialer struct{ refused chan<- struct{} }
+
+func (d refusalSignalDialer) Dial(network, address string) (net.Conn, error) {
+	conn, err := net.DialTimeout(network, address, 5*time.Second)
+	if err != nil {
+		select {
+		case d.refused <- struct{}{}:
+		default:
+		}
+	}
+	return conn, err
+}
+
 // TestNatsConnectWaitsOutAStartupRace pins the other half of that contract: the
 // *first* connection. nats.Connect fails outright when the server is not up
 // yet, and the operator is deployed beside its NATS with no ordering between
@@ -128,15 +143,23 @@ func TestNatsConnectWaitsOutAStartupRace(t *testing.T) {
 		err error
 	}
 	// Started against a server that does not exist yet.
+	refused := make(chan struct{}, 1)
 	done := make(chan result, 1)
 	go func() {
-		nc, err := NatsConnect(NatsDefaultURL)
+		nc, err := NatsConnect(NatsDefaultURL, nats.SetCustomDialer(refusalSignalDialer{refused: refused}))
 		done <- result{nc, err}
 	}()
 
-	// Long enough that the connect above has certainly been refused at least
-	// once before anything is listening.
-	time.Sleep(500 * time.Millisecond)
+	select {
+	case <-refused:
+	case got := <-done:
+		if got.nc != nil {
+			got.nc.Close()
+		}
+		t.Fatalf("returned before a refused dial: %v", got.err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("no dial was refused before the server started")
+	}
 	defer wasmbustest.MustStartNats(t)()
 
 	select {

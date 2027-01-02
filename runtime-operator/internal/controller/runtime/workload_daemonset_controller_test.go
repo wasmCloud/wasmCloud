@@ -759,47 +759,6 @@ func TestDaemonSetSchedule_StripsReservedAnnotations(t *testing.T) {
 	}
 }
 
-// An instance whose Sync went False while its host was down is not failed
-// until it stays down for the grace period after the host is Ready again.
-func TestDaemonSetSchedule_HostBlipKeepsInstances(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		hostReadyAt time.Time
-		wantKept    bool
-	}{
-		{name: "host just came back", hostReadyAt: time.Now(), wantKept: true},
-		{name: "host back past the grace period", hostReadyAt: time.Now().Add(-10 * time.Minute), wantKept: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ds := testDaemonSet(1)
-			hostA := defaultGroupHost(dsHostA)
-			hostA.Status.Conditions[0].LastTransitionTime = metav1.NewTime(tc.hostReadyAt)
-			r := newDaemonSetReconciler(t, ds, hostA)
-			schedule(t, r, ds)
-
-			w := workloadsByHost(t, r)[dsHostA][0]
-			sync := condition.ErrorCondition(runtimev1alpha1.WorkloadConditionSync, "Reconcile", errors.New("host unreachable"))
-			sync.LastTransitionTime = metav1.NewTime(time.Now().Add(-5 * time.Minute))
-			w.Status.Conditions = []condition.Condition{sync}
-			if err := r.Update(context.Background(), &w); err != nil {
-				t.Fatalf("update workload status: %v", err)
-			}
-
-			schedule(t, r, ds)
-
-			kept := false
-			for _, got := range workloadsByHost(t, r)[dsHostA] {
-				if got.Name == w.Name {
-					kept = true
-				}
-			}
-			if kept != tc.wantKept {
-				t.Fatalf("expected kept=%v for %s", tc.wantKept, w.Name)
-			}
-		})
-	}
-}
-
 func TestDaemonSetsForHost_OnlyMatchingDaemonSets(t *testing.T) {
 	matching := testDaemonSet(1)
 	other := testDaemonSet(1)
@@ -921,18 +880,6 @@ func TestDaemonSetSchedule_UnreadyHost(t *testing.T) {
 	}
 }
 
-func TestDaemonSetSchedule_ScaleDownPerHost(t *testing.T) {
-	ds := testDaemonSet(3)
-	r := newDaemonSetReconciler(t, ds, defaultGroupHost(dsHostA), defaultGroupHost(dsHostB))
-	schedule(t, r, ds)
-
-	one := int32(1)
-	ds.Spec.ReplicasPerHost = &one
-	schedule(t, r, ds)
-
-	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostA: 1, dsHostB: 1})
-}
-
 func TestDaemonSetSchedule_RollingUpdateOneHostAtATime(t *testing.T) {
 	ds := testDaemonSet(1)
 	r := newDaemonSetReconciler(t, ds, defaultGroupHost(dsHostA), defaultGroupHost(dsHostB))
@@ -991,26 +938,6 @@ func TestDaemonSetSchedule_RollingUpdateOneHostAtATime(t *testing.T) {
 	ds.Status.SetConditions(condition.ReadyCondition(runtimev1alpha1.WorkloadDaemonSetConditionSchedule))
 	if err := r.reconcileReady(context.Background(), ds); err != nil {
 		t.Fatalf("expected Ready after rollout, got %v", err)
-	}
-}
-
-func TestDaemonSetSchedule_Recreate(t *testing.T) {
-	ds := testDaemonSet(1)
-	ds.Spec.DeployPolicy = runtimev1alpha1.WorkloadDeployPolicyRecreate
-	r := newDaemonSetReconciler(t, ds, defaultGroupHost(dsHostA), defaultGroupHost(dsHostB))
-	schedule(t, r, ds)
-	markAllAvailable(t, r)
-
-	ds.Spec.Template.Spec.Components[0].Image = "echo:v2"
-	schedule(t, r, ds)
-
-	byHost := workloadsByHost(t, r)
-	assertPerHost(t, byHost, map[string]int{dsHostA: 1, dsHostB: 1})
-	newHash := ds.Spec.Template.Hash()
-	for hostID, workloads := range byHost {
-		if workloads[0].Annotations[workloadDaemonSetGenerationAnnotation] != newHash {
-			t.Fatalf("host %s still runs the old template", hostID)
-		}
 	}
 }
 

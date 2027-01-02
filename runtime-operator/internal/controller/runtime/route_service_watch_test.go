@@ -2,9 +2,8 @@ package runtime
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,7 +15,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -28,32 +26,16 @@ import (
 // routeTestFinalizer holds an object in deletion; envtest runs no garbage collector.
 const routeTestFinalizer = "wasmcloud.dev/route-test-hold"
 
-// startRouteController runs the route controller against a fresh API server
-// with one Host in namespace, and returns a client that bypasses its cache.
-func startRouteController(t *testing.T, namespace string) (context.Context, client.Client) {
+// startRouteController runs the route controller with one Host in a namespace of
+// its own. It returns a client that bypasses the controller's cache, and that
+// namespace.
+func startRouteController(t *testing.T, prefix string) (context.Context, client.Client, string) {
 	t.Helper()
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		t.Skip("KUBEBUILDER_ASSETS not set; run via make test for envtest")
-	}
-	env := &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "..", "config", "crd", "bases")},
-		ErrorIfCRDPathMissing: true,
-	}
-	cfg, err := env.Start()
-	if err != nil {
-		t.Fatalf("start envtest: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
-			t.Errorf("stop envtest: %v", err)
-		}
-	})
+	cfg, apiClient := sharedEnvtest(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	namespace := createTestNamespace(t, ctx, apiClient, prefix)
 
 	scheme := newRouteTestScheme(t)
-	apiClient, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatal(err)
-	}
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:     scheme,
 		Metrics:    server.Options{BindAddress: "0"},
@@ -76,16 +58,14 @@ func startRouteController(t *testing.T, namespace string) (context.Context, clie
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
 	startHostRecoveryManager(t, ctx, cancel, mgr)
 
-	createTestNamespace(t, ctx, apiClient, namespace)
 	host := newHost("host-a", testHostID, testPodIP, routeTestPort)
 	host.Namespace = namespace
 	if err := apiClient.Create(ctx, host); err != nil {
 		t.Fatal(err)
 	}
-	return ctx, apiClient
+	return ctx, apiClient, namespace
 }
 
 // createReadyRouteWorkload creates an Available Workload on the test host that
@@ -144,8 +124,7 @@ func setFinalizers(t *testing.T, ctx context.Context, apiClient client.Client, o
 // A Service created after its Workloads are Ready must get an EndpointSlice
 // without waiting for some Workload to change.
 func TestWorkloadRouteBuildsSliceForServiceCreatedLater(t *testing.T) {
-	const namespace = "route-late-service"
-	ctx, apiClient := startRouteController(t, namespace)
+	ctx, apiClient, namespace := startRouteController(t, "route-late-service")
 	createReadyRouteWorkload(t, ctx, apiClient, namespace)
 	// Let the Workload events reach the controller while the Service is absent.
 	time.Sleep(3 * time.Second)
@@ -161,8 +140,7 @@ func TestWorkloadRouteBuildsSliceForServiceCreatedLater(t *testing.T) {
 // A replacement Service must get a slice even when the old Service's slice
 // was still deleting when the replacement appeared.
 func TestWorkloadRouteRebuildsSliceThatWasDeletingAtReplacement(t *testing.T) {
-	const namespace = "route-deleting-slice"
-	ctx, apiClient := startRouteController(t, namespace)
+	ctx, apiClient, namespace := startRouteController(t, "route-deleting-slice")
 	createReadyRouteWorkload(t, ctx, apiClient, namespace)
 	oldSvc := createRouteService(t, ctx, apiClient, namespace)
 	oldSlice, err := waitForRouteSlice(ctx, apiClient, oldSvc)
@@ -383,22 +361,51 @@ func TestWorkloadRouteBuildsNoSliceForDeletingService(t *testing.T) {
 // Only a slice this controller manages enqueues its Service, so the deletion
 // of one requeues the Service and another controller's slices are ignored.
 func TestManagedSliceServiceRequestFilter(t *testing.T) {
-	managed := &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{
-		Namespace: testNamespace,
-		Name:      endpointSliceName(testServiceName),
-		Labels:    map[string]string{discoveryv1.LabelServiceName: testServiceName, routeManagerLabel: routeManagedValue},
-	}}
-	other := managed.DeepCopy()
-	other.Labels = map[string]string{
-		discoveryv1.LabelServiceName: testServiceName,
-		discoveryv1.LabelManagedBy:   builtinSliceManager,
-	}
-	want := []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: testNamespace, Name: testServiceName}}}
-	if got := managedSliceServiceRequest(t.Context(), managed); !reflect.DeepEqual(got, want) {
-		t.Fatalf("managed slice requests = %v, want %v", got, want)
-	}
-	if got := managedSliceServiceRequest(t.Context(), other); len(got) != 0 {
-		t.Fatalf("other controller's slice requests = %v, want none", got)
+	svc := newRouteService(testServiceName)
+	svc.UID = routeServiceUID
+	owner := []metav1.OwnerReference{*metav1.NewControllerRef(svc, corev1.SchemeGroupVersion.WithKind("Service"))}
+	for _, tc := range []struct {
+		name     string
+		labels   map[string]string
+		owners   []metav1.OwnerReference
+		enqueued bool
+	}{
+		{
+			name:     "labeled as ours",
+			labels:   map[string]string{discoveryv1.LabelServiceName: svc.Name, routeManagerLabel: routeManagedValue},
+			enqueued: true,
+		},
+		{
+			name:     "owned but without the route-manager label",
+			owners:   owner,
+			enqueued: true,
+		},
+		{
+			name:   "owned but managed by the built-in controller",
+			labels: map[string]string{discoveryv1.LabelManagedBy: builtinSliceManager},
+			owners: owner,
+		},
+		{
+			name:   "managed by the built-in controller",
+			labels: map[string]string{discoveryv1.LabelServiceName: svc.Name, discoveryv1.LabelManagedBy: builtinSliceManager},
+		},
+		{
+			name:   "names the Service but is unowned and unmanaged",
+			labels: map[string]string{discoveryv1.LabelServiceName: svc.Name},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slice := &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{
+				Namespace: svc.Namespace, Name: endpointSliceName(svc.Name), Labels: tc.labels, OwnerReferences: tc.owners,
+			}}
+			var want []reconcile.Request
+			if tc.enqueued {
+				want = []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(svc)}}
+			}
+			if got := managedSliceServiceRequest(t.Context(), slice); !slices.Equal(got, want) {
+				t.Fatalf("requests = %v, want %v", got, want)
+			}
+		})
 	}
 }
 

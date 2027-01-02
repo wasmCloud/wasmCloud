@@ -317,6 +317,9 @@ func (r *ConditionedReconciler[T]) reconcileFinalizer(ctx context.Context, req r
 
 type ctxKey string
 
+// ReconcilerContext carries one reconcile pass's settings and outcome. It lives
+// in the pass's context and is never stored in an object.
+// +kubebuilder:object:generate=false
 type ReconcilerContext struct {
 	ForceUpdate       bool
 	ForceRequeue      bool

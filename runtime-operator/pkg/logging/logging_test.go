@@ -155,8 +155,12 @@ func TestLoggingTimestamps(t *testing.T) {
 			if err := logger.Handler().Handle(context.Background(), record); err != nil {
 				t.Fatal(err)
 			}
-			if got := decodeLog(t, output.Bytes())["ts"]; got != tc.want || !bytes.HasPrefix(output.Bytes(), []byte(`{"ts":`)) {
+			fields := decodeLog(t, output.Bytes())
+			if got := fields["ts"]; got != tc.want || !bytes.HasPrefix(output.Bytes(), []byte(`{"ts":`)) {
 				t.Fatalf("ts = %v (%T), want %v first: %s", got, got, tc.want, output.String())
+			}
+			if _, exists := fields[slog.TimeKey]; exists {
+				t.Fatalf("record contains a second timestamp field: %s", output.String())
 			}
 		})
 	}
@@ -315,6 +319,26 @@ func TestTimestampDoesNotRenameUserTimeFields(t *testing.T) {
 				t.Fatalf("user time field = %s", output.String())
 			}
 		})
+	}
+}
+
+// The renames of the built-in fields must not reach an application's own fields
+// of the same name, whether bound, grouped, or inline.
+func TestApplicationFieldsKeepBuiltInNames(t *testing.T) {
+	var output bytes.Buffer
+	logger, err := parseLogging(t, testJSONFlag).Logger(&output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	timestamp := time.Unix(1234567890, 250000000).UTC()
+	logger.With("time", "application time").WithGroup(testPayload).With("err", "application error").Info(testLogMessage,
+		slog.Time("time", timestamp), slog.String("level", "application level"))
+
+	fields := decodeLog(t, output.Bytes())
+	payload, ok := fields[testPayload].(map[string]any)
+	if !ok || payload["time"] != timestamp.Format(time.RFC3339Nano) || payload["level"] != "application level" ||
+		payload["err"] != "application error" || fields["time"] != "application time" {
+		t.Fatalf("application fields changed: %v", fields)
 	}
 }
 

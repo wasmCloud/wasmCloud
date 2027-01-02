@@ -3,68 +3,27 @@ package runtime
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	"go.wasmcloud.dev/runtime-operator/v2/api/condition"
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
 )
 
-func ownerTestClient(t *testing.T) client.WithWatch {
-	t.Helper()
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		t.Skip("KUBEBUILDER_ASSETS not set; run via make test for envtest")
-	}
-	env := &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "..", "config", "crd", "bases")},
-		ErrorIfCRDPathMissing: true,
-	}
-	cfg, err := env.Start()
-	if err != nil {
-		t.Fatalf("start envtest: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
-			t.Errorf("stop envtest: %v", err)
-		}
-	})
-	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err := runtimev1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	c, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := t.Context()
-	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testTenant}}); err != nil {
-		t.Fatal(err)
-	}
-
-	return c
-}
-
 // Owner checks compare stored objects with the template the operator holds
 // in memory, so the API server must store a template as it was sent: a
 // default or a mutation would refuse every replica.
 func TestAStoredTemplateIsTheOneSent(t *testing.T) {
-	c := ownerTestClient(t)
+	_, c := sharedEnvtest(t)
 	ctx := t.Context()
+	ns := createTestNamespace(t, ctx, c, "stored-template")
 	_, fixture, _ := placementFixture(t)
 	template := runtimev1alpha1.WorkloadReplicaTemplate{
 		Labels:      map[string]string{"tier": "billing"},
@@ -74,7 +33,7 @@ func TestAStoredTemplateIsTheOneSent(t *testing.T) {
 	template.Spec.HostID = ""
 	sent := template.DeepCopy()
 	set := &runtimev1alpha1.WorkloadReplicaSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "billing-set", Namespace: testTenant},
+		ObjectMeta: metav1.ObjectMeta{Name: "billing-set", Namespace: ns},
 		Spec:       runtimev1alpha1.WorkloadReplicaSetSpec{Template: template},
 	}
 	if err := c.Create(ctx, set); err != nil {
@@ -89,7 +48,7 @@ func TestAStoredTemplateIsTheOneSent(t *testing.T) {
 	}
 
 	workload := &runtimev1alpha1.Workload{
-		ObjectMeta: metav1.ObjectMeta{Name: "billing-replica", Namespace: testTenant},
+		ObjectMeta: metav1.ObjectMeta{Name: "billing-replica", Namespace: ns},
 		Spec:       *stored.Spec.Template.Spec.DeepCopy(),
 	}
 	if err := c.Create(ctx, workload); err != nil {
@@ -105,9 +64,10 @@ func TestAStoredTemplateIsTheOneSent(t *testing.T) {
 }
 
 func TestReplacementSurvivesLostDeploymentStatus(t *testing.T) {
-	c := ownerTestClient(t)
+	_, c := sharedEnvtest(t)
 	ctx := t.Context()
-	d := &runtimev1alpha1.WorkloadDeployment{ObjectMeta: metav1.ObjectMeta{Name: testDeploymentName, Namespace: testTenant}}
+	ns := createTestNamespace(t, ctx, c, "lost-deployment-status")
+	d := &runtimev1alpha1.WorkloadDeployment{ObjectMeta: metav1.ObjectMeta{Name: testDeploymentName, Namespace: ns}}
 	_, workload, _ := placementFixture(t)
 	d.Spec.Template.Spec = workload.Spec
 	if err := c.Create(ctx, d); err != nil {
@@ -205,9 +165,10 @@ func TestReplacementSurvivesLostDeploymentStatus(t *testing.T) {
 }
 
 func TestReplacementReceiptRetriesStatusConflict(t *testing.T) {
-	c := ownerTestClient(t)
+	_, c := sharedEnvtest(t)
 	ctx := t.Context()
-	d := &runtimev1alpha1.WorkloadDeployment{ObjectMeta: metav1.ObjectMeta{Name: testDeploymentName, Namespace: testTenant}}
+	ns := createTestNamespace(t, ctx, c, "receipt-status-conflict")
+	d := &runtimev1alpha1.WorkloadDeployment{ObjectMeta: metav1.ObjectMeta{Name: testDeploymentName, Namespace: ns}}
 	_, workload, _ := placementFixture(t)
 	d.Spec.Template.Spec = workload.Spec
 	if err := c.Create(ctx, d); err != nil {

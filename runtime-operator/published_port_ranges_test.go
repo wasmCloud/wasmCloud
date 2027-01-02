@@ -52,6 +52,10 @@ func TestParsePublishedPortRangesErrors(t *testing.T) {
 			"tenant-a=31000-31099,tenant-b=31050",
 			"published port range 31050 for namespace tenant-b overlaps 31000-31099 for namespace tenant-a",
 		},
+		{
+			"*=31000-31099,tenant-b=31050",
+			"published port range 31050 for namespace tenant-b overlaps 31000-31099 for namespace *",
+		},
 	} {
 		got, err := runtime_operator.ParsePublishedPortRanges(tc.in)
 		if err == nil {
