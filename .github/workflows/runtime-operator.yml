@@ -37,6 +37,10 @@ jobs:
           filters: |
             relevant:
               - '.github/workflows/runtime-operator.yml'
+              - '.github/actions/lint-go/**'
+              - '.github/actions/no-diff/**'
+              - '.github/actions/setup-go/**'
+              - '.github/scripts/runtime-operator-rbac-parity.mjs'
               - 'runtime-operator/**'
               - 'proto/**'
               - 'charts/runtime-operator/**'
