@@ -212,7 +212,16 @@ jobs:
         id: uploaded
         env:
           OS: ${{ matrix.os }}
-        run: echo "tests-${OS}=${OS}" >> "${GITHUB_OUTPUT}"
+        run: |
+          # An OS missing from the job's `outputs` would get no shards.
+          case "${OS}" in
+            ubuntu-latest | macos-latest | windows-latest) ;;
+            *)
+              echo "::error::add tests-${OS} to the check job's outputs"
+              exit 1
+              ;;
+          esac
+          echo "tests-${OS}=${OS}" >> "${GITHUB_OUTPUT}"
       # `a_new_rotation_closes_idle_connections_of_the_previous_one` passes
       # only alongside other tests, so it runs here with its module, in one
       # process the way `cargo test` runs it, rather than in the shards (see
@@ -1027,6 +1036,8 @@ jobs:
       - name: Require all jobs to pass or be skipped
         env:
           RESULTS: ${{ toJSON(needs.*.result) }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          CHECK_TEST_RESULT: ${{ needs.check-test.result }}
           CANARY_PUBLISH_RESULT: ${{ needs.canary-publish.result }}
           CANARY_BINARIES_RESULT: ${{ needs.canary-binaries.result }}
           REF: ${{ github.ref }}
@@ -1034,6 +1045,12 @@ jobs:
         run: |
           set -euo pipefail
           if echo "$RESULTS" | grep -qE '"(failure|cancelled)"'; then
+            exit 1
+          fi
+          # The shards run for the OSes `check` reports, so a build that
+          # reports none would otherwise skip every test and still pass.
+          if [[ "${CHECK_RESULT}" == "success" ]] && [[ "${CHECK_TEST_RESULT}" != "success" ]]; then
+            echo "check passed but check-test result=${CHECK_TEST_RESULT}; expected success" >&2
             exit 1
           fi
           # Main and maintenance-branch pushes must publish canary.
