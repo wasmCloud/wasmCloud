@@ -405,11 +405,14 @@ type WorkloadSpec struct {
 	// host-side checks:
 	//   1. No two entries may be exact duplicates (same namespace, package,
 	//      name, and version).
-	//   2. At most one entry of a given namespace:package may be unnamed — the
-	//      unnamed entry is the default route and cannot be shared. Declare
-	//      distinct `name`s to route multiple imports of the same package to
-	//      different backends. Semver-incompatible versions of the same package
-	//      may coexist (they are distinct interfaces).
+	//   2. At most one entry of a given namespace:package and compatible
+	//      version may be unnamed — the unnamed entry is the default route and
+	//      cannot be shared. Declare distinct `name`s to route multiple imports
+	//      of the same package to different backends. Semver-incompatible
+	//      versions of the same package may coexist unnamed (they are distinct
+	//      interfaces). The rule compares canonical versions, mirroring
+	//      canonVersion below: a prerelease keeps the whole version, a nonzero
+	//      major keeps the major, and 0.x keeps major.minor.
 	//
 	// Declaring an interface here does not by itself guarantee the host serves
 	// it. A Workload serves itself first: where exactly one component in the
@@ -425,7 +428,7 @@ type WorkloadSpec struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:XValidation:rule="self.all(x, self.exists_one(y, y.__namespace__ == x.__namespace__ && y.__package__ == x.__package__ && (has(y.name) ? y.name : '') == (has(x.name) ? x.name : '') && (has(y.version) ? y.version : '') == (has(x.version) ? x.version : '')))",message="hostInterfaces must not contain duplicate entries with the same namespace, package, name, and version"
-	// +kubebuilder:validation:XValidation:rule="self.all(x, (has(x.name) && x.name != '') || self.filter(y, y.__namespace__ == x.__namespace__ && y.__package__ == x.__package__ && !(has(y.name) && y.name != '')).size() == 1)",message="at most one unnamed hostInterface is allowed per namespace:package; set a unique name to disambiguate multiple imports of the same package"
+	// +kubebuilder:validation:XValidation:rule="self.all(x, (has(x.name) && x.name != '') || self.filter(y, y.__namespace__ == x.__namespace__ && y.__package__ == x.__package__ && !(has(y.name) && y.name != '') && ((has(y.version) ? y.version : '').contains('-') ? (has(y.version) ? y.version : '').split('+')[0] : (has(y.version) ? y.version : '').matches('^[1-9][0-9]*([.][0-9]+){0,2}$') ? (has(y.version) ? y.version : '').split('.')[0] : (has(y.version) ? y.version : '').matches('^0[.][1-9][0-9]*([.][0-9]+)?$') ? '0.' + (has(y.version) ? y.version : '').split('.')[1] : (has(y.version) ? y.version : '')) == ((has(x.version) ? x.version : '').contains('-') ? (has(x.version) ? x.version : '').split('+')[0] : (has(x.version) ? x.version : '').matches('^[1-9][0-9]*([.][0-9]+){0,2}$') ? (has(x.version) ? x.version : '').split('.')[0] : (has(x.version) ? x.version : '').matches('^0[.][1-9][0-9]*([.][0-9]+)?$') ? '0.' + (has(x.version) ? x.version : '').split('.')[1] : (has(x.version) ? x.version : ''))).size() == 1)",message="at most one unnamed hostInterface is allowed per namespace:package and compatible version; set a unique name to disambiguate multiple imports of the same package"
 	HostInterfaces []HostInterface `json:"hostInterfaces,omitempty"`
 	// +kubebuilder:validation:Optional
 	Service *WorkloadService `json:"service,omitempty"`
