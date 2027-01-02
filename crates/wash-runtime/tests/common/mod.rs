@@ -18,7 +18,10 @@ pub mod oci_registry;
 pub mod streaming;
 
 use anyhow::{Context, Result};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 #[cfg(all(
     feature = "wasi-blobstore",
     feature = "wasi-config",
@@ -721,6 +724,52 @@ pub fn json_u64_field(body: &str, name: &str) -> u64 {
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest.len());
     rest[..end].parse().expect("numeric field")
+}
+
+/// GET `/` and return the `served` field of the reply: the answering
+/// instance's own request count, as the `http-sleeper` fixture reports it.
+pub async fn served(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    host_header: &str,
+) -> Result<u64> {
+    let resp = client
+        .get(format!("http://{addr}/"))
+        .header("HOST", host_header)
+        .send()
+        .await?;
+    anyhow::ensure!(resp.status().is_success(), "status {}", resp.status());
+    Ok(json_u64_field(&resp.text().await?, "served"))
+}
+
+/// Call `probe` every 50ms until `accept` passes its value, and return that
+/// value. Fails once `bound` has passed, naming the last value seen, and at
+/// once if `probe` itself fails.
+///
+/// For state the host settles after a client has its reply, such as a pooled
+/// instance being retired and replaced: one request sent straight after the
+/// reply can be served before that has happened.
+pub async fn poll_until<T, F>(
+    bound: Duration,
+    mut probe: F,
+    accept: impl Fn(&T) -> bool,
+) -> Result<T>
+where
+    T: std::fmt::Debug,
+    F: AsyncFnMut() -> Result<T>,
+{
+    let started = Instant::now();
+    loop {
+        let value = probe().await?;
+        if accept(&value) {
+            return Ok(value);
+        }
+        anyhow::ensure!(
+            started.elapsed() < bound,
+            "no accepted value within {bound:?}; the last was {value:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// GET `http://{addr}/` with the given `HOST` header and a 10s timeout.
