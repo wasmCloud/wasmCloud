@@ -239,12 +239,13 @@ var _ = Describe("Workload Messaging Limits", Ordered, func() {
 
 		poolSize       = 1
 		maxConcurrency = 4
-		// Above every call this spec makes — two bursts plus its probes — so
-		// the instance is never retired mid-spec. A budget below that would
+		// Above every call this spec can make, which is two bursts plus a probe
+		// every 2s for up to 2 minutes in each of three waits, so the instance
+		// is never retired mid-spec. A budget below that would
 		// retire the very instance whose counters the probes have to read, and
 		// every probe after it would be answered by a replacement reporting
 		// zeroes.
-		maxInvocations = 40
+		maxInvocations = 400
 
 		// Deliveries per round. Above maxConcurrency, so the instance is driven
 		// past its own bound and the excess falls through to stores of its own.
@@ -359,7 +360,8 @@ spec:
 				peak = max(peak, reply.MsgPeak)
 				served = max(served, reply.MsgServed)
 				g.Expect(served).To(BeNumerically(">", servedBefore),
-					"no delivery has been observed in round %d", round)
+					"round %d added no delivery to an instance's count: none arrived, or "+
+						"they ran on fresh instances because poolSize did not take effect", round)
 			}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
 		}
 		_, _ = fmt.Fprintf(GinkgoWriter,

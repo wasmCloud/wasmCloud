@@ -101,8 +101,8 @@ var _ = Describe("Manager", Ordered, func() {
 	})
 
 	Context("Host Registration", func() {
-		It("should register at least one host", func() {
-			waitForHostRegistered()
+		It("should register the default host group's host", func() {
+			waitForDefaultHost()
 		})
 	})
 
@@ -236,22 +236,6 @@ var _ = Describe("Manager", Ordered, func() {
 				g.Expect(output).NotTo(Equal("[]"), "no operator-managed EndpointSlice for hello-workload")
 			}
 			Eventually(verifyEndpointSlice).WithTimeout(30 * time.Second).Should(Succeed())
-		})
-
-		// Catch admission denials the operator has tried-and-logged but that
-		// don't surface via a specific resource assertion. The Kubernetes API
-		// formats all RBAC rejections as `<resource>.<group> "<name>" is
-		// forbidden: <reason>`, so a substring grep on the operator log is a
-		// reliable generic signal.
-		It("should not have logged any forbidden errors", func() {
-			cmd := exec.Command("kubectl", "logs",
-				"-n", namespace,
-				"-l", "wasmcloud.com/name=runtime-operator",
-				"--tail=-1")
-			output, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).NotTo(ContainSubstring("is forbidden"),
-				"operator log contains an admission-denied error — likely a missing RBAC rule")
 		})
 
 		// The gateway is gone, so the NodePort now belongs to the workload's own
@@ -569,6 +553,12 @@ var _ = Describe("Manager", Ordered, func() {
 			}
 			Eventually(verifyNoPods).WithTimeout(2 * time.Minute).Should(Succeed())
 		})
+
+		// Last before the tenant upgrade replaces the operator pod, so this
+		// covers every context above.
+		It("should not have logged any forbidden errors", func() {
+			expectNoForbiddenErrors()
+		})
 	})
 
 	// Tenant-namespace scenario: exercises `helm upgrade` on top of the
@@ -801,6 +791,11 @@ spec:
 					tenantNamespace, output)
 			}
 			Eventually(verifyWorkloadEnv).WithTimeout(2 * time.Minute).Should(Succeed())
+		})
+
+		// Before the scoped upgrade replaces the operator pod.
+		It("should not have logged any forbidden errors", func() {
+			expectNoForbiddenErrors()
 		})
 	})
 
@@ -1094,21 +1089,6 @@ spec:
 			Consistently(verifyUnreconciled).WithTimeout(30 * time.Second).Should(Succeed())
 		})
 
-		// The Kubernetes apiserver formats every RBAC rejection as
-		// `<resource>.<group> "<name>" is forbidden: <reason>`, so a
-		// substring scan of the operator's log catches any controller path
-		// that hit a permission the per-namespace Role didn't grant.
-		It("should not have logged any forbidden errors", func() {
-			cmd := exec.Command("kubectl", "logs",
-				"-n", namespace,
-				"-l", "wasmcloud.com/name=runtime-operator",
-				"--tail=-1")
-			output, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(output).NotTo(ContainSubstring("is forbidden"),
-				"operator log contains an admission-denied error in scoped mode — likely a missing per-namespace RBAC rule")
-		})
-
 		It("cleans up the scoped WorkloadDeployment on delete", func() {
 			// Run this before the hostgroup scale-to-zero below: with the
 			// host still up, the operator can clear its finalizer cleanly,
@@ -1169,6 +1149,12 @@ spec:
 				g.Expect(output).To(Equal("[]"))
 			}
 			Eventually(verifyNoPods).WithTimeout(2 * time.Minute).Should(Succeed())
+		})
+
+		// Last, so that it covers the deletes as well, and before AfterAll's
+		// upgrade replaces the operator pod.
+		It("should not have logged any forbidden errors", func() {
+			expectNoForbiddenErrors()
 		})
 	})
 })
@@ -1257,8 +1243,7 @@ func expectNoTestWorkloads(g Gomega, ns string) {
 // deployment becomes ready.
 // deploymentName is the metadata.name of the WorkloadDeployment in the sample
 // manifest, needed so the Ready check targets the right CR. ns is the
-// namespace to apply into; the manifest is applied with `-n ns` regardless of
-// any metadata.namespace it carries.
+// namespace to apply into. kubectl refuses a manifest that names another one.
 func verifyWorkloadDeploy(sampleDeployment, deploymentName, ns string) {
 	GinkgoHelper()
 	By("applying the sample WorkloadDeployment")

@@ -110,8 +110,9 @@ var _ = Describe("Messaging Subscription", Ordered, func() {
 	AfterEach(func() {
 		// On failure, dump everything that might explain why the messaging
 		// round-trip didn't complete: host logs, operator logs, pod state,
-		// and the relevant CRs. The bug in #5074 surfaces in any of: host failed to bind, host bound but didn't
-		// subscribe, or the WD never landed on a host at all.
+		// and the relevant CRs. The bug in #5074 surfaces in any of: host
+		// failed to bind, host bound but didn't subscribe, or the WD never
+		// landed on a host at all.
 		if !CurrentSpecReport().Failed() {
 			return
 		}

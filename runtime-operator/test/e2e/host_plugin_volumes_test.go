@@ -110,9 +110,8 @@ var _ = Describe("Host Component Plugin Volumes", Ordered, func() {
 			"--set-json", "runtime.hostGroups[0].plugins[0].volumeMounts="+mounts,
 		)).To(Succeed(), "failed to load the volume plugin onto the default hostGroup")
 
-		By("waiting for the hostgroup to roll out with the plugin")
 		// A host whose plugin volume cannot be opened fails to start.
-		waitForDefaultHostGroupRollout()
+		waitForDefaultHost()
 
 		By("deploying a workload that imports acme:volume/files")
 		manifest = fmt.Sprintf(`apiVersion: runtime.wasmcloud.dev/v1alpha1

@@ -74,7 +74,7 @@ var (
 	// leg use a single (feature) image for both hostgroups.
 	registryHostImageTag = envOrDefault("E2E_REGISTRY_HOST_IMAGE_TAG", defaultHostImageTag)
 	// defaultHostAllFeatures reports whether the fixture host can run feature-only
-	// components (the implements spec) — true when it shares the all-features
+	// components (the host plugin specs) — true when it shares the all-features
 	// image the registry host uses (local + the all-features leg; not the release
 	// leg, whose default host is the shipped build).
 	defaultHostAllFeatures = defaultHostImageTag == registryHostImageTag
@@ -341,9 +341,8 @@ func extraHostGroupIndex() int {
 // (the `default` group the fixture specs exercise); when inClusterRegistry is
 // on it also has every host trust the chart's CA for image pulls and adds
 // `hostGroups[1]` (`registry`), which serves the in-cluster oci-registry over
-// TLS. It is shared by the
-// initial install in BeforeSuite and the helm upgrade scenarios that append a
-// further hostGroup (at extraHostGroupIndex()).
+// TLS. It is shared by the initial install in BeforeSuite and the helm upgrade
+// scenarios that append a further hostGroup (at extraHostGroupIndex()).
 func buildBaseHelmSets() []string {
 	sets := []string{
 		"operator.image.registry=",

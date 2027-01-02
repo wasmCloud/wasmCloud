@@ -90,9 +90,7 @@ var _ = Describe("Host Component Plugin", Ordered, func() {
 		Expect(helmUpgradeWait(sets)).To(Succeed(),
 			"failed to load the host component plugin onto the default hostGroup")
 
-		By("waiting for the hostgroup to roll out with the plugin")
-		waitForDefaultHostGroupRollout()
-		waitForHostRegistered()
+		waitForDefaultHost()
 	})
 
 	AfterEach(func() {

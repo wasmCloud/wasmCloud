@@ -54,15 +54,13 @@ type herdWorkload struct {
 }
 
 const (
-	// herdHostGroup is the host group the herd is placed on. Every reading below
-	// is scoped to it: the `registry` group beside it runs a different workload on
-	// a different image and its health is not this spec's subject.
-	herdHostGroup = "default"
+	// herdHostPods selects the pods of the host group the herd lands on. Every
+	// reading below is scoped to it: the `registry` group beside it runs a
+	// different workload on a different image and its health is not this spec's
+	// subject.
+	herdHostPods  = "wasmcloud.com/name=hostgroup,wasmcloud.com/hostgroup=default"
 	conditionTrue = "True"
 )
-
-// herdHostPods selects the pods of the host group the herd lands on.
-var herdHostPods = "wasmcloud.com/name=hostgroup,wasmcloud.com/hostgroup=" + herdHostGroup
 
 // hostPodRestarts maps each of the herd host group's pods to how many times its
 // containers have restarted.
@@ -99,34 +97,6 @@ func hostPodRestarts() map[string]string {
 		restarts[fields[0]] = fields[2] + " (last termination: " + fields[3] + ")"
 	}
 	return restarts
-}
-
-// readyHerdHostPodIPs returns the current, non-terminating Ready pods in the
-// herd host group, keyed by pod IP. A rollout can leave the previous host's CR
-// reporting Ready for a short while after its pod is gone, so the test must
-// pair a Host CR with a live pod rather than accepting the first Ready CR.
-func readyHerdHostPodIPs() map[string]string {
-	const columns = `jsonpath={range .items[*]}` +
-		`{.metadata.name}{"\t"}` +
-		`{.metadata.deletionTimestamp}{"\t"}` +
-		`{.status.podIP}{"\t"}` +
-		`{.status.conditions[?(@.type=="Ready")].status}` +
-		`{"\n"}{end}`
-
-	out, err := utils.Run(exec.Command("kubectl", "get", "pods", "-n", namespace,
-		"-l", herdHostPods, "--field-selector=status.phase=Running", "-o", columns))
-	if err != nil {
-		return nil
-	}
-	pods := map[string]string{}
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.SplitN(line, "\t", 4)
-		if len(fields) < 4 || fields[1] != "" || fields[2] == "" || fields[3] != conditionTrue {
-			continue
-		}
-		pods[fields[2]] = fields[0]
-	}
-	return pods
 }
 
 // herdWorkloads returns the Workload CRs belonging to `deployment`, matched on
@@ -208,50 +178,10 @@ var _ = Describe("Thundering Herd", Ordered, func() {
 	})
 
 	It("places every replica of a herd on one host and converges", func() {
-		// Earlier specs upgrade the release, which rolls this Deployment. Until
-		// that settles there are two generations of host pod about — one
-		// draining, one starting — and neither is Ready, which is a rolling
-		// update rather than anything the herd did.
-		By("waiting for the host group to finish rolling out")
-		_, err := utils.Run(exec.Command("kubectl", "rollout", "status",
-			fmt.Sprintf("deployment/hostgroup-%s", herdHostGroup),
-			"-n", namespace, "--timeout=3m"))
-		Expect(err).NotTo(HaveOccurred(), "the host group never finished rolling out")
-
-		// The baseline the watch below is against. Match the Host CR to a live,
-		// Ready pod by IP. A completed rollout can leave the outgoing host's CR
-		// reporting Ready until the heartbeat timeout reaps it; selecting that
-		// stale CR makes its expected deletion look like the herd killed the new
-		// host.
-		By("waiting for the active host pod and Host CR to be Ready before the herd arrives")
-		var hostName string
-		Eventually(func(g Gomega) {
-			pods := readyHerdHostPodIPs()
-			g.Expect(pods).NotTo(BeEmpty(), "no current Ready host pod found")
-			hostName = ""
-			out, err := utils.Run(exec.Command("kubectl", "get",
-				"hosts.runtime.wasmcloud.dev", "-n", namespace,
-				"-l", "hostgroup="+herdHostGroup,
-				"-o", `jsonpath={range .items[*]}`+
-					`{.metadata.name}{"\t"}`+
-					`{.hostname}{"\t"}`+
-					`{.status.conditions[?(@.type=="Ready")].status}`+
-					`{"\n"}{end}`))
-			g.Expect(err).NotTo(HaveOccurred())
-			for _, line := range strings.Split(out, "\n") {
-				fields := strings.SplitN(line, "\t", 3)
-				if len(fields) == 3 && fields[2] == conditionTrue {
-					if _, current := pods[fields[1]]; current {
-						hostName = fields[0]
-						return
-					}
-				}
-			}
-			g.Expect(hostName).NotTo(BeEmpty(),
-				"no Ready Host CR belongs to a current Ready pod; pods by IP: %v, hosts: %q",
-				pods, out)
-		}).WithTimeout(3 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
-		Expect(hostName).NotTo(BeEmpty())
+		// Earlier specs upgrade the release, which rolls this Deployment, and a
+		// rolling update would look like the herd killing the host. So settle
+		// first, and take the host the herd is measured against from a live pod.
+		hostName := waitForDefaultHost()
 
 		// The baseline for the restart check after convergence.
 		restartsBefore := hostPodRestarts()
