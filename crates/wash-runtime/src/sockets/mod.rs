@@ -518,10 +518,11 @@ mod tests_p3 {
             (Util::ConcurrencyConflict, P3::InvalidState),
         ] {
             let name = input.to_string();
-            // The P3 type has no `PartialEq`.
+            // Through the error a host function returns, which has to carry
+            // the code rather than a trap. The P3 type has no `PartialEq`.
             assert_eq!(
-                format!("{:?}", p3_error_code_from_util(input)),
-                format!("{expected:?}"),
+                format!("{:?}", p3_socket_error_from_util(input).downcast().ok()),
+                format!("{:?}", Some(expected)),
                 "{name}"
             );
         }
