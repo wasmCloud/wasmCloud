@@ -92,3 +92,31 @@ func TestFailedPastGracePeriodSkipsDeletingWorkload(t *testing.T) {
 		t.Fatal("the same workload not being deleted was not reported as failed")
 	}
 }
+
+// The cache rarely shows the replicas a pass just created. Ready counts them
+// all the same, so the pass writes the status the cache goes on to confirm
+// rather than one that says no replica exists.
+func TestReadyCountsReplicasCreatedInThePass(t *testing.T) {
+	noWorkloads := func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error { return nil }
+	want := runtimev1alpha1.ReplicaSetStatus{Expected: testReplicas, Current: testReplicas, Unavailable: testReplicas}
+	for name, funcs := range map[string]interceptor.Funcs{
+		"cache lags the creates":  {List: noWorkloads},
+		"cache shows the creates": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rs := unavailableReplicaSet()
+			rs.Status.SetConditions(
+				condition.ReadyCondition(runtimev1alpha1.WorkloadReplicaSetConditionScaleUp),
+				condition.ReadyCondition(runtimev1alpha1.WorkloadReplicaSetConditionScaleDown))
+			r, _ := scaleUpReconciler(t, funcs, rs)
+			pass := context.WithValue(t.Context(), scaleConfirmationKey{}, &scaleConfirmation{})
+			if err := r.reconcileScaleUp(pass, rs); err != nil {
+				t.Fatal(err)
+			}
+			err := r.reconcileReady(pass, rs)
+			if err == nil || !strings.Contains(err.Error(), "workloads are not available") || *rs.Status.Replicas != want {
+				t.Fatalf("ready = %v, replicas = %+v, want %+v", err, rs.Status.Replicas, want)
+			}
+		})
+	}
+}

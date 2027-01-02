@@ -7,6 +7,7 @@ import (
 	"time"
 
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
+	runtimev2 "go.wasmcloud.dev/runtime-operator/v2/pkg/rpc/wasmcloud/runtime/v2"
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/wasmbus"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
@@ -307,5 +308,89 @@ func TestFreeStartSlotIsNotHeldForAnIdleHead(t *testing.T) {
 	}
 	if _, ok := r.busyWaits.waiting[pool][head.String()]; !ok {
 		t.Fatal("the head lost its place to the waiter that took the slot")
+	}
+}
+
+// startPipelines is the live and start controllers' view of one pipeline whose
+// status writes are counted, with the Workload's host already selected.
+func startPipelines(t *testing.T, r *WorkloadReconciler, workload *runtimev1alpha1.Workload) (live, start reconcile.Reconciler, statusWrites *int) {
+	t.Helper()
+	workload.Spec.HostID = testHeartbeatHostID
+	if err := r.Create(t.Context(), workload); err != nil {
+		t.Fatal(err)
+	}
+	statusWrites = new(int)
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			*statusWrites++
+			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	r.startWake = make(chan event.GenericEvent, 1)
+	pipeline := r.newReconciler()
+	live = r.routeStarts(r.withHostBudget(pipeline, false), false)
+	start = r.routeStarts(r.withHostBudget(pipeline, false), true)
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(workload)}
+	for range 4 {
+		if _, err := live.Reconcile(t.Context(), req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	*statusWrites = 0
+	return live, start, statusWrites
+}
+
+// The host answers a start with the status Sync would ask it for next, so the
+// start pass records the placement and its readiness in one status write.
+func TestStartPassRecordsReadinessWithThePlacement(t *testing.T) {
+	r, workload, bus := unplacedFixture(t)
+	_, start, statusWrites := startPipelines(t, r, workload)
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(workload)}
+	if _, err := start.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(t.Context(), req.NamespacedName, workload); err != nil {
+		t.Fatal(err)
+	}
+	if workload.Status.WorkloadID != fixtureRuntimeID || !workload.Status.IsAvailable() {
+		t.Fatalf("the start pass left the Workload unready: %+v", workload.Status)
+	}
+	if *statusWrites != 1 {
+		t.Fatalf("the start pass wrote status %d times, want 1", *statusWrites)
+	}
+	if len(bus.requests) != 1 || bus.requests[0].Subject != startSubject {
+		t.Fatalf("the start pass sent %d requests, want the start alone", len(bus.requests))
+	}
+}
+
+// A start the host turned down says nothing of the workload it holds under
+// that id, so Sync asks the host on the live pass as before.
+func TestStartPassLeavesARefusedStartToSync(t *testing.T) {
+	r, workload, bus := unplacedFixture(t)
+	live, start, _ := startPipelines(t, r, workload)
+	bus.respond = func(msg *wasmbus.Message) (*wasmbus.Message, error) {
+		if msg.Subject == startSubject {
+			return refusedReply(t, testWorkloadUID, "already started"), nil
+		}
+		return statusReply(t, testWorkloadUID, runtimev2.WorkloadState_WORKLOAD_STATE_RUNNING, ""), nil
+	}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(workload)}
+	if _, err := start.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(t.Context(), req.NamespacedName, workload); err != nil {
+		t.Fatal(err)
+	}
+	if workload.Status.WorkloadID != testWorkloadUID || workload.Status.IsAvailable() {
+		t.Fatalf("a refused start was taken as the workload's status: %+v", workload.Status)
+	}
+	if _, err := live.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(t.Context(), req.NamespacedName, workload); err != nil {
+		t.Fatal(err)
+	}
+	if !workload.Status.IsAvailable() {
+		t.Fatalf("the live pass did not sync the held workload: %+v", workload.Status)
 	}
 }

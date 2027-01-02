@@ -309,8 +309,12 @@ func (r *WorkloadReconciler) reconcileHostSelection(ctx context.Context, workloa
 // so the start pass finds it durable and spends its start slot on the start
 // instead of on recording it. Placement verifies the owner again before any
 // start, and records it itself when this could not.
+//
+// The owner is read from the cache here. A cache that lags its controller
+// chain leaves the owner for placement to record, and placement's own read
+// past the cache is what a start is authorized by.
 func (r *WorkloadReconciler) recordOwnerWithHost(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) {
-	owner, _, err := r.workloadOwner(ctx, workload, host)
+	owner, _, err := r.workloadOwner(ctx, r.Client, workload, host)
 	if err != nil {
 		return
 	}
@@ -1094,14 +1098,38 @@ func (r *WorkloadReconciler) reconcilePlacement(ctx context.Context, workload *r
 
 	workload.Status.WorkloadID = workloadID
 	condition.ForceStatusUpdate(ctx)
-	return condition.ErrSkipReconciliation()
+	return handToSync(ctx, resp.GetWorkloadStatus())
+}
+
+// handToSync ends the Placement of a pass whose start the host accepted. The
+// host answered with the status Sync would ask it for next, so a pass holding
+// a start slot carries a running or completed answer on to Sync, and records
+// the placement and its readiness in one status write. Any other answer is not
+// the status of what the host holds, and is left for Sync to ask about.
+func handToSync(ctx context.Context, started *runtimev2.WorkloadStatus) error {
+	pass, _ := ctx.Value(startPassKey{}).(*startPass)
+	if pass == nil {
+		return condition.ErrSkipReconciliation()
+	}
+	switch started.GetWorkloadState() {
+	case runtimev2.WorkloadState_WORKLOAD_STATE_RUNNING, runtimev2.WorkloadState_WORKLOAD_STATE_COMPLETED:
+		pass.started = started
+		return nil
+	default:
+		return condition.ErrSkipReconciliation()
+	}
 }
 
 // placementOwnerForHost records the verified owner before the first start and
 // returns its wire representation (for hosts that advertise support) along
 // with the controller names needed for replica grouping annotations.
 func (r *WorkloadReconciler) placementOwnerForHost(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) (*runtimev2.WorkloadOwner, ownerAnnotations, error) {
-	owner, names, err := r.workloadOwner(ctx, workload, host)
+	// Placement authorizes grants from the current controller chain.
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	owner, names, err := r.workloadOwner(ctx, reader, workload, host)
 	if errors.Is(err, errOwnerUnverified) {
 		if !errors.Is(err, errSetNotRecorded) {
 			r.warn(workload, reasonOwnerUnverified, err)
@@ -1423,15 +1451,11 @@ func unverified(format string, args ...any) error {
 // UID, whose current template workload's spec must be, or workload itself.
 // A set stands for its deployment only while the deployment records it. A
 // failed check wraps errOwnerUnverified; any other error is a failed read.
-func (r *WorkloadReconciler) workloadOwner(ctx context.Context, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) (*runtimev1alpha1.WorkloadOwner, ownerAnnotations, error) {
+// The chain is read through reader.
+func (r *WorkloadReconciler) workloadOwner(ctx context.Context, reader client.Reader, workload *runtimev1alpha1.Workload, host *runtimev1alpha1.Host) (*runtimev1alpha1.WorkloadOwner, ownerAnnotations, error) {
 	ref := metav1.GetControllerOf(workload)
 	if !inThisAPI(ref) {
 		return &runtimev1alpha1.WorkloadOwner{Kind: workloadKind, Name: workload.Name, UID: workload.UID}, ownerAnnotations{}, nil
-	}
-	// Placement authorizes grants from the current controller chain.
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
 	}
 	key := client.ObjectKey{Namespace: workload.Namespace, Name: ref.Name}
 	gone := func(err error) error {
@@ -1547,7 +1571,11 @@ func (r *WorkloadReconciler) reconcileSync(ctx context.Context, workload *runtim
 	}
 
 	var status *runtimev2.WorkloadStatus
-	if r.statusBatches != nil {
+	// A start this pass sent was answered with the status asked for here.
+	if pass, _ := ctx.Value(startPassKey{}).(*startPass); pass != nil && pass.started.GetWorkloadId() == workload.Status.WorkloadID {
+		status = pass.started
+	}
+	if status == nil && r.statusBatches != nil {
 		if status, err = r.statusBatches.status(ctx, r, workload); err != nil {
 			return err
 		}

@@ -3,6 +3,8 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -763,5 +765,48 @@ func TestPlacementDaemonSetHostDisappearing(t *testing.T) {
 				t.Fatalf("events = %q, want none", recorded)
 			}
 		})
+	}
+}
+
+// Host selection records the owner as a hint for placement, which verifies it
+// again before any start, so only placement reads the chain past the cache.
+func TestOnlyPlacementReadsTheOwnerPastTheCache(t *testing.T) {
+	r, workload, bus := unplacedFixture(t)
+	workload.Spec.HostID = testHeartbeatHostID
+	deployment, _ := ownedFixture(t, r, workload)
+	workload.Status.SetConditions(condition.ReadyCondition(runtimev1alpha1.WorkloadConditionConfig))
+	if err := r.Create(t.Context(), workload); err != nil {
+		t.Fatal(err)
+	}
+	uncached := map[string]int{}
+	r.APIReader = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			uncached[fmt.Sprintf("%T", obj)]++
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	if err := r.reconcileHostSelection(t.Context(), workload); !errors.Is(err, condition.ErrSkipReconciliation()) {
+		t.Fatalf("host selection = %v", err)
+	}
+	if owner := workload.Status.Owner; owner == nil || owner.Kind != workloadDeploymentKind || owner.UID != deployment.UID {
+		t.Fatalf("host selection recorded owner %+v", owner)
+	}
+	if len(uncached) != 0 {
+		t.Fatalf("host selection read past the cache: %v", uncached)
+	}
+	if err := r.Status().Update(t.Context(), workload); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.reconcilePlacement(t.Context(), workload); !errors.Is(err, condition.ErrSkipReconciliation()) {
+		t.Fatalf("placement = %v", err)
+	}
+	want := map[string]int{
+		"*v1alpha1.Workload": 1, "*v1.ConfigMap": 1,
+		"*v1alpha1.WorkloadReplicaSet": 1, "*v1alpha1.WorkloadDeployment": 1,
+	}
+	if !maps.Equal(uncached, want) || len(bus.requests) != 1 {
+		t.Fatalf("placement read %v past the cache before %d starts, want %v", uncached, len(bus.requests), want)
 	}
 }

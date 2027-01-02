@@ -385,6 +385,7 @@ func (r *WorkloadReconciler) withHostBudget(next reconcile.Reconciler, cleanup b
 		}
 		if slots == &r.startSlots {
 			ctx = context.WithValue(ctx, startBudgetKey{}, host)
+			ctx = context.WithValue(ctx, startPassKey{}, &startPass{})
 		}
 		return next.Reconcile(ctx, req)
 	})
