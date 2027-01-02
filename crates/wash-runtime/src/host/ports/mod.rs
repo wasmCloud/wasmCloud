@@ -361,13 +361,16 @@ pub(crate) mod tests {
         (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
     }
 
-    /// Passes on something a test needs from the machine. Panics without it in
-    /// CI, where a test that skips itself would go unnoticed.
-    pub(crate) fn expect_in_ci<T>(found: Option<T>, what: &str) -> Option<T> {
+    /// Passes on something a test needs from the machine's network. Panics
+    /// without it where `WASH_TEST_REQUIRE_NETWORK` is `true`: the CI jobs
+    /// that prepare their runner's network set it, since a test that skips
+    /// itself there would go unnoticed. Any other machine, another project's
+    /// CI included, may simply not have it.
+    pub(crate) fn expect_network<T>(found: Option<T>, what: &str) -> Option<T> {
         if found.is_none() {
             assert!(
-                std::env::var("CI").as_deref() != Ok("true"),
-                "this CI runner has no {what}"
+                std::env::var("WASH_TEST_REQUIRE_NETWORK").as_deref() != Ok("true"),
+                "WASH_TEST_REQUIRE_NETWORK is set and this machine has no {what}"
             );
             eprintln!("this machine has no {what}; skipping what needs one");
         }

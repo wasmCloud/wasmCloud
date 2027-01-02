@@ -652,7 +652,7 @@ impl UdpSocket {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::host::ports::tests::{expect_in_ci, own_interface_address};
+    use crate::host::ports::tests::{expect_network, own_interface_address};
     use crate::sockets::WasiSocketsCtx;
 
     /// Unlike TCP, an unspecified UDP bind stays unspecified at the OS, so the
@@ -718,7 +718,7 @@ mod tests {
             "a loopback bind is virtual only"
         );
 
-        let Some(ip) = expect_in_ci(own_interface_address(), "IPv4 route") else {
+        let Some(ip) = expect_network(own_interface_address(), "IPv4 route") else {
             return;
         };
         let mut socket = UdpSocket::new(&ctx, SocketAddressFamily::Ipv4)

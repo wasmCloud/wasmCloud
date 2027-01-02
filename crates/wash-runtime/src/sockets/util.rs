@@ -606,11 +606,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn reconnecting_picks_the_source_address_again() {
-        use crate::host::ports::tests::{expect_in_ci, own_interface_address};
+        use crate::host::ports::tests::{expect_network, own_interface_address};
 
         let peer = |address: &str| address.parse::<SocketAddr>().unwrap();
         let mut reconnects = Vec::new();
-        if let Some(own) = expect_in_ci(own_interface_address(), "IPv4 route") {
+        if let Some(own) = expect_network(own_interface_address(), "IPv4 route") {
             let own = SocketAddr::new(own, 9);
             reconnects.extend([
                 (SocketAddressFamily::Ipv4, peer("127.0.0.1:9"), own),
@@ -623,7 +623,7 @@ mod tests {
                 ),
             ]);
         }
-        if let Some(own) = expect_in_ci(own_ipv6_address(9), "IPv6 interface address") {
+        if let Some(own) = expect_network(own_ipv6_address(9), "IPv6 interface address") {
             reconnects.extend([
                 (SocketAddressFamily::Ipv6, peer("[::1]:9"), own),
                 (SocketAddressFamily::Ipv6, own, peer("[::1]:9")),
@@ -662,9 +662,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn reconnecting_keeps_a_concrete_ipv6_bind() {
-        use crate::host::ports::tests::expect_in_ci;
+        use crate::host::ports::tests::expect_network;
 
-        let Some(own) = expect_in_ci(own_ipv6_address(0), "IPv6 interface address") else {
+        let Some(own) = expect_network(own_ipv6_address(0), "IPv6 interface address") else {
             return;
         };
         let sock = udp_socket(SocketAddressFamily::Ipv6).unwrap();

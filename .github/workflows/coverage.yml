@@ -166,6 +166,10 @@ jobs:
           getent ahostsv4 "$(hostname)" | grep -F "${address}"
       - name: Collect coverage, including Docker and registry tests
         id: tests
+        env:
+          # Socket tests that need a route, an IPv6 interface address or a
+          # resolvable name fail rather than skip.
+          WASH_TEST_REQUIRE_NETWORK: "true"
         run: cargo xtask coverage test
       - name: Generate coverage reports
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
