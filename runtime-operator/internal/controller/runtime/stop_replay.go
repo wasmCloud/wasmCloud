@@ -121,22 +121,25 @@ func (r *WorkloadReconciler) replayStop(ctx context.Context, req reconcile.Reque
 		return reconcile.Result{}, nil
 	}
 	key := replayWaitPrefix + req.String()
-	// A start and a replay of this record cannot overlap. Read uncached
-	// under the lock: a deleted record must never stop a newly started UID.
+	// A start and a replay of this record cannot overlap.
 	releaseLock, ok := r.stopLocks.acquire(req.Name, 1)
 	if !ok {
 		r.busyWaits.done(key)
 		return reconcile.Result{RequeueAfter: jittered(busyRetry)}, nil
 	}
 	defer releaseLock()
-	record := &corev1.ConfigMap{}
-	if err := r.pendingStopReader().Get(ctx, req.NamespacedName, record); err != nil {
-		r.busyWaits.done(key)
-		return reconcile.Result{}, client.IgnoreNotFound(err)
-	}
-	if len(pendingStopIndexValue(record)) == 0 {
-		r.busyWaits.done(key)
-		return reconcile.Result{}, nil
+
+	// The cache is enough to tell which host a replay waits on, since waiting
+	// sends nothing. Every record of an unreachable host wakes each time its
+	// stall ends, so reading them uncached here costs a request per record.
+	record, confirmed := &corev1.ConfigMap{}, false
+	if r.Get(ctx, req.NamespacedName, record) != nil || len(pendingStopIndexValue(record)) == 0 {
+		var err error
+		if record, err = r.currentPendingStop(ctx, req.NamespacedName); record == nil {
+			r.busyWaits.done(key)
+			return reconcile.Result{}, err
+		}
+		confirmed = true
 	}
 	hostID := record.Data["hostID"]
 	host, err := r.lookupHostByID(ctx, hostID)
@@ -171,6 +174,16 @@ func (r *WorkloadReconciler) replayStop(ctx context.Context, req reconcile.Reque
 		release()
 		r.wakeWaiter(pool, true)
 	}()
+	if !confirmed {
+		// Read uncached under the lock: a deleted record must never stop a
+		// newly started UID.
+		if record, err = r.currentPendingStop(ctx, req.NamespacedName); record == nil {
+			return reconcile.Result{}, err
+		}
+		if record.Data["hostID"] != hostID {
+			return reconcile.Result{RequeueAfter: jittered(busyRetry)}, nil
+		}
+	}
 	stopCtx, cancel := context.WithTimeout(ctx, workloadEvictionStopTimeout)
 	defer cancel()
 	resp, err := NewWashHostClient(r.Bus, hostID).Stop(stopCtx, &runtimev2.WorkloadStopRequest{WorkloadId: record.Data["workloadID"]})
@@ -193,6 +206,19 @@ func (r *WorkloadReconciler) replayStop(ctx context.Context, req reconcile.Reque
 	}
 	// A crash before this delete safely repeats the stop for the same UID.
 	return reconcile.Result{}, r.deletePendingStop(ctx, record)
+}
+
+// currentPendingStop reads a record past the cache. It returns nil when the
+// record is gone or is not a pending stop.
+func (r *WorkloadReconciler) currentPendingStop(ctx context.Context, key client.ObjectKey) (*corev1.ConfigMap, error) {
+	record := &corev1.ConfigMap{}
+	if err := r.pendingStopReader().Get(ctx, key, record); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if len(pendingStopIndexValue(record)) == 0 {
+		return nil, nil
+	}
+	return record, nil
 }
 
 func (r *WorkloadReconciler) deletePendingStop(ctx context.Context, record *corev1.ConfigMap) error {
