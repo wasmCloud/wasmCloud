@@ -80,7 +80,7 @@ cargo test --locked -p xtask fuzz
 zizmor --offline fuzz/private/fuzz.yml
 ```
 
-Dispatch a real private campaign and confirm all 18 targets pass and that
+Dispatch a real private campaign and confirm every target in `policy.json` passes and that
 `result.json` names the selected source and harness SHAs. Verify the OIDC
 exchange from the merged release-train workflow. The trust policy intentionally
 rejects PR branches and local tokens. Before merge, maintainers can test the

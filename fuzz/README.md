@@ -2,7 +2,7 @@
 
 The release train requests a run in the private
 [`wasmCloud/security-fuzz`](https://github.com/wasmCloud/security-fuzz) repository.
-It runs all 11 Go targets and the seven Rust targets below for five minutes each
+It runs every target in [`policy.json`](private/policy.json) for five minutes each
 on the release PR's exact merge commit. Sunday
 runs in the private repository spend 30 minutes on each target. Manual runs use
 the five-minute budget.
