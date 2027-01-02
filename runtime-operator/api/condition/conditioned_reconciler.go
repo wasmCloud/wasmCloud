@@ -544,12 +544,12 @@ func logNewFailures(ctx context.Context, failures []conditionFailure) {
 // is kept while the error stays the same, so waiting for the age of the newest
 // one doubles the delay on every retry without remembering anything between
 // passes, up to interval.
+//
+// Every failure here is a repeated one: a condition that changed forces a
+// requeue before this is reached.
 func retryRepeatedFailures(ctx context.Context, failures []conditionFailure, interval time.Duration) time.Duration {
 	retryAfter := interval
 	for _, f := range failures {
-		if !f.repeated() {
-			continue
-		}
 		age := time.Since(f.current.LastTransitionTime.Time)
 		delay := min(wait.Jitter(min(max(age, time.Second), interval), 0.2), interval)
 		retryAfter = min(retryAfter, delay)
