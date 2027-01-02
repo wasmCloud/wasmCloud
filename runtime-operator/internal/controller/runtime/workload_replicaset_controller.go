@@ -134,6 +134,7 @@ func (r *WorkloadReplicaSetReconciler) reconcileScaleUp(ctx context.Context, rep
 	defer cancelCreates()
 	creates, createCtx := errgroup.WithContext(createCtx)
 	creates.SetLimit(r.concurrency())
+	created := make([]string, 0, count)
 	for slot, added := 0, 0; added < count; slot++ {
 		name := rolloutChildName(replicaSet.Name, fmt.Sprintf("%s:%s:%d",
 			replicaSet.UID, templateHash, slot))
@@ -141,6 +142,7 @@ func (r *WorkloadReplicaSetReconciler) reconcileScaleUp(ctx context.Context, rep
 			continue
 		}
 		added++
+		created = append(created, name)
 		annotations := make(map[string]string, len(replicaSet.Spec.Template.Annotations)+3)
 		for k, v := range replicaSet.Spec.Template.Annotations {
 			if k == workloadReplicaSetGenerationAnnotation ||
@@ -185,6 +187,9 @@ func (r *WorkloadReplicaSetReconciler) reconcileScaleUp(ctx context.Context, rep
 	}
 	if err := creates.Wait(); err != nil {
 		return err
+	}
+	if memo, _ := ctx.Value(scaleConfirmationKey{}).(*scaleConfirmation); memo != nil {
+		memo.created = append(memo.created, created...)
 	}
 	if missing > count {
 		// Not True until every replica exists: cleanup of previous revisions
@@ -325,11 +330,23 @@ func (r *WorkloadReplicaSetReconciler) reconcileReady(ctx context.Context, repli
 
 	unavailableCount := int32(0)
 	readyCount := int32(0)
+	listed := make(map[string]bool, len(workloads.Items))
 	for _, workload := range workloads.Items {
+		listed[workload.Name] = true
 		if workload.DeletionTimestamp.IsZero() && workload.Status.IsAvailable() {
 			readyCount++
 		} else {
 			unavailableCount++
+		}
+	}
+	// The cache rarely shows the replicas this pass created. Left out, the
+	// status would say none exist, and be written again once the cache has them.
+	if memo, _ := ctx.Value(scaleConfirmationKey{}).(*scaleConfirmation); memo != nil {
+		for _, name := range memo.created {
+			if !listed[name] {
+				currentReplicas++
+				unavailableCount++
+			}
 		}
 	}
 
@@ -647,6 +664,8 @@ type scaleConfirmationKey struct{}
 type scaleConfirmation struct {
 	done bool
 	err  error
+	// created names the replicas this pass created.
+	created []string
 }
 
 func invalidateScaleConfirmation(ctx context.Context) {

@@ -4,6 +4,7 @@ import (
 	"context"
 
 	runtimev1alpha1 "go.wasmcloud.dev/runtime-operator/v2/api/runtime/v1alpha1"
+	runtimev2 "go.wasmcloud.dev/runtime-operator/v2/pkg/rpc/wasmcloud/runtime/v2"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -11,6 +12,15 @@ import (
 
 type startWorkerKey struct{}
 type startBudgetKey struct{}
+type startPassKey struct{}
+
+// startPass carries what a pass holding a start slot learned from the host to
+// the conditions after Placement.
+type startPass struct {
+	// started is the host's answer to a start this pass sent, when it says the
+	// workload is running or has completed.
+	started *runtimev2.WorkloadStatus
+}
 
 func needsStart(obj client.Object) bool {
 	w, ok := obj.(*runtimev1alpha1.Workload)
