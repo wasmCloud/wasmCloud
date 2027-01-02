@@ -2,7 +2,6 @@ package wasmbus
 
 import (
 	"testing"
-	"time"
 
 	"go.wasmcloud.dev/runtime-operator/v2/pkg/wasmbus/wasmbustest"
 )
@@ -14,6 +13,8 @@ func TestNatsPublishReachesSubscribers(t *testing.T) {
 		name      string
 		subject   string
 		subscribe func(bus *NatsBus, subject string) (Subscription, error)
+		// wantDeliveries is how many of two subscribers get each message.
+		wantDeliveries int
 	}{
 		{
 			name:    "subscribe",
@@ -21,6 +22,7 @@ func TestNatsPublishReachesSubscribers(t *testing.T) {
 			subscribe: func(bus *NatsBus, subject string) (Subscription, error) {
 				return bus.Subscribe(subject, 1)
 			},
+			wantDeliveries: 2,
 		},
 		{
 			name:    "queue subscribe",
@@ -28,6 +30,7 @@ func TestNatsPublishReachesSubscribers(t *testing.T) {
 			subscribe: func(bus *NatsBus, subject string) (Subscription, error) {
 				return bus.QueueSubscribe(subject, "group", 1)
 			},
+			wantDeliveries: 1,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -38,30 +41,40 @@ func TestNatsPublishReachesSubscribers(t *testing.T) {
 			defer nc.Close()
 			bus := NewNatsBus(nc)
 
-			sub, err := tc.subscribe(bus, tc.subject)
-			if err != nil {
-				t.Fatal(err)
+			received := make(chan *Message, 2)
+			subs := make([]Subscription, 2)
+			for i := range subs {
+				sub, err := tc.subscribe(bus, tc.subject)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sub.Handle(func(msg *Message) { received <- msg })
+				subs[i] = sub
 			}
-			defer func() { _ = sub.Drain() }()
-			received := make(chan *Message, 1)
-			sub.Handle(func(msg *Message) { received <- msg })
 
 			msg := NewMessage(tc.subject)
 			msg.Data = []byte("hello")
 			if err := bus.Publish(msg); err != nil {
 				t.Fatal(err)
 			}
-			if err := sub.Drain(); err != nil {
-				t.Fatal(err)
-			}
-
-			select {
-			case got := <-received:
-				if got.Subject != tc.subject || string(got.Data) != "hello" {
-					t.Fatalf("received %q on %q, want %q on %q", got.Data, got.Subject, "hello", tc.subject)
+			// Drain returns once the handler has run for every message, so the
+			// count below is final.
+			for _, sub := range subs {
+				if err := sub.Drain(); err != nil {
+					t.Fatal(err)
 				}
-			case <-time.After(1 * time.Second):
-				t.Fatal("expected message to be received")
+			}
+			close(received)
+
+			deliveries := 0
+			for got := range received {
+				deliveries++
+				if got.Subject != tc.subject || string(got.Data) != "hello" {
+					t.Errorf("received %q on %q, want %q on %q", got.Data, got.Subject, "hello", tc.subject)
+				}
+			}
+			if deliveries != tc.wantDeliveries {
+				t.Fatalf("message was delivered %d times, want %d", deliveries, tc.wantDeliveries)
 			}
 		})
 	}

@@ -7,13 +7,10 @@ import (
 
 // FuzzWorkloadSpecJSON verifies that unmarshaling arbitrary bytes into
 // WorkloadSpec never panics, and that any successfully-decoded spec keeps its
-// Hash across a trip through JSON. A deployment rolls its workloads when that
-// hash changes, so a spec that hashed differently after the API server stored
-// it would roll with nothing changed.
-//
-// This is the primary fuzzing surface for the operator's core data type:
-// the API server can deliver unusual-but-valid JSON that no human would write
-// as a test case.
+// Hash across a trip through encoding/json. A deployment rolls its workloads
+// when that hash changes, so a field that decoded differently the second time
+// would roll them with nothing changed. What the API server itself does to a
+// stored spec, such as defaulting and pruning, is not exercised here.
 func FuzzWorkloadSpecJSON(f *testing.F) {
 	f.Add([]byte(`{"environment":"dev","components":[{"name":"c","image":"nginx"}]}`))
 	f.Add([]byte(`{}`))
