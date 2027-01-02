@@ -113,6 +113,12 @@ jobs:
     timeout-minutes: ${{ matrix.os == 'macos-latest' && 90 || 60 }}
     permissions:
       contents: read
+    # One output per OS, set only once that OS's tests are uploaded. The
+    # `check-test` shards run for exactly these OSes.
+    outputs:
+      tests-ubuntu-latest: ${{ steps.uploaded.outputs.tests-ubuntu-latest }}
+      tests-macos-latest: ${{ steps.uploaded.outputs.tests-macos-latest }}
+      tests-windows-latest: ${{ steps.uploaded.outputs.tests-windows-latest }}
     strategy:
       fail-fast: false
       matrix:
@@ -188,6 +194,11 @@ jobs:
           # Some tests read the staged fixtures from disk rather than
           # embedding them, and the directory is not checked in.
           cp -R crates/wash-runtime/tests/wasm "${RUNNER_TEMP}/check-tests/wasm"
+          # The shards run this nextest rather than download their own, so
+          # one download per OS can fail instead of one per shard. The glob
+          # picks up the `.exe` on Windows.
+          mkdir -p "${RUNNER_TEMP}/check-tests/bin"
+          cp "$(dirname "$(command -v cargo-nextest)")"/cargo-nextest* "${RUNNER_TEMP}/check-tests/bin/"
       - name: Upload tests
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -197,6 +208,20 @@ jobs:
           retention-days: 1
           # The archive is already zstd-compressed.
           compression-level: 0
+      - name: Offer the tests to the shards
+        id: uploaded
+        env:
+          OS: ${{ matrix.os }}
+        run: |
+          # An OS missing from the job's `outputs` would get no shards.
+          case "${OS}" in
+            ubuntu-latest | macos-latest | windows-latest) ;;
+            *)
+              echo "::error::add tests-${OS} to the check job's outputs"
+              exit 1
+              ;;
+          esac
+          echo "tests-${OS}=${OS}" >> "${GITHUB_OUTPUT}"
       # `a_new_rotation_closes_idle_connections_of_the_previous_one` passes
       # only alongside other tests, so it runs here with its module, in one
       # process the way `cargo test` runs it, rather than in the shards (see
@@ -228,10 +253,16 @@ jobs:
     name: test (${{ matrix.os }}, ${{ matrix.partition }}/3)
     needs:
       - check
-    # `needs.check.result` covers every OS, so requiring success would let
-    # one OS's failed build skip the others' tests. A shard whose own build
-    # failed stops at the download step instead.
-    if: ${{ !cancelled() && needs.check.result != 'skipped' }}
+    # `needs.check.result` covers every OS, so it can't tell which builds
+    # failed. The per-OS outputs can: an OS whose build failed, or that
+    # `check` didn't build, gets no shards. That build's own failure already
+    # fails `gate`.
+    if: |
+      !cancelled() && (
+        needs.check.outputs.tests-ubuntu-latest != '' ||
+        needs.check.outputs.tests-macos-latest != '' ||
+        needs.check.outputs.tests-windows-latest != ''
+      )
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     permissions:
@@ -239,18 +270,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep `os` and `exclude` in step with `check`.
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
-        pull-request:
-          - ${{ github.event_name == 'pull_request' }}
+        os: ${{ fromJSON(format('["{0}","{1}","{2}"]', needs.check.outputs.tests-ubuntu-latest, needs.check.outputs.tests-macos-latest, needs.check.outputs.tests-windows-latest)) }}
         exclude:
-          - pull-request: true
-            os: macos-latest
-          - pull-request: true
-            os: windows-latest
+          - os: ""
         # Keep in step with the shard count in the job name and run step.
         partition:
           - 1
@@ -280,12 +302,6 @@ jobs:
         with:
           # Nothing is compiled here beyond what the tests build themselves.
           cache: "false"
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        with:
-          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
       - name: Install Valgrind for profiling regression tests
         if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y valgrind
@@ -296,6 +312,11 @@ jobs:
           path: ${{ runner.temp }}/check-tests
       - name: Stage test fixtures
         run: cp -R "${RUNNER_TEMP}/check-tests/wasm/." crates/wash-runtime/tests/wasm/
+      # Artifacts drop the executable bit.
+      - name: Use the nextest from the build
+        run: |
+          chmod +x "${RUNNER_TEMP}"/check-tests/bin/cargo-nextest*
+          echo "${RUNNER_TEMP}/check-tests/bin" >> "${GITHUB_PATH}"
       # Authenticated Docker Hub pulls get a far higher rate limit than
       # anonymous ones. Fork PRs get no org secrets and pull anonymously.
       - name: Log in to Docker Hub
@@ -1015,6 +1036,8 @@ jobs:
       - name: Require all jobs to pass or be skipped
         env:
           RESULTS: ${{ toJSON(needs.*.result) }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          CHECK_TEST_RESULT: ${{ needs.check-test.result }}
           CANARY_PUBLISH_RESULT: ${{ needs.canary-publish.result }}
           CANARY_BINARIES_RESULT: ${{ needs.canary-binaries.result }}
           REF: ${{ github.ref }}
@@ -1022,6 +1045,12 @@ jobs:
         run: |
           set -euo pipefail
           if echo "$RESULTS" | grep -qE '"(failure|cancelled)"'; then
+            exit 1
+          fi
+          # The shards run for the OSes `check` reports, so a build that
+          # reports none would otherwise skip every test and still pass.
+          if [[ "${CHECK_RESULT}" == "success" ]] && [[ "${CHECK_TEST_RESULT}" != "success" ]]; then
+            echo "check passed but check-test result=${CHECK_TEST_RESULT}; expected success" >&2
             exit 1
           fi
           # Main and maintenance-branch pushes must publish canary.
