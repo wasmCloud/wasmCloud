@@ -60,7 +60,7 @@ use wash_runtime::types::{Component, LocalResources, Service, Workload, Workload
 
 mod common;
 use common::{
-    guests::ephemeral_callee, http_only_host_interfaces, json_u64_field,
+    guests::ephemeral_callee, http_only_host_interfaces, json_u64_field, poll_until, served,
     start_host_with_dynamic_router,
 };
 
@@ -247,15 +247,26 @@ async fn get(
     Ok((status, body))
 }
 
-/// GET `/` and return the instance's `served` count.
-async fn served(
+/// Wait for a pooled component's replacement instance, after a call that
+/// cost the old one its store.
+///
+/// Only a warm replacement reads 2. The old instance had already served two
+/// requests, and a store built for one request, which serves while the pool
+/// is full, always reads 1. A request that fails is one the old store took
+/// with it, so ask again.
+async fn warm_replacement_serves(
     client: &reqwest::Client,
     addr: std::net::SocketAddr,
     host_header: &str,
-) -> Result<u64> {
-    let (status, body) = get(client, addr, host_header, "/").await?;
-    anyhow::ensure!(status.is_success(), "status {status}");
-    Ok(json_u64_field(&body, "served"))
+) -> Result<()> {
+    poll_until(
+        SPIN_BOUND,
+        async || anyhow::Ok(served(client, addr, host_header).await.ok()),
+        |count| *count == Some(2),
+    )
+    .await
+    .with_context(|| format!("{host_header} must recover on a warm replacement instance"))?;
+    Ok(())
 }
 
 /// A pooled guest that never yields is ended by abandonment and its instance
@@ -291,17 +302,8 @@ async fn a_spinning_pooled_instance_is_trapped_and_replaced() -> Result<()> {
         );
     }
 
-    // The spun instance had served 2 requests; had it survived, this would read
-    // 3. A fresh instance reading 1 is the trap and reap, observed.
-    let count = eventually(SPIN_BOUND, async || {
-        served(&client, addr, "spin-pooled").await
-    })
-    .await?;
-    assert_eq!(
-        count, 1,
-        "the request after the spin must land on a fresh instance"
-    );
-    Ok(())
+    // The trap and reap, observed.
+    warm_replacement_serves(&client, addr, "spin-pooled").await
 }
 
 /// A service whose call is abandoned is trapped like anything else, and its
@@ -428,11 +430,8 @@ async fn a_component_wedged_by_its_input_is_trapped_and_replaced() -> Result<()>
         );
     }
 
-    // The instance was reaped, so the component still serves: a fresh instance
-    // answers, counting from one.
-    let count = eventually(SPIN_BOUND, async || served(&client, addr, "redos").await).await?;
-    assert_eq!(count, 1, "the component must recover on a fresh instance");
-    Ok(())
+    // The instance was reaped, so the component still serves.
+    warm_replacement_serves(&client, addr, "redos").await
 }
 
 /// A linked call served from a **cold ephemeral store** whose guest never

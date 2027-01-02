@@ -34,7 +34,7 @@ use wash_runtime::host::HostApi;
 use wash_runtime::types::{Component, LocalResources, Service, Workload, WorkloadStartRequest};
 
 mod common;
-use common::{http_only_host_interfaces, json_u64_field, start_host_with_p3_http_handler};
+use common::{http_only_host_interfaces, poll_until, served, start_host_with_p3_http_handler};
 
 const HTTP_SLEEPER_WASM: &[u8] = include_bytes!("wasm/http_sleeper.wasm");
 
@@ -81,21 +81,6 @@ async fn assert_wedge_bounded(
         );
     }
     Ok(())
-}
-
-/// GET `/` and return the instance's `served` count.
-async fn served(
-    client: &reqwest::Client,
-    addr: std::net::SocketAddr,
-    host_header: &str,
-) -> Result<u64> {
-    let resp = client
-        .get(format!("http://{addr}/"))
-        .header("HOST", host_header)
-        .send()
-        .await?;
-    anyhow::ensure!(resp.status().is_success(), "status {}", resp.status());
-    Ok(json_u64_field(&resp.text().await?, "served"))
 }
 
 fn client() -> Result<reqwest::Client> {
@@ -153,19 +138,14 @@ async fn a_wedged_pooled_instance_is_retired_and_replaced() -> Result<()> {
     // Only a warm replacement reads 2: the old instance counts on from 3, and
     // a store built for one request, which serves while the pool is full,
     // always reads 1.
-    let started = Instant::now();
-    loop {
-        let count = served(&client, addr, "wedge-pooled").await?;
-        if count == 2 {
-            return Ok(());
-        }
-        anyhow::ensure!(
-            started.elapsed() < Duration::from_secs(5),
-            "the wedged instance must be retired and replaced by a warm one, \
-             but the last reply read served: {count}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    poll_until(
+        Duration::from_secs(5),
+        async || served(&client, addr, "wedge-pooled").await,
+        |count| *count == 2,
+    )
+    .await
+    .context("the instance must be retired and replaced by a warm one")?;
+    Ok(())
 }
 
 /// A service wedged the same way is *not* replaced — there is exactly one
