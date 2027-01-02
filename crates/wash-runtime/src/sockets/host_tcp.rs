@@ -852,6 +852,19 @@ mod tests {
                 .unwrap();
         }
         tcp::HostTcpSocket::finish_bind(&mut h.view(), Resource::new_borrow(listener)).unwrap();
+        let bound = ip_socket_address_to_socket_addr(
+            tcp::HostTcpSocket::local_address(&mut h.view(), Resource::new_borrow(listener))
+                .unwrap(),
+        );
+        assert_ne!(bound.port(), 0);
+        assert_code(
+            tcp::HostTcpSocket::finish_listen(&mut h.view(), Resource::new_borrow(listener)),
+            ErrorCode::NotInProgress,
+        );
+        assert!(
+            !tcp::HostTcpSocket::is_listening(&mut h.view(), Resource::new_borrow(listener))
+                .unwrap()
+        );
         assert_code(
             tcp::HostTcpSocket::set_listen_backlog_size(
                 &mut h.view(),
@@ -875,6 +888,11 @@ mod tests {
                 .unwrap(),
         );
         assert!(address.ip().is_loopback());
+        assert_eq!(address, bound);
+        assert!(
+            tcp::HostTcpSocket::is_listening(&mut h.view(), Resource::new_borrow(listener))
+                .unwrap()
+        );
         let mut peer = tokio::net::TcpStream::connect(address).await.unwrap();
         h.ready(listener).await;
         let (server, input, output) =
@@ -1096,16 +1114,6 @@ mod tests {
                     .unwrap(),
                 IpAddressFamily::Ipv4
             ));
-            tcp::HostTcpSocket::set_keep_alive_enabled(
-                &mut h.view(),
-                Resource::new_borrow(rep),
-                true,
-            )
-            .unwrap();
-            assert!(
-                tcp::HostTcpSocket::keep_alive_enabled(&mut h.view(), Resource::new_borrow(rep))
-                    .unwrap()
-            );
             macro_rules! option {
                 ($set:ident, $get:ident, $value:expr) => {
                     tcp::HostTcpSocket::$set(&mut h.view(), Resource::new_borrow(rep), $value)
@@ -1116,6 +1124,8 @@ mod tests {
                     );
                 };
             }
+            option!(set_keep_alive_enabled, keep_alive_enabled, true);
+            option!(set_keep_alive_enabled, keep_alive_enabled, false);
             option!(
                 set_keep_alive_idle_time,
                 keep_alive_idle_time,
@@ -1124,28 +1134,29 @@ mod tests {
             option!(set_keep_alive_interval, keep_alive_interval, 2_000_000_000);
             option!(set_keep_alive_count, keep_alive_count, 3);
             option!(set_hop_limit, hop_limit, 42);
-            tcp::HostTcpSocket::set_receive_buffer_size(
-                &mut h.view(),
-                Resource::new_borrow(rep),
-                8192,
-            )
-            .unwrap();
-            tcp::HostTcpSocket::set_send_buffer_size(
-                &mut h.view(),
-                Resource::new_borrow(rep),
-                8192,
-            )
-            .unwrap();
-            assert!(
-                tcp::HostTcpSocket::receive_buffer_size(&mut h.view(), Resource::new_borrow(rep))
-                    .unwrap()
-                    >= 8192
-            );
-            assert!(
-                tcp::HostTcpSocket::send_buffer_size(&mut h.view(), Resource::new_borrow(rep))
-                    .unwrap()
-                    >= 8192
-            );
+            // The OS may round a native size up, and its default is larger
+            // still, so only a value below the default shows the setter ran.
+            macro_rules! shrink {
+                ($set:ident, $get:ident) => {
+                    let default =
+                        tcp::HostTcpSocket::$get(&mut h.view(), Resource::new_borrow(rep)).unwrap();
+                    tcp::HostTcpSocket::$set(&mut h.view(), Resource::new_borrow(rep), 4096)
+                        .unwrap();
+                    let size =
+                        tcp::HostTcpSocket::$get(&mut h.view(), Resource::new_borrow(rep)).unwrap();
+                    if rep == virtual_socket {
+                        assert_eq!(size, 4096, stringify!($get));
+                    } else {
+                        assert!(
+                            (4096..default).contains(&size),
+                            "{} is {size}, was {default}",
+                            stringify!($get)
+                        );
+                    }
+                };
+            }
+            shrink!(set_receive_buffer_size, receive_buffer_size);
+            shrink!(set_send_buffer_size, send_buffer_size);
             assert_code(
                 tcp::HostTcpSocket::set_hop_limit(&mut h.view(), Resource::new_borrow(rep), 0),
                 ErrorCode::InvalidArgument,

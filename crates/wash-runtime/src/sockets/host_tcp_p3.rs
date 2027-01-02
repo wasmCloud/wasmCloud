@@ -1367,6 +1367,13 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(
+            HostTcpSocket::get_is_listening(
+                &mut view(store.data_mut()),
+                Resource::new_borrow(listener)
+            )
+            .unwrap()
+        );
         let mut accepted = chunks(&mut store, accepts);
         let mut address = SocketAddr::from(
             HostTcpSocket::get_local_address(
@@ -1784,19 +1791,6 @@ mod tests {
                 )
                 .unwrap()
             );
-            HostTcpSocket::set_keep_alive_enabled(
-                &mut view(store.data_mut()),
-                Resource::new_borrow(rep),
-                true,
-            )
-            .unwrap();
-            assert!(
-                HostTcpSocket::get_keep_alive_enabled(
-                    &mut view(store.data_mut()),
-                    Resource::new_borrow(rep)
-                )
-                .unwrap()
-            );
             macro_rules! option {
                 ($set:ident, $get:ident, $value:expr) => {
                     HostTcpSocket::$set(
@@ -1812,6 +1806,8 @@ mod tests {
                     );
                 };
             }
+            option!(set_keep_alive_enabled, get_keep_alive_enabled, true);
+            option!(set_keep_alive_enabled, get_keep_alive_enabled, false);
             option!(
                 set_keep_alive_idle_time,
                 get_keep_alive_idle_time,
@@ -1824,34 +1820,35 @@ mod tests {
             );
             option!(set_keep_alive_count, get_keep_alive_count, 3);
             option!(set_hop_limit, get_hop_limit, 42);
-            HostTcpSocket::set_receive_buffer_size(
-                &mut view(store.data_mut()),
-                Resource::new_borrow(rep),
-                8192,
-            )
-            .unwrap();
-            HostTcpSocket::set_send_buffer_size(
-                &mut view(store.data_mut()),
-                Resource::new_borrow(rep),
-                8192,
-            )
-            .unwrap();
-            assert!(
-                HostTcpSocket::get_receive_buffer_size(
-                    &mut view(store.data_mut()),
-                    Resource::new_borrow(rep)
-                )
-                .unwrap()
-                    >= 8192
-            );
-            assert!(
-                HostTcpSocket::get_send_buffer_size(
-                    &mut view(store.data_mut()),
-                    Resource::new_borrow(rep)
-                )
-                .unwrap()
-                    >= 8192
-            );
+            // The OS may round a native size up, and its default is larger
+            // still, so only a value below the default shows the setter ran.
+            macro_rules! shrink {
+                ($set:ident, $get:ident) => {
+                    let default =
+                        HostTcpSocket::$get(&mut view(store.data_mut()), Resource::new_borrow(rep))
+                            .unwrap();
+                    HostTcpSocket::$set(
+                        &mut view(store.data_mut()),
+                        Resource::new_borrow(rep),
+                        4096,
+                    )
+                    .unwrap();
+                    let size =
+                        HostTcpSocket::$get(&mut view(store.data_mut()), Resource::new_borrow(rep))
+                            .unwrap();
+                    if bind == Some("127.0.0.1:0") {
+                        assert_eq!(size, 4096, "{} of {bind:?}", stringify!($get));
+                    } else {
+                        assert!(
+                            (4096..default).contains(&size),
+                            "{} of {bind:?} is {size}, was {default}",
+                            stringify!($get)
+                        );
+                    }
+                };
+            }
+            shrink!(set_receive_buffer_size, get_receive_buffer_size);
+            shrink!(set_send_buffer_size, get_send_buffer_size);
             for result in [
                 HostTcpSocket::set_hop_limit(
                     &mut view(store.data_mut()),

@@ -157,8 +157,19 @@ jobs:
           fi
       - name: Validate coverage runner
         run: cargo test --locked -p xtask coverage::tests
+      # The socket name-grant tests need a name for the runner's own address.
+      # Without this they could fall back to a public wildcard DNS service.
+      - name: Resolve the runner's hostname to its own address
+        run: |
+          address="$(ip -4 route get 192.0.2.1 | grep -oP 'src \K\S+')"
+          sudo sed -i "1i ${address} $(hostname)" /etc/hosts
+          getent ahostsv4 "$(hostname)" | grep -F "${address}"
       - name: Collect coverage, including Docker and registry tests
         id: tests
+        env:
+          # Socket tests that need a route, an IPv6 interface address or a
+          # resolvable name fail rather than skip.
+          WASH_TEST_REQUIRE_NETWORK: "true"
         run: cargo xtask coverage test
       - name: Generate coverage reports
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}

@@ -1633,21 +1633,6 @@ mod tests {
         NetworkTcpSocket::new(&ctx, SocketAddressFamily::Ipv4).unwrap()
     }
 
-    fn bind_socket(socket: &mut NetworkTcpSocket) {
-        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-        socket.start_bind(addr).unwrap();
-        socket.finish_bind().unwrap();
-    }
-
-    // --- State transition tests ---
-
-    #[tokio::test]
-    async fn test_new_socket_default_state() {
-        let socket = make_ipv4_socket();
-        assert!(!socket.is_listening());
-        assert!(matches!(socket.address_family(), SocketAddressFamily::Ipv4));
-    }
-
     #[tokio::test]
     async fn cancelled_connect_closes_socket_and_releases_quota() {
         let quota = crate::host::quota::GuestConnectionQuota::new(
@@ -1688,7 +1673,7 @@ mod tests {
 
         let mut accepted = TcpSocket::new_accept(
             Ok((stream, peer)),
-            &NonInheritedOptions::default(),
+            &Default::default(),
             SocketAddressFamily::Ipv4,
             crate::sockets::loopback::Owner::new(),
         )
@@ -1711,7 +1696,7 @@ mod tests {
         drop(client);
         let mut accepted = TcpSocket::new_accept(
             Ok((stream, peer)),
-            &NonInheritedOptions::default(),
+            &Default::default(),
             SocketAddressFamily::Ipv4,
             crate::sockets::loopback::Owner::new(),
         )
@@ -1735,121 +1720,6 @@ mod tests {
         assert_eq!(accepted.remote_address().unwrap(), peer);
         let _streams = accepted.p2_streams().unwrap();
         assert_eq!(accepted.remote_address().unwrap(), peer);
-    }
-
-    #[tokio::test]
-    async fn test_start_bind_and_finish_bind() {
-        let mut socket = make_ipv4_socket();
-        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-
-        socket.start_bind(addr).unwrap();
-        // BindStarted — not yet bound, local_address not available
-        assert!(!socket.is_listening());
-
-        socket.finish_bind().unwrap();
-        // Now Bound
-        assert!(!socket.is_listening());
-    }
-
-    #[tokio::test]
-    async fn test_finish_bind_without_start_errors() {
-        let mut socket = make_ipv4_socket();
-        let result = socket.finish_bind();
-        assert!(matches!(result, Err(ErrorCode::NotInProgress)));
-    }
-
-    #[tokio::test]
-    async fn test_start_listen_from_bound() {
-        let mut socket = make_ipv4_socket();
-        bind_socket(&mut socket);
-
-        let result = socket.start_listen();
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_start_listen_from_default_errors() {
-        let mut socket = make_ipv4_socket();
-        let result = socket.start_listen();
-        assert!(matches!(result, Err(ErrorCode::InvalidState)));
-    }
-
-    #[tokio::test]
-    async fn test_finish_listen_from_listen_started() {
-        let mut socket = make_ipv4_socket();
-        bind_socket(&mut socket);
-        socket.start_listen().unwrap();
-
-        let result = socket.finish_listen();
-        assert!(result.is_ok());
-        assert!(socket.is_listening());
-    }
-
-    #[tokio::test]
-    async fn test_finish_listen_without_start_errors() {
-        let mut socket = make_ipv4_socket();
-        bind_socket(&mut socket);
-
-        let result = socket.finish_listen();
-        assert!(matches!(result, Err(ErrorCode::NotInProgress)));
-    }
-
-    // --- Address tests ---
-
-    #[tokio::test]
-    async fn test_local_address_after_bind() {
-        let mut socket = make_ipv4_socket();
-        bind_socket(&mut socket);
-
-        let addr = socket.local_address().unwrap();
-        assert_ne!(addr.port(), 0);
-        assert!(addr.ip().is_loopback());
-    }
-
-    #[tokio::test]
-    async fn test_local_address_before_bind_errors() {
-        let socket = make_ipv4_socket();
-        let result = socket.local_address();
-        assert!(matches!(result, Err(ErrorCode::InvalidState)));
-    }
-
-    #[tokio::test]
-    async fn test_address_family() {
-        let socket = make_ipv4_socket();
-        assert!(matches!(socket.address_family(), SocketAddressFamily::Ipv4));
-    }
-
-    // --- Socket option tests ---
-
-    #[tokio::test]
-    async fn test_keep_alive_roundtrip() {
-        let socket = make_ipv4_socket();
-        socket.set_keep_alive_enabled(true).unwrap();
-        assert!(socket.keep_alive_enabled().unwrap());
-
-        socket.set_keep_alive_enabled(false).unwrap();
-        assert!(!socket.keep_alive_enabled().unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_hop_limit_roundtrip() {
-        let mut socket = make_ipv4_socket();
-        socket.set_hop_limit(64).unwrap();
-        assert_eq!(socket.hop_limit().unwrap(), 64);
-    }
-
-    #[tokio::test]
-    async fn test_hop_limit_zero_errors() {
-        let mut socket = make_ipv4_socket();
-        let result = socket.set_hop_limit(0);
-        assert!(matches!(result, Err(ErrorCode::InvalidArgument)));
-    }
-
-    #[tokio::test]
-    async fn test_listen_backlog_size() {
-        let mut socket = make_ipv4_socket();
-        let result = socket.set_listen_backlog_size(64);
-        assert!(result.is_ok());
     }
 
     #[tokio::test]
@@ -1880,27 +1750,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_listen_backlog_size_zero_errors() {
-        let mut socket = make_ipv4_socket();
-        let result = socket.set_listen_backlog_size(0);
-        assert!(matches!(result, Err(ErrorCode::InvalidArgument)));
-    }
-
-    #[tokio::test]
-    async fn test_receive_buffer_size_roundtrip() {
-        let mut socket = make_ipv4_socket();
-        socket.set_receive_buffer_size(65536).unwrap();
-        // OS may clamp, just verify we get a non-zero value back
-        let size = socket.receive_buffer_size().unwrap();
-        assert!(size > 0);
-    }
-
-    #[tokio::test]
-    async fn test_send_buffer_size_roundtrip() {
-        let mut socket = make_ipv4_socket();
-        socket.set_send_buffer_size(65536).unwrap();
-        let size = socket.send_buffer_size().unwrap();
-        assert!(size > 0);
+    async fn invalid_transitions_are_invalid_state() {
+        let mut listening = make_ipv4_socket();
+        listening.listen_p3().unwrap();
+        let mut unconnected = TcpSocket::Network(make_ipv4_socket());
+        for (name, result) in [
+            ("listen before bind", make_ipv4_socket().start_listen()),
+            (
+                "local address before bind",
+                make_ipv4_socket().local_address().map(drop),
+            ),
+            (
+                "listener before listen",
+                make_ipv4_socket().tcp_listener_arc().map(drop),
+            ),
+            ("p3 listen while listening", listening.listen_p3().map(drop)),
+            (
+                "send before connect",
+                unconnected.take_send_stream().map(drop),
+            ),
+            (
+                "receive before connect",
+                unconnected.take_receive_stream().map(drop),
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(ErrorCode::InvalidState)),
+                "{name}: {result:?}"
+            );
+        }
     }
 
     mod p3 {
@@ -1908,148 +1786,83 @@ mod tests {
         use crate::sockets::loopback;
 
         #[tokio::test]
-        async fn test_listen_p3_from_bound() {
-            let mut socket = make_ipv4_socket();
-            bind_socket(&mut socket);
-            let result = socket.listen_p3();
-            assert!(result.is_ok(), "listen_p3 from Bound should succeed");
-            assert!(socket.is_listening());
+        async fn each_half_of_a_connection_can_be_taken_once() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, peer) = listener.accept().await.unwrap();
+            let mut connected = NetworkTcpSocket::new_accept(
+                Ok((stream, peer)),
+                &Default::default(),
+                SocketAddressFamily::Ipv4,
+                loopback::Owner::new(),
+            )
+            .unwrap();
+
+            connected.take_send_stream().unwrap();
+            assert!(matches!(
+                connected.take_send_stream(),
+                Err(ErrorCode::InvalidState)
+            ));
+            connected.take_receive_stream().unwrap();
+            assert!(matches!(
+                connected.take_receive_stream(),
+                Err(ErrorCode::InvalidState)
+            ));
         }
 
-        #[tokio::test]
-        async fn test_listen_p3_implicit_bind() {
-            let mut socket = make_ipv4_socket();
-            let result = socket.listen_p3();
-            assert!(
-                result.is_ok(),
-                "listen_p3 from Default should succeed with implicit bind"
-            );
-            assert!(socket.is_listening());
-        }
-
-        #[tokio::test]
-        async fn test_listen_p3_from_listening_errors() {
-            let mut socket = make_ipv4_socket();
-            bind_socket(&mut socket);
-            socket.listen_p3().unwrap();
-            let result = socket.listen_p3();
-            assert!(
-                matches!(result, Err(ErrorCode::InvalidState)),
-                "listen_p3 from Listening should error"
-            );
-        }
-
-        #[tokio::test]
-        async fn test_tcp_listener_arc_after_listen_p3() {
-            let mut socket = make_ipv4_socket();
-            bind_socket(&mut socket);
-            socket.listen_p3().unwrap();
-            let listener = socket.tcp_listener_arc();
-            assert!(listener.is_ok(), "should get listener Arc after listen_p3");
-        }
-
-        #[tokio::test]
-        async fn test_tcp_listener_arc_before_listen_errors() {
-            let socket = make_ipv4_socket();
-            let result = socket.tcp_listener_arc();
-            assert!(
-                matches!(result, Err(ErrorCode::InvalidState)),
-                "tcp_listener_arc before listen should error"
-            );
-        }
-
-        #[tokio::test]
-        async fn test_take_send_stream_from_connected() {
-            let mut socket = make_ipv4_socket();
-            bind_socket(&mut socket);
-            let listener = socket.listen_p3().unwrap();
-            let local_addr = listener.local_addr().unwrap();
-
-            let client = tokio::net::TcpStream::connect(local_addr).await.unwrap();
-            let (accepted, peer) = listener.accept().await.unwrap();
-
-            let mut connected = NetworkTcpSocket {
-                loopback_owner: crate::sockets::loopback::Owner::new(),
-                tcp_state: TcpState::Connected {
-                    stream: std::sync::Arc::new(accepted),
-                    peer: Some(peer),
-                },
-                listen_backlog_size: DEFAULT_TCP_BACKLOG,
-                family: SocketAddressFamily::Ipv4,
-                options: Default::default(),
-                send_taken: false,
-                receive_taken: false,
-                quota_slot: None,
+        /// Every value differs from the others, so a dropped or swapped field
+        /// shows up.
+        #[test]
+        fn an_accepted_loopback_socket_inherits_every_listener_option() {
+            let listener = loopback::TcpSocket {
+                state: loopback::TcpState::Closed,
+                listen_backlog_size: 42,
+                keep_alive_enabled: true,
+                keep_alive_idle_time: 1000,
+                keep_alive_interval: 500,
+                keep_alive_count: 3,
+                hop_limit: 64,
+                receive_buffer_size: 8192,
+                send_buffer_size: 4096,
+                family: SocketAddressFamily::Ipv6,
+            };
+            let (tx, _local_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_remote_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let conn = loopback::TcpConn {
+                local_address: "[::1]:8080".parse().unwrap(),
+                remote_address: "[::1]:9090".parse().unwrap(),
+                rx: Some(rx),
+                tx: Some(tx),
             };
 
-            let result = connected.take_send_stream();
-            assert!(result.is_ok(), "first take_send_stream should succeed");
-
-            let result = connected.take_send_stream();
-            assert!(
-                matches!(result, Err(ErrorCode::InvalidState)),
-                "second take_send_stream should fail"
-            );
-
-            drop(client);
-        }
-
-        #[tokio::test]
-        async fn test_take_receive_stream_from_connected() {
-            let mut socket = make_ipv4_socket();
-            bind_socket(&mut socket);
-            let listener = socket.listen_p3().unwrap();
-            let local_addr = listener.local_addr().unwrap();
-
-            let client = tokio::net::TcpStream::connect(local_addr).await.unwrap();
-            let (accepted, peer) = listener.accept().await.unwrap();
-
-            let mut connected = NetworkTcpSocket {
-                loopback_owner: crate::sockets::loopback::Owner::new(),
-                tcp_state: TcpState::Connected {
-                    stream: std::sync::Arc::new(accepted),
-                    peer: Some(peer),
-                },
-                listen_backlog_size: DEFAULT_TCP_BACKLOG,
-                family: SocketAddressFamily::Ipv4,
-                options: Default::default(),
-                send_taken: false,
-                receive_taken: false,
-                quota_slot: None,
-            };
-
-            let result = connected.take_receive_stream();
-            assert!(result.is_ok(), "first take_receive_stream should succeed");
-
-            let result = connected.take_receive_stream();
-            assert!(
-                matches!(result, Err(ErrorCode::InvalidState)),
-                "second take_receive_stream should fail"
-            );
-
-            drop(client);
-        }
-
-        #[test]
-        fn test_take_send_stream_before_connected_errors() {
-            let socket = make_ipv4_socket();
-            let mut tcp = TcpSocket::Network(socket);
-            let result = tcp.take_send_stream();
-            assert!(
-                result.is_err(),
-                "take_send_stream on unconnected should fail"
-            );
-        }
-
-        #[test]
-        fn test_take_receive_stream_before_connected_errors() {
-            let socket = make_ipv4_socket();
-            let mut tcp = TcpSocket::Network(socket);
-            let result = tcp.take_receive_stream();
-            assert!(
-                result.is_err(),
-                "take_receive_stream on unconnected should fail"
-            );
+            // Destructured so that a new option has to be added here.
+            let loopback::TcpSocket {
+                state,
+                listen_backlog_size,
+                keep_alive_enabled,
+                keep_alive_idle_time,
+                keep_alive_interval,
+                keep_alive_count,
+                hop_limit,
+                receive_buffer_size,
+                send_buffer_size,
+                family,
+            } = LoopbackSocketProps::from(&listener).to_accepted_socket(conn);
+            assert!(matches!(
+                state,
+                loopback::TcpState::Connected { accepted: true, .. }
+            ));
+            assert_eq!(listen_backlog_size, listener.listen_backlog_size);
+            assert_eq!(keep_alive_enabled, listener.keep_alive_enabled);
+            assert_eq!(keep_alive_idle_time, listener.keep_alive_idle_time);
+            assert_eq!(keep_alive_interval, listener.keep_alive_interval);
+            assert_eq!(keep_alive_count, listener.keep_alive_count);
+            assert_eq!(hop_limit, listener.hop_limit);
+            assert_eq!(receive_buffer_size, listener.receive_buffer_size);
+            assert_eq!(send_buffer_size, listener.send_buffer_size);
+            assert_eq!(family, listener.family);
         }
 
         #[test]
@@ -2061,66 +1874,6 @@ mod tests {
                 crate::sockets::loopback::Owner::new(),
             );
             assert!(socket.local_address().is_err());
-        }
-
-        #[test]
-        fn test_loopback_socket_props_roundtrip() {
-            let lo_socket = loopback::TcpSocket {
-                state: loopback::TcpState::Closed,
-                listen_backlog_size: 42,
-                keep_alive_enabled: true,
-                keep_alive_idle_time: 1000,
-                keep_alive_interval: 500,
-                keep_alive_count: 3,
-                hop_limit: 64,
-                receive_buffer_size: 8192,
-                send_buffer_size: 4096,
-                family: SocketAddressFamily::Ipv4,
-            };
-
-            let props = LoopbackSocketProps::from(&lo_socket);
-            assert_eq!(props.listen_backlog_size, 42);
-            assert!(props.keep_alive_enabled);
-            assert_eq!(props.keep_alive_idle_time, 1000);
-            assert_eq!(props.keep_alive_interval, 500);
-            assert_eq!(props.keep_alive_count, 3);
-            assert_eq!(props.hop_limit, 64);
-            assert_eq!(props.receive_buffer_size, 8192);
-            assert_eq!(props.send_buffer_size, 4096);
-            assert_eq!(props.family, SocketAddressFamily::Ipv4);
-        }
-
-        #[test]
-        fn test_loopback_socket_props_to_accepted_socket() {
-            let props = LoopbackSocketProps {
-                listen_backlog_size: 128,
-                keep_alive_enabled: false,
-                keep_alive_idle_time: 7200,
-                keep_alive_interval: 75,
-                keep_alive_count: 9,
-                hop_limit: 255,
-                receive_buffer_size: 65536,
-                send_buffer_size: 32768,
-                family: SocketAddressFamily::Ipv6,
-            };
-
-            let (local_tx, _local_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (_remote_tx, remote_rx) = tokio::sync::mpsc::unbounded_channel();
-            let conn = loopback::TcpConn {
-                local_address: "127.0.0.1:8080".parse().unwrap(),
-                remote_address: "127.0.0.1:9090".parse().unwrap(),
-                rx: Some(remote_rx),
-                tx: Some(local_tx),
-            };
-
-            let accepted = props.to_accepted_socket(conn);
-            assert!(!accepted.keep_alive_enabled);
-            assert_eq!(accepted.hop_limit, 255);
-            assert_eq!(accepted.family, SocketAddressFamily::Ipv6);
-            assert!(matches!(
-                accepted.state,
-                loopback::TcpState::Connected { accepted: true, .. }
-            ));
         }
 
         #[test]

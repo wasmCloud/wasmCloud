@@ -21,7 +21,9 @@
 //! first. Where that does not resolve, a wildcard DNS name that answers with
 //! this machine's own address (`<ip>.sslip.io`, `<ip>.nip.io`) is used, which
 //! needs working DNS. Where none of them resolve the tests say so and pass
-//! without running.
+//! without running, unless `WASH_TEST_REQUIRE_NETWORK` is `true`. The CI jobs
+//! that give their runner's hostname an address set it, since losing the name
+//! there would otherwise drop this coverage unnoticed.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -133,6 +135,12 @@ fn own_address() -> Option<Ipv4Addr> {
 
 fn discover_or_explain(test: &str) -> Option<Destination> {
     let destination = Destination::discover();
+    assert!(
+        destination.is_some()
+            || std::env::var("WASH_TEST_REQUIRE_NETWORK").as_deref() != Ok("true"),
+        "{test}: WASH_TEST_REQUIRE_NETWORK is set and no name resolves to a non-loopback \
+         IPv4 address of this machine"
+    );
     match &destination {
         Some(destination) => eprintln!(
             "{test}: resolving {} to {}",

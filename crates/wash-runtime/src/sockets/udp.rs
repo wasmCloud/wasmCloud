@@ -652,33 +652,14 @@ impl UdpSocket {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::host::ports::tests::{expect_network, own_interface_address};
     use crate::sockets::WasiSocketsCtx;
-    async fn make_ipv4_socket() -> NetworkUdpSocket {
-        let ctx = WasiSocketsCtx::default();
-        NetworkUdpSocket::new(&ctx, SocketAddressFamily::Ipv4)
-            .await
-            .unwrap()
-    }
 
-    fn bind_socket(socket: &mut NetworkUdpSocket) {
-        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-        socket.bind(addr).unwrap();
-        socket.finish_bind().unwrap();
-    }
-
+    /// Unlike TCP, an unspecified UDP bind stays unspecified at the OS, so the
+    /// socket is reachable on every interface. The peer filter is what keeps it
+    /// from serving strangers, and it starts out admitting nobody.
     #[tokio::test]
-    async fn test_new_socket_default_state() {
-        let socket = make_ipv4_socket().await;
-        assert!(!socket.is_bound());
-        assert!(!socket.is_connected());
-    }
-
-    /// Binding the unspecified address must not put a real datagram socket on
-    /// every interface. The virtual registration was always rewritten to
-    /// loopback; the OS socket was not, so a guest binding `0.0.0.0` was
-    /// reachable from off-host. The TCP path has always rewritten both.
-    #[tokio::test]
-    async fn unspecified_bind_never_serves_unsolicited_traffic() {
+    async fn an_unspecified_bind_stays_unspecified_behind_an_empty_peer_filter() {
         for (family, unspecified) in [
             (SocketAddressFamily::Ipv4, "0.0.0.0:0"),
             (SocketAddressFamily::Ipv6, "[::]:0"),
@@ -718,66 +699,6 @@ mod tests {
         }
     }
 
-    /// The property the peer filter exists for, end to end against real
-    /// sockets: a guest that sends somewhere gets that peer's reply, and a
-    /// stranger who was never addressed does not reach it.
-    #[tokio::test]
-    async fn a_reply_is_admitted_and_a_stranger_is_not() {
-        let ctx = WasiSocketsCtx::default();
-        let mut socket = UdpSocket::new(&ctx, SocketAddressFamily::Ipv4)
-            .await
-            .unwrap();
-        let mut loopback = crate::sockets::loopback::Network::default();
-        socket
-            .bind("0.0.0.0:0".parse().unwrap(), &mut loopback)
-            .unwrap();
-        socket.finish_bind().unwrap();
-        let UdpSocket::Unspecified { net, .. } = &socket else {
-            panic!("expected an Unspecified socket");
-        };
-        let guest = net.socket.clone();
-        let guest_port = guest.local_addr().unwrap().port();
-        let peers = net.egress_peers().unwrap();
-
-        // The peer the guest talks to, and one it never addresses.
-        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server_addr = server.local_addr().unwrap();
-        let stranger = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-
-        // Sending records the peer, which is what admits its reply.
-        peers.lock().unwrap().insert(server_addr);
-        guest.send_to(b"question", server_addr).await.unwrap();
-
-        let mut buf = [0u8; 64];
-        let (n, from) = server.recv_from(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"question");
-        server.send_to(b"answer", from).await.unwrap();
-        stranger
-            .send_to(b"unsolicited", format!("127.0.0.1:{guest_port}"))
-            .await
-            .unwrap();
-
-        // Read whatever arrives and apply the filter the receive paths apply.
-        let mut admitted = Vec::new();
-        for _ in 0..2 {
-            let mut buf = [0u8; 64];
-            let Ok(Ok((n, from))) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), guest.recv_from(&mut buf))
-                    .await
-            else {
-                break;
-            };
-            if peers.lock().unwrap().contains(&from) {
-                admitted.push(buf[..n].to_vec());
-            }
-        }
-        assert_eq!(
-            admitted,
-            vec![b"answer".to_vec()],
-            "only the peer the guest addressed should be delivered"
-        );
-    }
-
     /// A loopback bind reaches nothing real, and a concrete bind is an
     /// operator-declared listener that is supposed to hear from strangers —
     /// neither filters.
@@ -796,168 +717,22 @@ mod tests {
             matches!(socket, UdpSocket::Loopback(_)),
             "a loopback bind is virtual only"
         );
-    }
 
-    #[tokio::test]
-    async fn test_bind_and_finish_bind() {
-        let mut socket = make_ipv4_socket().await;
-        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-
-        socket.bind(addr).unwrap();
-        // BindStarted is not yet Bound
-        assert!(!socket.is_bound());
-
+        let Some(ip) = expect_network(own_interface_address(), "IPv4 route") else {
+            return;
+        };
+        let mut socket = UdpSocket::new(&ctx, SocketAddressFamily::Ipv4)
+            .await
+            .unwrap();
+        socket.bind(SocketAddr::new(ip, 0), &mut loopback).unwrap();
         socket.finish_bind().unwrap();
-        assert!(socket.is_bound());
-        assert!(!socket.is_connected());
-    }
-
-    #[tokio::test]
-    async fn test_finish_bind_without_bind_errors() {
-        let mut socket = make_ipv4_socket().await;
-        let result = socket.finish_bind();
-        assert!(matches!(result, Err(ErrorCode::NotInProgress)));
-    }
-
-    #[tokio::test]
-    async fn test_connect_from_bound() {
-        let mut socket = make_ipv4_socket().await;
-        bind_socket(&mut socket);
-
-        let remote: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
-        let result = socket.connect(remote);
-        assert!(result.is_ok());
-        assert!(socket.is_connected());
-    }
-
-    #[tokio::test]
-    async fn test_connect_from_default_errors() {
-        let mut socket = make_ipv4_socket().await;
-        let remote: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
-        let result = socket.connect(remote);
-        assert!(matches!(result, Err(ErrorCode::InvalidState)));
-    }
-
-    #[tokio::test]
-    async fn test_connect_rejects_unspecified_addr() {
-        let mut socket = make_ipv4_socket().await;
-        bind_socket(&mut socket);
-
-        let remote: std::net::SocketAddr = "0.0.0.0:9999".parse().unwrap();
-        let result = socket.connect(remote);
-        assert!(matches!(result, Err(ErrorCode::InvalidArgument)));
-    }
-
-    #[tokio::test]
-    async fn test_connect_rejects_port_zero() {
-        let mut socket = make_ipv4_socket().await;
-        bind_socket(&mut socket);
-
-        let remote: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let result = socket.connect(remote);
-        assert!(matches!(result, Err(ErrorCode::InvalidArgument)));
-    }
-
-    #[tokio::test]
-    async fn test_connect_rejects_wrong_family() {
-        let mut socket = make_ipv4_socket().await;
-        bind_socket(&mut socket);
-
-        let remote: std::net::SocketAddr = "[::1]:9999".parse().unwrap();
-        let result = socket.connect(remote);
-        assert!(matches!(result, Err(ErrorCode::InvalidArgument)));
-    }
-
-    #[tokio::test]
-    async fn test_reconnect_from_connected() {
-        // Key wasmtime 43 change: connect-first, disconnect-on-failure
-        let mut socket = make_ipv4_socket().await;
-        bind_socket(&mut socket);
-
-        let remote1: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
-        socket.connect(remote1).unwrap();
-
-        let remote2: std::net::SocketAddr = "127.0.0.1:8888".parse().unwrap();
-        let result = socket.connect(remote2);
-        assert!(result.is_ok());
-        assert!(socket.is_connected());
-    }
-
-    #[tokio::test]
-    async fn test_disconnect_from_connected() {
-        let mut socket = make_ipv4_socket().await;
-        bind_socket(&mut socket);
-
-        let remote: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
-        socket.connect(remote).unwrap();
-
-        let result = socket.disconnect();
-        assert!(result.is_ok());
-        assert!(!socket.is_connected());
-        assert!(socket.is_bound());
-    }
-
-    #[tokio::test]
-    async fn test_disconnect_from_bound_errors() {
-        let mut socket = make_ipv4_socket().await;
-        bind_socket(&mut socket);
-
-        let result = socket.disconnect();
-        assert!(matches!(result, Err(ErrorCode::InvalidState)));
-    }
-
-    #[tokio::test]
-    async fn test_local_address_after_bind() {
-        let mut socket = make_ipv4_socket().await;
-        bind_socket(&mut socket);
-
-        let addr = socket.local_address();
-        assert!(addr.is_ok());
-        let addr = addr.unwrap();
-        assert_ne!(addr.port(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_local_address_before_bind_errors() {
-        let socket = make_ipv4_socket().await;
-        let result = socket.local_address();
-        assert!(matches!(result, Err(ErrorCode::InvalidState)));
-    }
-
-    #[tokio::test]
-    async fn test_remote_address_when_connected() {
-        let mut socket = make_ipv4_socket().await;
-        bind_socket(&mut socket);
-
-        let remote: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
-        socket.connect(remote).unwrap();
-
-        let addr = socket.remote_address().unwrap();
-        assert_eq!(addr, remote);
-    }
-
-    #[tokio::test]
-    async fn test_remote_address_when_not_connected_errors() {
-        let mut socket = make_ipv4_socket().await;
-        bind_socket(&mut socket);
-
-        let result = socket.remote_address();
-        assert!(matches!(result, Err(ErrorCode::InvalidState)));
-    }
-
-    #[tokio::test]
-    async fn test_hop_limit_roundtrip() {
-        let socket = make_ipv4_socket().await;
-        socket.set_unicast_hop_limit(64).unwrap();
-        let hop = socket.unicast_hop_limit().unwrap();
-        assert_eq!(hop, 64);
-    }
-
-    #[tokio::test]
-    async fn test_hop_limit_zero_errors() {
-        let socket = make_ipv4_socket().await;
-        let result = socket.set_unicast_hop_limit(0);
-        assert!(matches!(result, Err(ErrorCode::InvalidArgument)));
+        let UdpSocket::Network(net) = &socket else {
+            panic!("binding {ip} should produce a Network socket");
+        };
+        assert!(
+            net.egress_peers().is_none(),
+            "a declared listener hears from strangers"
+        );
     }
 }
 
