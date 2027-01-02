@@ -301,6 +301,8 @@ without being registered for new placement.
 Eviction records also gate a later start of the same Workload UID on the same host,
 so an old stop completes before that ID is reused.
 Start and replay decisions read records uncached and share a lock.
+A replay that only waits, for a stalled, busy or unavailable host, reads the cache alone;
+the uncached read comes before the stop.
 A confirmed stop wakes the waiting placement.
 Suppression alone never authorizes that shortcut for a Ready Host. A cancelled
 reconcile or a failed Host lookup does not count as a failed stop.

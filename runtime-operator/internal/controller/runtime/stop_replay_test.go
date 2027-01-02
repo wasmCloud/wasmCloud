@@ -323,3 +323,76 @@ func TestReplayWaitsOutAStalledHost(t *testing.T) {
 		t.Fatalf("replay after the stall: %v", err)
 	}
 }
+
+func TestReplayWaitsWithoutReadingPastTheCache(t *testing.T) {
+	host, stop := replayFixture()
+	c := newWorkloadClient(t, host, stop)
+	api := &countingReader{Reader: c}
+	bus := &mockBus{reply: stopReplayReply(t, string(testWorkloadUID), runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND)}
+	r := &WorkloadReconciler{Client: c, APIReader: api, Bus: bus, OperatorNamespace: testNamespace, HostConcurrency: 1}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(stop)}
+	waits := func(reason string) reconcile.Result {
+		t.Helper()
+		result, err := r.replayStop(t.Context(), req)
+		if err != nil || result.RequeueAfter == 0 || api.gets != 0 || len(bus.requests) != 0 {
+			t.Fatalf("%s: result=%+v err=%v uncached reads=%d stops=%d", reason, result, err, api.gets, len(bus.requests))
+		}
+		return result
+	}
+
+	r.cleanupStalls.failed(testHeartbeatHostID)
+	waits("stalled host")
+	r.cleanupStalls.answered(testHeartbeatHostID)
+
+	release, _ := r.cleanupSlots.acquire(testHeartbeatHostID, 1)
+	waits("busy host")
+	release()
+
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(host), host); err != nil {
+		t.Fatal(err)
+	}
+	host.Status.SetConditions(condition.UnknownCondition(condition.TypeReady, "Reconcile", "not reporting"))
+	if err := c.Update(t.Context(), host); err != nil {
+		t.Fatal(err)
+	}
+	if result := waits("host not reporting"); result.RequeueAfter != workloadReconcileInterval {
+		t.Fatalf("host not reporting: %+v", result)
+	}
+	host.Status.SetConditions(condition.ReadyCondition(condition.TypeReady))
+	if err := c.Update(t.Context(), host); err != nil {
+		t.Fatal(err)
+	}
+
+	// The stop itself still follows a read past the cache.
+	if _, err := r.replayStop(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if api.gets != 1 || len(bus.requests) != 1 || len(pendingStopRecords(t, r)) != 0 {
+		t.Fatalf("replay: uncached reads=%d stops=%d", api.gets, len(bus.requests))
+	}
+}
+
+func TestReplayReadsPastACacheMiss(t *testing.T) {
+	host, stop := replayFixture()
+	bus := &mockBus{reply: stopReplayReply(t, string(testWorkloadUID), runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND)}
+	r := &WorkloadReconciler{Client: newWorkloadClient(t, host), APIReader: newWorkloadClient(t, stop),
+		Bus: bus, OperatorNamespace: testNamespace}
+	if _, err := r.replayStop(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(stop)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(bus.requests) != 1 {
+		t.Fatal("a record the cache had not seen was not replayed")
+	}
+}
+
+func TestReplayRefusesARecordThatChangedHost(t *testing.T) {
+	host, stop := replayFixture()
+	moved := pendingStopRecord(stop.Name, "another-host", string(testWorkloadUID))
+	bus := &mockBus{reply: stopReplayReply(t, string(testWorkloadUID), runtimev2.WorkloadState_WORKLOAD_STATE_NOT_FOUND)}
+	r := &WorkloadReconciler{Client: newWorkloadClient(t, host, stop), APIReader: newWorkloadClient(t, moved),
+		Bus: bus, OperatorNamespace: testNamespace}
+	result, err := r.replayStop(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(stop)})
+	if err != nil || result.RequeueAfter == 0 || len(bus.requests) != 0 {
+		t.Fatalf("a stop went to the cached host: result=%+v err=%v stops=%d", result, err, len(bus.requests))
+	}
+}
